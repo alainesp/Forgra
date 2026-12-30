@@ -168,11 +168,25 @@ mod tests {
         assert!(!resolve(&r, true).unwrap().trusted);
         assert!(resolve(&r, false).is_err());
         update(&root, Action::Grant, Some(Scope::Workspace)).unwrap();
+        r.execution.workspace.verified_implementation = true;
         r.options.approval_policy = None;
         assert!(resolve(&r, true).unwrap().trusted);
-        assert_eq!(resolve(&r, false).unwrap().mode, "promptUnmatched");
-        r.options.approval_policy = Some(ApprovalPolicy::ProviderAuto);
         assert_eq!(resolve(&r, false).unwrap().mode, "onRequest");
+        r.options.approval_policy = Some(ApprovalPolicy::Auto);
+        let auto = resolve(&r, false).unwrap();
+        assert_eq!(auto.mode, "onRequest");
+        assert_eq!(
+            auto.audit().effective,
+            crate::harness_adapters::EffectiveApproval::ProviderAuto
+        );
+        r.execution.workspace.verified_implementation = false;
+        let ineligible = resolve(&r, false).unwrap();
+        assert_eq!(ineligible.mode, "promptUnmatched");
+        assert_eq!(
+            ineligible.audit().effective,
+            crate::harness_adapters::EffectiveApproval::LocalAuto
+        );
+        r.execution.workspace.verified_implementation = true;
         update(&root, Action::Revoke, Some(Scope::Chat)).unwrap();
         assert!(resolve(&r, true).is_err());
         r.permission = PermissionPosture::ReadOnly;
@@ -181,7 +195,7 @@ mod tests {
     }
     #[test]
     fn muse_interactive_plan_review_full_access_is_shell_only() {
-        use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode};
+        use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode, EffectiveApproval};
         use crate::muse_trust::{Action, Scope, missing, resolve, update};
         for role in [HarnessRole::WorkflowPlan, HarnessRole::WorkflowReview] {
             let (_dir, root) = crate::test_support::temp_git_repo();
@@ -214,7 +228,7 @@ mod tests {
             assert_eq!(policy.mode, "allowAll");
             let audit = policy.audit();
             assert_eq!(audit.requested, ApprovalPolicy::FullAccess);
-            assert_eq!(audit.effective, ApprovalPolicy::FullAccess);
+            assert_eq!(audit.effective, EffectiveApproval::FullAccess);
             assert_eq!(audit.provider_setting, "allowAll");
             assert_eq!(audit.sandbox, CodexSandboxMode::ReadOnly);
             assert_eq!(
@@ -228,7 +242,7 @@ mod tests {
             let policy = resolve(&workflow, false).unwrap();
             assert!(policy.shell && !policy.write);
             assert_eq!(policy.mode, "promptUnmatched");
-            assert_eq!(policy.audit().effective, ApprovalPolicy::Auto);
+            assert_eq!(policy.audit().effective, EffectiveApproval::LocalAuto);
             workflow.harness_role = Some(HarnessRole::WorkflowPlan);
             workflow.step_id = "plan".into();
             let policy = resolve(&workflow, false).unwrap();
@@ -259,7 +273,7 @@ mod tests {
             let policy = resolve(&review_auto, true).unwrap();
             assert!(policy.shell && !policy.write);
             assert_eq!(policy.mode, "promptUnmatched");
-            assert_eq!(policy.audit().effective, ApprovalPolicy::Auto);
+            assert_eq!(policy.audit().effective, EffectiveApproval::LocalAuto);
         }
         // Outside Git, Full Access is retained with the shell unavailable.
         let (_dir, outside) = crate::test_support::temp_utf8_dir();
@@ -274,7 +288,7 @@ mod tests {
             assert!(!policy.shell && !policy.write && !policy.trusted);
             assert_eq!(policy.mode, "allowAll");
             let audit = policy.audit();
-            assert_eq!(audit.effective, ApprovalPolicy::FullAccess);
+            assert_eq!(audit.effective, EffectiveApproval::FullAccess);
             assert_eq!(audit.provider_setting, "allowAll");
             assert_eq!(audit.sandbox, CodexSandboxMode::ReadOnly);
             assert_eq!(audit.reason, None);

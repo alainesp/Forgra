@@ -328,7 +328,7 @@ fn repair_models(
 ) -> (Vec<crate::harness_catalog::HarnessModel>, Option<String>) {
     let mut models = catalog.selectable_models_for_harness(harness, role);
     let preferred = role.and_then(|role| {
-        let configured = configured_role_profile(role, opts, config);
+        let configured = configured_role_profile(role, opts, config).0;
         if harness == HarnessKind::OpenCode {
             Some(config.opencode_selection(role, &configured).model)
         } else {

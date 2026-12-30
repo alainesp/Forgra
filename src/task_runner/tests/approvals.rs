@@ -473,11 +473,57 @@ fn difficulty_manual_codex_switch_requires_explicit_full_access() {
     };
     assert_eq!(
         resolve(HarnessKind::Codex, None),
-        Some(ApprovalPolicy::AskUser)
+        Some(ApprovalPolicy::Auto)
     );
     let full = Some(ApprovalPolicy::FullAccess);
     assert_eq!(resolve(HarnessKind::Antigravity, None), full);
     assert_eq!(resolve(HarnessKind::Codex, full), full);
+}
+
+#[test]
+fn saved_full_access_downgrade_and_missing_snapshot_use_local_auto() {
+    let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_role_profile(&target, HarnessRole::ImplementMedium, |p| {
+        p.harness = HarnessKind::Codex;
+        p.approval_policy = Some(ApprovalPolicy::Auto);
+    })
+    .unwrap();
+    let settings = load_graph_execution_settings(&target, &target).unwrap();
+    let graph = crate::workflows::built_in_registry()
+        .unwrap()
+        .require("plan_implement_review")
+        .unwrap()
+        .graph(&workflow_input(&target, "test"))
+        .unwrap();
+    let step = graph.step("implement").unwrap();
+    let mut options = TaskOptions::default();
+    options.profile_approvals.insert(
+        HarnessRole::ImplementMedium,
+        Some(ApprovalPolicy::FullAccess),
+    );
+    let (profile, _, local_auto_only) = explained_profile(
+        step,
+        Some(HarnessRole::ImplementMedium),
+        &options,
+        &settings.harness_config,
+        &settings.model_catalog,
+    );
+    assert_eq!(profile.approval_policy, Some(ApprovalPolicy::Auto));
+    assert!(local_auto_only);
+
+    let mut options = TaskOptions::default();
+    options
+        .profile_approvals
+        .insert(HarnessRole::WorkflowPlan, None);
+    let (profile, _, local_auto_only) = explained_profile(
+        step,
+        Some(HarnessRole::ImplementHigh),
+        &options,
+        &settings.harness_config,
+        &settings.model_catalog,
+    );
+    assert_eq!(profile.approval_policy, Some(ApprovalPolicy::Auto));
+    assert!(local_auto_only);
 }
 
 #[test]

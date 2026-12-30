@@ -634,8 +634,14 @@ mod tests {
             "text_elements": []
         })];
 
-        let thread_params = codex_thread_start_params(&request);
-        let turn_params = codex_turn_start_params(&request, "thread_fake", input);
+        let thread_params =
+            codex_thread_start_params(&request, &approval::Resolution::workflow(&request));
+        let turn_params = codex_turn_start_params(
+            &request,
+            "thread_fake",
+            input,
+            &approval::Resolution::workflow(&request),
+        );
 
         assert!(thread_params.get("reasoningEffort").is_none());
         assert_eq!(
@@ -676,8 +682,13 @@ mod tests {
         );
         request.execution.workspace.explanation = true;
         request.execution.workspace.provider_defaults = true;
-        let thread = codex_thread_start_params(&request);
-        let turn = codex_turn_start_params(&request, "thread", Vec::new());
+        let thread = codex_thread_start_params(&request, &approval::Resolution::workflow(&request));
+        let turn = codex_turn_start_params(
+            &request,
+            "thread",
+            Vec::new(),
+            &approval::Resolution::workflow(&request),
+        );
         assert!(thread.pointer("/config/model_reasoning_effort").is_none());
         assert!(thread.get("model").is_none());
         assert!(turn.get("collaborationMode").is_none());
@@ -710,8 +721,14 @@ mod tests {
                 PermissionPosture::ReadOnly,
                 StepArtifactFormat::Markdown,
             );
-            let thread = codex_thread_start_params(&request);
-            let turn = codex_turn_start_params(&request, "thread", Vec::new());
+            let thread =
+                codex_thread_start_params(&request, &approval::Resolution::workflow(&request));
+            let turn = codex_turn_start_params(
+                &request,
+                "thread",
+                Vec::new(),
+                &approval::Resolution::workflow(&request),
+            );
 
             assert_eq!(thread.get("serviceTier").cloned(), expected);
             assert_eq!(turn.get("serviceTier").cloned(), expected);
@@ -876,8 +893,14 @@ mod tests {
                 "text_elements": []
             })];
 
-            let thread_params = codex_thread_start_params(&request);
-            let turn_params = codex_turn_start_params(&request, "thread_fake", input);
+            let thread_params =
+                codex_thread_start_params(&request, &approval::Resolution::workflow(&request));
+            let turn_params = codex_turn_start_params(
+                &request,
+                "thread_fake",
+                input,
+                &approval::Resolution::workflow(&request),
+            );
 
             assert_eq!(thread_params["ephemeral"], true, "{role:?}");
             assert!(thread_params.get("reasoningEffort").is_none());
@@ -934,8 +957,14 @@ mod tests {
                 "text_elements": []
             })];
 
-            let thread_params = codex_thread_start_params(&request);
-            let turn_params = codex_turn_start_params(&request, "thread_fake", input);
+            let thread_params =
+                codex_thread_start_params(&request, &approval::Resolution::workflow(&request));
+            let turn_params = codex_turn_start_params(
+                &request,
+                "thread_fake",
+                input,
+                &approval::Resolution::workflow(&request),
+            );
 
             assert!(thread_params.get("reasoningEffort").is_none());
             assert_eq!(
@@ -973,7 +1002,12 @@ mod tests {
             "text_elements": []
         })];
 
-        let turn_params = codex_turn_start_params(&request, "thread_fake", input);
+        let turn_params = codex_turn_start_params(
+            &request,
+            "thread_fake",
+            input,
+            &approval::Resolution::workflow(&request),
+        );
 
         assert_eq!(turn_params["cwd"], json!(process_cwd.as_str()));
         assert_eq!(
@@ -1160,9 +1194,15 @@ mod tests {
             PermissionPosture::ReadOnly,
             StepArtifactFormat::Markdown,
         );
-        assert_eq!(codex_thread_start_params(&request)["ephemeral"], true);
+        assert_eq!(
+            codex_thread_start_params(&request, &approval::Resolution::workflow(&request))["ephemeral"],
+            true
+        );
         request.execution.workspace.retain_thread = true;
-        assert_eq!(codex_thread_start_params(&request)["ephemeral"], false);
+        assert_eq!(
+            codex_thread_start_params(&request, &approval::Resolution::workflow(&request))["ephemeral"],
+            false
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2028,7 +2068,7 @@ mod tests {
                 cwd,
                 Some(HarnessRole::WorkflowImplement),
                 HarnessOptions {
-                    approval_policy: Some(ApprovalPolicy::ProviderAuto),
+                    approval_policy: Some(ApprovalPolicy::Auto),
                     codex_sandbox: read_only.then_some(CodexSandboxMode::ReadOnly),
                     ..Default::default()
                 },
@@ -2055,10 +2095,7 @@ mod tests {
             let response = CodexAdapter.execute(request).await.unwrap();
             let approval = response.actual_invocation.unwrap().approval.unwrap();
             assert!(approval.review_blocked);
-            assert_eq!(
-                approval.effective == ApprovalPolicy::ProviderAuto,
-                !read_only
-            );
+            assert_eq!(approval.effective.is_provider_auto(), !read_only);
             let mut asked = false;
             while let Ok(event) = events.try_recv() {
                 asked |= matches!(event, HarnessStreamEvent::UserQuestion { .. });
@@ -2217,7 +2254,7 @@ mod tests {
             })
             .unwrap();
         let options = HarnessOptions {
-            approval_policy: Some(ApprovalPolicy::AskUser),
+            approval_policy: Some(ApprovalPolicy::Auto),
             ..Default::default()
         };
 

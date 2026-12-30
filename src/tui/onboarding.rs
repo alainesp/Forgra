@@ -92,61 +92,50 @@ impl OnboardingGit {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum OnboardingAutomationChoice {
-    Manual,
-    SemiAuto,
-    #[default]
     Auto,
+    #[default]
+    FullAccess,
 }
 
 impl OnboardingAutomationChoice {
     fn label(self) -> &'static str {
         match self {
-            Self::Manual => "Manual",
-            Self::SemiAuto => "Semi-auto",
-            Self::Auto => "Full Access",
+            Self::Auto => "Auto",
+            Self::FullAccess => "Full Access",
         }
     }
 
     fn next(self) -> Self {
         match self {
-            Self::Manual => Self::SemiAuto,
-            Self::SemiAuto => Self::Auto,
-            Self::Auto => Self::Manual,
+            Self::Auto => Self::FullAccess,
+            Self::FullAccess => Self::Auto,
         }
     }
 
     fn previous(self) -> Self {
         match self {
-            Self::Manual => Self::Auto,
-            Self::SemiAuto => Self::Manual,
-            Self::Auto => Self::SemiAuto,
+            Self::Auto => Self::FullAccess,
+            Self::FullAccess => Self::Auto,
         }
     }
 
     fn step_automation(self) -> Option<StepAutomationMode> {
         match self {
-            Self::Manual => Some(StepAutomationMode::Manual),
-            Self::SemiAuto => None,
-            Self::Auto => Some(StepAutomationMode::Automatic),
+            // Auto inherits workflow defaults (Replan stays manual below).
+            Self::Auto => None,
+            Self::FullAccess => Some(StepAutomationMode::Automatic),
         }
     }
 
     fn approval_policy(self) -> ApprovalPolicy {
         match self {
-            Self::Manual => ApprovalPolicy::AskUser,
-            Self::SemiAuto => ApprovalPolicy::ProviderAuto,
-            Self::Auto => ApprovalPolicy::FullAccess,
+            Self::Auto => ApprovalPolicy::Auto,
+            Self::FullAccess => ApprovalPolicy::FullAccess,
         }
     }
 
-    /// SemiAuto maps to conservative Auto (not Native Auto) for OpenCode and
-    /// Copilot, which have no Native Auto mode.
-    fn approval_policy_for(self, harness: HarnessKind) -> ApprovalPolicy {
-        crate::harness_config::approval_policy_for_harness(self.approval_policy(), harness)
-    }
-
     fn remote_push_after_task_delivery(self) -> bool {
-        matches!(self, Self::SemiAuto | Self::Auto)
+        true
     }
 }
 
@@ -1852,7 +1841,7 @@ impl TuiApp {
             .expect("apply_enabled checked primary harness");
         let uses_opencode = onboarding.uses_opencode();
         let automation = onboarding.automation;
-        let approval_policy = automation.approval_policy_for(primary_harness);
+        let approval_policy = automation.approval_policy();
         let max_active = onboarding.max_active;
         let commands = (onboarding.command_source != CommandSource::Omitted
             || !commands.is_empty())
@@ -2237,7 +2226,7 @@ impl TuiApp {
                 effective_profile_for_role(&self.forgra_config, &self.model_catalog, role);
             profile.codex_sandbox = (profile.harness.real_kind() == HarnessKind::Codex)
                 .then_some(CodexSandboxMode::ReadOnly);
-            profile.approval_policy = Some(ApprovalPolicy::AskUser);
+            profile.approval_policy = Some(ApprovalPolicy::Auto);
             let enabled = &self.forgra_config.harnesses.enabled;
             return (enabled.is_empty() || enabled.contains(&profile.harness)).then_some(profile);
         }
@@ -3330,9 +3319,9 @@ fn apply_onboarding_workflow_overrides(
             update_workflow_override_node(overrides, workflow_id, &step.id, |node| {
                 node.automation = if workflow_id == PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
                     && step.id == "replan"
-                    && automation == OnboardingAutomationChoice::SemiAuto
+                    && automation == OnboardingAutomationChoice::Auto
                 {
-                    // Semi-auto inherits the graph default for every step
+                    // Auto inherits the graph default for every step
                     // except Replan, which keeps an explicit Manual choice.
                     Some(step.automation)
                 } else {
@@ -3980,16 +3969,23 @@ mod tests {
     #[test]
     fn automation_choice_maps_to_approval_policy() {
         assert_eq!(
-            OnboardingAutomationChoice::Manual.approval_policy(),
-            ApprovalPolicy::AskUser
-        );
-        assert_eq!(
-            OnboardingAutomationChoice::SemiAuto.approval_policy(),
-            ApprovalPolicy::ProviderAuto
-        );
-        assert_eq!(
             OnboardingAutomationChoice::Auto.approval_policy(),
+            ApprovalPolicy::Auto
+        );
+        assert_eq!(
+            OnboardingAutomationChoice::FullAccess.approval_policy(),
             ApprovalPolicy::FullAccess
+        );
+        assert_eq!(
+            OnboardingAutomationChoice::default(),
+            OnboardingAutomationChoice::FullAccess
+        );
+        assert!(OnboardingAutomationChoice::Auto.remote_push_after_task_delivery());
+        assert!(OnboardingAutomationChoice::FullAccess.remote_push_after_task_delivery());
+        assert_eq!(OnboardingAutomationChoice::Auto.step_automation(), None);
+        assert_eq!(
+            OnboardingAutomationChoice::FullAccess.step_automation(),
+            Some(StepAutomationMode::Automatic)
         );
     }
 
@@ -4009,7 +4005,7 @@ mod tests {
         apply_onboarding_workflow_overrides(
             &mut overrides,
             &root,
-            OnboardingAutomationChoice::Auto,
+            OnboardingAutomationChoice::FullAccess,
             Some(&[command(["cargo", "test"])]),
         )
         .unwrap();
@@ -4053,7 +4049,7 @@ mod tests {
             apply_onboarding_workflow_overrides(
                 &mut overrides,
                 &root,
-                OnboardingAutomationChoice::SemiAuto,
+                OnboardingAutomationChoice::Auto,
                 Some(&[]),
             )
             .unwrap();
@@ -4069,17 +4065,12 @@ mod tests {
         let (_temp, root) = temp_utf8_dir();
         for (choice, plan, replan) in [
             (
-                OnboardingAutomationChoice::Manual,
-                Some(StepAutomationMode::Manual),
-                Some(StepAutomationMode::Manual),
-            ),
-            (
-                OnboardingAutomationChoice::SemiAuto,
+                OnboardingAutomationChoice::Auto,
                 None,
                 Some(StepAutomationMode::Manual),
             ),
             (
-                OnboardingAutomationChoice::Auto,
+                OnboardingAutomationChoice::FullAccess,
                 Some(StepAutomationMode::Automatic),
                 Some(StepAutomationMode::Automatic),
             ),

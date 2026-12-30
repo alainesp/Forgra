@@ -224,10 +224,17 @@ impl Snapshot {
             } else {
                 "no matching Codex trust"
             }
-        } else if self.provider == Provider::Copilot && self.requested == Policy::ProviderAuto {
-            "Native Auto unavailable for Copilot"
-        } else if self.requested == Policy::ProviderAuto {
-            if approval.effective == Policy::ProviderAuto {
+        } else if self.requested == Policy::Auto
+            && approval.effective.is_local_auto()
+            && matches!(self.provider, Provider::Copilot | Provider::OpenCode)
+        {
+            if self.provider == Provider::Copilot {
+                "no provider-native Auto for Copilot"
+            } else {
+                "no provider-native Auto for OpenCode"
+            }
+        } else if self.requested == Policy::Auto {
+            if approval.effective.is_provider_auto() {
                 "dangerous sandbox ignored"
             } else if self.mode == Mode::Default {
                 "needs writable chat"

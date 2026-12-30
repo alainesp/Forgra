@@ -238,10 +238,34 @@ async fn codex_session_auto_approval_policy_prompts_when_decision_asks() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn codex_session_approval_ask_user_policy_prompts_even_for_allowlisted_command() {
+async fn codex_session_approval_auto_policy_approves_allowlisted_command() {
+    let (_temp, root) = temp_root();
     let mut options = codex_launch_options("prompt");
-    options.harness_options.approval_policy = Some(ApprovalPolicy::AskUser);
-    assert_codex_prompt(options, "item/commandExecution/requestApproval").await;
+    options.harness_options.approval_policy = Some(ApprovalPolicy::Auto);
+    let (app_tx, mut rx) = mpsc::unbounded_channel();
+    let params = json!({"command": "git status"});
+    let result = resolve_codex_session_approval(CodexSessionApprovalRequest {
+        context: CodexSessionApprovalContext {
+            identity: CodexSessionTurnIdentity {
+                tab_id: 1,
+                session_id: uuid::Uuid::new_v4(),
+                turn_index: 0,
+                turn_generation: 1,
+            },
+            base_dir: &root,
+            options: &options,
+            cancellation_token: CancellationToken::new(),
+            output_buffer: None,
+            app_tx,
+        },
+        method: "item/commandExecution/requestApproval",
+        params: &params,
+    });
+    tokio::select! {
+        biased;
+        decision = result => assert!(decision.unwrap()),
+        message = rx.recv() => panic!("Unexpected dialog for allowlisted command: {}", message.is_some()),
+    }
 }
 
 #[tokio::test]
@@ -250,9 +274,8 @@ async fn review_codex_only_prompts_for_classified_inspections() {
     let command = "item/commandExecution/requestApproval";
     let mut options = codex_launch_options("inspect");
     options.preset = InteractivePreset::Review;
-    options.harness_options.approval_policy = Some(ApprovalPolicy::AskUser);
-    assert_codex_prompt(options.clone(), command).await;
-    for policy in [ApprovalPolicy::AskUser, ApprovalPolicy::Auto] {
+    options.harness_options.approval_policy = Some(ApprovalPolicy::Auto);
+    for policy in [ApprovalPolicy::Auto] {
         options.harness_options.approval_policy = Some(policy);
         for (method, params, allowed) in [
             (command, json!({"command": "git diff --stat"}), true),
@@ -275,9 +298,6 @@ async fn review_codex_only_prompts_for_classified_inspections() {
                 false,
             ),
         ] {
-            if allowed && policy == ApprovalPolicy::AskUser {
-                continue;
-            }
             let (app_tx, mut rx) = mpsc::unbounded_channel();
             let result = resolve_codex_session_approval(CodexSessionApprovalRequest {
                 context: CodexSessionApprovalContext {
@@ -320,8 +340,9 @@ async fn codex_session_approval_approves_selected_approve_with_notes() {
     let (_temp, root) = temp_root();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let mut options = codex_launch_options("prompt");
-    options.harness_options.approval_policy = Some(ApprovalPolicy::AskUser);
-    let params = json!({ "command": "git status" });
+    options.harness_options.approval_policy = Some(ApprovalPolicy::Auto);
+    // An undecided command still opens the one-time approval question.
+    let params = json!({ "command": "cargo test" });
     let approval = resolve_codex_session_approval(CodexSessionApprovalRequest {
         context: CodexSessionApprovalContext {
             identity: CodexSessionTurnIdentity {
@@ -341,7 +362,7 @@ async fn codex_session_approval_approves_selected_approve_with_notes() {
     });
     tokio::pin!(approval);
 
-    let question = tokio::time::timeout(Duration::from_secs(1), async {
+    let mut question = tokio::time::timeout(Duration::from_secs(1), async {
         tokio::select! {
             result = &mut approval => panic!("approval resolved before question: {result:?}"),
             message = app_rx.recv() => message.expect("approval question"),
@@ -349,6 +370,16 @@ async fn codex_session_approval_approves_selected_approve_with_notes() {
     })
     .await
     .unwrap();
+    // The decision output chunk precedes the question.
+    while !matches!(
+        question,
+        TuiMessage::Session(TuiSessionMessage::CodexEvent {
+            event: CodexSessionEvent::UserQuestion { .. },
+            ..
+        })
+    ) {
+        question = app_rx.recv().await.expect("approval question");
+    }
     let TuiMessage::Session(TuiSessionMessage::CodexEvent {
         event: CodexSessionEvent::UserQuestion { answer_sender, .. },
         ..

@@ -19,12 +19,16 @@ pub(super) fn codex_turn_start_params(
     request: &HarnessRequest,
     thread_id: &str,
     input: Vec<Value>,
+    approval: &approval::Resolution,
 ) -> Value {
-    params::codex_turn_start_params(request, thread_id, input)
+    params::codex_turn_start_params(request, thread_id, input, approval)
 }
 
-pub(super) fn codex_thread_start_params(request: &HarnessRequest) -> Value {
-    params::codex_thread_start_params(request)
+pub(super) fn codex_thread_start_params(
+    request: &HarnessRequest,
+    approval: &approval::Resolution,
+) -> Value {
+    params::codex_thread_start_params(request, approval)
 }
 
 pub(super) fn codex_turn_input(request: &HarnessRequest) -> Result<Vec<Value>> {

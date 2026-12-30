@@ -191,9 +191,15 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
         ["acp", "--dangerously-skip-permissions"]
     );
     assert_eq!(
-        codex_session_thread_start_params(&root, &prepared)["sandbox"],
+        codex_session_thread_start_params(&root, &prepared, &prepared.turn_approval(false).0)["sandbox"],
         "danger-full-access"
     );
-    let turn = codex_session_turn_start_params(&root, &prepared, "thread_fake").unwrap();
+    let turn = codex_session_turn_start_params(
+        &root,
+        &prepared,
+        "thread_fake",
+        &prepared.turn_approval(false).0,
+    )
+    .unwrap();
     assert_eq!(turn["sandboxPolicy"]["type"], "dangerFullAccess");
 }

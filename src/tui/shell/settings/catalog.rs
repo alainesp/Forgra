@@ -28,13 +28,6 @@ pub(in crate::tui) fn settings_table_columns(width: u16) -> [Constraint; 6] {
     }
 }
 
-const SETTINGS_APPROVAL_ENTRIES: [ApprovalPolicy; 4] = [
-    ApprovalPolicy::AskUser,
-    ApprovalPolicy::Auto,
-    ApprovalPolicy::ProviderAuto,
-    ApprovalPolicy::FullAccess,
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PreferenceRow {
     Heading(&'static str),
@@ -86,23 +79,8 @@ pub(in crate::tui) fn settings_harness_entries() -> &'static [HarnessKind] {
     HarnessKind::REAL_HARNESSES
 }
 
-pub(in crate::tui) fn provider_approval_entries(harness: HarnessKind) -> &'static [ApprovalPolicy] {
-    if matches!(
-        harness.real_kind(),
-        HarnessKind::Copilot | HarnessKind::OpenCode
-    ) {
-        &[
-            ApprovalPolicy::AskUser,
-            ApprovalPolicy::Auto,
-            ApprovalPolicy::FullAccess,
-        ]
-    } else {
-        settings_approval_entries()
-    }
-}
-
 pub(in crate::tui) fn settings_approval_entries() -> &'static [ApprovalPolicy] {
-    &SETTINGS_APPROVAL_ENTRIES
+    &ApprovalPolicy::ALL
 }
 
 pub(in crate::tui) fn preference_actions() -> impl Iterator<Item = SettingsAction> {
@@ -396,7 +374,7 @@ pub(in crate::tui) fn matching_picker_entry(value: &str, entries: &[PickerEntry]
 pub(in crate::tui) fn settings_approval_label(profile: &HarnessProfile) -> String {
     profile
         .approval_policy
-        .unwrap_or(ApprovalPolicy::AskUser)
+        .unwrap_or(ApprovalPolicy::Auto)
         .display_label()
         .to_owned()
 }

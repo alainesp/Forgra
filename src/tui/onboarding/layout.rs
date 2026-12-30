@@ -436,10 +436,19 @@ impl Body {
     }
     fn permissions(&mut self, w: &OnboardingWizard) {
         match w.automation {
-            OnboardingAutomationChoice::SemiAuto => {
+            OnboardingAutomationChoice::Auto => {
                 self.warning(
-                    "Auto (Native) lets providers approve actions outside this workspace.",
+                    "Auto uses provider-native approval when the provider supports it and Forgra's local checks otherwise.",
                 );
+                if HarnessKind::REAL_HARNESSES
+                    .iter()
+                    .filter(|kind| w.enables(**kind))
+                    .any(|kind| crate::harness_adapters::approval::supports_native_auto(*kind))
+                {
+                    self.warning(
+                        "Providers with native Auto may approve actions outside this workspace.",
+                    );
+                }
                 if w.enables(HarnessKind::Antigravity) {
                     self.warning("Antigravity may edit other repositories.")
                 }
@@ -447,10 +456,9 @@ impl Body {
                     self.warning("OpenCode uses local permissions. F7 copy opencode auth login  F6 Check again.")
                 }
             }
-            OnboardingAutomationChoice::Auto => {
+            OnboardingAutomationChoice::FullAccess => {
                 self.warning("Full Access allows actions outside this workspace without approval. Use only in trusted projects.");
             }
-            _ => {}
         }
     }
     fn automation(&mut self, w: &OnboardingWizard) {
@@ -462,10 +470,12 @@ impl Body {
         );
         use OnboardingAutomationChoice::*;
         for (choice, description) in [
-            (Manual, "Review each step before continuing."),
-            (SemiAuto, "Use native approvals and workflow defaults."),
             (
                 Auto,
+                "Use provider-native approval where supported, Forgra's local checks otherwise, and workflow defaults.",
+            ),
+            (
+                FullAccess,
                 "Allow agents to proceed automatically on trusted tasks.",
             ),
         ] {

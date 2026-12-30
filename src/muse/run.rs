@@ -1100,9 +1100,9 @@ pub(crate) async fn attach(
             return Err(e);
         }
         confirm_mode(rpc, session, "promptUnmatched").await?;
-        audit.effective = crate::harness_adapters::ApprovalPolicy::Auto;
+        audit.effective = crate::harness_adapters::EffectiveApproval::LocalAuto;
         audit.provider_setting = "promptUnmatched".into();
-        let reason = "Muse Native Auto could not be confirmed. Using conservative approval";
+        let reason = "Muse provider-native Auto could not be confirmed. Using local Auto";
         audit.add_reason(reason);
     }
     req.execution.output.record_approval(&audit);

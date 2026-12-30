@@ -44,7 +44,7 @@ async fn claude_rechecks_repository_trust_after_a_review_dialog() -> Result<()> 
     host.role_override = Some(crate::workflows::types::HarnessRole::ReviewHigh);
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions {
-        approval_policy: Some(ApprovalPolicy::AskUser),
+        approval_policy: Some(ApprovalPolicy::Auto),
         ..Default::default()
     };
     let turn = test_turn(&root, &env, &opts);

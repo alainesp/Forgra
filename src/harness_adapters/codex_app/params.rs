@@ -7,14 +7,15 @@ pub(in crate::harness_adapters) fn codex_turn_start_params(
     request: &HarnessRequest,
     thread_id: &str,
     input: Vec<Value>,
+    approval: &super::super::approval::Resolution,
 ) -> Value {
     let mut params = json!({
         "threadId": thread_id,
         "input": input,
         "cwd": request.cwd.as_str(),
         "approvalPolicy": "on-request",
-        "approvalsReviewer": request.codex_approval_policy().reviewer(),
-        "sandboxPolicy": codex_sandbox_policy(request),
+        "approvalsReviewer": approval.effective.reviewer(),
+        "sandboxPolicy": codex_sandbox_policy(request, approval.sandbox),
     });
     if !request.execution.workspace.provider_defaults {
         crate::codex_app_server::effort::configure(
@@ -36,12 +37,15 @@ pub(in crate::harness_adapters) fn codex_turn_start_params(
     params
 }
 
-pub(in crate::harness_adapters) fn codex_thread_start_params(request: &HarnessRequest) -> Value {
+pub(in crate::harness_adapters) fn codex_thread_start_params(
+    request: &HarnessRequest,
+    approval: &super::super::approval::Resolution,
+) -> Value {
     let mut params = json!({
         "cwd": request.cwd.as_str(),
         "approvalPolicy": "on-request",
-        "approvalsReviewer": request.codex_approval_policy().reviewer(),
-        "sandbox": codex_sandbox(request),
+        "approvalsReviewer": approval.effective.reviewer(),
+        "sandbox": approval.sandbox.cli_value(),
         "ephemeral": !request.execution.workspace.retain_thread,
         "threadSource": "forgra",
     });
@@ -124,8 +128,8 @@ pub(super) fn prompt_for_codex_app_server_log(request: &HarnessRequest) -> Resul
     }
 }
 
-fn codex_sandbox_policy(request: &HarnessRequest) -> Value {
-    match codex_sandbox_mode(request) {
+fn codex_sandbox_policy(request: &HarnessRequest, sandbox: CodexSandboxMode) -> Value {
+    match sandbox {
         CodexSandboxMode::ReadOnly => json!({
             "type": "readOnly",
             "networkAccess": false
@@ -141,14 +145,6 @@ fn codex_sandbox_policy(request: &HarnessRequest) -> Value {
             "type": "dangerFullAccess"
         }),
     }
-}
-
-fn codex_sandbox_mode(request: &HarnessRequest) -> CodexSandboxMode {
-    request.codex_sandbox_mode()
-}
-
-fn codex_sandbox(request: &HarnessRequest) -> &'static str {
-    request.codex_sandbox_cli_value()
 }
 
 pub(in crate::harness_adapters) fn codex_strict_output_schema(schema: &Value) -> Value {

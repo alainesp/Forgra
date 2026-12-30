@@ -1,10 +1,22 @@
 use super::{
-    ApprovalPolicy as Policy, CodexSandboxMode as Sandbox, HarnessOptions, HarnessRequest,
+    ApprovalPolicy as Policy, CodexSandboxMode as Sandbox, EffectiveApproval, HarnessOptions,
+    HarnessRequest,
 };
+use crate::workflows::types::HarnessKind;
 use anyhow::{Result, ensure};
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Central provider capability check for provider-native Auto. Codex,
+/// Antigravity, Claude Code, and Muse support it; OpenCode and Copilot
+/// always resolve Auto to Forgra's local checks.
+pub fn supports_native_auto(harness: HarnessKind) -> bool {
+    matches!(
+        harness.real_kind(),
+        HarnessKind::Codex | HarnessKind::Antigravity | HarnessKind::Claude | HarnessKind::Muse
+    )
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -15,7 +27,7 @@ pub(crate) struct ApprovalStop;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Resolution {
     pub requested: Policy,
-    pub effective: Policy,
+    pub effective: EffectiveApproval,
     pub sandbox: Sandbox,
     pub provider_setting: String,
     pub reason: Option<String>,
@@ -44,33 +56,88 @@ pub(crate) fn verify_workspace(root: &Utf8Path, cwd: &Utf8Path) -> Result<()> {
 impl Resolution {
     pub fn workflow(request: &HarnessRequest) -> Self {
         let ws = &request.execution.workspace;
-        Self::resolve(
+        let eligible = ws.verified_implementation && !ws.diagnostic && !ws.explanation;
+        let native_blocked = (ws.local_auto_only && eligible).then_some(
+            "Using local Auto because this approval is not trusted for provider-native Auto",
+        );
+        Self::resolve_with(
             &request.options,
             Sandbox::from_permission(request.permission),
-            ws.verified_implementation && !ws.diagnostic && !ws.explanation,
+            eligible,
+            Some(request.harness),
+            native_blocked,
         )
     }
 
+    /// Resolve without provider context: Auto stays local. Provider-aware
+    /// callers use [`Resolution::resolve_for_provider`].
     pub fn resolve(options: &HarnessOptions, default: Sandbox, eligible: bool) -> Self {
+        Self::resolve_with(options, default, eligible, None, None)
+    }
+
+    /// The one approval resolver shared by workflows, chats, and
+    /// permission previews. Requested Auto uses provider-native Auto only
+    /// on a native-capable provider in an eligible writable context;
+    /// everywhere else it resolves to local Auto. Full Access keeps its
+    /// current behavior. The result is diagnostic state only; callers
+    /// must not write `effective` back into the saved requested choice.
+    pub fn resolve_for_provider(
+        options: &HarnessOptions,
+        default: Sandbox,
+        eligible: bool,
+        harness: Option<HarnessKind>,
+    ) -> Self {
+        Self::resolve_with(options, default, eligible, harness, None)
+    }
+
+    fn resolve_with(
+        options: &HarnessOptions,
+        default: Sandbox,
+        eligible: bool,
+        harness: Option<HarnessKind>,
+        native_blocked: Option<&'static str>,
+    ) -> Self {
         let requested = options.codex_approval_policy();
         let mut sandbox = options.effective_codex_sandbox(default);
-        let mut effective = requested;
         let mut reasons = Vec::new();
-        if requested == Policy::ProviderAuto {
-            if sandbox == Sandbox::DangerFullAccess {
-                sandbox = default;
-                reasons.push("Ignored danger_full_access for Native Auto");
+        let effective = match requested {
+            Policy::FullAccess => EffectiveApproval::FullAccess,
+            Policy::Auto => {
+                let native_capable = harness.is_some_and(supports_native_auto);
+                if sandbox == Sandbox::DangerFullAccess {
+                    sandbox = default;
+                    reasons.push("Ignored danger_full_access for Auto");
+                }
+                if default == Sandbox::ReadOnly {
+                    sandbox = default;
+                }
+                if native_capable
+                    && eligible
+                    && sandbox == Sandbox::WorkspaceWrite
+                    && native_blocked.is_none()
+                {
+                    EffectiveApproval::ProviderAuto
+                } else {
+                    if native_capable {
+                        if eligible
+                            && sandbox == Sandbox::WorkspaceWrite
+                            && let Some(reason) = native_blocked
+                        {
+                            reasons.push(reason);
+                        } else if !eligible || sandbox != Sandbox::WorkspaceWrite {
+                            reasons.push(
+                                "Using local Auto because provider-native Auto requires a writable verified worktree or writable Default chat",
+                            );
+                        }
+                    } else if harness.is_some() {
+                        reasons.push(
+                            "Using local Auto because this provider has no provider-native Auto",
+                        );
+                    }
+                    EffectiveApproval::LocalAuto
+                }
             }
-            if default == Sandbox::ReadOnly {
-                sandbox = default;
-            }
-            if !eligible || sandbox != Sandbox::WorkspaceWrite {
-                effective = Policy::Auto;
-                reasons.push(
-                    "Native Auto restricted to writable implementation worktrees and normal chat",
-                );
-            }
-        }
+        };
         Self {
             requested,
             effective,
@@ -82,15 +149,8 @@ impl Resolution {
         }
     }
 
-    pub fn apply(&self, options: &mut HarnessOptions) {
-        if self.requested == Policy::ProviderAuto {
-            options.approval_policy = Some(self.effective);
-            options.codex_sandbox = Some(self.sandbox);
-        }
-    }
-
     pub fn fallback(&mut self, reason: &str) {
-        self.effective = Policy::Auto;
+        self.effective = EffectiveApproval::LocalAuto;
         self.provider_setting = "user".into();
         self.add_reason(reason);
     }
@@ -118,7 +178,7 @@ impl Resolution {
         if let Some(reason) = &self.reason {
             text.push_str(&format!(". {reason}"));
         }
-        if self.effective == Policy::ProviderAuto {
+        if self.effective.is_provider_auto() {
             if acp {
                 text.push_str(&format!(
                     ". Warning: {provider} may approve operations outside the workspace, including edits to other repositories."
@@ -128,16 +188,6 @@ impl Resolution {
             }
         }
         text
-    }
-}
-
-impl Policy {
-    pub(crate) fn reviewer(self) -> &'static str {
-        if self == Self::ProviderAuto {
-            "auto_review"
-        } else {
-            "user"
-        }
     }
 }
 
@@ -234,7 +284,7 @@ pub(crate) async fn open_codex(
     timeout: std::time::Duration,
 ) -> Result<Value> {
     let resume = params.get("threadId").is_some();
-    let native_requested = approval.requested == Policy::ProviderAuto;
+    let native_requested = approval.effective.is_provider_auto();
     let mut reused = resume
         && client.checkout_kind() == crate::codex_process_pool::CodexProcessCheckoutKind::Reused;
     loop {
@@ -278,14 +328,14 @@ pub(crate) async fn open_codex(
                 return result;
             }
         }
-        if approval.effective != Policy::ProviderAuto {
+        if !approval.effective.is_provider_auto() {
             result?;
             anyhow::bail!(
                 "Codex did not confirm user review, workspace and safe sandbox. No prompt submitted"
             );
         }
         // No turn has been submitted. Change only the reviewer, never the sandbox.
-        approval.fallback("Codex could not confirm Native Auto. Using Conservative Auto");
+        approval.fallback("Codex could not confirm provider-native Auto. Using local Auto");
         if client.is_poisoned() || resume && result.is_ok() {
             client.restart().await?;
             reused = false;
@@ -355,12 +405,7 @@ mod tests {
 
     #[test]
     fn native_approval_only_writable_verified_contexts_allow_native() {
-        for policy in [
-            Policy::AskUser,
-            Policy::Auto,
-            Policy::ProviderAuto,
-            Policy::FullAccess,
-        ] {
+        for policy in [Policy::Auto, Policy::FullAccess] {
             for eligible in [true, false] {
                 for sandbox in [
                     Sandbox::ReadOnly,
@@ -372,24 +417,129 @@ mod tests {
                         codex_sandbox: Some(sandbox),
                         ..Default::default()
                     };
-                    let r = Resolution::resolve(&options, Sandbox::WorkspaceWrite, eligible);
-                    assert_eq!(r.requested, policy);
-                    assert_eq!(
-                        r.effective,
-                        if policy == Policy::ProviderAuto
-                            && (!eligible || sandbox == Sandbox::ReadOnly)
-                        {
-                            Policy::Auto
-                        } else {
-                            policy
-                        }
+                    let r = Resolution::resolve_for_provider(
+                        &options,
+                        Sandbox::WorkspaceWrite,
+                        eligible,
+                        Some(HarnessKind::Codex),
                     );
-                    if policy == Policy::ProviderAuto {
+                    assert_eq!(r.requested, policy);
+                    let expected = match policy {
+                        Policy::FullAccess => EffectiveApproval::FullAccess,
+                        Policy::Auto if eligible && sandbox != Sandbox::ReadOnly => {
+                            EffectiveApproval::ProviderAuto
+                        }
+                        Policy::Auto => EffectiveApproval::LocalAuto,
+                    };
+                    assert_eq!(r.effective, expected, "{policy:?} {eligible} {sandbox:?}");
+                    if policy == Policy::Auto {
                         assert_ne!(r.sandbox, Sandbox::DangerFullAccess);
                     }
                     assert_eq!(serde_json::to_value(policy).unwrap(), policy.config_value());
                 }
             }
         }
+        // Local-only providers and unknown-provider resolution stay local.
+        for harness in [
+            HarnessKind::OpenCode,
+            HarnessKind::Copilot,
+            HarnessKind::FakeOpenCode,
+            HarnessKind::FakeCopilot,
+        ] {
+            let options = HarnessOptions {
+                approval_policy: Some(Policy::Auto),
+                codex_sandbox: Some(Sandbox::WorkspaceWrite),
+                ..Default::default()
+            };
+            let r = Resolution::resolve_for_provider(
+                &options,
+                Sandbox::WorkspaceWrite,
+                true,
+                Some(harness),
+            );
+            assert_eq!(r.effective, EffectiveApproval::LocalAuto, "{harness:?}");
+            assert!(!supports_native_auto(harness));
+        }
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Antigravity,
+            HarnessKind::Claude,
+            HarnessKind::Muse,
+            HarnessKind::FakeCodex,
+            HarnessKind::FakeAntigravity,
+            HarnessKind::FakeMuse,
+        ] {
+            assert!(supports_native_auto(harness), "{harness:?}");
+        }
+        // Requested Auto survives a local fallback; nothing rewrites it.
+        let options = HarnessOptions {
+            approval_policy: Some(Policy::Auto),
+            ..Default::default()
+        };
+        let r = Resolution::resolve_for_provider(
+            &options,
+            Sandbox::WorkspaceWrite,
+            false,
+            Some(HarnessKind::Codex),
+        );
+        assert_eq!(r.requested, Policy::Auto);
+        assert_eq!(r.effective, EffectiveApproval::LocalAuto);
+        assert_eq!(r.effective.display_label(), "Auto");
+        assert!(r.reason.is_some());
+    }
+
+    #[test]
+    fn workflow_trust_downgrade_uses_one_local_auto_reason() {
+        use crate::workflows::types::{
+            HarnessRole, PermissionPosture, StepArtifactFormat, StepMode,
+        };
+
+        let mut request = HarnessRequest {
+            harness: HarnessKind::Codex,
+            harness_role: Some(HarnessRole::WorkflowImplement),
+            step_id: "implement".into(),
+            skill: None,
+            skill_source: None,
+            prompt: String::new(),
+            image_attachments: Vec::new(),
+            cwd: ".".into(),
+            output_schema: Value::Null,
+            output_format: StepArtifactFormat::Markdown,
+            timeout: std::time::Duration::ZERO,
+            mode: StepMode::Mutating,
+            permission: PermissionPosture::WorkspaceWrite,
+            options: HarnessOptions {
+                approval_policy: Some(Policy::Auto),
+                ..Default::default()
+            },
+            execution: Default::default(),
+        };
+        request.execution.workspace.verified_implementation = true;
+        request.execution.workspace.local_auto_only = true;
+        let resolution = Resolution::workflow(&request);
+        assert_eq!(resolution.requested, Policy::Auto);
+        assert_eq!(resolution.effective, EffectiveApproval::LocalAuto);
+        assert_eq!(resolution.sandbox, Sandbox::WorkspaceWrite);
+        assert_eq!(
+            resolution.reason.as_deref(),
+            Some("Using local Auto because this approval is not trusted for provider-native Auto")
+        );
+    }
+
+    #[test]
+    fn legacy_approval_values_deserialize_as_auto() {
+        for legacy in ["ask_user", "provider_auto", "auto"] {
+            let policy: Policy = serde_json::from_value(legacy.into()).unwrap();
+            assert_eq!(policy, Policy::Auto);
+            assert_eq!(serde_json::to_value(policy).unwrap(), "auto");
+        }
+        let policy: Policy = serde_json::from_value("full_access".into()).unwrap();
+        assert_eq!(policy, Policy::FullAccess);
+        assert!(serde_json::from_value::<Policy>("bogus".into()).is_err());
+        let local: EffectiveApproval = serde_json::from_value("ask_user".into()).unwrap();
+        assert_eq!(local, EffectiveApproval::LocalAuto);
+        let native: EffectiveApproval = serde_json::from_value("provider_auto".into()).unwrap();
+        assert_eq!(native, EffectiveApproval::ProviderAuto);
+        assert_eq!(serde_json::to_value(local).unwrap(), "auto");
     }
 }

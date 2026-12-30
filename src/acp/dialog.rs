@@ -2,7 +2,7 @@ mod opencode;
 use super::Provider;
 use super::*;
 use crate::harness_adapters::{
-    ApprovalPolicy, HarnessLiveAnswer, HarnessQuestionKind, codex_approval_decision,
+    EffectiveApproval, HarnessLiveAnswer, HarnessQuestionKind, codex_approval_decision,
 };
 use crate::workflows::types::UserQuestionOption;
 
@@ -166,13 +166,19 @@ impl AcpDialog {
         read_only: bool,
         cwd: &Utf8Path,
     ) -> Result<Option<Self>> {
-        Self::new_for(Provider::Antigravity, msg, opts, read_only, cwd)
+        Self::new_for(
+            Provider::Antigravity,
+            msg,
+            EffectiveApproval::from_policy(opts.codex_approval_policy()),
+            read_only,
+            cwd,
+        )
     }
 
     pub(crate) fn new_for(
         provider: Provider,
         msg: &Value,
-        opts: &HarnessOptions,
+        effective: EffectiveApproval,
         read_only: bool,
         cwd: &Utf8Path,
     ) -> Result<Option<Self>> {
@@ -229,14 +235,7 @@ impl AcpDialog {
                 let automatic = if question.options.is_empty() {
                     Some(cancelled())
                 } else {
-                    permission_response(
-                        provider,
-                        opts.codex_approval_policy(),
-                        choices,
-                        tool,
-                        read_only,
-                        cwd,
-                    )
+                    permission_response(provider, effective, choices, tool, read_only, cwd)
                 };
                 (question, automatic)
             }
@@ -959,7 +958,7 @@ fn same_path_in_cwd(cwd: &Utf8Path, left: &str, right: &str) -> bool {
 
 fn permission_response(
     provider: Provider,
-    policy: ApprovalPolicy,
+    policy: EffectiveApproval,
     choices: &[Value],
     tool: &Value,
     read_only: bool,
@@ -985,7 +984,7 @@ fn permission_response(
         {
             return None;
         }
-        if policy == ApprovalPolicy::FullAccess {
+        if policy.is_full_access() {
             return Some(select("allow_once").unwrap_or_else(decline));
         }
     }
@@ -993,7 +992,7 @@ fn permission_response(
         return Some(decline());
     }
     if provider == Provider::OpenCode && read_only {
-        if policy == ApprovalPolicy::FullAccess {
+        if policy.is_full_access() {
             return Some(select("allow_once").unwrap_or_else(decline));
         }
         match tool["kind"].as_str() {
@@ -1001,7 +1000,7 @@ fn permission_response(
             Some("execute") => {
                 return match opencode::read_only_shell_decision(tool, cwd) {
                     Some(false) => Some(decline()),
-                    Some(true) if policy != ApprovalPolicy::AskUser => {
+                    Some(true) if policy.is_local_auto() => {
                         Some(select("allow_once").unwrap_or_else(decline))
                     }
                     _ => None,
@@ -1011,13 +1010,12 @@ fn permission_response(
             _ => {}
         }
     }
-    if policy == ApprovalPolicy::FullAccess {
+    if policy.is_full_access() {
         return Some(select("allow_once").unwrap_or_else(decline));
     }
-    if matches!(
-        policy,
-        ApprovalPolicy::AskUser | ApprovalPolicy::ProviderAuto
-    ) {
+    if policy.is_provider_auto() {
+        // The provider reviews these; only its escalations reach here and
+        // they open the one-time permission question.
         return None;
     }
     if auto_permission_decision(tool, cwd)? {
@@ -1092,7 +1090,7 @@ fn auto_permission_decision(tool: &Value, cwd: &Utf8Path) -> Option<bool> {
                 "."
             };
             let decision = codex_approval_decision(
-                ApprovalPolicy::Auto,
+                EffectiveApproval::LocalAuto,
                 "item/commandExecution/requestApproval",
                 &json!({"command":command}),
                 cwd,
@@ -1114,7 +1112,7 @@ fn auto_permission_decision(tool: &Value, cwd: &Utf8Path) -> Option<bool> {
                 return None;
             }
             codex_approval_decision(
-                ApprovalPolicy::Auto,
+                EffectiveApproval::LocalAuto,
                 "item/fileChange/requestApproval",
                 &json!({"path":path}),
                 cwd,

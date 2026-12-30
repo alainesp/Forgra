@@ -17,8 +17,8 @@ On Windows, Linux and macOS, Forgra starts every native `muse serve` host with `
 | Implementation, refactoring, conflict resolution | Enabled | Enabled | `unsandboxed-shell` and, for Full Access, `workflow-full-access` |
 | Writable chat | Enabled | Enabled | `unsandboxed-shell` and either `chat` or `chat-full-access` for the selected mode |
 | Interactive Plan or Review with Full Access, inside Git | Enabled | Disabled | `unsandboxed-shell` and `chat-full-access` |
-| Interactive Review with Ask the User or Auto, inside Git | Enabled | Disabled | `unsandboxed-shell` |
-| Interactive Plan with Ask the User or Auto | Disabled | Disabled | None |
+| Interactive Review with Auto, inside Git | Enabled | Disabled | `unsandboxed-shell` |
+| Interactive Plan with Auto | Disabled | Disabled | None |
 | Interactive Plan or Review with Full Access, outside Git | Disabled | Disabled | None |
 | Workflow Review inside Git | Enabled | Disabled | `unsandboxed-shell` |
 | Workflow Plan, Ask, Classification and restricted diagnostics | Disabled | Disabled | None |
@@ -119,7 +119,7 @@ The original inventory used `1.5.4-R11531.1`. The [schema inventory](../tests/fi
 | Usage | `session/tokenUsage` describes a model call. Use `promptTokens` for counted-once input and `usage.outputTokens` for output including reasoning. Session cumulative totals overlap these events. The cumulative cost is a provider estimate and cannot establish a billed charge. Native Muse accounting is separate from OpenCode-hosted Muse models, subscription allowances, and API-equivalent estimates. See [pricing](model-pricing.md#native-muse-code). |
 | Subscription | `muse usage --json` returned schema version 1 with `allowance.asOfMs`, `window` and `weekly`. Doctor omits expired windows and rejects readings older than five minutes. |
 
-Windows `1.5.5-R11585.1` originally reported the second stable fingerprint during restricted probing. A separate live check confirmed the same fingerprint and all initialization fields on a durable host with writes and shell disabled. The host exited successfully after `initialized` and input closure, logging `stdin_closed`. CLI Doctor also verified conservative approval mode and listed five provider models without a compatibility notice. Neither check submitted a turn.
+Windows `1.5.5-R11585.1` originally reported the second stable fingerprint during restricted probing. A separate live check confirmed the same fingerprint and all initialization fields on a durable host with writes and shell disabled. The host exited successfully after `initialized` and input closure, logging `stdin_closed`. CLI Doctor also verified local approval mode and listed five provider models without a compatibility notice. Neither check submitted a turn.
 
 ## Subscription allowance
 

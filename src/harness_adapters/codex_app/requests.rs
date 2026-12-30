@@ -79,10 +79,7 @@ pub(super) async fn handle_codex_server_request(
                 client.respond_unsupported(id, method).await?;
                 bail!("unexpected request during Plan classification");
             }
-            let approved = !approval
-                .as_ref()
-                .is_some_and(|a| a.denies_write(method, params))
-                && resolve_codex_approval(request, stderr, method, params).await?;
+            let approved = resolve_codex_approval(request, stderr, method, params).await?;
             // The decision still applies if the provider disconnects during the reply.
             if !approved {
                 record_denial(request, approval);
@@ -182,12 +179,10 @@ async fn resolve_codex_approval(
     if request.execution.workspace.diagnostic || request.execution.workspace.explanation {
         return Ok(false);
     }
-    let policy = request
-        .options
-        .approval_policy
-        .unwrap_or(ApprovalPolicy::AskUser);
+    let approval = crate::harness_adapters::approval::Resolution::workflow(request);
+    let policy = approval.effective;
     let workspace = codex_workspace_root(request);
-    let decision = if policy == ApprovalPolicy::Auto
+    let decision = if policy.is_local_auto()
         && method == "item/commandExecution/requestApproval"
         && request.cwd != workspace
     {
@@ -195,18 +190,26 @@ async fn resolve_codex_approval(
     } else {
         codex_approval_decision(policy, method, params, workspace)
     };
-    if policy != ApprovalPolicy::AskUser {
-        append_stderr(
-            request,
-            stderr,
-            &format!(
-                "Codex approval {}: {}\n",
-                decision.action(),
-                decision.reason()
-            ),
-        )
-        .await?;
-    }
+    // A read-only sandbox must not approve writes even when the local
+    // evaluator classifies them as contained. Undecided requests still
+    // ask the user through the normal prompt path below.
+    let decision = if decision.approved() == Some(true) && approval.denies_write(method, params) {
+        codex_approval::CodexApprovalDecision::Reject {
+            reason: "read-only sandbox blocks write approval".to_owned(),
+        }
+    } else {
+        decision
+    };
+    append_stderr(
+        request,
+        stderr,
+        &format!(
+            "Codex approval {}: {}\n",
+            decision.action(),
+            decision.reason()
+        ),
+    )
+    .await?;
     if let Some(approved) = decision.approved() {
         return Ok(approved);
     }
@@ -339,7 +342,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn why_denies_contained_writes_without_changing_ordinary_auto() {
+    async fn read_only_auto_denies_contained_writes_at_resolution() {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
         let mut request = auto_request(root);
@@ -356,11 +359,13 @@ mod tests {
             for diagnostic in [true, false] {
                 request.execution.workspace.diagnostic = diagnostic;
                 let mut stderr = BoundedTextTail::default();
-                assert_eq!(
-                    resolve_codex_approval(&request, &mut stderr, method, &params)
+                // Diagnostics deny at entry; ordinary read-only Auto
+                // denies contained writes when the sandbox would veto
+                // an evaluator approval. Undecided requests still prompt.
+                assert!(
+                    !resolve_codex_approval(&request, &mut stderr, method, &params)
                         .await
-                        .unwrap(),
-                    !diagnostic
+                        .unwrap()
                 );
             }
         }

@@ -1487,10 +1487,7 @@ pub(crate) fn apply_onboarding_config(
         profile.harness = primary_harness;
         profile.model = pair.as_ref().map(|(m, _)| m.clone());
         profile.effort = pair.as_ref().map(|(_, e)| e.clone());
-        profile.approval_policy = Some(approval_policy_for_harness(
-            approval_policy,
-            primary_harness,
-        ));
+        profile.approval_policy = Some(approval_policy);
         normalize_harness_profile_fields(&mut profile);
         if info.role == HarnessRole::Explain {
             profile.codex_service_tier = None;
@@ -1943,7 +1940,7 @@ pub fn default_profile_for_role(role: HarnessRole) -> HarnessProfile {
         effort: None,
         codex_service_tier: None,
         codex_sandbox: None,
-        approval_policy: (role == HarnessRole::WorkflowAsk).then_some(ApprovalPolicy::AskUser),
+        approval_policy: (role == HarnessRole::WorkflowAsk).then_some(ApprovalPolicy::Auto),
     }
 }
 
@@ -2003,27 +2000,9 @@ fn normalize_harness_profile_fields(profile: &mut HarnessProfile) {
     }
     if profile.harness.real_kind() != HarnessKind::OpenCode {
         profile.opencode_agent = None;
-    } else if profile.approval_policy == Some(ApprovalPolicy::ProviderAuto) {
-        // OpenCode has no Native Auto; normalize on save.
-        profile.approval_policy = Some(ApprovalPolicy::Auto);
     }
-}
-
-/// OpenCode and Copilot have no Native Auto approval mode.
-pub(crate) fn approval_policy_for_harness(
-    policy: ApprovalPolicy,
-    harness: HarnessKind,
-) -> ApprovalPolicy {
-    if policy == ApprovalPolicy::ProviderAuto
-        && matches!(
-            harness.real_kind(),
-            HarnessKind::OpenCode | HarnessKind::Copilot
-        )
-    {
-        ApprovalPolicy::Auto
-    } else {
-        policy
-    }
+    // Auto remains Auto for every harness; execution-time resolution
+    // decides whether the provider implements it natively or locally.
 }
 
 pub fn load_validated_forgra_config(base: &Utf8Path) -> Result<ForgraConfig> {
@@ -2227,7 +2206,7 @@ mod tests {
                 &[HarnessKind::Muse],
                 HarnessKind::Muse,
                 preset,
-                ApprovalPolicy::AskUser,
+                ApprovalPolicy::Auto,
                 None,
                 None,
                 None,
@@ -2641,9 +2620,8 @@ mod tests {
     fn onboarding_config_update_writes_approval_policy_for_supported_harnesses() {
         for primary_harness in [HarnessKind::Codex, HarnessKind::Antigravity] {
             for (automation, approval_policy, expected) in [
-                ("manual", ApprovalPolicy::AskUser, "ask_user"),
-                ("semi-auto", ApprovalPolicy::ProviderAuto, "provider_auto"),
-                ("auto", ApprovalPolicy::FullAccess, "full_access"),
+                ("auto", ApprovalPolicy::Auto, "auto"),
+                ("full", ApprovalPolicy::FullAccess, "full_access"),
             ] {
                 let (_temp, root) = temp_utf8_dir();
                 let path = config_path(&root);
@@ -3056,7 +3034,7 @@ mod tests {
                 &[harness],
                 harness,
                 preset,
-                ApprovalPolicy::AskUser,
+                ApprovalPolicy::Auto,
                 None,
                 None,
                 None,
@@ -3196,7 +3174,7 @@ mod tests {
             &root,
             &[HarnessKind::OpenCode],
             HarnessKind::OpenCode,
-            ApprovalPolicy::ProviderAuto,
+            ApprovalPolicy::Auto,
             &[vec!["cargo".to_owned(), "test".to_owned()]],
             None,
         )
@@ -3281,7 +3259,7 @@ mod tests {
             &root,
             &[HarnessKind::OpenCode],
             HarnessKind::OpenCode,
-            ApprovalPolicy::ProviderAuto,
+            ApprovalPolicy::Auto,
             &[vec!["cargo".to_owned(), "test".to_owned()]],
             None,
         )
@@ -3449,7 +3427,7 @@ mod tests {
             &root,
             &[HarnessKind::OpenCode],
             HarnessKind::OpenCode,
-            ApprovalPolicy::ProviderAuto,
+            ApprovalPolicy::Auto,
             &[vec!["cargo".to_owned(), "test".to_owned()]],
             None,
         )
@@ -3471,7 +3449,7 @@ mod tests {
             &root,
             &[HarnessKind::OpenCode],
             HarnessKind::OpenCode,
-            ApprovalPolicy::ProviderAuto,
+            ApprovalPolicy::Auto,
             &[vec!["cargo".to_owned(), "test".to_owned()]],
             None,
         )
@@ -4268,7 +4246,7 @@ mod tests {
     fn default_roles_preserve_built_in_harnesses() {
         let ask = default_profile_for_role(HarnessRole::WorkflowAsk);
         assert_eq!(ask.harness, HarnessKind::Codex);
-        assert_eq!(ask.approval_policy, Some(ApprovalPolicy::AskUser));
+        assert_eq!(ask.approval_policy, Some(ApprovalPolicy::Auto));
         assert_eq!(
             codex_default_effort_for_role(HarnessRole::WorkflowAsk),
             "xhigh"
@@ -4431,7 +4409,7 @@ mod tests {
 
         assert_eq!(
             config.harness_profiles["ask"].approval_policy,
-            Some(ApprovalPolicy::AskUser)
+            Some(ApprovalPolicy::Auto)
         );
         assert_eq!(
             config.harness_profiles["auto"].approval_policy,
@@ -4447,7 +4425,7 @@ mod tests {
         );
         assert_eq!(
             config.harness_profiles["agy"].approval_policy,
-            Some(ApprovalPolicy::AskUser)
+            Some(ApprovalPolicy::Auto)
         );
         assert_eq!(
             config.harness_profiles["sandboxed"].codex_sandbox,
@@ -4504,7 +4482,7 @@ mod tests {
         assert_eq!(ask.harness, HarnessKind::Codex);
         assert_eq!(ask.model, None);
         assert_eq!(ask.effort, None);
-        assert_eq!(ask.approval_policy, Some(ApprovalPolicy::AskUser));
+        assert_eq!(ask.approval_policy, Some(ApprovalPolicy::Auto));
     }
 
     #[test]

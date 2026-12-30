@@ -303,10 +303,10 @@ async fn compactions_are_session_scoped_and_replay_is_silent() {
 #[tokio::test]
 async fn manual_acp_reselects_default_after_setup_mode_changes() {
     for (phase, policy, legacy_reply) in [
-        ("opening", ApprovalPolicy::AskUser, false),
+        ("opening", ApprovalPolicy::Auto, false),
         ("model", ApprovalPolicy::Auto, false),
-        ("thought_level", ApprovalPolicy::AskUser, false),
-        ("model", ApprovalPolicy::AskUser, true),
+        ("thought_level", ApprovalPolicy::Auto, false),
+        ("model", ApprovalPolicy::Auto, true),
         ("thought_level", ApprovalPolicy::Auto, true),
     ] {
         let (mut client, mut server) = wires();
@@ -393,7 +393,10 @@ async fn manual_acp_reselects_default_after_setup_mode_changes() {
                 script,
             )
             .await;
-        assert_eq!(result.unwrap().approval.unwrap().effective, policy);
+        assert_eq!(
+            result.unwrap().approval.unwrap().effective,
+            EffectiveApproval::from_policy(policy)
+        );
     }
 }
 
@@ -401,7 +404,7 @@ async fn manual_acp_reselects_default_after_setup_mode_changes() {
 async fn manual_acp_waits_for_legacy_confirmation_and_checks_live_changes() {
     for (policy, confirmed, changed) in [
         (ApprovalPolicy::Auto, false, false),
-        (ApprovalPolicy::AskUser, true, false),
+        (ApprovalPolicy::Auto, true, false),
         (ApprovalPolicy::Auto, true, true),
     ] {
         let (mut client, mut server) = wires();
@@ -495,17 +498,18 @@ async fn native_acp_requires_fresh_matching_selection_before_prompt() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let env = ProjectCommandEnvironment::default();
         let options = HarnessOptions {
-            approval_policy: Some(ApprovalPolicy::ProviderAuto),
+            approval_policy: Some(ApprovalPolicy::Auto),
             ..Default::default()
         };
         assert_eq!(command_args(false, &options), ["acp", "--sandbox"]);
-        let mut approval = Resolution::resolve(
+        let mut approval = Resolution::resolve_for_provider(
             &options,
             crate::harness_adapters::CodexSandboxMode::WorkspaceWrite,
             true,
+            Some(crate::workflows::types::HarnessKind::Antigravity),
         );
         if case == "recovery" {
-            approval.effective = ApprovalPolicy::AskUser;
+            approval.fallback("Saved permission recovery uses local Auto for this turn");
         }
         let turn = Turn {
             approval,
@@ -596,7 +600,7 @@ async fn native_acp_requires_fresh_matching_selection_before_prompt() {
                     return;
                 }
             }
-            if !matches!(case, "ok" | "notification") {
+            if !matches!(case, "ok" | "notification" | "recovery") {
                 let fallback = server
                     .expect_read("session/set_config_option", |msg| {
                         msg["method"] == "session/set_config_option"
@@ -639,9 +643,8 @@ async fn native_acp_requires_fresh_matching_selection_before_prompt() {
             assert_eq!(
                 a.effective,
                 match case {
-                    "ok" | "legacy" | "notification" => ApprovalPolicy::ProviderAuto,
-                    "recovery" => ApprovalPolicy::AskUser,
-                    _ => ApprovalPolicy::Auto,
+                    "ok" | "legacy" | "notification" => EffectiveApproval::ProviderAuto,
+                    _ => EffectiveApproval::LocalAuto,
                 }
             );
             assert!(host.events[0].body().contains(

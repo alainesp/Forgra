@@ -93,20 +93,12 @@ fn compact_speed_label(full: &str, width: usize) -> Option<&'static str> {
 
 fn compact_approval_label(full: &str, width: usize) -> Option<&'static str> {
     match full {
-        "Ask the User" => Some("Ask"),
-        "Auto (Conservative)" => Some(if width >= 8 {
-            "Auto (C)"
-        } else if width >= 6 {
-            "Auto C"
+        "Auto" => Some(if width >= 4 {
+            "Auto"
+        } else if width >= 3 {
+            "Aut"
         } else {
-            "AutC"
-        }),
-        "Auto (Native)" => Some(if width >= 8 {
-            "Auto (N)"
-        } else if width >= 6 {
-            "Auto N"
-        } else {
-            "AutN"
+            "Au"
         }),
         "Full Access" => Some(if width >= 4 { "Full" } else { "Ful" }),
         "Full Access (ignored)" => Some(if width >= 14 {

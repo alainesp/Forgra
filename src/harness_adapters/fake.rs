@@ -149,7 +149,7 @@ pub struct FakeHarnessAdapter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeHarnessCall {
     pub output_schema: serde_json::Value,
-    pub effective_approval: ApprovalPolicy,
+    pub effective_approval: EffectiveApproval,
     pub catalog_root: Option<Utf8PathBuf>,
     pub step_id: String,
     pub harness: HarnessKind,

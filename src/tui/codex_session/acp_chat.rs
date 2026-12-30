@@ -1345,14 +1345,10 @@ mod permission_tests {
 
     fn permission_dialog(
         root: &Utf8Path,
-        policy: ApprovalPolicy,
+        policy: crate::harness_adapters::EffectiveApproval,
         tool: Value,
         choices: Value,
     ) -> AcpDialog {
-        let opts = HarnessOptions {
-            approval_policy: Some(policy),
-            ..Default::default()
-        };
         AcpDialog::new_for(
             Provider::OpenCode,
             &json!({
@@ -1360,7 +1356,7 @@ mod permission_tests {
                 "method": "session/request_permission",
                 "params": {"sessionId": "s", "toolCall": tool, "options": choices}
             }),
-            &opts,
+            policy,
             true,
             root,
         )
@@ -1383,10 +1379,10 @@ mod permission_tests {
     fn ask_undecided_permission_is_not_cancelled() {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-        let options = launch_options(ApprovalPolicy::AskUser);
+        let options = launch_options(ApprovalPolicy::Auto);
         let dialog = permission_dialog(
             &root,
-            ApprovalPolicy::AskUser,
+            crate::harness_adapters::EffectiveApproval::LocalAuto,
             execute_tool(&root, "cargo check"),
             full_choices(),
         );
@@ -1405,12 +1401,12 @@ mod permission_tests {
     async fn ask_undecided_permission_uses_interactive_question() {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-        let options = launch_options(ApprovalPolicy::AskUser);
+        let options = launch_options(ApprovalPolicy::Auto);
         let (app_tx, mut app_rx) = mpsc::unbounded_channel();
         let buffer = shared_codex_session_output_buffer(1, root.join("session.md"), app_tx.clone());
         let dialog = permission_dialog(
             &root,
-            ApprovalPolicy::AskUser,
+            crate::harness_adapters::EffectiveApproval::LocalAuto,
             execute_tool(&root, "cargo check"),
             full_choices(),
         );
@@ -1481,7 +1477,7 @@ mod permission_tests {
                 ApprovalPolicy::Auto,
                 permission_dialog(
                     &root,
-                    ApprovalPolicy::Auto,
+                    crate::harness_adapters::EffectiveApproval::LocalAuto,
                     execute_tool(&root, "git status --short"),
                     full_choices(),
                 ),
@@ -1491,7 +1487,7 @@ mod permission_tests {
                 ApprovalPolicy::Auto,
                 permission_dialog(
                     &root,
-                    ApprovalPolicy::Auto,
+                    crate::harness_adapters::EffectiveApproval::LocalAuto,
                     execute_tool(&root, "git reset --hard"),
                     full_choices(),
                 ),
@@ -1501,7 +1497,7 @@ mod permission_tests {
                 ApprovalPolicy::FullAccess,
                 permission_dialog(
                     &root,
-                    ApprovalPolicy::FullAccess,
+                    crate::harness_adapters::EffectiveApproval::FullAccess,
                     execute_tool(&root, "git reset --hard"),
                     full_choices(),
                 ),
@@ -1511,7 +1507,7 @@ mod permission_tests {
                 ApprovalPolicy::FullAccess,
                 permission_dialog(
                     &root,
-                    ApprovalPolicy::FullAccess,
+                    crate::harness_adapters::EffectiveApproval::FullAccess,
                     edit_tool(),
                     always_and_reject,
                 ),
@@ -1519,7 +1515,12 @@ mod permission_tests {
             ),
             (
                 ApprovalPolicy::FullAccess,
-                permission_dialog(&root, ApprovalPolicy::FullAccess, edit_tool(), always_only),
+                permission_dialog(
+                    &root,
+                    crate::harness_adapters::EffectiveApproval::FullAccess,
+                    edit_tool(),
+                    always_only,
+                ),
                 cancelled,
             ),
         ];
@@ -1558,12 +1559,12 @@ mod permission_tests {
     fn ask_unusable_permission_stays_automatically_cancelled() {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-        let options = launch_options(ApprovalPolicy::AskUser);
+        let options = launch_options(ApprovalPolicy::Auto);
         let (app_tx, mut app_rx) = mpsc::unbounded_channel();
         let buffer = shared_codex_session_output_buffer(1, root.join("session.md"), app_tx.clone());
         let dialog = permission_dialog(
             &root,
-            ApprovalPolicy::AskUser,
+            crate::harness_adapters::EffectiveApproval::LocalAuto,
             execute_tool(&root, "cargo check"),
             json!([]),
         );

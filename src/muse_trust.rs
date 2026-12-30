@@ -287,15 +287,37 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    // Legacy AskUser/provider_auto selections now read as Auto and may resolve
+    // to either local or provider-native Auto. Treat those two modes as
+    // compatible for the same Auto request; allowAll remains exact.
+    fn same_mode(&self, current: &Self) -> bool {
+        self.mode == current.mode
+            || (self.requested.unwrap_or(ApprovalPolicy::Auto) == ApprovalPolicy::Auto
+                && current.requested.unwrap_or(ApprovalPolicy::Auto) == ApprovalPolicy::Auto
+                && matches!(
+                    (self.mode.as_str(), current.mode.as_str()),
+                    (
+                        "onRequest" | "promptUnmatched",
+                        "onRequest" | "promptUnmatched"
+                    )
+                ))
+    }
+
     pub fn matches_except_sandbox(&self, current: &Self) -> bool {
-        Self {
-            unsandboxed: current.unsandboxed,
-            ..self.clone()
-        } == *current
+        self.write == current.write
+            && self.shell == current.shell
+            && self.trusted == current.trusted
+            && self.requested == current.requested
+            && self.same_mode(current)
     }
 
     pub fn can_resume(&self, current: &Self) -> bool {
-        self == current || (!self.shell && self.matches_except_sandbox(current))
+        self.write == current.write
+            && self.shell == current.shell
+            && self.trusted == current.trusted
+            && self.requested == current.requested
+            && self.same_mode(current)
+            && (!self.shell || self.unsandboxed == current.unsandboxed)
     }
 
     /// Whether the resolved write/shell/mode posture is unchanged,
@@ -304,7 +326,7 @@ impl Policy {
         self.write == current.write
             && self.shell == current.shell
             && self.unsandboxed == current.unsandboxed
-            && self.mode == current.mode
+            && self.same_mode(current)
             && self.requested == current.requested
     }
 
@@ -341,19 +363,12 @@ impl Policy {
     }
 
     pub fn audit(&self) -> crate::harness_adapters::approval::Resolution {
-        use crate::harness_adapters::CodexSandboxMode;
-        let requested = self.requested.unwrap_or(if self.write {
-            ApprovalPolicy::ProviderAuto
-        } else {
-            ApprovalPolicy::Auto
-        });
-        let effective = if self.write
-            || requested == ApprovalPolicy::AskUser
-            || (self.mode == "allowAll" && requested == ApprovalPolicy::FullAccess)
-        {
-            requested
-        } else {
-            ApprovalPolicy::Auto
+        use crate::harness_adapters::{CodexSandboxMode, EffectiveApproval};
+        let requested = self.requested.unwrap_or(ApprovalPolicy::Auto);
+        let effective = match requested {
+            ApprovalPolicy::FullAccess if self.mode == "allowAll" => EffectiveApproval::FullAccess,
+            ApprovalPolicy::Auto if self.mode == "onRequest" => EffectiveApproval::ProviderAuto,
+            _ => EffectiveApproval::LocalAuto,
         };
         crate::harness_adapters::approval::Resolution {
             requested,
@@ -599,10 +614,12 @@ fn inspect(req: &HarnessRequest, chat: bool, consent: bool) -> Result<(Policy, O
     let full = write && requested == Some(ApprovalPolicy::FullAccess);
     if write {
         policy.trusted = grants.workspace;
+        // Auto uses provider-native approval only in a verified writable
+        // worktree or a normal writable Default chat.
+        let native_auto = !ws.local_auto_only && (ws.verified_implementation || chat);
         policy.mode = match requested {
             Some(ApprovalPolicy::FullAccess) => "allowAll",
-            Some(ApprovalPolicy::ProviderAuto) => "onRequest",
-            // Omitted, AskUser and Auto all map to promptUnmatched.
+            _ if native_auto => "onRequest",
             _ => "promptUnmatched",
         }
         .into();
@@ -702,6 +719,36 @@ mod tests {
             mode: "onRequest".into(),
             requested: None,
         }
+    }
+
+    #[test]
+    fn legacy_auto_mode_drift_remains_resumable() {
+        let legacy_local = Policy {
+            write: true,
+            shell: true,
+            trusted: true,
+            unsandboxed: true,
+            mode: "promptUnmatched".into(),
+            requested: Some(ApprovalPolicy::Auto),
+        };
+        let native = Policy {
+            mode: "onRequest".into(),
+            ..legacy_local.clone()
+        };
+        assert!(legacy_local.can_resume(&native));
+        assert!(legacy_local.matches_except_sandbox(&native));
+        assert!(legacy_local.matches_posture_except_trust(&native));
+        let full = Policy {
+            requested: Some(ApprovalPolicy::FullAccess),
+            mode: "allowAll".into(),
+            ..legacy_local.clone()
+        };
+        let restricted = Policy {
+            requested: Some(ApprovalPolicy::FullAccess),
+            mode: "promptUnmatched".into(),
+            ..legacy_local.clone()
+        };
+        assert!(!full.can_resume(&restricted));
     }
 
     #[test]

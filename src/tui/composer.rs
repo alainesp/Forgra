@@ -2750,7 +2750,7 @@ impl TuiApp {
         if chat.ask.is_some()
             && !(chat.harness == InteractiveHarness::OpenCode
                 && turn.is_some_and(|t| t.status.is_running())
-                && policy == Some(ApprovalPolicy::FullAccess))
+                && policy.is_some_and(|p| p.is_full_access()))
         {
             return Some(("Read-Only", Style::default().fg(palette.skipped)));
         }
@@ -4445,7 +4445,7 @@ impl TuiApp {
         }
         let mut approvals = candidates
             .iter()
-            .map(|p| p.approval_policy.unwrap_or(ApprovalPolicy::AskUser));
+            .map(|p| p.approval_policy.unwrap_or(ApprovalPolicy::Auto));
         if let Some(first) = approvals.next() {
             let [provider, model, effort] = workflow_profile_labels(step, &candidates, false);
             if !self.composer_workflow_field_is_visible(
@@ -4486,7 +4486,7 @@ impl TuiApp {
             entries.push(ComposerWorkflowTitleMenuEntry {
                 label: format!("Approval: {label}"),
                 action: ComposerWorkflowTitleMenuAction::EditApproval(
-                    approval.unwrap_or(ApprovalPolicy::AskUser),
+                    approval.unwrap_or(ApprovalPolicy::Auto),
                 ),
                 trailing_action: None,
             });
@@ -5821,21 +5821,16 @@ impl TuiApp {
             || !self.composer_effort_entries().is_empty()
     }
 
-    fn workflow_approval_entries(&self, step_id: &str) -> &'static [ApprovalPolicy] {
-        let Some(step) = self.composer_workflow_step(step_id) else {
-            return settings_approval_entries();
-        };
-        provider_approval_entries(
-            self.workflow_preview_profiles(&self.composer.workflow_id)
-                .picker_profile(&step)
-                .harness,
-        )
+    fn workflow_approval_entries(&self, _step_id: &str) -> &'static [ApprovalPolicy] {
+        // Every provider shares the two canonical choices; resolution decides
+        // whether Auto runs natively or through Forgra's local checks.
+        settings_approval_entries()
     }
 
     fn chat_approval_entries(&self) -> Vec<(&'static str, ChatApprovalAction)> {
         let mut entries = vec![("Use profile", ChatApprovalAction::Select(None))];
         entries.extend(
-            provider_approval_entries(self.composer.interactive_harness.harness_kind())
+            settings_approval_entries()
                 .iter()
                 .map(|p| (p.display_label(), ChatApprovalAction::Select(Some(*p)))),
         );

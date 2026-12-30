@@ -1174,10 +1174,7 @@ impl TuiApp {
                 if self.selected_settings_role().read_only_role() {
                     return;
                 }
-                let entries = provider_approval_entries(
-                    self.effective_role_profile(self.selected_settings_role())
-                        .harness,
-                );
+                let entries = settings_approval_entries();
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Down | KeyCode::Tab => {

@@ -330,6 +330,9 @@ pub struct HarnessExecutionWorkspace {
     /// Keep the native Codex thread for interactive follow-ups.
     pub retain_thread: bool,
     pub(crate) verified_implementation: bool,
+    /// Trust or restriction downgrades resolve Auto to local checks even
+    /// in otherwise native-eligible contexts.
+    pub(crate) local_auto_only: bool,
     pub(crate) diagnostic: bool,
     pub(crate) explanation: bool,
     pub(crate) provider_defaults: bool,
@@ -351,6 +354,7 @@ impl HarnessExecutionWorkspace {
             catalog_root: None,
             retain_thread: false,
             verified_implementation: false,
+            local_auto_only: false,
             diagnostic: false,
             explanation: false,
             provider_defaults: false,

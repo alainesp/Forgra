@@ -38,31 +38,156 @@ impl CodexSandboxMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// The persisted approval choice. Only `auto` and `full_access` are ever
+/// written. Legacy `ask_user` and `provider_auto` values deserialize as
+/// [`ApprovalPolicy::Auto`] at this shared boundary so every surface
+/// (role profiles, workflow overrides, chat selections, task options,
+/// resume/rework records, portable defaults) reads them as Auto without
+/// rewriting stored files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalPolicy {
-    AskUser,
     Auto,
-    ProviderAuto,
     FullAccess,
 }
 
 impl ApprovalPolicy {
+    pub const ALL: [Self; 2] = [Self::Auto, Self::FullAccess];
+
     pub fn config_value(self) -> &'static str {
         match self {
-            Self::AskUser => "ask_user",
             Self::Auto => "auto",
-            Self::ProviderAuto => "provider_auto",
             Self::FullAccess => "full_access",
         }
     }
 
     pub fn display_label(self) -> &'static str {
         match self {
-            Self::AskUser => "Ask the User",
-            Self::Auto => "Auto (Conservative)",
-            Self::ProviderAuto => "Auto (Native)",
+            Self::Auto => "Auto",
             Self::FullAccess => "Full Access",
+        }
+    }
+
+    /// Parse a stored or portable approval value, mapping legacy
+    /// `ask_user`/`provider_auto` identifiers to Auto.
+    pub fn from_config_value(value: &str) -> Option<Self> {
+        match value {
+            "auto" | "ask_user" | "provider_auto" => Some(Self::Auto),
+            "full_access" => Some(Self::FullAccess),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for ApprovalPolicy {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.config_value())
+    }
+}
+
+impl<'de> Deserialize<'de> for ApprovalPolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::from_config_value(&value).ok_or_else(|| {
+            serde::de::Error::unknown_variant(
+                &value,
+                &["auto", "full_access", "ask_user", "provider_auto"],
+            )
+        })
+    }
+}
+
+/// The resolved execution behavior for one launch or turn. This is
+/// diagnostic state recorded with the run; it is never written back as the
+/// requested [`ApprovalPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveApproval {
+    /// Forgra's local Auto checks decide each request; undecided requests
+    /// still ask the user once.
+    LocalAuto,
+    /// The provider's native Auto reviews eligible requests.
+    ProviderAuto,
+    FullAccess,
+}
+
+impl EffectiveApproval {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::LocalAuto | Self::ProviderAuto => "Auto",
+            Self::FullAccess => "Full Access",
+        }
+    }
+
+    pub fn config_value(self) -> &'static str {
+        match self {
+            Self::LocalAuto => "auto",
+            Self::ProviderAuto => "provider_auto",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    pub fn to_policy(self) -> ApprovalPolicy {
+        match self {
+            Self::LocalAuto | Self::ProviderAuto => ApprovalPolicy::Auto,
+            Self::FullAccess => ApprovalPolicy::FullAccess,
+        }
+    }
+
+    /// Behavior implied by a bare persisted choice with no provider
+    /// context: Auto is local until a provider-aware resolution runs.
+    pub fn from_policy(policy: ApprovalPolicy) -> Self {
+        match policy {
+            ApprovalPolicy::Auto => Self::LocalAuto,
+            ApprovalPolicy::FullAccess => Self::FullAccess,
+        }
+    }
+
+    pub fn is_local_auto(self) -> bool {
+        self == Self::LocalAuto
+    }
+
+    pub fn is_provider_auto(self) -> bool {
+        self == Self::ProviderAuto
+    }
+
+    pub fn is_full_access(self) -> bool {
+        self == Self::FullAccess
+    }
+
+    pub(crate) fn reviewer(self) -> &'static str {
+        if self.is_provider_auto() {
+            "auto_review"
+        } else {
+            "user"
+        }
+    }
+}
+
+impl Serialize for EffectiveApproval {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.config_value())
+    }
+}
+
+impl<'de> Deserialize<'de> for EffectiveApproval {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            // Recorded before the two-mode model: Ask decisions are now
+            // carried by local Auto's one-time question.
+            "auto" | "ask_user" => Ok(Self::LocalAuto),
+            "local_auto" => Ok(Self::LocalAuto),
+            "provider_auto" => Ok(Self::ProviderAuto),
+            "full_access" => Ok(Self::FullAccess),
+            _ => Err(serde::de::Error::unknown_variant(
+                &value,
+                &[
+                    "auto",
+                    "provider_auto",
+                    "full_access",
+                    "ask_user",
+                    "local_auto",
+                ],
+            )),
         }
     }
 }
@@ -136,7 +261,13 @@ impl HarnessOptions {
     }
 
     pub fn codex_approval_policy(&self) -> ApprovalPolicy {
-        self.approval_policy.unwrap_or(ApprovalPolicy::AskUser)
+        self.approval_policy.unwrap_or(ApprovalPolicy::Auto)
+    }
+
+    /// The saved approval choice; resolution to provider-native or local
+    /// behavior happens separately at execution time.
+    pub fn requested_approval(&self) -> ApprovalPolicy {
+        self.codex_approval_policy()
     }
 
     pub fn full_access_requested(&self) -> bool {
@@ -240,14 +371,14 @@ mod tests {
             options.codex_effort_for_role(Some(HarnessRole::WorkflowImplement)),
             "medium"
         );
-        assert_eq!(options.codex_approval_policy(), ApprovalPolicy::AskUser);
+        assert_eq!(options.codex_approval_policy(), ApprovalPolicy::Auto);
         assert!(!options.full_access_requested());
 
         let mut request = codex_request(options, PermissionPosture::WorkspaceWrite);
         assert_eq!(request.codex_effort(), DEFAULT_REASONING_EFFORT);
         request.harness_role = Some(HarnessRole::WorkflowReview);
         assert_eq!(request.codex_effort(), "high");
-        assert_eq!(request.codex_approval_policy(), ApprovalPolicy::AskUser);
+        assert_eq!(request.codex_approval_policy(), ApprovalPolicy::Auto);
     }
 
     #[test]

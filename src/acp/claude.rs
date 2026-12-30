@@ -133,14 +133,14 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
     ) -> Result<Resolution> {
         let mut approval = turn.approval.clone();
         let scope = self.writable_scope.as_deref().unwrap_or("inspect");
-        let native = scope == "write" && approval.effective == ApprovalPolicy::ProviderAuto;
-        if scope != "write" && approval.effective == ApprovalPolicy::ProviderAuto {
-            approval.fallback("Claude Code Native Auto requires a verified writable turn. Using Conservative Auto");
+        let native = scope == "write" && approval.effective.is_provider_auto();
+        if scope != "write" && approval.effective.is_provider_auto() {
+            approval.fallback(
+                "Claude Code provider-native Auto requires a verified writable turn. Using local Auto",
+            );
         }
-        if matches!(scope, "research" | "inspect")
-            && approval.effective == ApprovalPolicy::FullAccess
-        {
-            approval.fallback("Claude Code inspection has no Full Access. Using Conservative Auto");
+        if matches!(scope, "research" | "inspect") && approval.effective.is_full_access() {
+            approval.fallback("Claude Code inspection has no Full Access. Using local Auto");
         }
         approval.provider_sandbox = Some(
             if scope == "write" {
@@ -208,7 +208,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             if !native || error.is::<crate::harness_adapters::approval::ApprovalStop>() {
                 return Err(error);
             }
-            approval.fallback("Claude Code could not confirm auto mode. Using Conservative Auto");
+            approval.fallback("Claude Code could not confirm auto mode. Using local Auto");
             mode = "default";
             self.select_mode(session, config, mode, true)
                 .await

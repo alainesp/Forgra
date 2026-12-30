@@ -8,7 +8,7 @@ mod modes;
 pub(crate) mod opencode;
 pub(crate) use opencode::Stalled;
 pub(crate) mod provider;
-use crate::harness_adapters::{ApprovalPolicy, approval::Resolution};
+use crate::harness_adapters::approval::Resolution;
 pub(crate) mod live_usage;
 pub(crate) mod sessions;
 mod usage;
@@ -883,9 +883,15 @@ impl Drop for OwnedProcess {
 
 #[cfg(test)]
 pub(crate) fn command_args(read_only: bool, options: &HarnessOptions) -> Vec<&'static str> {
+    let approval = Resolution::resolve_for_provider(
+        options,
+        crate::harness_adapters::CodexSandboxMode::WorkspaceWrite,
+        true,
+        Some(crate::workflows::types::HarnessKind::Antigravity),
+    );
     provider::antigravity_command_args(
         options.full_access_requested(),
-        read_only || options.codex_approval_policy() == ApprovalPolicy::ProviderAuto,
+        read_only || approval.effective.is_provider_auto(),
     )
 }
 
@@ -2041,7 +2047,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             host.opencode_writable_warning()?;
         }
         host.approval(&approval)?;
-        if approval.requested == ApprovalPolicy::ProviderAuto || approval.reason.is_some() {
+        if approval.effective.is_provider_auto() || approval.reason.is_some() {
             host.event(TranscriptEvent::tool_output(
                 Some("approval".into()),
                 Some(provider.command_name().into()),
@@ -2750,11 +2756,6 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         turn.prompt,
     );
     host.prompt_sent().await?;
-    let mut dialog_options = turn.options.clone();
-    approval.apply(&mut dialog_options);
-    if provider == Provider::Claude {
-        dialog_options.approval_policy = Some(approval.effective);
-    }
     let mut result = Outcome {
         approval: Some(approval.clone()),
         ..Default::default()
@@ -3419,7 +3420,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     match AcpDialog::new_for(
                         provider,
                         &msg,
-                        &dialog_options,
+                        approval.effective,
                         turn.read_only
                             || (provider == Provider::Claude
                                 && client.writable_scope.as_deref() != Some("write")),

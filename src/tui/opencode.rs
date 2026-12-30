@@ -408,7 +408,7 @@ impl Trust {
             String::new(),
         ];
         if forget {
-            body.push("Remove this chat grant and switch to Ask User.".into());
+            body.push("Remove this chat grant and switch to Auto.".into());
             body.push("Profile grants from Settings or the CLI remain valid.".into());
         } else {
             if !self.scope.repository {
@@ -578,14 +578,16 @@ impl View {
         policy: Option<ApprovalPolicy>,
     ) -> Self {
         use Decision::*;
-        let requested = policy.unwrap_or(ApprovalPolicy::AskUser);
+        let requested = policy.unwrap_or(ApprovalPolicy::Auto);
         let cancel = ("Cancel".into(), Cancel);
         let choices = if matches!(action, TrustAction::Forget) {
             vec![cancel, ("Forget Full Access for this agent".into(), Forget)]
         } else if !scope.repository {
+            // A Full Access request without repository trust sends with
+            // downgraded local Auto.
             let regular = match requested {
-                ApprovalPolicy::Auto | ApprovalPolicy::ProviderAuto => requested.display_label(),
-                _ => "Ask User",
+                ApprovalPolicy::Auto => requested.display_label(),
+                ApprovalPolicy::FullAccess => "Auto",
             };
             vec![
                 cancel,
@@ -594,7 +596,7 @@ impl View {
             ]
         } else {
             vec![
-                ("Ask User".into(), Regular),
+                ("Auto".into(), Regular),
                 ("Trust Full Access for this agent".into(), Full),
                 cancel,
             ]
@@ -1046,7 +1048,7 @@ impl TuiApp {
         if matches!(d, Decision::Forget) {
             let changed = t.scope.forget()?;
             self.status_message = Some(format!(
-                "{}. Using Ask User. {}",
+                "{}. Using Auto. {}",
                 if changed {
                     "Chat grant removed"
                 } else {
@@ -1073,7 +1075,7 @@ impl TuiApp {
         Ok(if full {
             Some(ApprovalPolicy::FullAccess)
         } else if t.requested == ApprovalPolicy::FullAccess {
-            Some(ApprovalPolicy::AskUser)
+            Some(ApprovalPolicy::Auto)
         } else {
             None
         })
@@ -1171,12 +1173,12 @@ impl TuiApp {
                 );
                 let (scope, key) = self.forget_scope()?;
                 self.apply_chat_decision(&scope, &key, confirmation)?;
-                self.composer.opencode_approval = Some(ApprovalPolicy::AskUser);
+                self.composer.opencode_approval = Some(ApprovalPolicy::Auto);
                 if let Some(chat) = self.focused_chat().filter(|c| !c.is_draft) {
                     self.persist_chat_selection(chat.session_id, false, false);
                     if let Some(warning) = &self.interactive_session_warning {
                         self.error_message = Some(format!(
-                            "Chat grant is absent. Ask User is active in memory. {warning}"
+                            "Chat grant is absent. Auto is active in memory. {warning}"
                         ));
                     }
                 }

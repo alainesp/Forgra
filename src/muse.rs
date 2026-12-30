@@ -356,7 +356,7 @@ fn verify_approval(session: &Value, result: &Value, command: &str) -> Result<()>
             && result["status"] == "accepted"
             && effective["mode"] == "promptUnmatched"
             && applied,
-        "Muse conservative approval mode unconfirmed"
+        "Muse local Auto approval mode unconfirmed"
     );
     Ok(())
 }
@@ -959,7 +959,7 @@ mod tests {
             }
             assert_eq!(
                 res.unwrap_err().to_string(),
-                "Muse conservative approval mode unconfirmed"
+                "Muse local Auto approval mode unconfirmed"
             );
         }
     }

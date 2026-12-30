@@ -585,7 +585,9 @@ fn downgrade_untrusted_codex_profile(profile: &mut HarnessProfile) {
         return;
     }
     if profile.approval_policy == Some(ApprovalPolicy::FullAccess) {
-        profile.approval_policy = Some(ApprovalPolicy::AskUser);
+        // Gated profiles resolve to local Auto at execution time; the
+        // launch trust evaluation marks the affected roles.
+        profile.approval_policy = Some(ApprovalPolicy::Auto);
     }
     if profile.codex_sandbox == Some(CodexSandboxMode::DangerFullAccess) {
         profile.codex_sandbox = None;
@@ -913,7 +915,7 @@ mod tests {
             downgrade_untrusted_codex_profile(gated.harness_profiles.get_mut(profile).unwrap());
         }
         let profile = gated.harness_profiles.get("danger").unwrap();
-        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::AskUser));
+        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::Auto));
         assert_eq!(profile.codex_sandbox, None);
         assert_eq!(
             gated.harness_profiles.get("safe").unwrap().approval_policy,
@@ -953,7 +955,7 @@ mod tests {
                 .contains("role 'ask'")
         );
         let profile = gated.harness_profiles.get("ask_danger").unwrap();
-        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::AskUser));
+        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::Auto));
         assert_eq!(profile.codex_sandbox, None);
     }
 
@@ -1121,7 +1123,7 @@ mod tests {
         assert!(evaluation.has_untrusted_dangerous_config());
         assert!(evaluation.affects_role(HarnessRole::WorkflowReview));
         let profile = gated.harness_profiles.get("danger").unwrap();
-        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::AskUser));
+        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::Auto));
         assert_eq!(profile.codex_sandbox, None);
     }
 
@@ -1156,7 +1158,7 @@ mod tests {
         assert!(trust.affects_role(HarnessRole::ReviewXHigh));
         assert_eq!(
             gated.harness_profiles["review_xhigh"].approval_policy,
-            Some(ApprovalPolicy::AskUser)
+            Some(ApprovalPolicy::Auto)
         );
     }
 
@@ -1196,7 +1198,7 @@ mod tests {
         );
         assert_eq!(
             gated.harness_profiles.get("other").unwrap().approval_policy,
-            Some(ApprovalPolicy::AskUser)
+            Some(ApprovalPolicy::Auto)
         );
     }
 
@@ -1285,7 +1287,7 @@ mod tests {
         assert!(evaluation.affects_role(HarnessRole::WorkflowPlan));
         assert!(evaluation.affects_role(HarnessRole::WorkflowReview));
         let profile = gated.harness_profiles.get("danger").unwrap();
-        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::AskUser));
+        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::Auto));
         assert_eq!(profile.codex_sandbox, None);
     }
 
@@ -1311,7 +1313,7 @@ mod tests {
 
         assert!(evaluation.has_untrusted_dangerous_config());
         let profile = gated.harness_profiles.get("danger").unwrap();
-        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::AskUser));
+        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::Auto));
         assert_eq!(profile.codex_sandbox, None);
     }
 
@@ -1399,7 +1401,7 @@ mod tests {
 
         assert!(evaluation.has_untrusted_dangerous_config());
         let profile = gated.harness_profiles.get("danger").unwrap();
-        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::AskUser));
+        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::Auto));
         assert_eq!(profile.codex_sandbox, None);
     }
 

@@ -14,7 +14,7 @@ You can **[automate almost the entire development process](#integrations-and-aut
 
 ### Smart assistance
 
-- **[Explain before you answer](docs/tui.md#explain-a-question)** — Unsure whether to run database migrations at startup or manually? Click **Explain** in the **Ask User** dialog. A separate read-only agent can inspect your code and explain each option's trade-offs. Your selection and draft stay intact.
+- **[Explain before you answer](docs/tui.md#explain-a-question)** — Unsure whether to run database migrations at startup or manually? Click **Explain** in the **Question** dialog. A separate read-only agent can inspect your code and explain each option's trade-offs. Your selection and draft stay intact.
 - **[Automatic model selection](docs/workflows.md#plan-difficulty)** — Forgra rates a plan's difficulty from **1 to 10**, then selects the model and reasoning effort for implementation and review independently. Open **Why this rating?** to see the score breakdown and the proposed models.
 - **[Adaptive review rework](docs/workflows.md#review-repair-effort)** — Select the findings you want fixed. Adaptive mode can raise the implementing agent's reasoning effort for several serious findings or a High finding that recurs after a fix. Simple repairs return to the original effort.
 - **[Test discovery and repair](#open-your-project)** — Forgra suggests project checks and verifies them locally with your approval. If a workflow test later fails, Forgra can send the failure details back to the agent, then rerun the checks after the fix.
@@ -78,7 +78,7 @@ In a writable Git checkout with at least one commit, run `forgra doctor --verbos
 Run `forgra` to open the terminal UI (TUI). The full [setup wizard](docs/tui.md#onboarding-and-validation) preselects **Full Access** on first launch and every rerun. Opening or skipping setup leaves permissions and saved automation unchanged. If you imported [global defaults](docs/tui.md#global-defaults), setup may open directly on standalone **Project Tests**.
 
 1. **Harnesses** — Choose a primary agent and any secondary harnesses. Check the OpenCode repository trust and Muse privacy and workspace trust notices here. Saving with OpenCode enabled trusts project configuration and plugins. Muse grants remain separate.
-2. **Automation** — Review the permission warnings here. **Full Access** allows actions outside the workspace without approval. Saving it automates workflow steps, trusts applicable primary Codex or OpenCode profiles and enables pushes after delivery to the current branch. **Semi-auto** uses native approvals and keeps pushes on. **Manual** asks for approval and turns pushes off.
+2. **Automation** — Review the permission warnings here. **Full Access** allows actions outside the workspace without approval. Saving it automates workflow steps, trusts applicable primary Codex or OpenCode profiles and enables pushes after delivery to the current branch. **Auto** uses provider-native approvals where supported and Forgra's local checks otherwise, and keeps pushes on.
 3. **Models** — Choose a [model preset](docs/tui.md#model-presets) and review the sixteen-role reset notice and model availability warnings.
 4. **Tasks & Review** — Adjust five settings for concurrency, review, subtasks and refactoring. Each description sits beside its name with controls below. Narrow terminals shorten names and hide descriptions that still do not fit.
 5. **Project Tests** — Check the setup summary, detection messages and suggested commands. **Run tests & save** verifies commands locally, with one repair attempt if needed. An empty list shows **Save setup**. Both buttons apply the selected automation level without another confirmation. Forgra saves passing commands for new TUI workflows and delivery. Deliberately clearing the list clears both sets of checks.
@@ -229,9 +229,7 @@ Set [tool approvals](docs/cli.md#tool-approvals) per role in `.forgra/config.jso
 
 | `approval_policy` | Who approves requests |
 | --- | --- |
-| `ask_user` | You review requests interactively. |
-| `auto` | Forgra checks commands and paths locally and asks when unsure. |
-| `provider_auto` | The provider reviews eligible requests. Codex and Antigravity can authorize actions outside the workspace. OpenCode's local permissions can allow actions without a prompt. |
+| `auto` | The provider reviews eligible requests natively where supported, including Codex and Antigravity actions outside the workspace; otherwise Forgra checks locally and asks when unsure. OpenCode's local permissions can allow actions without a prompt. Legacy `ask_user` and `provider_auto` values read as `auto`. |
 | `full_access` | Forgra approves tool requests automatically. Codex, writable OpenCode, Muse and Claude Code workflow profiles require explicit trust. Antigravity skips permission checks without a repository trust prompt. |
 
 Claude Code requires explicit repository trust for writable runs. Trusted Review can run shell commands that change the checkout. [Grant each Full Access scope separately](docs/cli.md#claude-code).

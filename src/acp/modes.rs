@@ -72,12 +72,12 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         }
         if self.provider == Provider::Copilot {
             let mut approval = turn.approval.clone();
-            if approval.effective == ApprovalPolicy::ProviderAuto {
-                approval.fallback("Copilot Native Auto is unavailable");
+            if approval.effective.is_provider_auto() {
+                approval.fallback("Copilot has no provider-native Auto; using local Auto");
             }
             if turn.read_only {
                 approval.sandbox = crate::harness_adapters::CodexSandboxMode::ReadOnly;
-                if approval.effective == ApprovalPolicy::FullAccess {
+                if approval.effective.is_full_access() {
                     approval.fallback("Copilot read-only roles cannot use Full Access");
                 }
             }
@@ -99,10 +99,10 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             return self.configure_opencode_mode(turn, session).await;
         }
         let mut approval = turn.approval.clone();
-        let native = approval.requested == ApprovalPolicy::ProviderAuto;
+        let native = approval.effective.is_provider_auto();
         let mut desired = if turn.plan {
             "plan"
-        } else if approval.effective == ApprovalPolicy::ProviderAuto {
+        } else if approval.effective.is_provider_auto() {
             "auto"
         } else {
             "default"
@@ -114,7 +114,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 return Err(error);
             }
             desired = "default";
-            approval.fallback("Antigravity could not confirm auto mode. Using Conservative Auto");
+            approval.fallback("Antigravity could not confirm auto mode. Using local Auto");
             self.select_mode(session, config, desired, true)
                 .await
                 .context("Antigravity cannot confirm default mode. No prompt submitted")?;
@@ -139,10 +139,8 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         session: &mut Session,
     ) -> Result<Resolution> {
         let mut approval = turn.approval.clone();
-        if approval.requested == ApprovalPolicy::ProviderAuto
-            || approval.effective == ApprovalPolicy::ProviderAuto
-        {
-            approval.fallback("OpenCode Native Auto is unavailable");
+        if approval.effective.is_provider_auto() {
+            approval.fallback("OpenCode has no provider-native Auto; using local Auto");
         }
         let option = session.config_option("mode").cloned();
         if turn.read_only {

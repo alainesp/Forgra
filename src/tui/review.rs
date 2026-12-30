@@ -11,7 +11,7 @@ pub(super) fn requested_review_policy(
 ) -> ApprovalPolicy {
     profile_for_role_or_default(config, ROLE)
         .approval_policy
-        .unwrap_or(ApprovalPolicy::AskUser)
+        .unwrap_or(ApprovalPolicy::Auto)
 }
 
 fn review_path(root: &Utf8Path) -> Result<Utf8PathBuf> {

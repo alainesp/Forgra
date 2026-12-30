@@ -5,8 +5,8 @@ use super::{
 };
 use crate::{
     harness_adapters::{
-        HarnessLiveAnswer, HarnessQuestionKind, HarnessRequest, HarnessStreamEvent,
-        HarnessUserQuestion,
+        EffectiveApproval, HarnessLiveAnswer, HarnessQuestionKind, HarnessRequest,
+        HarnessStreamEvent, HarnessUserQuestion,
     },
     log_redaction::redact_secrets,
     trust_store::sha256_hex,
@@ -435,7 +435,7 @@ pub(crate) fn input_answer(q: &Value, answer: &Value) -> Result<Value> {
 // Classify the raw command and every parsed stage. A summary or an unknown
 // extension can never establish that a command is safe for Review.
 fn review_decision(p: &Value, state: &State) -> Option<bool> {
-    use crate::harness_adapters::{ApprovalPolicy, codex_approval_decision};
+    use crate::harness_adapters::codex_approval_decision;
     if state.policy.write || !state.policy.shell {
         return None;
     }
@@ -496,14 +496,14 @@ fn review_decision(p: &Value, state: &State) -> Option<bool> {
         {
             return Some(false);
         }
-        return (state.policy.requested != Some(ApprovalPolicy::AskUser)).then_some(true);
+        return Some(true);
     }
     if subject["kind"] != "shell" {
         return None;
     }
     let command = raw["command"].as_str()?;
     let decision = codex_approval_decision(
-        ApprovalPolicy::Auto,
+        EffectiveApproval::LocalAuto,
         "item/commandExecution/requestApproval",
         &raw,
         cwd,
@@ -571,12 +571,10 @@ fn review_decision(p: &Value, state: &State) -> Option<bool> {
     }
     let powershell = p["toolName"] == "powershell";
     let workspace = camino::Utf8Path::new(subject["workspaceRoot"].as_str()?);
-    if state.policy.requested == Some(ApprovalPolicy::AskUser)
-        || !matches!(
-            p["toolName"].as_str(),
-            Some("shell" | "bash" | "powershell")
-        )
-        || !subject_fields(&["kind", "command", "stages", "workspaceRoot"])
+    if !matches!(
+        p["toolName"].as_str(),
+        Some("shell" | "bash" | "powershell")
+    ) || !subject_fields(&["kind", "command", "stages", "workspaceRoot"])
         || p["protectedWrite"] != false
         || subject["command"] != command
         || workspace.canonicalize_utf8().ok()? != state.workspace.canonicalize_utf8().ok()?

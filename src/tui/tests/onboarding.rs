@@ -263,9 +263,10 @@ fn first_launch_onboarding_skip_writes_marker() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
 
+    // Full Access stays preselected.
     assert_eq!(
         app.onboarding.as_ref().unwrap().automation,
-        OnboardingAutomationChoice::Auto
+        OnboardingAutomationChoice::FullAccess
     );
 
     app.skip_onboarding();

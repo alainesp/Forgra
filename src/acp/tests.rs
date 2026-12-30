@@ -13,7 +13,7 @@ mod wire;
 pub(crate) use wire::{AcpGuard, FakeServer};
 
 use super::*;
-use crate::harness_adapters::{ApprovalPolicy, HarnessLiveAnswer};
+use crate::harness_adapters::{ApprovalPolicy, EffectiveApproval, HarnessLiveAnswer};
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::oneshot;
 
@@ -488,7 +488,7 @@ fn opencode_dialog(schema: &Value, message: Option<&str>) -> AcpDialog {
     AcpDialog::new_for(
         Provider::OpenCode,
         &json!({"id":87,"method":"elicitation/create","params":params}),
-        &HarnessOptions::default(),
+        EffectiveApproval::LocalAuto,
         false,
         Utf8Path::new("."),
     )

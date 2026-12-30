@@ -16,7 +16,7 @@ Forgra runs `copilot --acp --stdio`. GitHub describes [the ACP server](https://d
       "harness": "copilot",
       "model": "gpt-5.4",
       "effort": "medium",
-      "approval_policy": "ask_user"
+      "approval_policy": "auto"
     }
   },
   "roles": { "ask": "inspect" }
@@ -86,7 +86,7 @@ Restricted roles use a positive tool list of `view`, `glob`, `grep` and `ask_use
 
 Review the [native configuration locations](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference) if startup fails. Forgra checks the workspace and ancestors, user settings and machine policy sources before restricted launch. Hooks, extensions, project settings and unverified managed policy can block startup even in a trusted repository. Do not disable an organizational control to make a run pass. Select another restricted harness. The preview protocol does not attest to every remote or organization-managed configuration. Qualification of these configurations is outstanding.
 
-Writable sessions need a grant in Git's local `info/forgra-copilot-trust.json`. Copilot uses its configured sandbox. Commands may run unsandboxed and project configuration can execute code. Ask User and Conservative Auto use Forgra's evaluator. Native Auto is unavailable. Full Access requires independent workflow-profile or chat authorization. Changes to an authorized profile or its role mapping can require reauthorization. Portable preferences carry no grants. The unified grammar is `forgra trust copilot grant repository|workflow-full-access|chat-full-access`; retired flag forms are rejected.
+Writable sessions need a grant in Git's local `info/forgra-copilot-trust.json`. Copilot uses its configured sandbox. Commands may run unsandboxed and project configuration can execute code. Auto uses Forgra's local evaluator. Provider-native Auto is unavailable. Full Access requires independent workflow-profile or chat authorization. Changes to an authorized profile or its role mapping can require reauthorization. Portable preferences carry no grants. The unified grammar is `forgra trust copilot grant repository|workflow-full-access|chat-full-access`; retired flag forms are rejected.
 
 Trusted writable Copilot workflow steps and Default chats load skills from Copilot's native roots (project `.github/skills`, `.agents/skills`, `.claude/skills`; personal `~/.copilot/skills`, `~/.agents/skills`, `~/.claude/skills`). Forgra pins `SKILL.md` by SHA-256, verifies it before each execution, and inlines the verified contents into the prompt instead of a leading `/skill` token. Skill requests on restricted or read-only runs are rejected before launch.
 

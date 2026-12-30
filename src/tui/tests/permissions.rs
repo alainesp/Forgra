@@ -1,5 +1,5 @@
 use super::*;
-use ApprovalPolicy::{Auto, FullAccess, ProviderAuto};
+use ApprovalPolicy::{Auto, FullAccess};
 use CodexSandboxMode::ReadOnly;
 use InteractiveHarness::{Antigravity, Codex, OpenCode};
 use InteractivePreset::{Default, Review};
@@ -20,19 +20,53 @@ fn profile(provider: InteractiveHarness, policy: Option<ApprovalPolicy>) -> Stri
 fn interactive_permissions_outside_review_retains_both_restrictions() -> anyhow::Result<()> {
     let (_temp, root) = temp_root();
     let app = test_app(root.clone());
-    write_forgra_config(&root, &profile(Antigravity, Some(ProviderAuto)));
+    write_forgra_config(&root, &profile(Antigravity, Some(Auto)));
     for provider in [Codex, OpenCode] {
         let mut options = codex_launch_options("inspect");
         options.preset = Review;
         options.capture_permissions(&root, provider, &app.composer)?;
         let (approval, read_only) = options.turn_approval(false);
         assert!(read_only);
-        assert_eq!(approval.requested, ProviderAuto);
-        assert_eq!(approval.effective, Auto);
+        assert_eq!(approval.requested, Auto);
+        assert_eq!(
+            approval.effective,
+            crate::harness_adapters::EffectiveApproval::LocalAuto
+        );
         assert_eq!(approval.sandbox, ReadOnly);
         let reason = approval.reason.unwrap();
-        assert!(reason.contains("Native Auto") && reason.contains("Outside Git"));
+        assert!(reason.contains("local Auto") && reason.contains("Outside Git"));
     }
+    Ok(())
+}
+
+#[test]
+fn untrusted_dangerous_codex_auto_resolves_to_local_auto() -> anyhow::Result<()> {
+    let (_temp, root) = temp_root();
+    let app = test_app(root.clone());
+    write_forgra_config(
+        &root,
+        r#"{
+            "roles": {"implement_medium": "work"},
+            "harness_profiles": {
+                "work": {
+                    "harness": "codex",
+                    "approval_policy": "auto",
+                    "codex_sandbox": "danger_full_access"
+                }
+            }
+        }"#,
+    );
+    let mut options = codex_launch_options("inspect");
+    options.capture_permissions(&root, Codex, &app.composer)?;
+    let (approval, read_only) = options.turn_approval(false);
+    assert!(!read_only);
+    assert_eq!(approval.requested, Auto);
+    assert_eq!(
+        approval.effective,
+        crate::harness_adapters::EffectiveApproval::LocalAuto
+    );
+    assert_eq!(approval.sandbox, CodexSandboxMode::WorkspaceWrite);
+    assert!(approval.reason.unwrap().contains("danger_full_access"));
     Ok(())
 }
 
@@ -53,7 +87,7 @@ fn interactive_permissions_dashboard_rechecks_reused_draft_override() -> anyhow:
     app.focus_pane = FocusPane::Composer;
     app.composer.set_prompt("/codex inspect".into());
     app.seed_permission_preview(Codex, Default);
-    assert!(composer_header_line_text(&mut app, 220, 35).contains("Ask the User"));
+    assert!(composer_header_line_text(&mut app, 220, 35).contains("Auto"));
     app.handle_key(enter(), &tx, &logs)?;
     assert_eq!(app.active_pane_tab_id(), draft);
     app.handle_key(enter(), &tx, &logs)?;

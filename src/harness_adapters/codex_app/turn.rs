@@ -239,10 +239,9 @@ async fn start_codex_app_server_turn(
     .await?;
 
     let mut approval = crate::harness_adapters::approval::Resolution::workflow(request);
-    approval.apply(&mut request.options);
     let thread = crate::harness_adapters::approval::open_codex(
         &mut client,
-        codex_thread_start_params(request),
+        codex_thread_start_params(request, &approval),
         super::params::codex_workspace_root(request),
         &mut approval,
         CODEX_APP_SERVER_METHOD_TIMEOUT,
@@ -266,8 +265,7 @@ async fn start_codex_app_server_turn(
     request.execution.output.record_approval(&approval);
     let thread_id = thread_id_from_start_response(&thread)?;
     let mut actual_invocation = actual_invocation_from_thread_start(&thread);
-    approval.apply(&mut request.options);
-    if approval.requested == ApprovalPolicy::ProviderAuto {
+    if approval.effective.is_provider_auto() || approval.reason.is_some() {
         let note = approval.notice(false);
         emit_semantic_transcript_event(
             request,
@@ -275,7 +273,7 @@ async fn start_codex_app_server_turn(
         );
         append_stderr(request, stderr, &format!("{note}\n")).await?;
     }
-    actual_invocation.approval = Some(approval);
+    actual_invocation.approval = Some(approval.clone());
     actual_invocation.thread_id = Some(thread_id.clone());
     actual_invocation.merge_missing(actual_invocation_from_process_info(&process_info));
 
@@ -295,7 +293,7 @@ async fn start_codex_app_server_turn(
     }
     let input = codex_turn_input(request)?;
     request.prompt = prompt_for_codex_app_server_log(request)?;
-    let mut params = codex_turn_start_params(request, &thread_id, input);
+    let mut params = codex_turn_start_params(request, &thread_id, input, &approval);
     if request.execution.workspace.provider_defaults {
         if let Some(default) = thread["reasoningEffort"].as_str() {
             effort::configure(&mut params, model, default, "default");
@@ -1067,7 +1065,7 @@ async fn recover_codex_after_idle(
                 .actual_invocation
                 .approval
                 .as_ref()
-                .is_some_and(|a| a.requested == ApprovalPolicy::ProviderAuto) =>
+                .is_some_and(|a| a.effective.is_provider_auto()) =>
         {
             Err(error.context(
                 "Codex continuation delivery uncertain. Inspect retained work before retrying",
@@ -1300,7 +1298,14 @@ async fn start_continuation(
     input: Vec<Value>,
     progress: Update,
 ) -> Result<()> {
-    let mut params = codex_turn_start_params(runtime.request, runtime.thread_id, input);
+    let approval = runtime
+        .actual_invocation
+        .approval
+        .clone()
+        .unwrap_or_else(|| {
+            crate::harness_adapters::approval::Resolution::workflow(runtime.request)
+        });
+    let mut params = codex_turn_start_params(runtime.request, runtime.thread_id, input, &approval);
     effort::use_thread_model(&mut params, runtime.actual_invocation.model.as_deref());
     let started = runtime
         .client

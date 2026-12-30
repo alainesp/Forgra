@@ -477,7 +477,8 @@ fn workflow_overrides_config_parses_and_saves() {
     assert_eq!(plan.harness, Some(HarnessKind::Antigravity));
     assert_eq!(plan.model.as_deref(), Some("Gemini 4 Neon"));
     assert_eq!(plan.effort.as_deref(), Some("high"));
-    assert_eq!(plan.approval_policy, Some(ApprovalPolicy::AskUser));
+    // Legacy `ask_user` reads as Auto through the shared boundary.
+    assert_eq!(plan.approval_policy, Some(ApprovalPolicy::Auto));
     assert_eq!(
         plan.skill,
         Some(StepSkillOverride::Skill("grill-me".to_owned()))
@@ -521,9 +522,10 @@ fn workflow_overrides_config_parses_and_saves() {
         value["workflow_overrides"]["plan_implement_review"]["plan"]["automation"],
         "auto"
     );
+    // Saving writes the canonical `auto` value.
     assert_eq!(
         value["workflow_overrides"]["plan_implement_review"]["plan"]["approval_policy"],
-        "ask_user"
+        "auto"
     );
     assert_eq!(
         value["workflow_overrides"]["plan_implement_review"]["review"]["approval_policy"],

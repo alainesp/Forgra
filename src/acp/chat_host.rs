@@ -1819,13 +1819,11 @@ where
     }
     // Provider request: permission, form, or unsupported.
     if msg.get("id").is_some() {
-        let mut dialog_options = view.options.clone();
-        approval.apply(&mut dialog_options);
         let provider_id = provider_turn_id(&params["toolCall"], &params);
         match AcpDialog::new_for(
             Provider::OpenCode,
             &msg,
-            &dialog_options,
+            approval.effective,
             view.read_only,
             &view.cwd,
         ) {
@@ -2387,7 +2385,7 @@ where
             observed.opencode_writable_warning()?;
             self.warning_emitted = true;
         }
-        if approval.requested == ApprovalPolicy::ProviderAuto || approval.reason.is_some() {
+        if approval.effective.is_provider_auto() || approval.reason.is_some() {
             observed.event(TranscriptEvent::tool_output(
                 Some("approval".into()),
                 Some(self.client.provider.command_name().into()),

@@ -192,7 +192,7 @@ impl Snapshot {
             && a.sandbox == b.sandbox
             && match (&self.authorization, &other.authorization) {
                 (Authorization::OpenCodeChat(x), Authorization::OpenCodeChat(y)) => {
-                    x.same_permissions(y, a.effective == Policy::FullAccess)
+                    x.same_permissions(y, a.effective.is_full_access())
                 }
                 (
                     Authorization::Review { scope: a, grant: x },
@@ -371,7 +371,7 @@ impl Snapshot {
         let (provider, mode) = (key.provider, key.mode);
         let (source, requested) = key.selection.unwrap_or((
             Source::Profile,
-            profile.approval_policy.unwrap_or(Policy::AskUser),
+            profile.approval_policy.unwrap_or(Policy::Auto),
         ));
         let agent = if provider == Provider::OpenCode {
             match &key.agent {
@@ -469,16 +469,21 @@ impl Snapshot {
             }
             _ => None,
         };
+        let mut downgraded = false;
         if untrusted.is_some() || foreign_profile {
             if policy == Policy::FullAccess {
-                policy = Policy::AskUser;
+                policy = Policy::Auto;
             }
             if sandbox == Some(Sandbox::DangerFullAccess) {
                 sandbox = None;
             }
+            // Trust-downgraded or ignored-dangerous requests use Forgra's
+            // local Auto checks, never provider-native Auto.
+            downgraded = true;
         }
         if self.source == Source::RepositoryOnly {
-            policy = Policy::AskUser;
+            policy = Policy::Auto;
+            downgraded = true;
         }
         let antigravity_untrusted = self.provider == Provider::Antigravity
             && self.requested == Policy::FullAccess
@@ -501,7 +506,8 @@ impl Snapshot {
                 }
             );
         if (antigravity_untrusted || codex_chat_untrusted) && policy == Policy::FullAccess {
-            policy = Policy::AskUser;
+            policy = Policy::Auto;
+            downgraded = true;
         }
         let restricted = self.mode == Mode::Plan || review && policy != Policy::FullAccess;
         let default = if restricted {
@@ -509,7 +515,7 @@ impl Snapshot {
         } else {
             Sandbox::WorkspaceWrite
         };
-        let mut result = Resolution::resolve(
+        let mut result = Resolution::resolve_for_provider(
             &HarnessOptions {
                 approval_policy: Some(policy),
                 codex_sandbox: sandbox,
@@ -517,8 +523,18 @@ impl Snapshot {
             },
             default,
             self.mode == Mode::Default,
+            Some(self.provider.harness_kind()),
         );
         result.requested = self.requested;
+        if downgraded {
+            // Untrusted or restricted Full Access drops to local Auto,
+            // never provider-native Auto. Reasons are appended below.
+            result.effective = crate::harness_adapters::EffectiveApproval::LocalAuto;
+            result.provider_setting = "user".into();
+            if result.sandbox == Sandbox::DangerFullAccess {
+                result.sandbox = default;
+            }
+        }
         if foreign_profile {
             result.add_reason("Another provider cannot authorize Antigravity Full Access");
         }
@@ -550,13 +566,11 @@ impl Snapshot {
             && self.mode == Mode::Plan
             && self.common_dir.is_none()
         {
-            result.fallback(
-                "Outside Git, Antigravity Plan is restricted to read-only Auto (Conservative)",
-            );
+            result.fallback("Outside Git, Antigravity Plan is restricted to read-only local Auto");
             result.sandbox = Sandbox::ReadOnly;
         }
         if outside {
-            result.fallback("Outside Git, Review is restricted to read-only Auto (Conservative)");
+            result.fallback("Outside Git, Review is restricted to read-only local Auto");
             result.sandbox = Sandbox::ReadOnly;
         }
         if self.provider == Provider::Claude {
@@ -588,31 +602,21 @@ impl Snapshot {
                 Sandbox::ReadOnly
             };
         }
-        if self.provider == Provider::Copilot {
-            if self.mode != Mode::Default {
-                result.sandbox = Sandbox::ReadOnly;
-                if policy == Policy::FullAccess {
-                    result.fallback("Copilot Plan and Review are always restricted");
-                }
-            }
-            if policy == Policy::ProviderAuto {
-                result.fallback("Copilot Native Auto is unavailable");
+        if self.provider == Provider::Copilot && self.mode != Mode::Default {
+            result.sandbox = Sandbox::ReadOnly;
+            if policy == Policy::FullAccess {
+                result.fallback("Copilot Plan and Review are always restricted");
             }
         }
-        if self.provider == Provider::OpenCode {
-            if policy == Policy::ProviderAuto {
-                result.fallback("OpenCode Native Auto is unavailable");
-            }
-            if self.mode == Mode::Plan {
-                result.sandbox = Sandbox::ReadOnly;
-            }
+        if self.provider == Provider::OpenCode && self.mode == Mode::Plan {
+            result.sandbox = Sandbox::ReadOnly;
         }
         result
     }
 
     pub(super) fn apply(&self, settings: &mut HarnessOptions) {
         let approval = self.resolve();
-        settings.approval_policy = Some(approval.effective);
+        settings.approval_policy = Some(approval.effective.to_policy());
         settings.opencode_agent.clone_from(&self.agent);
         settings.codex_sandbox = match self.provider {
             Provider::Muse | Provider::Claude => None,
@@ -663,14 +667,13 @@ impl Snapshot {
     }
 
     pub(super) fn needs_chat_confirmation(&self) -> bool {
-        self.opencode_scope().is_none_or(|scope| {
-            scope.needs_confirmation(self.resolve().effective == Policy::FullAccess)
-        })
+        self.opencode_scope()
+            .is_none_or(|scope| scope.needs_confirmation(self.resolve().effective.is_full_access()))
     }
 
     pub(super) fn confirm_chat(&mut self, policy: Option<Policy>) {
         if let Some(override_policy) = policy {
-            if override_policy == Policy::AskUser && self.requested == Policy::FullAccess {
+            if override_policy == Policy::Auto && self.requested == Policy::FullAccess {
                 self.source = Source::RepositoryOnly;
             } else {
                 self.requested = override_policy;
@@ -716,7 +719,7 @@ impl Snapshot {
             let config = load_validated_forgra_config(&self.root)?;
             let profile = profile_for_role_or_default(&config, self.role);
             ensure!(
-                profile.approval_policy.unwrap_or(Policy::AskUser) == self.requested,
+                profile.approval_policy.unwrap_or(Policy::Auto) == self.requested,
                 "Muse approval changed. Retry submission."
             );
         }
@@ -915,6 +918,10 @@ impl InteractiveLaunchOptions {
                 !restricted && self.preset != Mode::Review,
             ),
         };
+        let mut approval = approval;
+        if restricted && approval.effective.is_provider_auto() {
+            approval.fallback("Ask continuations and restricted turns use local Auto");
+        }
         let read_only = restricted || approval.sandbox == Sandbox::ReadOnly;
         (approval, read_only)
     }

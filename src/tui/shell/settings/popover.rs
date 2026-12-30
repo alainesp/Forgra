@@ -360,18 +360,16 @@ impl TuiApp {
                 );
             }
             SettingsPopover::Approval { selected } => {
+                let entries = settings_approval_entries()
+                    .iter()
+                    .map(|policy| policy.display_label().to_owned())
+                    .collect::<Vec<_>>();
                 self.render_settings_list_popover(
                     frame,
                     area,
                     ListPopoverRender {
                         title: "Approval",
-                        entries: &provider_approval_entries(
-                            self.effective_role_profile(self.selected_settings_role())
-                                .harness,
-                        )
-                        .iter()
-                        .map(|policy| policy.display_label().to_owned())
-                        .collect::<Vec<_>>(),
+                        entries: &entries,
                         selected: *selected,
                         hit_kind: PopoverHitKind::SettingsApprovalEntry,
                         hint: None,
@@ -623,15 +621,12 @@ impl TuiApp {
             }
             SettingsColumn::Approval if role.read_only_role() => None,
             SettingsColumn::Approval => {
-                let selected = provider_approval_entries(
-                    self.effective_role_profile(self.selected_settings_role())
-                        .harness,
-                )
-                .iter()
-                .position(|policy| {
-                    *policy == profile.approval_policy.unwrap_or(ApprovalPolicy::AskUser)
-                })
-                .unwrap_or(0);
+                let selected = settings_approval_entries()
+                    .iter()
+                    .position(|policy| {
+                        *policy == profile.approval_policy.unwrap_or(ApprovalPolicy::Auto)
+                    })
+                    .unwrap_or(0);
                 Some(SettingsPopover::Approval { selected })
             }
         };

@@ -114,7 +114,7 @@ pub(crate) fn launch_spec(
         Provider::Claude => bail!("Claude requires scoped launch"),
         Provider::Antigravity => antigravity_command_args(
             turn.options.full_access_requested() && (!turn.read_only || verified_full_access),
-            turn.read_only || turn.approval.requested == ApprovalPolicy::ProviderAuto,
+            turn.read_only || turn.approval.effective.is_provider_auto(),
         ),
         Provider::Copilot => return super::copilot::launch(turn),
         Provider::OpenCode => {

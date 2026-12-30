@@ -390,38 +390,33 @@ async fn live_usage_keeps_permission_arguments_and_later_results_on_their_own_mo
 
 #[test]
 fn launch_flags_follow_approval_policy_and_read_only_intent() {
-    for policy in [
-        None,
-        Some(ApprovalPolicy::AskUser),
-        Some(ApprovalPolicy::Auto),
-        Some(ApprovalPolicy::FullAccess),
-    ] {
+    // Auto (and the omitted default) resolves to provider-native Auto for
+    // Antigravity writable launches, which selects the sandbox flag.
+    for policy in [None, Some(ApprovalPolicy::Auto)] {
         let options = HarnessOptions {
             approval_policy: policy,
             ..Default::default()
         };
-        if policy == Some(ApprovalPolicy::FullAccess) {
-            for read_only in [false, true] {
-                assert_eq!(
-                    command_args(read_only, &options),
-                    ["acp", "--dangerously-skip-permissions"]
-                );
-            }
-        } else {
-            assert_eq!(command_args(true, &options), ["acp", "--sandbox"]);
-            assert_eq!(command_args(false, &options), ["acp"]);
+        for read_only in [false, true] {
+            assert_eq!(command_args(read_only, &options), ["acp", "--sandbox"]);
         }
+    }
+    let options = HarnessOptions {
+        approval_policy: Some(ApprovalPolicy::FullAccess),
+        ..Default::default()
+    };
+    for read_only in [false, true] {
+        assert_eq!(
+            command_args(read_only, &options),
+            ["acp", "--dangerously-skip-permissions"]
+        );
     }
 }
 
 #[test]
 fn opencode_read_only_shell_uses_one_time_grants_for_inspection() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let request = |policy, kind: &str, raw: Value| {
-        let options = HarnessOptions {
-            approval_policy: Some(policy),
-            ..Default::default()
-        };
+    let request = |policy: EffectiveApproval, kind: &str, raw: Value| {
         let msg = json!({
             "method": "session/request_permission",
             "params": {
@@ -433,7 +428,7 @@ fn opencode_read_only_shell_uses_one_time_grants_for_inspection() {
                 ]
             }
         });
-        AcpDialog::new_for(Provider::OpenCode, &msg, &options, true, &root)
+        AcpDialog::new_for(Provider::OpenCode, &msg, policy, true, &root)
             .unwrap()
             .unwrap()
     };
@@ -456,13 +451,13 @@ fn opencode_read_only_shell_uses_one_time_grants_for_inspection() {
         "pwd",
     ] {
         let dialog = request(
-            ApprovalPolicy::Auto,
+            EffectiveApproval::LocalAuto,
             "execute",
             json!({"command":command, "cwd":root}),
         );
         assert_eq!(dialog.automatic, selected("once"), "{command}");
         let dialog = request(
-            ApprovalPolicy::FullAccess,
+            EffectiveApproval::FullAccess,
             "execute",
             json!({"command":command, "cwd":root}),
         );
@@ -476,12 +471,12 @@ fn opencode_read_only_shell_uses_one_time_grants_for_inspection() {
         json!({}),
     ] {
         assert_eq!(
-            request(ApprovalPolicy::Auto, "execute", raw.clone()).automatic,
+            request(EffectiveApproval::LocalAuto, "execute", raw.clone()).automatic,
             selected("reject"),
             "{raw}"
         );
         assert_eq!(
-            request(ApprovalPolicy::FullAccess, "execute", raw).automatic,
+            request(EffectiveApproval::FullAccess, "execute", raw).automatic,
             selected("once")
         );
     }
@@ -493,61 +488,75 @@ fn opencode_read_only_shell_uses_one_time_grants_for_inspection() {
         json!({"command":"cargo check"}),
     ] {
         assert_eq!(
-            request(ApprovalPolicy::Auto, "execute", raw.clone()).automatic,
+            request(EffectiveApproval::LocalAuto, "execute", raw.clone()).automatic,
             None,
             "{raw}"
         );
         assert_eq!(
-            request(ApprovalPolicy::FullAccess, "execute", raw).automatic,
+            request(EffectiveApproval::FullAccess, "execute", raw).automatic,
             selected("once")
         );
     }
     for kind in ["edit", "delete", "move"] {
         assert_eq!(
-            request(ApprovalPolicy::Auto, kind, json!({})).automatic,
+            request(EffectiveApproval::LocalAuto, kind, json!({})).automatic,
             selected("reject")
         );
         // Read-only edit denial sits above every FullAccess branch.
         assert_eq!(
-            request(ApprovalPolicy::FullAccess, kind, json!({})).automatic,
+            request(EffectiveApproval::FullAccess, kind, json!({})).automatic,
             selected("reject")
         );
         assert_eq!(
-            request(ApprovalPolicy::AskUser, kind, json!({})).automatic,
+            request(EffectiveApproval::LocalAuto, kind, json!({})).automatic,
             selected("reject")
         );
     }
-    let ask = request(
-        ApprovalPolicy::AskUser,
+    // Local Auto (the former conservative evaluator) auto-allows the
+    // positively classified inspection command.
+    let local = request(
+        EffectiveApproval::LocalAuto,
         "execute",
         json!({"command":"git diff"}),
     );
-    assert_eq!(ask.automatic, None);
-    assert_eq!(ask.question.options.len(), 2);
-    assert_eq!(Some(ask.reply_permission(1).unwrap()), selected("reject"));
-    let ask_destructive = request(
-        ApprovalPolicy::AskUser,
+    assert_eq!(local.automatic, selected("once"));
+    let destructive = request(
+        EffectiveApproval::LocalAuto,
         "execute",
         json!({"command":"git reset --hard"}),
     );
-    assert_eq!(ask_destructive.automatic, selected("reject"));
+    assert_eq!(destructive.automatic, selected("reject"));
+    // Provider-native escalations still open the one-time question.
+    let native = request(
+        EffectiveApproval::ProviderAuto,
+        "execute",
+        json!({"command":"git diff"}),
+    );
+    assert_eq!(native.automatic, None);
+    assert_eq!(native.question.options.len(), 2);
+    assert_eq!(
+        Some(native.reply_permission(1).unwrap()),
+        selected("reject")
+    );
 }
 
 #[test]
 fn opencode_read_only_full_access_approves_every_request_with_one_time_grants() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let options = HarnessOptions {
-        approval_policy: Some(ApprovalPolicy::FullAccess),
-        ..Default::default()
-    };
     let request = |tool: Value, choices: Value| {
         let msg = json!({
             "method": "session/request_permission",
             "params": {"toolCall": tool, "options": choices}
         });
-        AcpDialog::new_for(Provider::OpenCode, &msg, &options, true, &root)
-            .unwrap()
-            .unwrap()
+        AcpDialog::new_for(
+            Provider::OpenCode,
+            &msg,
+            EffectiveApproval::FullAccess,
+            true,
+            &root,
+        )
+        .unwrap()
+        .unwrap()
     };
     let selected = |id| Some(json!({"outcome":{"outcome":"selected","optionId":id}}));
     let choices = json!([
@@ -598,18 +607,20 @@ fn opencode_read_only_full_access_approves_every_request_with_one_time_grants() 
 #[test]
 fn opencode_read_only_full_access_never_selects_allow_always() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let options = HarnessOptions {
-        approval_policy: Some(ApprovalPolicy::FullAccess),
-        ..Default::default()
-    };
     let request = |tool: Value, choices: Value| {
         let msg = json!({
             "method": "session/request_permission",
             "params": {"toolCall": tool, "options": choices}
         });
-        AcpDialog::new_for(Provider::OpenCode, &msg, &options, true, &root)
-            .unwrap()
-            .unwrap()
+        AcpDialog::new_for(
+            Provider::OpenCode,
+            &msg,
+            EffectiveApproval::FullAccess,
+            true,
+            &root,
+        )
+        .unwrap()
+        .unwrap()
     };
     let always = json!({"kind":"allow_always","optionId":"always","name":"Always allow"});
     let reject = json!({"kind":"reject_once","optionId":"deny","name":"Reject once"});
@@ -659,18 +670,20 @@ fn opencode_read_only_full_access_never_selects_allow_always() {
 #[test]
 fn writable_opencode_and_antigravity_never_select_persistent_grants() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let options = HarnessOptions {
-        approval_policy: Some(ApprovalPolicy::FullAccess),
-        ..Default::default()
-    };
     let request = |provider, read_only, tool: Value, choices: Value| {
         let msg = json!({
             "method": "session/request_permission",
             "params": {"toolCall": tool, "options": choices}
         });
-        AcpDialog::new_for(provider, &msg, &options, read_only, &root)
-            .unwrap()
-            .unwrap()
+        AcpDialog::new_for(
+            provider,
+            &msg,
+            EffectiveApproval::FullAccess,
+            read_only,
+            &root,
+        )
+        .unwrap()
+        .unwrap()
     };
     let once = json!({"kind":"allow_once","optionId":"once","name":"Allow once"});
     let always = json!({"kind":"allow_always","optionId":"always","name":"Always allow"});
@@ -718,16 +731,12 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
     let always = json!({"kind":"allow_always","optionId":"remember","name":"Always allow"});
     let reject = json!({"kind":"reject_once","optionId":"deny","name":"Reject once"});
     let reject_always = json!({"kind":"reject_always","optionId":"never","name":"Always reject"});
-    let reply = |policy, read_only, tool: &Value, choices: &[Value]| {
-        let options = HarnessOptions {
-            approval_policy: Some(policy),
-            ..Default::default()
-        };
+    let reply = |policy: EffectiveApproval, read_only, tool: &Value, choices: &[Value]| {
         let request = json!({
             "method": "session/request_permission",
             "params": {"toolCall": tool, "options": choices}
         });
-        AcpDialog::new(&request, &options, read_only, &root)
+        AcpDialog::new_for(Provider::Antigravity, &request, policy, read_only, &root)
             .unwrap()
             .unwrap()
             .automatic
@@ -742,9 +751,9 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
         ],
     ] {
         for policy in [
-            ApprovalPolicy::AskUser,
-            ApprovalPolicy::Auto,
-            ApprovalPolicy::FullAccess,
+            EffectiveApproval::ProviderAuto,
+            EffectiveApproval::LocalAuto,
+            EffectiveApproval::FullAccess,
         ] {
             assert_eq!(
                 reply(policy, false, &tool, &choices),
@@ -769,12 +778,12 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
             selected("one")
         };
         assert_eq!(
-            reply(ApprovalPolicy::Auto, true, &tool, &choices),
+            reply(EffectiveApproval::LocalAuto, true, &tool, &choices),
             expected,
             "{command}"
         );
         assert_eq!(
-            reply(ApprovalPolicy::FullAccess, false, &tool, &choices),
+            reply(EffectiveApproval::FullAccess, false, &tool, &choices),
             selected("one")
         );
     }
@@ -794,15 +803,18 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
         &json!({"kind":"execute","rawInput":{"command":"git status","Cwd":123}}),
     ] {
         let choices = [once.clone(), reject.clone()];
-        assert_eq!(reply(ApprovalPolicy::Auto, false, action, &choices), None);
         assert_eq!(
-            reply(ApprovalPolicy::FullAccess, false, action, &choices),
+            reply(EffectiveApproval::LocalAuto, false, action, &choices),
+            None
+        );
+        assert_eq!(
+            reply(EffectiveApproval::FullAccess, false, action, &choices),
             selected("one")
         );
     }
     assert_eq!(
         reply(
-            ApprovalPolicy::Auto,
+            EffectiveApproval::LocalAuto,
             true,
             &conflicting_edit,
             &[once.clone(), reject.clone()]
@@ -812,7 +824,7 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
     let both = [always.clone(), once];
     for read_only in [false, true] {
         assert_eq!(
-            reply(ApprovalPolicy::FullAccess, read_only, &edit, &both),
+            reply(EffectiveApproval::FullAccess, read_only, &edit, &both),
             if read_only {
                 Some(json!({"outcome":{"outcome":"cancelled"}}))
             } else {
@@ -820,17 +832,20 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
             }
         );
         assert_eq!(
-            reply(ApprovalPolicy::AskUser, read_only, &tool, &both),
+            reply(EffectiveApproval::ProviderAuto, read_only, &tool, &both),
             None
         );
         assert_eq!(
-            reply(ApprovalPolicy::Auto, read_only, &tool, &both),
+            reply(EffectiveApproval::LocalAuto, read_only, &tool, &both),
             selected("one")
         );
-        assert_eq!(reply(ApprovalPolicy::Auto, read_only, &build, &both), None);
+        assert_eq!(
+            reply(EffectiveApproval::LocalAuto, read_only, &build, &both),
+            None
+        );
         assert_eq!(
             reply(
-                ApprovalPolicy::Auto,
+                EffectiveApproval::LocalAuto,
                 read_only,
                 &tool,
                 std::slice::from_ref(&always)
@@ -839,9 +854,9 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
         );
     }
     for policy in [
-        ApprovalPolicy::AskUser,
-        ApprovalPolicy::Auto,
-        ApprovalPolicy::FullAccess,
+        EffectiveApproval::ProviderAuto,
+        EffectiveApproval::LocalAuto,
+        EffectiveApproval::FullAccess,
     ] {
         assert_eq!(
             reply(
@@ -854,7 +869,7 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
         );
     }
     assert_eq!(
-        reply(ApprovalPolicy::FullAccess, true, &tool, &[reject_always]),
+        reply(EffectiveApproval::FullAccess, true, &tool, &[reject_always]),
         Some(json!({"outcome":{"outcome":"cancelled"}}))
     );
 }
@@ -862,10 +877,6 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
 #[test]
 fn claude_auto_checks_every_spelling_of_the_edit_path() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let opts = HarnessOptions {
-        approval_policy: Some(ApprovalPolicy::Auto),
-        ..Default::default()
-    };
     let decide = |raw: Value| {
         AcpDialog::new_for(
             Provider::Claude,
@@ -878,7 +889,7 @@ fn claude_auto_checks_every_spelling_of_the_edit_path() {
                     "options": [{"optionId":"ok", "kind":"allow_once", "name":"Allow once"}]
                 }
             }),
-            &opts,
+            EffectiveApproval::LocalAuto,
             false,
             &root,
         )

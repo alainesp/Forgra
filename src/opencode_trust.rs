@@ -270,7 +270,7 @@ pub fn gate_repo_opencode_config(
     // Evaluation only includes mapped OpenCode profiles requesting Full Access.
     for name in &evaluation.untrusted_full_access_profiles {
         if let Some(profile) = gated.harness_profiles.get_mut(name) {
-            profile.approval_policy = Some(ApprovalPolicy::AskUser);
+            profile.approval_policy = Some(ApprovalPolicy::Auto);
         }
     }
     Ok((gated, evaluation))
@@ -438,7 +438,7 @@ impl AgentScope {
     pub fn require_full_access(&self) -> Result<()> {
         anyhow::ensure!(
             self.trusted(),
-            "OpenCode Full Access is not trusted in {} for role {}, agent {}. Choose Ask User or configure and trust Full Access in Settings.",
+            "OpenCode Full Access is not trusted in {} for role {}, agent {}. Choose Auto or configure and trust Full Access in Settings.",
             self.root,
             role_id(self.role),
             self.agent.as_deref().unwrap_or("Provider default")
@@ -821,7 +821,7 @@ mod tests {
         );
         assert_eq!(
             gated.harness_profiles["new-danger"].approval_policy,
-            Some(ApprovalPolicy::AskUser)
+            Some(ApprovalPolicy::Auto)
         );
         assert_eq!(
             config.harness_profiles["new-danger"].approval_policy,

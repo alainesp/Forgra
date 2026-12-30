@@ -1217,7 +1217,7 @@ fn workflow_approval(
     prior: Option<&Pause>,
 ) -> super::approval::Resolution {
     let mut approval = super::approval::Resolution::workflow(request);
-    if approval.requested == ApprovalPolicy::ProviderAuto
+    if approval.effective.is_provider_auto()
         && prior.is_some_and(|p| {
             !p.pending_permissions.is_empty()
                 || !p.consumed
@@ -1230,9 +1230,7 @@ fn workflow_approval(
                         .is_some_and(|r| r.answer.is_some())
         })
     {
-        approval.effective = ApprovalPolicy::AskUser;
-        approval.reason =
-            Some("Saved permission recovery requires user review for this turn".into());
+        approval.fallback("Saved permission recovery uses local Auto for this turn. Provider-native Auto is unavailable while a saved permission answer is pending");
     }
     approval
 }
@@ -1390,7 +1388,6 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
     }
     let mut options = request.options.clone();
     let approval = workflow_approval(&request, prior.as_ref());
-    approval.apply(&mut options);
     if resume
         && request.harness.real_kind() == HarnessKind::Antigravity
         && request.harness_role != Some(crate::workflows::types::HarnessRole::Explain)
@@ -1914,7 +1911,7 @@ mod tests {
                         "options": [{"kind":"allow_once","optionId":"once","name":"Allow once"}]
                     }
                 }),
-                &request.options,
+                crate::harness_adapters::EffectiveApproval::LocalAuto,
                 true,
                 &cwd,
             ).unwrap().unwrap();
@@ -1971,7 +1968,7 @@ mod tests {
                     ]
                 }
             }),
-            &request.options,
+            crate::harness_adapters::EffectiveApproval::FullAccess,
             true,
             &cwd,
         )

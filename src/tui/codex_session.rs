@@ -4899,11 +4899,10 @@ pub(super) async fn run_codex_session_turn(
     }
     let requested_service_tier = codex_requested_service_tier_label(&options).to_owned();
     let (mut approval, _) = options.turn_approval(ask.is_some());
-    approval.apply(&mut options.harness_options);
     let resumed = if let Some(thread_id) = thread_id {
         const RESUME_FAILURE: &str = "Cannot resume the saved Codex thread in this directory. Use Continue with saved chat context from the palette, /fresh or /clear.";
         let service_tier = options.harness_options.codex_speed().wire_value();
-        let mut params = json!({"threadId":thread_id,"cwd":cwd.as_str(),"serviceTier":service_tier,"sandbox":codex_session_sandbox_label(&options),"approvalPolicy":"on-request"});
+        let mut params = json!({"threadId":thread_id,"cwd":cwd.as_str(),"serviceTier":service_tier,"sandbox":approval.sandbox.cli_value(),"approvalPolicy":"on-request"});
         if let Some(model) = &options.harness_options.model {
             params["model"] = json!(model);
         }
@@ -4971,7 +4970,7 @@ pub(super) async fn run_codex_session_turn(
     let (thread_id, thread_response) = if let Some(resumed) = resumed {
         resumed
     } else {
-        let mut params = codex_session_thread_start_params(&cwd, &options);
+        let mut params = codex_session_thread_start_params(&cwd, &options, &approval);
         if let Some(key) = ask {
             if cancellation_token.is_cancelled() {
                 return Ok(CodexSessionEvent::Stopped);
@@ -4996,7 +4995,6 @@ pub(super) async fn run_codex_session_turn(
             .to_owned();
         (id, thread)
     };
-    approval.apply(&mut options.harness_options);
     if options.permissions.is_some() {
         crate::harness_adapters::approval::check_codex_chat(
             &thread_response,
@@ -5004,7 +5002,7 @@ pub(super) async fn run_codex_session_turn(
             approval.sandbox,
         )?;
     }
-    if approval.reason.is_some() || approval.requested == ApprovalPolicy::ProviderAuto {
+    if approval.reason.is_some() || approval.effective.is_provider_auto() {
         let event = crate::artifacts::TranscriptEvent::tool_output(
             Some("approval".into()),
             Some("codex".into()),
@@ -5046,7 +5044,7 @@ pub(super) async fn run_codex_session_turn(
         return Ok(CodexSessionEvent::Stopped);
     }
     // Once turn/start is sent the provider may already be processing it.
-    let mut params = codex_session_turn_start_params(&cwd, &options, &thread_id)?;
+    let mut params = codex_session_turn_start_params(&cwd, &options, &thread_id, &approval)?;
     if ask.is_some() {
         params["approvalPolicy"] = json!("never");
     }
@@ -5521,8 +5519,13 @@ async fn wait_for_codex_session_turn(
         log_writer.sensitive_input = sensitive
             .then(|| serde_json::to_string(&options.prompt))
             .transpose()?;
-        let mut params =
-            codex_session_turn_start_params(context.base_dir, &options, turn.thread_id)?;
+        let continuation_approval = options.turn_approval(context.ask.is_some()).0;
+        let mut params = codex_session_turn_start_params(
+            context.base_dir,
+            &options,
+            turn.thread_id,
+            &continuation_approval,
+        )?;
         if context.ask.is_some() {
             params["approvalPolicy"] = json!("never");
         }
@@ -6387,21 +6390,25 @@ pub(super) async fn resolve_codex_session_approval(
     } = context;
     let review = options.preset == InteractivePreset::Review;
     let elicitation = review && method == "mcpServer/elicitation/request";
-    let policy = if elicitation {
-        ApprovalPolicy::AskUser
+    let effective = if elicitation {
+        crate::harness_adapters::EffectiveApproval::LocalAuto
     } else {
-        options.harness_options.codex_approval_policy()
+        options.turn_approval(false).0.effective
     };
-    if review && !elicitation && policy != ApprovalPolicy::FullAccess {
+    if review && !elicitation && !effective.is_full_access() {
         let inspection = method == "item/commandExecution/requestApproval"
-            && codex_approval_decision(ApprovalPolicy::Auto, method, params, base_dir).approved()
+            && codex_approval_decision(
+                crate::harness_adapters::EffectiveApproval::LocalAuto,
+                method,
+                params,
+                base_dir,
+            )
+            .approved()
                 == Some(true);
-        if !inspection || policy != ApprovalPolicy::AskUser {
-            return Ok(inspection && policy == ApprovalPolicy::Auto);
-        }
+        return Ok(inspection && effective.is_local_auto());
     }
-    let decision = codex_approval_decision(policy, method, params, base_dir);
-    if policy != ApprovalPolicy::AskUser {
+    let decision = codex_approval_decision(effective, method, params, base_dir);
+    {
         let chunk = format!(
             "\nCodex approval {}: {}\n",
             decision.action(),
@@ -6469,12 +6476,13 @@ fn codex_thread_failure(error: anyhow::Error, options: &InteractiveLaunchOptions
 pub(super) fn codex_session_thread_start_params(
     base_dir: &Utf8Path,
     options: &InteractiveLaunchOptions,
+    approval: &crate::harness_adapters::approval::Resolution,
 ) -> Value {
     let mut params = json!({
         "cwd": base_dir.as_str(),
         "approvalPolicy": "on-request",
-        "approvalsReviewer": options.harness_options.codex_approval_policy().reviewer(),
-        "sandbox": codex_session_sandbox_label(options),
+        "approvalsReviewer": approval.effective.reviewer(),
+        "sandbox": approval.sandbox.cli_value(),
         "ephemeral": false,
         "threadSource": "forgra",
     });
@@ -6490,14 +6498,15 @@ pub(super) fn codex_session_turn_start_params(
     base_dir: &Utf8Path,
     options: &InteractiveLaunchOptions,
     thread_id: &str,
+    approval: &crate::harness_adapters::approval::Resolution,
 ) -> Result<Value> {
     let mut params = json!({
         "threadId": thread_id,
         "input": codex_session_turn_input(base_dir, options)?,
         "cwd": base_dir.as_str(),
         "approvalPolicy": "on-request",
-        "approvalsReviewer": options.harness_options.codex_approval_policy().reviewer(),
-        "sandboxPolicy": codex_session_sandbox_policy(base_dir, options),
+        "approvalsReviewer": approval.effective.reviewer(),
+        "sandboxPolicy": codex_session_sandbox_policy(base_dir, approval.sandbox),
     });
     effort::configure(
         &mut params,
@@ -6649,8 +6658,19 @@ pub(super) fn codex_session_turn_input(
     Ok(input)
 }
 
-fn codex_session_sandbox_policy(base_dir: &Utf8Path, options: &InteractiveLaunchOptions) -> Value {
-    match codex_session_sandbox_mode(options) {
+fn codex_session_sandbox_mode(options: &InteractiveLaunchOptions) -> CodexSandboxMode {
+    let default = match options.preset {
+        InteractivePreset::Review if !options.harness_options.full_access_requested() => {
+            return CodexSandboxMode::ReadOnly;
+        }
+        InteractivePreset::Review | InteractivePreset::Default => CodexSandboxMode::WorkspaceWrite,
+        InteractivePreset::Plan => CodexSandboxMode::ReadOnly,
+    };
+    options.harness_options.effective_codex_sandbox(default)
+}
+
+fn codex_session_sandbox_policy(base_dir: &Utf8Path, sandbox: CodexSandboxMode) -> Value {
+    match sandbox {
         CodexSandboxMode::ReadOnly => json!({
             "type": "readOnly",
             "networkAccess": false
@@ -6666,21 +6686,6 @@ fn codex_session_sandbox_policy(base_dir: &Utf8Path, options: &InteractiveLaunch
             "type": "dangerFullAccess"
         }),
     }
-}
-
-fn codex_session_sandbox_label(options: &InteractiveLaunchOptions) -> &'static str {
-    codex_session_sandbox_mode(options).cli_value()
-}
-
-fn codex_session_sandbox_mode(options: &InteractiveLaunchOptions) -> CodexSandboxMode {
-    let default = match options.preset {
-        InteractivePreset::Review if !options.harness_options.full_access_requested() => {
-            return CodexSandboxMode::ReadOnly;
-        }
-        InteractivePreset::Review | InteractivePreset::Default => CodexSandboxMode::WorkspaceWrite,
-        InteractivePreset::Plan => CodexSandboxMode::ReadOnly,
-    };
-    options.harness_options.effective_codex_sandbox(default)
 }
 
 fn codex_session_collaboration_mode(options: &InteractiveLaunchOptions) -> &'static str {

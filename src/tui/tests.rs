@@ -372,7 +372,7 @@ async fn assert_codex_prompt(options: InteractiveLaunchOptions, method: &str) {
     });
     tokio::pin!(approval);
 
-    let question = tokio::time::timeout(Duration::from_secs(1), async {
+    let mut question = tokio::time::timeout(Duration::from_secs(1), async {
         tokio::select! {
             result = &mut approval => panic!("approval resolved before question: {result:?}"),
             message = app_rx.recv() => message.expect("approval question"),
@@ -380,6 +380,16 @@ async fn assert_codex_prompt(options: InteractiveLaunchOptions, method: &str) {
     })
     .await
     .unwrap();
+    // The decision output chunk precedes the question.
+    while !matches!(
+        question,
+        TuiMessage::Session(TuiSessionMessage::CodexEvent {
+            event: CodexSessionEvent::UserQuestion { .. },
+            ..
+        })
+    ) {
+        question = app_rx.recv().await.expect("approval question");
+    }
     let TuiMessage::Session(TuiSessionMessage::CodexEvent {
         identity:
             CodexSessionTurnIdentity {

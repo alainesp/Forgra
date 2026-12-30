@@ -4,13 +4,14 @@ use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use serde_json::Value;
 
 use crate::command_display::command_display_from_fields;
-use crate::harness_adapters::ApprovalPolicy;
+use crate::harness_adapters::EffectiveApproval;
 
 impl super::approval::Resolution {
+    /// Whether this request writes. In a read-only sandbox an otherwise
+    /// approved write is denied while local Auto handles the turn; undecided
+    /// requests still reach local Auto evaluation and its one-time question.
     pub(crate) fn denies_write(&self, method: &str, params: &Value) -> bool {
-        if self.requested != ApprovalPolicy::ProviderAuto
-            || self.sandbox != super::CodexSandboxMode::ReadOnly
-        {
+        if !self.effective.is_local_auto() || self.sandbox != super::CodexSandboxMode::ReadOnly {
             return false;
         }
         let permissions = params.get("permissions").unwrap_or(params);
@@ -59,19 +60,19 @@ impl CodexApprovalDecision {
 }
 
 pub(crate) fn codex_approval_decision(
-    policy: ApprovalPolicy,
+    policy: EffectiveApproval,
     method: &str,
     params: &Value,
     workspace: &Utf8Path,
 ) -> CodexApprovalDecision {
     match policy {
-        ApprovalPolicy::AskUser | ApprovalPolicy::ProviderAuto => CodexApprovalDecision::Ask {
-            reason: "approval policy asks the user".to_owned(),
+        EffectiveApproval::ProviderAuto => CodexApprovalDecision::Ask {
+            reason: "provider-native Auto leaves this request to the provider reviewer".to_owned(),
         },
-        ApprovalPolicy::FullAccess => CodexApprovalDecision::Approve {
+        EffectiveApproval::FullAccess => CodexApprovalDecision::Approve {
             reason: "full access policy approves all Codex approval requests".to_owned(),
         },
-        ApprovalPolicy::Auto => auto_approval_decision(method, params, workspace),
+        EffectiveApproval::LocalAuto => auto_approval_decision(method, params, workspace),
     }
 }
 
@@ -1409,6 +1410,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::harness_adapters::ApprovalPolicy;
     use crate::test_support::temp_utf8_dir;
 
     fn temp_workspace() -> (TempDir, Utf8PathBuf) {
@@ -1419,7 +1421,7 @@ mod tests {
     }
 
     fn auto_decision(workspace: &Utf8Path, method: &str, params: Value) -> CodexApprovalDecision {
-        codex_approval_decision(ApprovalPolicy::Auto, method, &params, workspace)
+        codex_approval_decision(EffectiveApproval::LocalAuto, method, &params, workspace)
     }
 
     fn assert_approve(decision: CodexApprovalDecision) {
@@ -1444,15 +1446,15 @@ mod tests {
     }
 
     #[test]
-    fn native_approval_read_only_blocks_contained_writes_but_keeps_read_checks() {
+    fn local_auto_read_only_blocks_approved_writes_but_keeps_read_checks() {
         use crate::harness_adapters::{CodexSandboxMode, HarnessOptions, approval::Resolution};
         let options = HarnessOptions {
-            approval_policy: Some(ApprovalPolicy::ProviderAuto),
+            approval_policy: Some(ApprovalPolicy::Auto),
             codex_sandbox: Some(CodexSandboxMode::ReadOnly),
             ..Default::default()
         };
         let approval = Resolution::resolve(&options, CodexSandboxMode::WorkspaceWrite, true);
-        assert_eq!(approval.effective, ApprovalPolicy::Auto);
+        assert_eq!(approval.effective, EffectiveApproval::LocalAuto);
         let method = "item/permissions/requestApproval";
         for fs in [
             json!({"write":["file.txt"]}),
@@ -1517,7 +1519,7 @@ mod tests {
         ));
         let p = json!({"permissions":{"fileSystem":{"write":["a.rs"]}}});
         assert_ask(codex_approval_decision(
-            ApprovalPolicy::ProviderAuto,
+            EffectiveApproval::ProviderAuto,
             method,
             &p,
             &root,
@@ -1933,7 +1935,7 @@ mod tests {
         let missing = root.join("missing");
 
         assert_reject(codex_approval_decision(
-            ApprovalPolicy::Auto,
+            EffectiveApproval::LocalAuto,
             "item/fileChange/requestApproval",
             &json!({ "path": "src/lib.rs" }),
             &missing,
@@ -1945,7 +1947,7 @@ mod tests {
         let (_temp, workspace) = temp_workspace();
         assert!(matches!(
             codex_approval_decision(
-                ApprovalPolicy::FullAccess,
+                EffectiveApproval::FullAccess,
                 "item/commandExecution/requestApproval",
                 &json!({ "command": "git reset --hard HEAD" }),
                 &workspace,
@@ -1954,7 +1956,7 @@ mod tests {
         ));
         assert!(matches!(
             codex_approval_decision(
-                ApprovalPolicy::FullAccess,
+                EffectiveApproval::FullAccess,
                 "mcpServer/elicitation/request",
                 &json!({ "message": "Need MCP input" }),
                 &workspace,
@@ -1967,7 +1969,7 @@ mod tests {
     fn auto_approval_asks_for_mcp_elicitation() {
         let (_temp, workspace) = temp_workspace();
         assert_ask(codex_approval_decision(
-            ApprovalPolicy::Auto,
+            EffectiveApproval::LocalAuto,
             "mcpServer/elicitation/request",
             &json!({ "message": "Need MCP input" }),
             &workspace,
@@ -1987,7 +1989,7 @@ mod tests {
         );
         assert!(matches!(
             codex_approval_decision(
-                ApprovalPolicy::Auto,
+                EffectiveApproval::LocalAuto,
                 "item/commandExecution/requestApproval",
                 &params,
                 &workspace,
@@ -2007,19 +2009,19 @@ mod tests {
         }
 
         assert_reject(codex_approval_decision(
-            ApprovalPolicy::Auto,
+            EffectiveApproval::LocalAuto,
             "item/fileChange/requestApproval",
             &json!({ "path": "link/new.txt" }),
             &workspace,
         ));
         assert_reject(codex_approval_decision(
-            ApprovalPolicy::Auto,
+            EffectiveApproval::LocalAuto,
             "item/commandExecution/requestApproval",
             &json!({ "command": "Get-ChildItem link/new.txt" }),
             &workspace,
         ));
         assert_reject(codex_approval_decision(
-            ApprovalPolicy::Auto,
+            EffectiveApproval::LocalAuto,
             "item/commandExecution/requestApproval",
             &json!({ "command": "bash -lc 'cat link/new.txt'" }),
             &workspace,
@@ -2047,7 +2049,7 @@ mod tests {
             assert!(
                 matches!(
                     codex_approval_decision(
-                        ApprovalPolicy::Auto,
+                        EffectiveApproval::LocalAuto,
                         "item/commandExecution/requestApproval",
                         &approved,
                         &workspace,
@@ -2080,7 +2082,7 @@ mod tests {
             assert!(
                 matches!(
                     codex_approval_decision(
-                        ApprovalPolicy::Auto,
+                        EffectiveApproval::LocalAuto,
                         "item/commandExecution/requestApproval",
                         &ask,
                         &workspace,
@@ -2101,7 +2103,7 @@ mod tests {
             json!({ "command": "bash -lc 'cat ~root/.profile'" }),
         ] {
             assert_reject(codex_approval_decision(
-                ApprovalPolicy::Auto,
+                EffectiveApproval::LocalAuto,
                 "item/commandExecution/requestApproval",
                 &rejected,
                 &workspace,

@@ -151,7 +151,11 @@ fn portable(config: &Value, tui: &Value) -> Result<Snapshot> {
                 serde_json::from_value(profile["approval_policy"].clone())?;
             let unrestricted = sandbox == Some(CodexSandboxMode::DangerFullAccess);
             if unrestricted || policy == Some(ApprovalPolicy::FullAccess) {
-                profile["approval_policy"] = json!("ask_user");
+                profile["approval_policy"] = json!("auto");
+            } else if let Some(policy) = policy {
+                // Canonicalize legacy identifiers `ask_user`/`provider_auto`
+                // to `auto` in the portable form.
+                profile["approval_policy"] = json!(policy.config_value());
             }
             if unrestricted {
                 profile.as_object_mut().unwrap().remove("codex_sandbox");
@@ -219,6 +223,40 @@ pub(crate) fn save(base: &Utf8Path, path: &Path, replace: bool) -> Result<bool> 
     }
 }
 
+/// Rewrite approval values in an imported snapshot to their canonical
+/// portable form so legacy identifiers and unrestricted settings import
+/// as Auto instead of failing the portable-form comparison.
+fn canonicalize_portable_approvals(config: &mut Value) -> Result<()> {
+    let Some(profiles) = config
+        .get_mut("harness_profiles")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    for profile in profiles.values_mut() {
+        let sandbox: Option<CodexSandboxMode> =
+            serde_json::from_value(profile["codex_sandbox"].clone())?;
+        let policy: Option<ApprovalPolicy> =
+            serde_json::from_value(profile["approval_policy"].clone())?;
+        let unrestricted = sandbox == Some(CodexSandboxMode::DangerFullAccess);
+        if unrestricted {
+            profile["approval_policy"] = json!("auto");
+            profile
+                .as_object_mut()
+                .expect("profile object")
+                .remove("codex_sandbox");
+        } else if let Some(policy) = policy {
+            let canonical = if policy == ApprovalPolicy::FullAccess {
+                ApprovalPolicy::Auto
+            } else {
+                policy
+            };
+            profile["approval_policy"] = json!(canonical.config_value());
+        }
+    }
+    Ok(())
+}
+
 /// Only the process that creates tui.json may automatically submit detection.
 pub(crate) fn initialize(base: &Utf8Path, path: &Path) -> Result<bool> {
     let config_path = harness::config_path(base);
@@ -230,6 +268,7 @@ pub(crate) fn initialize(base: &Utf8Path, path: &Path) -> Result<bool> {
         return Ok(false);
     };
     let mut snapshot = serde_json::from_str::<crate::json_object::JsonObject<Snapshot>>(&text)?.0;
+    canonicalize_portable_approvals(&mut snapshot.config)?;
     ensure!(
         snapshot == portable(&snapshot.config, &snapshot.tui)?,
         "unsupported version or nonportable global defaults"
@@ -305,7 +344,7 @@ mod tests {
         assert_eq!(
             saved["config"],
             json!({"harnesses":{"enabled":[]},"roles":{"ask":"a","explain":"b","implement_xhigh":"a","review_xhigh":"b","classification":"classification"},"harness_profiles":{"classification":{"harness":"codex"},
-                "a":{"harness":"codex","approval_policy":"ask_user"},
+                "a":{"harness":"codex","approval_policy":"auto"},
                 "b":{"harness":"opencode","approval_policy":"auto"},
                 "c":{"harness":"codex","codex_sandbox":"workspace_write"}
             }})
@@ -362,6 +401,39 @@ mod tests {
         assert_eq!(
             saved["config"]["review"],
             json!({"minimum_impact":"disabled","rework_effort":"adaptive","max_auto_reworks":3})
+        );
+    }
+
+    #[test]
+    fn global_defaults_import_legacy_approval_values_as_auto() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join("defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        // Legacy identifiers and unrestricted settings import as Auto.
+        fs::write(
+            &path,
+            json!({"version": 1, "config": {"harness_profiles": {
+                "a": {"harness": "codex", "approval_policy": "ask_user"},
+                "b": {"harness": "agy", "approval_policy": "provider_auto"},
+                "c": {"harness": "codex", "approval_policy": "full_access", "codex_sandbox": "danger_full_access"},
+                "d": {"harness": "codex", "approval_policy": "full_access", "codex_sandbox": "workspace_write"}
+            }}, "tui": {}})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(initialize(&base, &path).unwrap());
+        let config = harness::load_validated_forgra_config(&base).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            assert_eq!(
+                config.harness_profiles[name].approval_policy,
+                Some(ApprovalPolicy::Auto),
+                "{name}"
+            );
+        }
+        assert_eq!(config.harness_profiles["c"].codex_sandbox, None);
+        assert_eq!(
+            config.harness_profiles["d"].codex_sandbox,
+            Some(CodexSandboxMode::WorkspaceWrite)
         );
     }
 

@@ -584,7 +584,7 @@ fn explained_profile(
     run_options: &TaskOptions,
     config: &ForgraConfig,
     catalog: &HarnessCatalog,
-) -> (HarnessProfile, crate::artifacts::ModelSelection) {
+) -> (HarnessProfile, crate::artifacts::ModelSelection, bool) {
     use crate::harness_adapters::ApprovalPolicy;
 
     if run_options.uses_explain() || profile_role == Some(HarnessRole::Explain) {
@@ -605,16 +605,18 @@ fn explained_profile(
             &profile,
             config.model_preset,
         );
-        return (profile, selection);
+        return (profile, selection, false);
     }
 
     let difficulty_step = matches!(
         step.harness_role,
         Some(HarnessRole::WorkflowImplement | HarnessRole::WorkflowReview)
     );
+    let mut local_auto_only = false;
     let mut profile = profile_role
         .map(|role| {
-            let profile = configured_role_profile(role, run_options, config);
+            let (profile, local) = configured_role_profile(role, run_options, config);
+            local_auto_only |= local;
             let Some(legacy) = step
                 .harness_role
                 .filter(|original| *original != role)
@@ -676,7 +678,8 @@ fn explained_profile(
                 && profile.harness.real_kind() == HarnessKind::Codex
                 && profile.approval_policy == Some(ApprovalPolicy::FullAccess)
             {
-                profile.approval_policy = Some(ApprovalPolicy::AskUser);
+                profile.approval_policy = Some(ApprovalPolicy::Auto);
+                local_auto_only = true;
             }
             if difficulty_step
                 && profile.harness.real_kind() == HarnessKind::Codex
@@ -710,14 +713,15 @@ fn explained_profile(
             if choice.harness == HarnessKind::OpenCode
                 && let Some(role) = profile_role
             {
-                let base = configured_role_profile(role, run_options, config);
+                let (base, _) = configured_role_profile(role, run_options, config);
                 config.opencode_selection(role, &base).apply(&mut profile);
             }
             profile.opencode_agent = None;
             profile.codex_service_tier = None;
             profile.codex_sandbox = None;
             if profile.approval_policy == Some(ApprovalPolicy::FullAccess) {
-                profile.approval_policy = Some(ApprovalPolicy::AskUser);
+                profile.approval_policy = Some(ApprovalPolicy::Auto);
+                local_auto_only = true;
             }
         }
         if let Some(effort) = &profile.effort
@@ -807,7 +811,7 @@ fn explained_profile(
         selection.provider_origin = Rework;
         selection.model_origin = Rework;
     }
-    (profile, selection)
+    (profile, selection, local_auto_only)
 }
 
 fn explain_base(
@@ -933,27 +937,33 @@ fn configured_role_profile(
     role: HarnessRole,
     run_options: &TaskOptions,
     config: &ForgraConfig,
-) -> HarnessProfile {
+) -> (HarnessProfile, bool) {
     if let Some(profile) = run_options.role_override(role) {
-        return profile.clone();
+        return (profile.clone(), false);
     }
     let mut profile = crate::harness_config::profile_for_role_or_default(config, role);
+    let mut local_auto_only = false;
     if let Some(&saved) = run_options.profile_approvals.get(&role.manual_profile()) {
-        use crate::harness_adapters::ApprovalPolicy::{AskUser, FullAccess};
-        // A saved Full Access request still needs the current gated profile.
-        profile.approval_policy = if saved == Some(FullAccess) && profile.approval_policy != saved {
-            Some(AskUser)
+        use crate::harness_adapters::ApprovalPolicy::{Auto, FullAccess};
+        // A saved Full Access request still needs the current gated profile;
+        // a gated (untrusted) profile resolves to local Auto at execution.
+        if saved == Some(FullAccess) && profile.approval_policy != saved {
+            profile.approval_policy = Some(Auto);
+            local_auto_only = true;
         } else {
-            saved
-        };
+            profile.approval_policy = saved;
+        }
     } else if !run_options.profile_approvals.is_empty()
         && crate::harness_config::DIFFICULTY_ROLES
             .iter()
             .any(|(_, family)| family.contains(&role))
     {
-        profile.approval_policy = Some(crate::harness_adapters::ApprovalPolicy::AskUser);
+        // A missing approval snapshot for a difficulty role must not expand
+        // into native Auto.
+        profile.approval_policy = Some(crate::harness_adapters::ApprovalPolicy::Auto);
+        local_auto_only = true;
     }
-    profile
+    (profile, local_auto_only)
 }
 
 fn resolved_role_profile(
@@ -965,7 +975,7 @@ fn resolved_role_profile(
     effective_profile_from_base_with_preset(
         catalog,
         Some(role),
-        configured_role_profile(role, run_options, config),
+        configured_role_profile(role, run_options, config).0,
         config.model_preset,
     )
 }
@@ -1333,14 +1343,14 @@ impl GraphExecutionOptions {
         store: &ArtifactStore,
         meta: &TaskMetadata,
         cwd: &Utf8Path,
-    ) -> Result<(HarnessProfile, crate::artifacts::ModelSelection, bool)> {
+    ) -> Result<(HarnessProfile, crate::artifacts::ModelSelection, bool, bool)> {
         let saved = self
             .continuation(store, meta, &step.id, &step.id, cwd)
             .context(crate::harness_adapters::approval::ApprovalStop)?;
         let role = saved
             .as_ref()
             .map_or_else(|| selected_role(step, &self.run_options, meta), |a| a.role);
-        let (mut profile, mut selection) = explained_profile(
+        let (mut profile, mut selection, local_auto_only) = explained_profile(
             step,
             role,
             &self.run_options,
@@ -1358,7 +1368,7 @@ impl GraphExecutionOptions {
                     .context(crate::harness_adapters::approval::ApprovalStop);
             }
         }
-        Ok((profile, selection, saved.is_some()))
+        Ok((profile, selection, saved.is_some(), local_auto_only))
     }
 
     // This view is private to execution. Only the locked launch snapshot is durable.
@@ -4537,7 +4547,7 @@ impl TaskRunner {
             options
                 .refresh(store, metadata)
                 .context(crate::harness_adapters::approval::ApprovalStop)?;
-            let (profile, selection, continuing) =
+            let (profile, selection, continuing, local_auto_only) =
                 options.attempt_profile(step, store, metadata, process_cwd)?;
             let role = selection.role;
             let (harness, mut harness_options) = (profile.harness, profile.harness_options());
@@ -4872,8 +4882,13 @@ impl TaskRunner {
                 )));
             }
             request.execution.workspace.diagnostic = crate::diagnostic::origin(metadata).is_some();
-            let native_requested = request.codex_approval_policy()
-                == crate::harness_adapters::ApprovalPolicy::ProviderAuto;
+            request.execution.workspace.local_auto_only = local_auto_only
+                || (harness.real_kind() == HarnessKind::Codex
+                    && role.is_some_and(|r| options.codex_trust.affects_role(r)));
+            let native_requested = request.options.requested_approval()
+                == crate::harness_adapters::ApprovalPolicy::Auto
+                && crate::harness_adapters::approval::supports_native_auto(harness)
+                && !request.execution.workspace.local_auto_only;
             if native_requested
                 && step.harness_role == Some(HarnessRole::WorkflowImplement)
                 && step.mode == StepMode::Mutating
@@ -7370,7 +7385,8 @@ impl TaskRunner {
                     HarnessRole::ConflictResolution,
                     &options.run_options,
                     &options.harness_config,
-                ),
+                )
+                .0,
                 &profile,
                 options.harness_config.model_preset,
             );
@@ -7577,7 +7593,7 @@ impl TaskRunner {
                 .refresh(store, metadata)
                 .context(crate::harness_adapters::approval::ApprovalStop)?;
             let options = &fresh;
-            let (profile, selection, _) =
+            let (profile, selection, _, _) =
                 options.attempt_profile(step, store, metadata, process_cwd)?;
             let (harness, harness_options) = (profile.harness, profile.harness_options());
             record_codex_trust_warning_for_role(

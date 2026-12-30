@@ -42,6 +42,7 @@ mod panes;
 mod permissions;
 mod plan_dialogs;
 mod previews;
+mod progress_dialog;
 mod project_picker;
 mod provider_health;
 mod question_dialogs;

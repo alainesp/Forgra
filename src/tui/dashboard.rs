@@ -8706,7 +8706,7 @@ mod tests {
             .as_ref()
             .expect("dialog stays anchored");
         assert_eq!(dialog.target.reading, DashboardProgressReading::Agents);
-        let rendered = dialog.rendered.expect("rendered dialog");
+        let rendered = dialog.view.rendered.expect("rendered dialog");
         app.dashboard_progress_mouse(click(rendered.x, rendered.y));
         assert!(
             app.dashboard_progress_dialog.is_some(),
@@ -8983,6 +8983,154 @@ mod tests {
             .expect("fresh chat agents hit");
         assert_eq!(reanchored.target, *fresh);
         assert_eq!(app.focus_pane, focus_before);
+    }
+
+    #[test]
+    fn dashboard_progress_task_toggle_clicks_and_stale_reset_geometry() {
+        use crate::agent_progress::{Entry, Status, Update};
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        let run = dashboard_test_task(&root, "plan", TaskStatus::Running);
+        let task_key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![run];
+        let long_task = "word ".repeat(30).trim().to_owned() + " hidden-tail-marker";
+        let batch = serde_json::json!({
+            "title":"Run invoke_subagent","status":"in_progress",
+            "rawInput":{"Subagents":[
+                {"Role":"Alpha","TypeName":"explore","Prompt":long_task,"Model":"model-a"},
+                {"Role":"Beta","TypeName":"review","Prompt":"short task"}
+            ]}
+        });
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.entries = vec![Entry {
+                text: "first".into(),
+                status: Status::Completed,
+            }];
+            active
+                .progress
+                .apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
+        }
+        app.open_core_tab(MainView::Dashboard);
+        let click = |x: u16, y: u16| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let _ = render_dashboard_test_buffer(&mut app, 128, 40);
+        let agents_hit = app
+            .layout
+            .dashboard_progress_hits
+            .iter()
+            .find(|hit| hit.reading == DashboardProgressReading::Agents)
+            .copied()
+            .expect("agents hit");
+        app.open_dashboard_progress_dialog(agents_hit);
+        let buffer = render_dashboard_test_buffer(&mut app, 128, 40);
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("[ Show more ]"), "{text}");
+        assert!(text.contains('…'), "{text}");
+        assert!(!text.contains("hidden-tail-marker"), "{text}");
+        assert!(text.contains("model-a"), "{text}");
+        let dialog = app.dashboard_progress_dialog.as_ref().expect("dialog open");
+        assert_eq!(dialog.view.toggles.len(), 1, "{text}");
+        assert_eq!(dialog.view.toggles[0].0, "call/0");
+        let toggle = dialog.view.toggles[0].1;
+
+        // Exact button click toggles only this agent and keeps the dialog.
+        app.dashboard_progress_mouse(click(toggle.x, toggle.y));
+        assert!(
+            app.dashboard_progress_dialog.is_some(),
+            "toggle must not close"
+        );
+        assert!(
+            app.dashboard_progress_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.view.expanded.contains("call/0"))
+        );
+        let buffer = render_dashboard_test_buffer(&mut app, 128, 40);
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("hidden-tail-marker"), "{text}");
+        assert!(text.contains("[ Show less ]"), "{text}");
+        let dialog = app
+            .dashboard_progress_dialog
+            .as_ref()
+            .expect("dialog stays");
+        let toggle = dialog.view.toggles[0].1;
+        let rendered = dialog.view.rendered.expect("rendered dialog");
+
+        // Header text and task text clicks are inert inside clicks.
+        app.dashboard_progress_mouse(click(rendered.x + 3, toggle.y));
+        app.dashboard_progress_mouse(click(rendered.x + 6, toggle.y + 2));
+        assert!(app.dashboard_progress_dialog.is_some());
+        assert!(
+            app.dashboard_progress_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.view.expanded.contains("call/0")),
+            "non-button clicks must not toggle"
+        );
+
+        // Reset plus the same agent returning is a new lifecycle: the
+        // stale rectangle must not toggle, and the next render is collapsed.
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.apply(Update::Reset);
+            active
+                .progress
+                .apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
+        }
+        app.dashboard_progress_mouse(click(toggle.x, toggle.y));
+        assert!(app.dashboard_progress_dialog.is_some());
+        assert!(
+            app.dashboard_progress_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.view.expanded.is_empty()),
+            "stale geometry after reset must not toggle"
+        );
+        // A repeated click on the same stale rectangle before redraw is
+        // equally ignored.
+        app.dashboard_progress_mouse(click(toggle.x, toggle.y));
+        assert!(app.dashboard_progress_dialog.is_some());
+        assert!(
+            app.dashboard_progress_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.view.expanded.is_empty()),
+            "stale geometry stays inert until redraw"
+        );
+        let buffer = render_dashboard_test_buffer(&mut app, 128, 40);
+        let text = dashboard_buffer_text(&buffer);
+        assert!(app.dashboard_progress_dialog.is_some(), "{text}");
+        assert!(text.contains("[ Show more ]"), "{text}");
+        assert!(!text.contains("hidden-tail-marker"), "{text}");
+
+        // The originating reading still closes as an outside click.
+        app.dashboard_progress_mouse(click(agents_hit.area.x, agents_hit.area.y));
+        assert!(app.dashboard_progress_dialog.is_none());
+
+        // Reopening starts collapsed again.
+        let _ = render_dashboard_test_buffer(&mut app, 128, 40);
+        let agents_hit = app
+            .layout
+            .dashboard_progress_hits
+            .iter()
+            .find(|hit| hit.reading == DashboardProgressReading::Agents)
+            .copied()
+            .expect("agents hit after reopen render");
+        app.open_dashboard_progress_dialog(agents_hit);
+        let buffer = render_dashboard_test_buffer(&mut app, 128, 40);
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("[ Show more ]"), "{text}");
+        assert!(!text.contains("hidden-tail-marker"), "{text}");
+        assert!(
+            app.dashboard_progress_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.view.expanded.is_empty())
+        );
     }
 
     fn dashboard_test_task(root: &Utf8Path, title: &str, status: TaskStatus) -> RecentTask {

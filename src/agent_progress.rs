@@ -1,5 +1,6 @@
 //! Ephemeral provider telemetry. Never part of usage accounting or replay.
 use serde_json::Value;
+use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Context {
@@ -42,12 +43,37 @@ pub enum Update {
     Checklist(Vec<Entry>),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Progress {
     pub notice: Option<String>,
     pub context: Option<Context>,
     pub agents: Vec<Agent>,
     pub entries: Vec<Entry>,
+    // In-memory lifecycle counter, bumped on reset/continuation so
+    // per-dialog view state can drop choices from a prior lifecycle.
+    // Never persisted, not part of telemetry parsing, and excluded
+    // from equality/hash so progress content comparisons are unchanged.
+    pub(crate) generation: u64,
+}
+
+impl PartialEq for Progress {
+    fn eq(&self, other: &Self) -> bool {
+        self.notice == other.notice
+            && self.context == other.context
+            && self.agents == other.agents
+            && self.entries == other.entries
+    }
+}
+
+impl Eq for Progress {}
+
+impl Hash for Progress {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.notice.hash(state);
+        self.context.hash(state);
+        self.agents.hash(state);
+        self.entries.hash(state);
+    }
 }
 
 impl Progress {
@@ -69,12 +95,21 @@ impl Progress {
             Update::AnswerContinuation => {
                 self.entries.clear();
                 self.agents.clear();
+                self.generation = self.generation.saturating_add(1);
             }
             Update::ProviderNotice(value) => self.notice = value,
-            Update::Reset => *self = Self::default(),
+            Update::Reset => self.reset(),
             Update::Context(value) => self.context = value,
             Update::Checklist(entries) => self.entries = sanitize_checklist(entries),
         }
+    }
+
+    /// Clear progress as a new lifecycle while keeping the lifecycle
+    /// generation monotonic for per-dialog view state.
+    pub(crate) fn reset(&mut self) {
+        let generation = self.generation.saturating_add(1);
+        *self = Self::default();
+        self.generation = generation;
     }
 
     fn upsert_agent(&mut self, mut a: Agent) {
@@ -203,6 +238,14 @@ pub struct Agent {
     pub(crate) launch_title: Option<String>,
     pub(crate) batch_position: Option<usize>,
     pub(crate) batch_total: Option<usize>,
+}
+
+impl Agent {
+    /// Stable identity for per-dialog view state. Read-only; telemetry
+    /// parsing and ordering are unchanged.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
 }
 
 fn is_terminal_spawn_status(status: &str) -> bool {
@@ -787,7 +830,9 @@ mod tests {
             capacity: Some(100),
         });
         progress.apply(Update::Context(context));
+        let generation = progress.generation;
         progress.apply(Update::AnswerContinuation);
+        assert_eq!(progress.generation, generation + 1);
         assert_eq!(
             progress,
             Progress {
@@ -796,6 +841,10 @@ mod tests {
             }
         );
         progress.apply(Update::Reset);
+        assert_eq!(progress.generation, generation + 2);
+        assert_eq!(progress, Progress::default());
+        progress.reset();
+        assert_eq!(progress.generation, generation + 3);
         assert_eq!(progress, Progress::default());
     }
 

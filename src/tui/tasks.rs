@@ -4709,7 +4709,7 @@ impl TuiApp {
                     active.answer_order = None;
                     active.task_id = Some(task_id);
                     active.task_dir = Some(task_dir);
-                    active.progress = Default::default();
+                    active.progress.reset();
                     active.rate_limit_started_at = None;
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
                     active.tab_id
@@ -4768,7 +4768,7 @@ impl TuiApp {
                 };
                 let tab_id = if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.task_id = Some(task_id);
-                    active.progress = Default::default();
+                    active.progress.reset();
                     active.rate_limit_started_at = None;
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
                     if active.task_dir.is_none() {

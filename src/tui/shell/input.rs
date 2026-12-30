@@ -1045,6 +1045,7 @@ impl TuiApp {
                 match mouse.kind {
                     MouseEventKind::ScrollDown => self.progress_key(KeyCode::Down),
                     MouseEventKind::ScrollUp => self.progress_key(KeyCode::Up),
+                    MouseEventKind::Down(MouseButton::Left) => self.progress_dialog_mouse(mouse),
                     _ => {}
                 }
                 return Ok(false);
@@ -1076,7 +1077,7 @@ impl TuiApp {
                     self.agent_progress_progress(id)
                         .is_some_and(|progress| progress.has_dialog_content())
                 }) {
-                    self.progress_dialog = hit.map(|id| (id, 0));
+                    self.progress_dialog = hit.map(|id| (id, ProgressViewState::default()));
                     return Ok(false);
                 }
             }

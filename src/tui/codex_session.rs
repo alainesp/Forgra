@@ -4274,7 +4274,7 @@ fn begin_codex_session_turn(
     {
         pending.input.remember_turn(&options);
     }
-    tab.progress = Default::default();
+    tab.progress.reset();
     tab.proposal = None;
     tab.reply = None;
     tab.reply_request = None;

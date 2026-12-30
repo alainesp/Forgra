@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent_progress::{Context, Progress, Status};
+use std::collections::BTreeSet;
 
 const AGENT_PROGRESS_TITLE: &str = "Agent Progress";
 
@@ -75,7 +76,21 @@ impl Progress {
     }
 
     fn details(&self, icons: IconMode, palette: ThemePalette) -> Vec<Line<'static>> {
+        self.details_with_toggles(icons, palette, None).0
+    }
+
+    /// Visible rows at `text_width` when `visible` is present, honouring
+    /// collapsed/expanded task state; otherwise the full-detail rows used
+    /// for measurement (dialog width). Toggle records carry the logical
+    /// row, display column, and width of each header button.
+    fn details_with_toggles(
+        &self,
+        icons: IconMode,
+        palette: ThemePalette,
+        visible: Option<(&BTreeSet<String>, usize)>,
+    ) -> (Vec<Line<'static>>, Vec<TaskToggleRow>) {
         let mut lines = Vec::new();
+        let mut toggles = Vec::new();
         if let Some(note) = &self.notice {
             lines.push(Line::raw(note.clone()));
         }
@@ -133,13 +148,52 @@ impl Progress {
             let label_style = palette.muted_style();
             let value_style = palette.text_style();
             for (index, a) in self.agents.iter().enumerate() {
-                lines.push(Line::from(format!(
-                    "  #{} {} {}  {}",
-                    index + 1,
-                    a.name,
-                    a.role,
-                    a.status
-                )));
+                let agent_id = a.id().to_owned();
+                let task_text = a.task.as_deref().filter(|task| !task.is_empty());
+                let original_header = || {
+                    Line::from(format!(
+                        "  #{} {} {}  {}",
+                        index + 1,
+                        a.name,
+                        a.role,
+                        a.status
+                    ))
+                };
+                let mut toggle: Option<(usize, usize)> = None;
+                let mut pushed_header = false;
+                if let Some((expanded, text_width)) = visible
+                    && let Some(task) = task_text
+                {
+                    let is_expanded = expanded.contains(&agent_id);
+                    let collapsed_truncated = !is_expanded
+                        && display_width("    Task: ") + display_width(task) > text_width;
+                    if is_expanded || collapsed_truncated {
+                        let (line, button) = build_agent_header(
+                            index + 1,
+                            &a.name,
+                            &a.role,
+                            &a.status,
+                            is_expanded,
+                            text_width,
+                            icons,
+                            palette,
+                        );
+                        toggle = button;
+                        lines.push(line);
+                        pushed_header = true;
+                    }
+                }
+                if !pushed_header {
+                    lines.push(original_header());
+                }
+                if let Some((col, width)) = toggle {
+                    toggles.push(TaskToggleRow {
+                        agent_id: agent_id.clone(),
+                        row: lines.len() - 1,
+                        col,
+                        width,
+                    });
+                }
                 let batch = match (a.batch_position, a.batch_total) {
                     (Some(position), Some(total)) => Some(format!("{position}/{total}")),
                     _ => None,
@@ -161,10 +215,26 @@ impl Progress {
                     }
                     lines.push(Line::from(spans));
                 }
-                if let Some(task) = &a.task {
+                if let Some(task) = task_text {
+                    let preview = visible.and_then(|(expanded, text_width)| {
+                        if expanded.contains(&agent_id) {
+                            None
+                        } else {
+                            let prefix_width = display_width("    Task: ");
+                            if prefix_width + display_width(task) <= text_width {
+                                None
+                            } else {
+                                Some(ellipsis_truncate(
+                                    task,
+                                    text_width.saturating_sub(prefix_width),
+                                    icons,
+                                ))
+                            }
+                        }
+                    });
                     lines.push(Line::from(vec![
                         Span::styled("    Task: ", label_style),
-                        Span::styled(task.clone(), value_style),
+                        Span::styled(preview.unwrap_or_else(|| task.to_owned()), value_style),
                     ]));
                 }
                 if let Some(model) = &a.model {
@@ -178,7 +248,7 @@ impl Progress {
         if lines.is_empty() {
             lines.push(Line::from("No progress reported"));
         }
-        lines
+        (lines, toggles)
     }
 
     pub(in crate::tui) fn render_anchored_progress_dialog(
@@ -188,7 +258,7 @@ impl Progress {
         anchor: Rect,
         icons: IconMode,
         palette: ThemePalette,
-        scroll: &mut ProgressScroll,
+        view: &mut ProgressViewState,
     ) -> Option<Rect> {
         let terminal = terminal.intersection(frame.area());
         if terminal.width < 5 || terminal.height < 3 {
@@ -239,7 +309,11 @@ impl Progress {
             (natural_width, terminal.height)
         };
 
-        let model = wrap_progress_details(&details, width - 4);
+        view.reconcile(self);
+        let text_width = usize::from(width.saturating_sub(4));
+        let (visible_lines, toggles) =
+            self.details_with_toggles(icons, palette, Some((&view.expanded, text_width)));
+        let model = wrap_progress_details(&visible_lines, width.saturating_sub(4));
         let height = model
             .lines
             .len()
@@ -263,17 +337,264 @@ impl Progress {
             let rects = dialog_connector_rects(anchor, area);
             render_dialog_connector(frame.buffer_mut(), &rects, &dialog_anchor, icons);
         }
-        render_progress_popup(
-            frame,
-            area,
-            palette,
-            model,
-            &mut scroll.rows,
-            &mut scroll.offset,
-            1,
-        );
+        render_progress_popup(frame, area, palette, model, toggles, view, 1);
         Some(area)
     }
+}
+
+struct TaskToggleRow {
+    agent_id: String,
+    row: usize,
+    col: usize,
+    width: usize,
+}
+
+fn agent_task_expandable(progress: &Progress, agent_id: &str) -> bool {
+    progress.agents.iter().any(|agent| {
+        agent.id() == agent_id && agent.task.as_deref().is_some_and(|task| !task.is_empty())
+    })
+}
+
+fn ellipsis_truncate(text: &str, max_width: usize, icons: IconMode) -> String {
+    if icons == IconMode::Ascii {
+        truncate_display_width_ascii(text, max_width)
+    } else {
+        truncate_display_width(text, max_width)
+    }
+}
+
+fn header_original(number: &str, name: &str, role: &str, status: &str) -> String {
+    format!("  {number} {name} {role}  {status}")
+}
+
+fn header_reduced(number: &str, name: &str, role: &str, status: &str) -> String {
+    let mut header = format!("  {number}");
+    for part in [name, role, status] {
+        if !part.is_empty() {
+            header.push(' ');
+            header.push_str(part);
+        }
+    }
+    header
+}
+
+fn try_header_with_button(
+    header: String,
+    button: &str,
+    avail: usize,
+    palette: ThemePalette,
+) -> Option<(Line<'static>, Option<(usize, usize)>)> {
+    let header_width = display_width(&header);
+    let button_width = display_width(button);
+    if avail == 0 || header_width + 1 + button_width > avail {
+        return None;
+    }
+    let padding = avail - header_width - button_width;
+    let line = Line::from(vec![
+        Span::raw(header),
+        Span::raw(" ".repeat(padding)),
+        Span::styled(button.to_owned(), Style::default().fg(palette.accent)),
+    ]);
+    Some((line, Some((avail - button_width, button_width))))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn header_role_truncated(
+    number: &str,
+    name: &str,
+    role: &str,
+    status: &str,
+    button: &str,
+    avail: usize,
+    icons: IconMode,
+    palette: ThemePalette,
+) -> Option<(Line<'static>, Option<(usize, usize)>)> {
+    let without_role = header_reduced(number, name, "", status);
+    let overhead = display_width(&without_role) + 1 + display_width(button);
+    let role_budget = avail.saturating_sub(overhead);
+    // The separator before a non-empty role, when present.
+    let role_budget = if role.is_empty() {
+        0
+    } else {
+        role_budget.saturating_sub(1)
+    };
+    let role_text = ellipsis_truncate(role, role_budget, icons);
+    try_header_with_button(
+        header_reduced(number, name, &role_text, status),
+        button,
+        avail,
+        palette,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn header_name_role_truncated(
+    number: &str,
+    name: &str,
+    role: &str,
+    status: &str,
+    button: &str,
+    avail: usize,
+    icons: IconMode,
+    palette: ThemePalette,
+) -> Option<(Line<'static>, Option<(usize, usize)>)> {
+    let mandatory = header_reduced(number, "", "", status);
+    let overhead = display_width(&mandatory) + 1 + display_width(button);
+    let name_budget = if name.is_empty() {
+        0
+    } else {
+        avail.saturating_sub(overhead).saturating_sub(1)
+    };
+    let name_text = ellipsis_truncate(name, name_budget, icons);
+    let with_name = header_reduced(number, &name_text, "", status);
+    let remaining = avail
+        .saturating_sub(display_width(&with_name) + 1 + display_width(button))
+        .saturating_sub(1);
+    let role_text = if role.is_empty() {
+        String::new()
+    } else {
+        ellipsis_truncate(role, remaining, icons)
+    };
+    try_header_with_button(
+        header_reduced(number, &name_text, &role_text, status),
+        button,
+        avail,
+        palette,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn header_status_truncated(
+    number: &str,
+    name: &str,
+    role: &str,
+    status: &str,
+    button: &str,
+    avail: usize,
+    icons: IconMode,
+    palette: ThemePalette,
+) -> Option<(Line<'static>, Option<(usize, usize)>)> {
+    let core = format!("  {number}");
+    let status_budget = avail.saturating_sub(display_width(&core) + display_width(button) + 2);
+    let status_text = ellipsis_truncate(status, status_budget, icons);
+    let mandatory = header_reduced(number, "", "", &status_text);
+    let name_budget = avail
+        .saturating_sub(display_width(&mandatory) + display_width(button) + 1)
+        .saturating_sub(1);
+    let name_text = if name.is_empty() {
+        String::new()
+    } else {
+        ellipsis_truncate(name, name_budget, icons)
+    };
+    let with_name = header_reduced(number, &name_text, "", &status_text);
+    let remaining = avail
+        .saturating_sub(display_width(&with_name) + display_width(button) + 1)
+        .saturating_sub(1);
+    let role_text = if role.is_empty() {
+        String::new()
+    } else {
+        ellipsis_truncate(role, remaining, icons)
+    };
+    try_header_with_button(
+        header_reduced(number, &name_text, &role_text, &status_text),
+        button,
+        avail,
+        palette,
+    )
+}
+
+/// Build a subagent header with a right-aligned task toggle. Fitting
+/// degrades in order: reduced spacing, ellipsized role then name (agent
+/// number and status preserved), compact button label, shortened status,
+/// and finally no button when even the compact label cannot fit with the
+/// mandatory header core. The button is never clipped or wrapped.
+#[allow(clippy::too_many_arguments)]
+fn build_agent_header(
+    index: usize,
+    name: &str,
+    role: &str,
+    status: &str,
+    expanded: bool,
+    avail: usize,
+    icons: IconMode,
+    palette: ThemePalette,
+) -> (Line<'static>, Option<(usize, usize)>) {
+    let number = format!("#{index}");
+    let full_button = if expanded {
+        "[ Show less ]"
+    } else {
+        "[ Show more ]"
+    };
+    let compact_button = if expanded { "[ Less ]" } else { "[ More ]" };
+    let original = header_original(&number, name, role, status);
+    if let Some(built) = try_header_with_button(original.clone(), full_button, avail, palette) {
+        return built;
+    }
+    let reduced = header_reduced(&number, name, role, status);
+    if let Some(built) = try_header_with_button(reduced, full_button, avail, palette) {
+        return built;
+    }
+    if let Some(built) = header_role_truncated(
+        &number,
+        name,
+        role,
+        status,
+        full_button,
+        avail,
+        icons,
+        palette,
+    ) {
+        return built;
+    }
+    if let Some(built) = header_name_role_truncated(
+        &number,
+        name,
+        role,
+        status,
+        full_button,
+        avail,
+        icons,
+        palette,
+    ) {
+        return built;
+    }
+    if let Some(built) = header_role_truncated(
+        &number,
+        name,
+        role,
+        status,
+        compact_button,
+        avail,
+        icons,
+        palette,
+    ) {
+        return built;
+    }
+    if let Some(built) = header_name_role_truncated(
+        &number,
+        name,
+        role,
+        status,
+        compact_button,
+        avail,
+        icons,
+        palette,
+    ) {
+        return built;
+    }
+    if let Some(built) = header_status_truncated(
+        &number,
+        name,
+        role,
+        status,
+        compact_button,
+        avail,
+        icons,
+        palette,
+    ) {
+        return built;
+    }
+    (Line::from(original), None)
 }
 
 struct ProgressRows {
@@ -300,21 +621,45 @@ fn render_progress_popup(
     area: Rect,
     palette: ThemePalette,
     ProgressRows { lines, starts }: ProgressRows,
-    rows: &mut ReadingRows,
-    offset: &mut usize,
+    toggles: Vec<TaskToggleRow>,
+    view: &mut ProgressViewState,
     horizontal_padding: u16,
 ) {
     let block = panel_block(AGENT_PROGRESS_TITLE, palette);
     let content_area = inset_rect(block.inner(area), horizontal_padding, 0);
-    rows.refit(starts, offset);
+    view.rows.refit(starts.clone(), &mut view.offset);
     let visible = usize::from(content_area.height);
-    *offset = (*offset).min(lines.len().saturating_sub(visible));
+    view.offset = view.offset.min(lines.len().saturating_sub(visible));
+    view.rendered = Some(area);
+    view.toggles.clear();
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
     if content_area.width == 0 || content_area.height == 0 {
         return;
     }
-    let lines: Vec<_> = lines.into_iter().skip(*offset).take(visible).collect();
+    // Translate logical toggle rows to screen rectangles from the final
+    // wrapped rows and scroll offset; off-screen controls get no target.
+    for toggle in toggles {
+        let Some(wrapped_row) = starts.iter().position(|(row, _)| *row == toggle.row) else {
+            continue;
+        };
+        if wrapped_row < view.offset || wrapped_row >= view.offset + visible {
+            continue;
+        }
+        let x = content_area
+            .x
+            .saturating_add(toggle.col.min(usize::from(u16::MAX)) as u16);
+        let y = content_area
+            .y
+            .saturating_add((wrapped_row - view.offset).min(usize::from(u16::MAX)) as u16);
+        let width = toggle.width.min(usize::from(content_area.width)) as u16;
+        if width == 0 || x.saturating_add(width) > content_area.right() {
+            continue;
+        }
+        view.toggles
+            .push((toggle.agent_id, Rect::new(x, y, width, 1)));
+    }
+    let lines: Vec<_> = lines.into_iter().skip(view.offset).take(visible).collect();
     frame.render_widget(Paragraph::new(lines), content_area);
 }
 
@@ -330,9 +675,45 @@ fn progress_scroll_key(offset: &mut usize, key: KeyCode) {
     }
 }
 
-impl ProgressScroll {
+impl ProgressViewState {
     pub(in crate::tui) fn scroll_key(&mut self, key: KeyCode) {
         progress_scroll_key(&mut self.offset, key);
+    }
+
+    fn sync_lifecycle(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.expanded.clear();
+            self.toggles.clear();
+        }
+    }
+
+    /// Sync expansion state with current progress: a reset or
+    /// continuation lifecycle clears prior choices, and choices for
+    /// agents that disappeared (or no longer have task text) are dropped.
+    /// Newly appearing agents start collapsed simply by being absent.
+    pub(in crate::tui) fn reconcile(&mut self, progress: &Progress) {
+        self.sync_lifecycle(progress.generation);
+        self.expanded
+            .retain(|id| agent_task_expandable(progress, id));
+    }
+
+    fn forget_agent(&mut self, id: &str) {
+        self.expanded.remove(id);
+        self.toggles.clear();
+    }
+
+    pub(in crate::tui) fn toggle_agent(&mut self, id: &str) {
+        if !self.expanded.remove(id) {
+            self.expanded.insert(id.to_owned());
+        }
+    }
+
+    fn toggle_at(&self, column: u16, row: u16) -> Option<String> {
+        self.toggles
+            .iter()
+            .find(|(_, rect)| point_in_rect(column, row, *rect))
+            .map(|(id, _)| id.clone())
     }
 }
 
@@ -408,22 +789,61 @@ impl TuiApp {
             self.progress_dialog = None;
             return;
         }
-        let Some((_, scroll)) = &mut self.progress_dialog else {
+        let Some((_, view)) = &mut self.progress_dialog else {
             return;
         };
-        progress_scroll_key(scroll, key);
+        progress_scroll_key(&mut view.offset, key);
+    }
+
+    /// Centered dialog: left presses toggle only an exact header-button
+    /// hit; every other press inside or outside stays a no-op. The target
+    /// and agent/task are validated against current progress so stale
+    /// geometry (closed, retargeted, removed, or reset) never toggles.
+    pub(super) fn progress_dialog_mouse(&mut self, mouse: MouseEvent) {
+        let Some((id, view)) = &self.progress_dialog else {
+            return;
+        };
+        let Some(agent_id) = view.toggle_at(mouse.column, mouse.row) else {
+            return;
+        };
+        let id = *id;
+        let generation = view.generation;
+        let validation = self.agent_progress_progress(id).map(|progress| {
+            (
+                progress.generation,
+                agent_task_expandable(progress, &agent_id),
+            )
+        });
+        let Some((current_generation, expandable)) = validation else {
+            if let Some((_, view)) = self.progress_dialog.as_mut() {
+                view.toggles.clear();
+            }
+            return;
+        };
+        let Some((_, view)) = self.progress_dialog.as_mut() else {
+            return;
+        };
+        if current_generation != generation {
+            view.sync_lifecycle(current_generation);
+            return;
+        }
+        if !expandable {
+            view.forget_agent(&agent_id);
+            return;
+        }
+        view.toggle_agent(&agent_id);
     }
 
     pub(super) fn render_progress_dialog(&mut self, frame: &mut Frame<'_>, root: Rect) {
-        let Some((id, offset)) = self.progress_dialog else {
+        // Take the view state out while borrowing live progress, mirroring
+        // the Dashboard dialog render path.
+        let Some((id, mut view)) = self.progress_dialog.take() else {
             return;
         };
         let Some(progress) = self.agent_progress_progress(id) else {
-            self.progress_dialog = None;
             return;
         };
         if !progress.has_dialog_content() {
-            self.progress_dialog = None;
             return;
         }
         let details = progress.details(self.icon_mode, self.palette);
@@ -441,25 +861,23 @@ impl TuiApp {
         let baseline_width = 76.min(terminal_width);
         let width = (content_width.saturating_add(2))
             .clamp(baseline_width, width_cap.max(baseline_width)) as u16;
-        let model = wrap_progress_details(&details, width.saturating_sub(2));
+        let text_width = usize::from(width.saturating_sub(2));
+        view.reconcile(progress);
+        let (visible_lines, toggles) = progress.details_with_toggles(
+            self.icon_mode,
+            self.palette,
+            Some((&view.expanded, text_width)),
+        );
+        let model = wrap_progress_details(&visible_lines, width.saturating_sub(2));
         let terminal_height = usize::from(root.height);
         let height_cap = 22.max(terminal_height * 9 / 10).min(terminal_height);
         let height = (model.lines.len().saturating_add(2))
             .max(22)
             .min(height_cap) as u16;
         let area = centered_rect(width, height, root);
-        let mut offset = offset;
         self.set_cursor_target(None);
-        render_progress_popup(
-            frame,
-            area,
-            self.palette,
-            model,
-            &mut self.progress_rows,
-            &mut offset,
-            0,
-        );
-        self.progress_dialog = Some((id, offset));
+        render_progress_popup(frame, area, self.palette, model, toggles, &mut view, 0);
+        self.progress_dialog = Some((id, view));
     }
 
     fn fresh_dashboard_progress_hit(
@@ -522,7 +940,15 @@ impl TuiApp {
 
     pub(in crate::tui) fn invalidate_dashboard_progress_geometry(&mut self) {
         if let Some(dialog) = self.dashboard_progress_dialog.as_mut() {
-            dialog.rendered = None;
+            dialog.view.rendered = None;
+            dialog.view.toggles.clear();
+        }
+    }
+
+    pub(in crate::tui) fn invalidate_progress_dialog_geometry(&mut self) {
+        if let Some((_, view)) = self.progress_dialog.as_mut() {
+            view.rendered = None;
+            view.toggles.clear();
         }
     }
 
@@ -546,8 +972,7 @@ impl TuiApp {
         self.clear_transient_overlays();
         self.dashboard_progress_dialog = Some(DashboardProgressDialog {
             target: hit,
-            scroll: ProgressScroll::default(),
-            rendered: None,
+            view: ProgressViewState::default(),
         });
     }
 
@@ -564,7 +989,7 @@ impl TuiApp {
             | KeyCode::Home
             | KeyCode::End => {
                 if let Some(dialog) = self.dashboard_progress_dialog.as_mut() {
-                    dialog.scroll.scroll_key(key.code);
+                    dialog.view.scroll_key(key.code);
                 }
             }
             _ => {}
@@ -580,17 +1005,57 @@ impl TuiApp {
                     KeyCode::Up
                 };
                 if let Some(dialog) = self.dashboard_progress_dialog.as_mut() {
-                    dialog.scroll.scroll_key(code);
+                    dialog.view.scroll_key(code);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                let Some((target, rendered)) = self
-                    .dashboard_progress_dialog
-                    .as_ref()
-                    .map(|dialog| (dialog.target, dialog.rendered))
+                let Some((target, rendered, toggled)) =
+                    self.dashboard_progress_dialog.as_ref().map(|dialog| {
+                        (
+                            dialog.target,
+                            dialog.view.rendered,
+                            dialog.view.toggle_at(mouse.column, mouse.row),
+                        )
+                    })
                 else {
                     return;
                 };
+                // Button hits are checked before dismissal so toggling a
+                // task never closes the dialog or activates anything
+                // underneath. Stale geometry (retargeted, removed, or a
+                // reset lifecycle) is ignored.
+                if let Some(agent_id) = toggled {
+                    let validation = self.fresh_dashboard_progress_hit(target).and_then(|fresh| {
+                        self.dashboard_progress_for_hit(&fresh).map(|progress| {
+                            (
+                                progress.generation,
+                                agent_task_expandable(progress, &agent_id),
+                            )
+                        })
+                    });
+                    let current_generation = self
+                        .dashboard_progress_dialog
+                        .as_ref()
+                        .map(|dialog| dialog.view.generation);
+                    if let Some(dialog) = self.dashboard_progress_dialog.as_mut() {
+                        match validation {
+                            Some((generation, true)) if current_generation == Some(generation) => {
+                                dialog.view.toggle_agent(&agent_id);
+                                return;
+                            }
+                            Some((generation, expandable)) => {
+                                if current_generation != Some(generation) {
+                                    dialog.view.sync_lifecycle(generation);
+                                } else if !expandable {
+                                    dialog.view.forget_agent(&agent_id);
+                                }
+                            }
+                            None => dialog.view.toggles.clear(),
+                        }
+                    }
+                    // Stale rectangle: fall through to the usual
+                    // inside/outside handling without toggling.
+                }
                 if let Some(fresh) = self.fresh_dashboard_progress_hit(target)
                     && point_in_rect(mouse.column, mouse.row, fresh.area)
                 {
@@ -621,15 +1086,15 @@ impl TuiApp {
         let Some(progress) = self.dashboard_progress_for_hit(&fresh) else {
             return false;
         };
-        dialog.rendered = progress.render_anchored_progress_dialog(
+        let rendered = progress.render_anchored_progress_dialog(
             frame,
             root,
             fresh.card_area,
             self.icon_mode,
             self.palette,
-            &mut dialog.scroll,
+            &mut dialog.view,
         );
-        if dialog.rendered.is_none() {
+        if rendered.is_none() {
             return false;
         }
         self.set_cursor_target(None);
@@ -856,7 +1321,7 @@ mod tests {
         progress.apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
         assert!(progress.has_dialog_content());
         assert!(progress.entries.is_empty());
-        let mut scroll = ProgressScroll::default();
+        let mut scroll = ProgressViewState::default();
         let (rect, buffer) = anchored_render(
             &progress,
             Rect::new(0, 0, 60, 10),
@@ -868,8 +1333,25 @@ mod tests {
         let text = buffer_text(&buffer);
         assert!(text.contains("Subagents"), "{text}");
         assert!(text.contains("Batch: 1/2"), "{text}");
-        assert!(text.contains("word"), "{text}");
-        // The long task wraps, and scrolling reaches the second child.
+        // Collapsed by default: a one-line preview with a header toggle,
+        // not the full forty-word task.
+        assert!(text.contains("[ Show more ]"), "{text}");
+        assert!(text.contains('…'), "{text}");
+        assert!(text.matches("word").count() < 40, "{text}");
+        assert_eq!(scroll.toggles.len(), 1, "{text}");
+        // Expanding wraps the complete task.
+        scroll.expanded.insert(progress.agents[0].id().to_owned());
+        scroll.scroll_key(KeyCode::Home);
+        let (_, buffer) = anchored_render(
+            &progress,
+            Rect::new(0, 0, 60, 10),
+            Rect::new(20, 1, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        let text = buffer_text(&buffer);
+        assert!(text.contains("[ Show less ]"), "{text}");
+        // Scrolling reaches the second child, whose task has no toggle.
         scroll.scroll_key(KeyCode::End);
         let (_, buffer) = anchored_render(
             &progress,
@@ -933,7 +1415,7 @@ mod tests {
         terminal: Rect,
         anchor: Rect,
         icons: IconMode,
-        scroll: &mut ProgressScroll,
+        scroll: &mut ProgressViewState,
     ) -> (Option<Rect>, Buffer) {
         let width = terminal.x.saturating_add(terminal.width);
         let height = terminal.y.saturating_add(terminal.height);
@@ -1124,7 +1606,7 @@ mod tests {
                 Rect::new(0, 0, 24, 20),
                 Rect::new(8, 1, 8, 1),
                 IconMode::Unicode,
-                &mut ProgressScroll::default(),
+                &mut ProgressViewState::default(),
             );
             let rect = rect.expect("wrapped popup");
             let mut cells = 0;
@@ -1202,7 +1684,7 @@ mod tests {
             Rect::new(0, 0, 24, 20),
             Rect::new(8, 1, 8, 1),
             IconMode::Unicode,
-            &mut ProgressScroll::default(),
+            &mut ProgressViewState::default(),
         );
         let rect = rect.expect("wrapped completed popup");
         let mut marker: Option<(u16, u16)> = None;
@@ -1281,7 +1763,7 @@ mod tests {
 
     #[test]
     fn agent_progress_anchored_natural_sizing() {
-        let mut scroll = ProgressScroll::default();
+        let mut scroll = ProgressViewState::default();
         let (rect, buffer) = anchored_render(
             &simple_progress(),
             Rect::new(0, 0, 80, 24),
@@ -1306,7 +1788,7 @@ mod tests {
         assert!(!text.contains("Context window"), "{text}");
         assert!(!text.contains("tokens"), "{text}");
 
-        let mut scroll = ProgressScroll::default();
+        let mut scroll = ProgressViewState::default();
         let (rect, buffer) = anchored_render(
             &Progress::default(),
             Rect::new(0, 0, 80, 24),
@@ -1321,7 +1803,7 @@ mod tests {
             entries: vec![entry(&"界".repeat(10), Status::Completed)],
             ..Default::default()
         };
-        let mut scroll = ProgressScroll::default();
+        let mut scroll = ProgressViewState::default();
         let (rect, buffer) = anchored_render(
             &wide,
             Rect::new(0, 0, 80, 24),
@@ -1340,7 +1822,7 @@ mod tests {
             entries: vec![entry(&"x".repeat(100), Status::Pending)],
             ..Default::default()
         };
-        let mut scroll = ProgressScroll::default();
+        let mut scroll = ProgressViewState::default();
         let (rect, buffer) = anchored_render(
             &long,
             Rect::new(0, 0, 120, 24),
@@ -1358,7 +1840,7 @@ mod tests {
             entries: vec![entry(&"x".repeat(300), Status::Pending)],
             ..Default::default()
         };
-        let mut scroll = ProgressScroll::default();
+        let mut scroll = ProgressViewState::default();
         let (rect, _) = anchored_render(
             &huge,
             Rect::new(0, 0, 200, 24),
@@ -1368,7 +1850,7 @@ mod tests {
         );
         assert_eq!(rect.map(|r| r.width), Some(180));
 
-        let mut scroll = ProgressScroll::default();
+        let mut scroll = ProgressViewState::default();
         let (rect, _) = anchored_render(
             &long,
             Rect::new(0, 0, 60, 24),
@@ -1425,7 +1907,7 @@ mod tests {
             ),
         ];
         for (terminal, anchor, expected) in cases {
-            let mut scroll = ProgressScroll::default();
+            let mut scroll = ProgressViewState::default();
             let (rect, _) = anchored_render(
                 &simple_progress(),
                 terminal,
@@ -1462,7 +1944,7 @@ mod tests {
             ),
         ];
         for (terminal, anchor, expected) in cases {
-            let mut scroll = ProgressScroll::default();
+            let mut scroll = ProgressViewState::default();
             let (rect, _) =
                 anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut scroll);
             assert_eq!(rect, Some(expected), "anchor {anchor:?}");
@@ -1471,7 +1953,7 @@ mod tests {
         // With no usable side, placement falls back to centered without a
         // connector arrow; enlarging the terminal returns to anchored
         // placement on the next frame.
-        let mut scroll = ProgressScroll::default();
+        let mut scroll = ProgressViewState::default();
         let (rect, buffer) = anchored_render(
             &progress,
             Rect::new(0, 0, 20, 8),
@@ -1503,7 +1985,7 @@ mod tests {
             Rect::new(0, 0, 0, 0),
             Rect::new(3, 3, 4, 3),
         ] {
-            let mut scroll = ProgressScroll {
+            let mut scroll = ProgressViewState {
                 offset: 7,
                 ..Default::default()
             };
@@ -1519,7 +2001,7 @@ mod tests {
             assert!(buffer_text(&buffer).trim().is_empty());
         }
 
-        let mut scroll = ProgressScroll {
+        let mut scroll = ProgressViewState {
             offset: 3,
             ..Default::default()
         };
@@ -1535,7 +2017,7 @@ mod tests {
 
         // Empty and entirely off-screen anchors use the centered fallback.
         for anchor in [Rect::new(10, 10, 0, 1), Rect::new(200, 200, 10, 2)] {
-            let mut scroll = ProgressScroll::default();
+            let mut scroll = ProgressViewState::default();
             let (rect, _) = anchored_render(
                 &simple_progress(),
                 Rect::new(0, 0, 80, 24),
@@ -1562,7 +2044,7 @@ mod tests {
         .unwrap();
 
         // A clipped anchor stays contained and keeps its two-cell separation.
-        let mut scroll = ProgressScroll::default();
+        let mut scroll = ProgressViewState::default();
         let (rect, _) = anchored_render(
             &simple_progress(),
             Rect::new(0, 0, 80, 24),
@@ -1572,7 +2054,7 @@ mod tests {
         );
         assert_eq!(rect, Some(Rect::new(56, 5, 24, 3)));
 
-        let mut scroll = ProgressScroll::default();
+        let mut scroll = ProgressViewState::default();
         let (rect, buffer) = anchored_render(
             &sample_progress(),
             Rect::new(5, 5, 80, 24),
@@ -1613,8 +2095,8 @@ mod tests {
         let progress = numbered_progress(30);
         let terminal = Rect::new(0, 0, 40, 12);
         let anchor = Rect::new(15, 1, 10, 1);
-        let mut scroll = ProgressScroll::default();
-        let render = |scroll: &mut ProgressScroll| {
+        let mut scroll = ProgressViewState::default();
+        let render = |scroll: &mut ProgressViewState| {
             anchored_render(&progress, terminal, anchor, IconMode::Unicode, scroll)
         };
 
@@ -1685,7 +2167,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let mut scroll = ProgressScroll {
+        let mut scroll = ProgressViewState {
             offset: 11,
             ..Default::default()
         };
@@ -1718,7 +2200,7 @@ mod tests {
         let mut progress = sample_progress();
         let terminal = Rect::new(0, 0, 80, 24);
         let anchor = Rect::new(30, 2, 10, 1);
-        let mut scroll = ProgressScroll::default();
+        let mut scroll = ProgressViewState::default();
         let (_, buffer) =
             anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut scroll);
         let text = buffer_text(&buffer);
@@ -1764,8 +2246,8 @@ mod tests {
         let numbered = numbered_progress(30);
         let small = Rect::new(0, 0, 40, 12);
         let small_anchor = Rect::new(15, 1, 10, 1);
-        let mut first = ProgressScroll::default();
-        let mut second = ProgressScroll::default();
+        let mut first = ProgressViewState::default();
+        let mut second = ProgressViewState::default();
         let _ = anchored_render(
             &numbered,
             small,
@@ -1806,7 +2288,7 @@ mod tests {
     #[test]
     fn agent_progress_anchored_disk_free_repaint() {
         let mut progress = numbered_progress(30);
-        let mut scroll = ProgressScroll::default();
+        let mut scroll = ProgressViewState::default();
         crate::tui::projections::reset_projection_load_counts();
         let texts = {
             let _guard = crate::tui::guarded_fs::forbid_io();
@@ -1868,5 +2350,463 @@ mod tests {
         assert!(!texts[3].contains("42,000"), "{}", texts[3]);
         assert!(!texts[3].contains("Context window"), "{}", texts[3]);
         assert!(texts[4].contains("Agent Progress"), "{}", texts[4]);
+    }
+
+    fn single_agent_progress(id: &str, name: &str, role: &str, task: Option<&str>) -> Progress {
+        let mut raw = serde_json::json!({"name": name, "role": role, "model": "model-x"});
+        if let Some(task) = task {
+            raw["prompt"] = serde_json::Value::String(task.to_owned());
+        }
+        let tool = serde_json::json!({"title": "launch_subagent", "rawInput": raw});
+        let mut progress = Progress::default();
+        progress.apply(crate::agent_progress::acp_tool(id, &tool, false).unwrap());
+        progress
+    }
+
+    fn visible(
+        progress: &Progress,
+        icons: IconMode,
+        expanded: &BTreeSet<String>,
+        text_width: usize,
+    ) -> (Vec<Line<'static>>, Vec<TaskToggleRow>) {
+        progress.details_with_toggles(icons, ThemePalette::default(), Some((expanded, text_width)))
+    }
+
+    fn line_texts(lines: &[Line<'static>]) -> Vec<String> {
+        lines.iter().map(|line| line.to_string()).collect()
+    }
+
+    #[test]
+    fn collapsed_long_task_preview_expand_and_collapse_cycle() {
+        let task = "alpha beta gamma delta epsilon zeta hidden-tail-word";
+        let progress = single_agent_progress("call", "Alpha", "explore", Some(task));
+        let agent_id = progress.agents[0].id().to_owned();
+        let mut expanded = BTreeSet::new();
+
+        let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
+        let texts = line_texts(&lines);
+        assert_eq!(texts[0], "Subagents", "{texts:?}");
+        assert!(texts[1].ends_with("[ Show more ]"), "{texts:?}");
+        assert_eq!(display_width(&texts[1]), 40, "{texts:?}");
+        assert!(texts[3].starts_with("    Task: alpha"), "{texts:?}");
+        assert!(texts[3].ends_with('…'), "{texts:?}");
+        assert!(display_width(&texts[3]) <= 40, "{texts:?}");
+        assert!(!texts.join("\n").contains("hidden-tail-word"), "{texts:?}");
+        assert_eq!(toggles.len(), 1, "{texts:?}");
+        assert_eq!(toggles[0].agent_id, agent_id);
+        assert_eq!(toggles[0].row, 1);
+        assert_eq!(toggles[0].col, 27);
+        assert_eq!(toggles[0].width, 13);
+
+        expanded.insert(agent_id.clone());
+        let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
+        let texts = line_texts(&lines);
+        assert!(texts[1].ends_with("[ Show less ]"), "{texts:?}");
+        assert_eq!(texts[3], format!("    Task: {task}"), "{texts:?}");
+        assert_eq!(toggles.len(), 1, "{texts:?}");
+        // Button uses the accent control styling.
+        let button_span = lines[1].spans.last().expect("button span");
+        assert_eq!(button_span.content, "[ Show less ]");
+        assert_eq!(button_span.style.fg, Some(ThemePalette::default().accent));
+
+        expanded.remove(&agent_id);
+        let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
+        let texts = line_texts(&lines);
+        assert!(texts[1].ends_with("[ Show more ]"), "{texts:?}");
+        assert!(texts[3].ends_with('…'), "{texts:?}");
+        assert!(!texts.join("\n").contains("hidden-tail-word"), "{texts:?}");
+        assert_eq!(toggles.len(), 1, "{texts:?}");
+    }
+
+    #[test]
+    fn short_and_missing_tasks_have_no_collapsed_button_but_expandable_short_shows_less() {
+        let mut expanded = BTreeSet::new();
+        // Exactly fits the forty-column preview line.
+        let progress = single_agent_progress("call", "Alpha", "explore", Some(&"x".repeat(30)));
+        let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
+        let texts = line_texts(&lines);
+        assert_eq!(texts[1], "  #1 Alpha explore  launching", "{texts:?}");
+        assert_eq!(
+            texts[3],
+            format!("    Task: {}", "x".repeat(30)),
+            "{texts:?}"
+        );
+        assert!(toggles.is_empty(), "{texts:?}");
+
+        // An explicitly expanded short task keeps Show less.
+        expanded.insert(progress.agents[0].id().to_owned());
+        let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
+        let texts = line_texts(&lines);
+        assert!(texts[1].ends_with("[ Show less ]"), "{texts:?}");
+        assert_eq!(
+            texts[3],
+            format!("    Task: {}", "x".repeat(30)),
+            "{texts:?}"
+        );
+        assert_eq!(toggles.len(), 1, "{texts:?}");
+
+        // No task text: no task row and no control, even if marked.
+        for task in [None, Some(String::new())] {
+            let mut progress = single_agent_progress("call", "Alpha", "explore", None);
+            progress.agents[0].task = task;
+            let mut expanded = BTreeSet::new();
+            expanded.insert(progress.agents[0].id().to_owned());
+            let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
+            let texts = line_texts(&lines);
+            assert_eq!(texts[1], "  #1 Alpha explore  launching", "{texts:?}");
+            assert!(
+                texts.iter().all(|line| !line.contains("Task:")),
+                "{texts:?}"
+            );
+            assert!(toggles.is_empty(), "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn visible_metadata_order_and_styles_unchanged_around_task_disclosure() {
+        let mut progress = Progress::default();
+        let batch = serde_json::json!({
+            "title":"Run invoke_subagent","status":"in_progress",
+            "rawInput":{"Subagents":[
+                {"Role":"Alpha","TypeName":"explore","Prompt":"inspect the parser thoroughly and then report every hidden detail found","Model":"model-a"},
+                {"Role":"Beta","TypeName":"review","Prompt":"short task"}
+            ]}
+        });
+        progress.apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
+        let (lines, toggles) = visible(&progress, IconMode::Unicode, &BTreeSet::new(), 44);
+        let texts = line_texts(&lines);
+        assert_eq!(texts.len(), 8, "{texts:?}");
+        assert_eq!(texts[0], "Subagents");
+        assert!(texts[1].ends_with("[ Show more ]"), "{texts:?}");
+        assert_eq!(texts[2], "    Batch: 1/2 · Launch: Run invoke_subagent");
+        assert!(texts[3].starts_with("    Task: inspect"), "{texts:?}");
+        assert!(texts[3].ends_with('…'), "{texts:?}");
+        assert_eq!(texts[4], "    Model: model-a");
+        assert_eq!(texts[5], "  #2 Beta review  launching");
+        assert_eq!(texts[6], "    Batch: 2/2 · Launch: Run invoke_subagent");
+        assert_eq!(texts[7], "    Task: short task");
+        assert_eq!(toggles.len(), 1, "{texts:?}");
+        assert_eq!(toggles[0].agent_id, "call/0");
+        // Task label/value styling matches the full-detail rows.
+        assert_eq!(
+            lines[3].spans[0].style.fg,
+            Some(ThemePalette::default().muted)
+        );
+        assert_eq!(
+            lines[3].spans[1].style.fg,
+            Some(ThemePalette::default().text)
+        );
+    }
+
+    #[test]
+    fn header_fitting_reduces_spacing_then_ellipsizes_role_then_name() {
+        let palette = ThemePalette::default();
+        // Only reduced spacing lets the full button fit.
+        let (line, button) = build_agent_header(
+            1,
+            "Alpha",
+            "explore",
+            "launching",
+            false,
+            42,
+            IconMode::Unicode,
+            palette,
+        );
+        let text = line.to_string();
+        assert_eq!(display_width(&text), 42, "{text:?}");
+        assert!(text.contains("Alpha explore launching"), "{text:?}");
+        assert!(text.ends_with("[ Show more ]"), "{text:?}");
+        assert_eq!(button, Some((29, 13)));
+
+        // Role is sacrificed first, then the name; number and status stay.
+        let (line, button) = build_agent_header(
+            1,
+            "a-very-long-subagent-name",
+            "a-very-long-role-value",
+            "launching",
+            false,
+            48,
+            IconMode::Unicode,
+            palette,
+        );
+        let text = line.to_string();
+        assert_eq!(display_width(&text), 48, "{text:?}");
+        assert!(text.starts_with("  #1 "), "{text:?}");
+        assert!(text.contains('…'), "{text:?}");
+        assert!(text.contains("launching"), "{text:?}");
+        assert!(text.ends_with("[ Show more ]"), "{text:?}");
+        assert_eq!(button, Some((35, 13)));
+    }
+
+    #[test]
+    fn header_fitting_compact_button_then_shortened_status_and_eventual_omission() {
+        let palette = ThemePalette::default();
+        // Compact label is preferred over shortening the status: with a
+        // long status the name/role give way but the status stays whole.
+        let (line, button) = build_agent_header(
+            1,
+            "a-very-long-subagent-name",
+            "a-very-long-role-value",
+            "a-very-long-status-value",
+            false,
+            40,
+            IconMode::Unicode,
+            palette,
+        );
+        let text = line.to_string();
+        assert_eq!(display_width(&text), 40, "{text:?}");
+        assert!(text.contains("#1"), "{text:?}");
+        assert!(text.contains("a-very-long-status-value"), "{text:?}");
+        assert!(text.ends_with("[ More ]"), "{text:?}");
+        assert_eq!(button, Some((32, 8)));
+
+        // At narrower widths the status itself is shortened, still with
+        // an unclipped compact button at the right edge.
+        let (line, button) = build_agent_header(
+            12,
+            "a-very-long-subagent-name",
+            "a-very-long-role-value",
+            "a-very-long-status-value",
+            false,
+            30,
+            IconMode::Unicode,
+            palette,
+        );
+        let text = line.to_string();
+        assert_eq!(display_width(&text), 30, "{text:?}");
+        assert!(text.contains("#12"), "{text:?}");
+        assert!(text.contains('…'), "{text:?}");
+        assert!(text.ends_with("[ More ]"), "{text:?}");
+        assert_eq!(button, Some((22, 8)));
+
+        // Expanded uses the matching compact label.
+        let (line, button) = build_agent_header(
+            12,
+            "a-very-long-subagent-name",
+            "a-very-long-role-value",
+            "a-very-long-status-value",
+            true,
+            30,
+            IconMode::Unicode,
+            palette,
+        );
+        assert!(line.to_string().ends_with("[ Less ]"), "{line:?}");
+        assert_eq!(button, Some((22, 8)));
+
+        // When even the compact button plus the mandatory core cannot
+        // fit, the button is omitted rather than clipped.
+        let (line, button) = build_agent_header(
+            12,
+            "Alpha",
+            "explore",
+            "launching",
+            false,
+            10,
+            IconMode::Unicode,
+            palette,
+        );
+        let text = line.to_string();
+        assert_eq!(button, None, "{text:?}");
+        assert!(!text.contains("[ More ]"), "{text:?}");
+        assert!(text.starts_with("  #12 Alpha"), "{text:?}");
+    }
+
+    #[test]
+    fn header_fitting_wide_characters_and_ascii_ellipsis() {
+        let palette = ThemePalette::default();
+        let (line, button) = build_agent_header(
+            1,
+            &"界".repeat(20),
+            &"界".repeat(10),
+            "launching",
+            false,
+            32,
+            IconMode::Unicode,
+            palette,
+        );
+        let text = line.to_string();
+        assert_eq!(display_width(&text), 32, "{text:?}");
+        assert!(text.contains("界"), "{text:?}");
+        assert!(text.contains('…'), "{text:?}");
+        assert!(text.ends_with("[ Show more ]"), "{text:?}");
+        assert_eq!(button, Some((19, 13)));
+
+        let (line, button) = build_agent_header(
+            1,
+            "Alpha",
+            "verylongrolevalue",
+            "launching",
+            false,
+            40,
+            IconMode::Ascii,
+            palette,
+        );
+        let text = line.to_string();
+        assert_eq!(display_width(&text), 40, "{text:?}");
+        assert!(text.contains("..."), "{text:?}");
+        assert!(!text.contains('…'), "{text:?}");
+        assert!(text.ends_with("[ Show more ]"), "{text:?}");
+        assert!(button.is_some(), "{text:?}");
+    }
+
+    #[test]
+    fn header_button_is_never_clipped_or_partial_across_widths() {
+        let palette = ThemePalette::default();
+        for icons in [IconMode::Unicode, IconMode::Ascii] {
+            for avail in 1..80 {
+                let (line, button) = build_agent_header(
+                    1,
+                    "a-very-long-subagent-name",
+                    "a-very-long-role-value",
+                    "a-very-long-status-value",
+                    false,
+                    avail,
+                    icons,
+                    palette,
+                );
+                let text = line.to_string();
+                match button {
+                    Some((col, width)) => {
+                        assert_eq!(display_width(&text), avail, "{text:?}");
+                        assert_eq!(col + width, avail, "{text:?}");
+                        assert!(width >= display_width("[ More ]"), "{text:?}");
+                        assert!(text.ends_with("[ Show more ]") || text.ends_with("[ More ]"));
+                        assert!(text.starts_with("  #1"), "{text:?}");
+                        let before_button = &line.spans[..line.spans.len() - 1];
+                        assert!(
+                            before_button.iter().any(|span| span.content.ends_with(' ')),
+                            "button needs a separating space: {text:?}"
+                        );
+                    }
+                    None => {
+                        assert!(!text.contains("[ Show more ]"), "{text:?}");
+                        assert!(!text.contains("[ More ]"), "{text:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn view_state_expansion_tracks_stable_ids_through_updates_reorder_and_resets() {
+        let long_task = "alpha beta gamma delta epsilon zeta hidden-tail-word";
+        let mut progress = single_agent_progress("a1", "Alpha", "explore", Some(long_task));
+        let second = single_agent_progress("a2", "Beta", "review", Some(long_task));
+        progress.agents.extend(second.agents);
+        let first_id = progress.agents[0].id().to_owned();
+        let second_id = progress.agents[1].id().to_owned();
+
+        let mut view = ProgressViewState::default();
+        view.reconcile(&progress);
+        view.toggle_agent(&first_id);
+        view.reconcile(&progress);
+        assert!(view.expanded.contains(&first_id));
+        assert!(
+            !view.expanded.contains(&second_id),
+            "new agents start collapsed"
+        );
+
+        // Independent per agent: toggling the second leaves the first.
+        view.toggle_agent(&second_id);
+        view.toggle_agent(&second_id);
+        assert!(view.expanded.contains(&first_id));
+        assert!(!view.expanded.contains(&second_id));
+
+        // Live text/status updates preserve the choice by stable ID.
+        progress.agents[0].task = Some("updated alpha beta gamma delta epsilon hidden-tail".into());
+        progress.agents[0].status = "running".into();
+        view.reconcile(&progress);
+        assert!(view.expanded.contains(&first_id), "survives live updates");
+
+        // Reordering keeps the choice attached to the agent, not the slot.
+        progress.agents.reverse();
+        view.reconcile(&progress);
+        assert!(view.expanded.contains(&first_id), "survives reordering");
+        let (lines, _) = visible(&progress, IconMode::Unicode, &view.expanded, 40);
+        let texts = line_texts(&lines);
+        let expanded_header = texts
+            .iter()
+            .find(|line| line.contains("#2 Alpha"))
+            .expect("reordered first agent header");
+        assert!(expanded_header.ends_with("[ Show less ]"), "{texts:?}");
+        let collapsed_header = texts
+            .iter()
+            .find(|line| line.contains("#1 Beta"))
+            .expect("reordered second agent header");
+        assert!(collapsed_header.ends_with("[ Show more ]"), "{texts:?}");
+
+        // Disappearing agents drop their state.
+        progress.agents.retain(|agent| agent.id() != first_id);
+        view.reconcile(&progress);
+        assert!(view.expanded.is_empty(), "removal drops state");
+
+        // Reset plus the same ID reappearing is a new lifecycle.
+        let saved = progress.agents[0].clone();
+        view.expanded.insert(saved.id().to_owned());
+        progress.apply(crate::agent_progress::Update::Reset);
+        progress.agents.push(saved.clone());
+        view.reconcile(&progress);
+        assert!(
+            view.expanded.is_empty(),
+            "reset clears expansions: {view:?}"
+        );
+
+        // Answer continuation likewise clears prior choices.
+        view.expanded.insert(saved.id().to_owned());
+        progress.apply(crate::agent_progress::Update::AnswerContinuation);
+        progress.agents.push(saved);
+        view.reconcile(&progress);
+        assert!(
+            view.expanded.is_empty(),
+            "continuation clears expansions: {view:?}"
+        );
+    }
+
+    #[test]
+    fn anchored_dialog_toggle_rect_width_stable_and_height_follows_visible_rows() {
+        let mut progress = Progress::default();
+        let long_task = "word ".repeat(24).trim().to_owned() + " hidden-tail";
+        let batch = serde_json::json!({
+            "title":"Run invoke_subagent","status":"in_progress",
+            "rawInput":{"Subagents":[
+                {"Role":"Alpha","TypeName":"explore","Prompt":long_task},
+                {"Role":"Beta","TypeName":"review","Prompt":"short task"}
+            ]}
+        });
+        progress.apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
+        let terminal = Rect::new(0, 0, 80, 24);
+        let anchor = Rect::new(30, 2, 10, 1);
+        let mut view = ProgressViewState::default();
+
+        let (rect, buffer) =
+            anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut view);
+        let rect = rect.expect("collapsed dialog");
+        let text = buffer_text(&buffer);
+        assert!(text.contains("[ Show more ]"), "{text}");
+        assert!(text.contains('…'), "{text}");
+        assert!(!text.contains("hidden-tail"), "{text}");
+        assert_eq!(view.toggles.len(), 1, "{text}");
+        let (_, toggle) = view.toggles[0].clone();
+        assert_eq!(toggle.x + toggle.width, rect.x + rect.width - 2, "{text}");
+        assert!(toggle.y > rect.y && toggle.y < rect.bottom() - 1, "{text}");
+        let collapsed_height = rect.height;
+
+        view.toggle_agent(progress.agents[0].id());
+        let (expanded_rect, buffer) =
+            anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut view);
+        let expanded_rect = expanded_rect.expect("expanded dialog");
+        let text = buffer_text(&buffer);
+        assert_eq!(expanded_rect.width, rect.width, "toggling keeps width");
+        assert!(expanded_rect.height > collapsed_height, "{text}");
+        assert!(text.contains("hidden-tail"), "{text}");
+        assert!(text.contains("[ Show less ]"), "{text}");
+
+        view.toggle_agent(progress.agents[0].id());
+        let (collapsed_again, buffer) =
+            anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut view);
+        let collapsed_again = collapsed_again.expect("re-collapsed dialog");
+        assert_eq!(collapsed_again.width, rect.width);
+        assert_eq!(collapsed_again.height, collapsed_height);
+        assert!(!buffer_text(&buffer).contains("hidden-tail"));
     }
 }

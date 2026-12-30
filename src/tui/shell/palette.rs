@@ -368,7 +368,7 @@ impl TuiApp {
                         self.agent_progress_progress(id)
                             .is_some_and(|progress| progress.has_dialog_content())
                     })
-                    .map(|id| (id, 0));
+                    .map(|id| (id, ProgressViewState::default()));
             }
             PaletteEntryKind::SplitRight => self.split_active_pane_right(),
             PaletteEntryKind::SplitDown => self.split_active_pane_down(),

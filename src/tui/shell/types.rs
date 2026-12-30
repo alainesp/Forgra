@@ -316,21 +316,27 @@ pub(in crate::tui) struct DashboardProgressHit {
     pub(in crate::tui) card_area: Rect,
 }
 
-// Caller-owned scroll state for an anchored Agent Progress dialog.
+// Shared per-dialog view state for Agent Progress (centered and
+// Dashboard-anchored). Owns scroll bookkeeping, the set of expanded
+// subagent task IDs, the latest visible task-toggle rectangles, and the
+// latest rendered dialog area. Entirely in memory; never persisted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(in crate::tui) struct ProgressScroll {
+pub(in crate::tui) struct ProgressViewState {
     pub(in crate::tui) offset: usize,
     pub(in crate::tui) rows: ReadingRows,
+    pub(in crate::tui) expanded: std::collections::BTreeSet<String>,
+    pub(in crate::tui) toggles: Vec<(String, Rect)>,
+    pub(in crate::tui) rendered: Option<Rect>,
+    pub(in crate::tui) generation: u64,
 }
 
 // Transient Dashboard progress dialog: the original progress target plus
-// its own scroll state and latest rendered rectangle. The target is matched
-// against freshly generated progress hits on every frame.
+// its own view state. The target is matched against freshly generated
+// progress hits on every frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct DashboardProgressDialog {
     pub(in crate::tui) target: DashboardProgressHit,
-    pub(in crate::tui) scroll: ProgressScroll,
-    pub(in crate::tui) rendered: Option<Rect>,
+    pub(in crate::tui) view: ProgressViewState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

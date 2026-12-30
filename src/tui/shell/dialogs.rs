@@ -3196,9 +3196,9 @@ mod tests {
         // when the wrapped prompt overflows; content-sized otherwise.
         assert_eq!(size(&question), (120, 58));
         question.question = "Continue?".into();
-        assert_eq!(size(&question), (40, 6));
+        assert_eq!(size(&question), (40, 7));
         question.options[0].label = "x".repeat(120);
-        assert_eq!(size(&question), (120, 6));
+        assert_eq!(size(&question), (120, 7));
     }
 
     #[test]
@@ -4537,6 +4537,10 @@ pub(in crate::tui) fn render_user_question_dialog(
         render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
         return UserQuestionDialogHits::default();
     }
+    // Reserve the bottom blank interior row above the border (and any
+    // bottom-border indicators) before placing the explanation panel or
+    // answer content.
+    inner.height = inner.height.saturating_sub(layout.bottom_separator_rows);
 
     let action_right = popup.right().saturating_sub(2);
     let header_start = popup
@@ -4773,10 +4777,11 @@ pub(in crate::tui) fn render_user_question_dialog(
 
     let mut option_hits = Vec::new();
     let mut options_truncated = false;
-    let content_bottom = inner
-        .bottom()
-        .saturating_sub(layout.bottom_separator_rows)
-        .saturating_sub(layout.hint_height);
+    let content_bottom = inner.bottom().saturating_sub(
+        layout
+            .hint_height
+            .saturating_add(layout.hint_separator_rows),
+    );
     // The answer separator sits immediately before the first rendered
     // answer row. Allocation already reserves it only while an answer
     // row fits; re-check here so a separator never dangles above a
@@ -4921,10 +4926,7 @@ pub(in crate::tui) fn render_user_question_dialog(
             ))),
             Rect {
                 x: inner.x,
-                y: inner
-                    .bottom()
-                    .saturating_sub(layout.bottom_separator_rows)
-                    .saturating_sub(layout.hint_height),
+                y: inner.bottom().saturating_sub(layout.hint_height),
                 width: inner.width,
                 height: layout.hint_height,
             },
@@ -5002,8 +5004,11 @@ struct OrdinaryQuestionLayout<'a> {
     // when the separator is the trailing scrollable line (wrapped title
     // with an empty body) or when no separator is rendered.
     answer_separator_rows: u16,
-    // Fixed blank rows below the last choice and above the bottom border.
-    // Non-zero only for permission dialogs while the bottom separator fits.
+    // Blank rows between the last answer/editor row and the multi-select
+    // hint. Zero whenever the hint is hidden or spacing does not apply.
+    hint_separator_rows: u16,
+    // Blank rows between the bottom-most content (answers, editor, hint,
+    // waiting placeholder, or explanation panel) and the bottom border.
     bottom_separator_rows: u16,
 }
 
@@ -5031,19 +5036,20 @@ struct OrdinaryAllocation {
     question_height: u16,
     editor_height: u16,
     hint_height: u16,
+    hint_separator_rows: u16,
     separation_rows: u16,
     explanation_text_rows: u16,
     explanation_range_row: bool,
     hidden_rows: usize,
     title_separator_rows: u16,
     answer_separator_rows: u16,
-    bottom_separator_rows: u16,
     scroll_separator_rows: u16,
+    bottom_separator_rows: u16,
     separator_omissions: usize,
 }
 
 /// Whether a dialog rendered through the ordinary question renderer is a
-/// request-permission / approval dialog that gets the extra bottom blank row.
+/// request-permission / approval dialog.
 pub(in crate::tui) fn permission_question_dialog(question: &UserQuestionDialog) -> bool {
     matches!(question.presentation, UserQuestionPresentation::Question)
         && matches!(
@@ -5056,10 +5062,10 @@ pub(in crate::tui) fn permission_question_dialog(question: &UserQuestionDialog) 
         )
 }
 
-/// Whether an ordinary question-and-answer dialog gets blank separator
-/// rows around the question body. Approval presentations never reach the
-/// ordinary renderer, so every Question presentation is spacing-eligible;
-/// permission dialogs add a bottom separator below their choices.
+/// Whether a dialog rendered through the ordinary question renderer gets
+/// blank separator rows around the question body and above the bottom
+/// border. Approval presentations never reach the ordinary renderer, so
+/// every Question presentation is spacing-eligible.
 pub(in crate::tui) fn ordinary_question_spacing_eligible(question: &UserQuestionDialog) -> bool {
     matches!(question.presentation, UserQuestionPresentation::Question)
 }
@@ -5240,7 +5246,7 @@ fn ordinary_question_layout<'a>(
             } else {
                 (0, 0, usize::from(answer_present))
             };
-        let fixed_bottom_separator_rows = usize::from(is_permission && answer_present);
+        let fixed_bottom_separator_rows = usize::from(spacing_eligible && answer_present);
         OrdinaryRawMeasure {
             lines,
             row_starts,
@@ -5262,6 +5268,7 @@ fn ordinary_question_layout<'a>(
         }
     };
     let hint_desired = usize::from(multi && !text_only);
+    let hint_separator_desired = usize::from(spacing_eligible && hint_desired > 0);
     let content_width_at = |width: u16| -> usize { usize::from(width.saturating_sub(6)).max(1) };
     let explanation_rows_at = |width: u16| -> usize {
         panel_text.map_or(0, |text| {
@@ -5391,7 +5398,8 @@ fn ordinary_question_layout<'a>(
         let spacer_rows = raw.scroll_separator_rows
             + raw.fixed_title_separator_rows
             + raw.fixed_answer_separator_rows
-            + raw.fixed_bottom_separator_rows;
+            + raw.fixed_bottom_separator_rows
+            + hint_separator_desired;
         let question_natural =
             raw.lines.len() + spacer_rows + raw.option_rows + raw.editor_rows + hint_desired;
         let natural_inner = question_natural + usize::from(expl_total > 0) + expl_total;
@@ -5518,6 +5526,7 @@ fn ordinary_question_layout<'a>(
         question_height: allocation.question_height,
         editor_height: allocation.editor_height,
         hint_height: allocation.hint_height,
+        hint_separator_rows: allocation.hint_separator_rows,
         separation_rows: allocation.separation_rows,
         explanation_text_rows: allocation.explanation_text_rows,
         explanation_range_row: allocation.explanation_range_row,
@@ -5589,9 +5598,8 @@ enum SeparatorVisibility {
 /// separators themselves fit; long question text (and secondary
 /// explanation rows) shrink first. Permission dialogs keep all choices
 /// visible ahead of their blank rows. Under tight height the bottom
-/// separator drops first, then the title separator, then the answer
-/// separator. Separator omissions are reported separately from hidden
-/// content rows.
+/// separator drops before inner separators or multi-select hint framing.
+/// Separator omissions are reported separately from hidden content rows.
 fn allocate_ordinary_spaced(
     raw: &OrdinaryRawMeasure,
     hint_desired: usize,
@@ -5610,7 +5618,11 @@ fn allocate_ordinary_spaced(
     } else {
         0
     };
-    let fixed_bottom_natural = raw.fixed_bottom_separator_rows;
+    let fixed_bottom_natural = if raw.answer_present {
+        raw.fixed_bottom_separator_rows
+    } else {
+        0
+    };
     let scroll_sep_natural = raw.scroll_separator_rows;
     let scroll_is_title_sep = wrapped && question_count > 0;
     let option_natural = raw.option_rows;
@@ -5637,6 +5649,7 @@ fn allocate_ordinary_spaced(
         active_min
     };
     let separation_natural = usize::from(expl_total > 0);
+    let hint_sep_natural = usize::from(hint_desired > 0);
     let prompt_total_natural = prompt_content + scroll_sep_natural;
     let fixed_natural = fixed_title_natural + fixed_answer_natural + fixed_bottom_natural;
     let base_min_scroll = if wrapped && question_count > 0 {
@@ -5664,6 +5677,7 @@ fn allocate_ordinary_spaced(
         min_scroll_both + fixed_title_natural + fixed_answer_natural + sep_answer_min;
     let answer_q = min_scroll_answer + fixed_answer_natural + sep_answer_min;
     let none_q = base_min_scroll + active_min;
+    let all_q_with_hint = all_q + hint_sep_natural + hint_desired;
     let vis_counts = |vis: SeparatorVisibility| -> (usize, usize, usize, usize) {
         match vis {
             SeparatorVisibility::All => (
@@ -5692,7 +5706,7 @@ fn allocate_ordinary_spaced(
         }
     };
     let choose_vis = |budget: usize| -> SeparatorVisibility {
-        if budget >= all_q {
+        if budget >= all_q_with_hint {
             SeparatorVisibility::All
         } else if budget >= title_and_answer_q {
             SeparatorVisibility::TitleAndAnswer
@@ -5702,17 +5716,21 @@ fn allocate_ordinary_spaced(
             SeparatorVisibility::None
         }
     };
-    let omissions = |vis: SeparatorVisibility| -> usize {
+    let omissions = |vis: SeparatorVisibility, hint_sep: usize| -> usize {
         let (fixed_title, fixed_answer, fixed_bottom, scroll_sep) = vis_counts(vis);
         (fixed_title_natural - fixed_title)
             + (fixed_answer_natural - fixed_answer)
             + (fixed_bottom_natural - fixed_bottom)
             + (scroll_sep_natural - scroll_sep)
+            + (hint_sep_natural - hint_sep)
     };
-    // Returns (question_height, editor_height, hint_height, used, hidden)
-    // where `used` counts every row of the question section including
-    // fixed separators, and `hidden` counts only content rows.
-    let allocate_q = |budget: usize, vis: SeparatorVisibility| -> (u16, u16, u16, usize, usize) {
+    // Returns (question_height, editor_height, hint_height, hint_sep_rows,
+    // used, hidden) where `used` counts every row of the question section
+    // including fixed separators and hint framing, and `hidden` counts only
+    // content rows.
+    let allocate_q = |budget: usize,
+                      vis: SeparatorVisibility|
+     -> (u16, u16, u16, usize, usize, usize) {
         let (fixed_title, fixed_answer, fixed_bottom, scroll_sep) = vis_counts(vis);
         let fixed = fixed_title + fixed_answer + fixed_bottom;
         let prompt_total = prompt_content + scroll_sep;
@@ -5721,12 +5739,21 @@ fn allocate_ordinary_spaced(
             SeparatorVisibility::AnswerOnly => min_scroll_answer,
             SeparatorVisibility::None => base_min_scroll,
         };
-        let hint = if hint_desired > 0 && budget >= prompt_min + fixed + active_min + hint_desired {
-            hint_desired
+        let answer_min = if matches!(vis, SeparatorVisibility::None) {
+            active_min
         } else {
-            0
+            sep_answer_min
         };
-        let remaining = budget.saturating_sub(hint);
+        let (hint, hint_sep) = if hint_desired > 0
+            && budget >= prompt_min + fixed + answer_min + hint_sep_natural + hint_desired
+        {
+            (hint_desired, hint_sep_natural)
+        } else if hint_desired > 0 && budget >= prompt_min + fixed + answer_min + hint_desired {
+            (hint_desired, 0)
+        } else {
+            (0, 0)
+        };
+        let remaining = budget.saturating_sub(hint + hint_sep);
         let (prompt, editor, options_used) =
             if remaining >= prompt_total + fixed + option_natural + editor_desired {
                 (prompt_total, editor_desired, option_natural)
@@ -5755,7 +5782,7 @@ fn allocate_ordinary_spaced(
                     (prompt, editor, options_used)
                 }
             };
-        let used = prompt + fixed + options_used + editor + hint;
+        let used = prompt + fixed + options_used + editor + hint_sep + hint;
         let visible_content = if prompt > title_count {
             prompt.saturating_sub(scroll_sep)
         } else {
@@ -5766,7 +5793,14 @@ fn allocate_ordinary_spaced(
             + option_natural.saturating_sub(options_used)
             + editor_desired.saturating_sub(editor)
             + hint_desired.saturating_sub(hint);
-        (to_u16(prompt), to_u16(editor), to_u16(hint), used, hidden)
+        (
+            to_u16(prompt),
+            to_u16(editor),
+            to_u16(hint),
+            hint_sep,
+            used,
+            hidden,
+        )
     };
     let make = |vis: SeparatorVisibility,
                 budget: usize,
@@ -5775,25 +5809,31 @@ fn allocate_ordinary_spaced(
                 explanation_range_row: bool,
                 extra_hidden: usize|
      -> OrdinaryAllocation {
-        let (question_height, editor_height, hint_height, _used, hidden) = allocate_q(budget, vis);
+        let (question_height, editor_height, hint_height, hint_sep, _used, hidden) =
+            allocate_q(budget, vis);
         let (fixed_title, fixed_answer, fixed_bottom, scroll_sep) = vis_counts(vis);
         OrdinaryAllocation {
             question_height,
             editor_height,
             hint_height,
+            hint_separator_rows: to_u16(hint_sep),
             separation_rows: to_u16(separation_rows),
             explanation_text_rows: to_u16(explanation_text_rows),
             explanation_range_row,
             hidden_rows: hidden + extra_hidden,
             title_separator_rows: to_u16(fixed_title),
             answer_separator_rows: to_u16(fixed_answer),
-            bottom_separator_rows: to_u16(fixed_bottom),
             scroll_separator_rows: to_u16(scroll_sep),
-            separator_omissions: omissions(vis),
+            bottom_separator_rows: to_u16(fixed_bottom),
+            separator_omissions: omissions(vis, hint_sep),
         }
     };
-    let natural_q =
-        prompt_total_natural + fixed_natural + option_natural + editor_desired + hint_desired;
+    let natural_q = prompt_total_natural
+        + fixed_natural
+        + option_natural
+        + editor_desired
+        + hint_sep_natural
+        + hint_desired;
     if natural_q + separation_natural + expl_total <= inner_rows {
         return make(
             SeparatorVisibility::All,
@@ -5810,13 +5850,20 @@ fn allocate_ordinary_spaced(
     }
     let reserve_text = expl_total.min(3);
     let reserve = reserve_text + usize::from(expl_total > reserve_text);
-    if inner_rows >= all_q + separation_natural + reserve {
+    let split_vis = if inner_rows >= all_q_with_hint + separation_natural + reserve {
+        Some(SeparatorVisibility::All)
+    } else if inner_rows >= title_and_answer_q + separation_natural + reserve {
+        Some(SeparatorVisibility::TitleAndAnswer)
+    } else {
+        None
+    };
+    if let Some(vis) = split_vis {
         let question_budget = inner_rows - separation_natural - reserve;
-        let (_, _, _, used, _) = allocate_q(question_budget, SeparatorVisibility::All);
+        let (_, _, _, _, used, _) = allocate_q(question_budget, vis);
         let unused = question_budget.saturating_sub(used);
         let explanation_text = (reserve_text + unused).min(expl_total);
         return make(
-            SeparatorVisibility::All,
+            vis,
             question_budget,
             separation_natural,
             explanation_text,
@@ -5824,19 +5871,18 @@ fn allocate_ordinary_spaced(
             expl_total.saturating_sub(explanation_text),
         );
     }
-    // Extreme terminals: preserve the minimum layout (separators first),
-    // drop the explanation separation row, and give the rest to the
-    // explanation. Keep the range row only when a text row remains.
-    let (vis, question_budget) = if inner_rows >= all_q {
-        (SeparatorVisibility::All, all_q)
-    } else if inner_rows >= title_and_answer_q {
+    // Extreme terminals: the bottom separator is already dropped; preserve
+    // the best remaining minimum layout (inner separators first), drop the
+    // explanation separation row, and give the rest to the explanation.
+    // Keep the range row only when a text row remains.
+    let (vis, question_budget) = if inner_rows >= title_and_answer_q {
         (SeparatorVisibility::TitleAndAnswer, title_and_answer_q)
     } else if inner_rows >= answer_q {
         (SeparatorVisibility::AnswerOnly, answer_q)
     } else {
         (SeparatorVisibility::None, none_q.min(inner_rows))
     };
-    let (_, _, _, used, _) = allocate_q(question_budget, vis);
+    let (_, _, _, _, used, _) = allocate_q(question_budget, vis);
     let explanation_rows = inner_rows.saturating_sub(used);
     let (explanation_text, explanation_range_row) = if expl_total <= explanation_rows {
         (expl_total, false)

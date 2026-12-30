@@ -218,10 +218,6 @@ fn render_explain_panel_with_state(
     height: u16,
     card_area: Option<Rect>,
 ) -> (Buffer, UserQuestionDialogHits) {
-    let backend = TestBackend::new(width, height);
-    let mut terminal = Terminal::new(backend).unwrap();
-    let mut reading = DialogReading::default();
-    let mut hits = None;
     let anchor = card_area.map(|card_area| DialogAnchor {
         task_card: true,
         card_area,
@@ -229,6 +225,21 @@ fn render_explain_panel_with_state(
         ownership_arrow: true,
         subtask_indicator: None,
     });
+    render_explain_panel_with_anchor(panel, question, state, width, height, anchor)
+}
+
+fn render_explain_panel_with_anchor(
+    panel: &mut crate::tui::explain::Panel,
+    question: &UserQuestionDialog,
+    state: Option<&mut UserQuestionUiState>,
+    width: u16,
+    height: u16,
+    anchor: Option<DialogAnchor>,
+) -> (Buffer, UserQuestionDialogHits) {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut reading = DialogReading::default();
+    let mut hits = None;
     terminal
         .draw(|frame| {
             hits = Some(render_user_question_dialog(
@@ -331,7 +342,7 @@ fn short_explanation_grows_dialog_inline_and_long_one_splits_viewports() {
     let (buffer, hits) = render_explain_panel(&mut short, &question, 100, 30);
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
-    assert_eq!((popup.width, popup.height), (41, 11), "{text}");
+    assert_eq!((popup.width, popup.height), (41, 12), "{text}");
     assert!(text.contains("Choose wisely?"), "{text}");
     assert!(text.contains("Alpha"), "{text}");
     assert!(text.contains("Short two"), "{text}");
@@ -345,6 +356,19 @@ fn short_explanation_grows_dialog_inline_and_long_one_splits_viewports() {
     let other = row_containing(&buffer, "Other").unwrap();
     let first = row_containing(&buffer, "Short one").unwrap();
     assert_eq!(first, other + 2, "one blank separation row\n{text}");
+    let bottom_blank = popup.y + popup.height - 2;
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    assert_eq!(
+        explanation.area.y + explanation.area.height,
+        bottom_blank,
+        "{text}"
+    );
+    let last_explanation = row_containing(&buffer, "Short three").unwrap();
+    assert_eq!(
+        last_explanation + 1,
+        bottom_blank,
+        "one blank row above the bottom border\n{text}"
+    );
 
     let mut long = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40));
     let (buffer, hits) = render_explain_panel(&mut long, &question, 100, 24);
@@ -356,33 +380,46 @@ fn short_explanation_grows_dialog_inline_and_long_one_splits_viewports() {
     assert_eq!((popup.y, popup.y + popup.height), (1, 23), "{text}");
     assert!(text.contains("Alpha"), "{text}");
     assert!(text.contains("Row 00"), "{text}");
-    assert!(text.contains("Row 12"), "{text}");
-    assert!(!text.contains("Row 13"), "{text}");
+    assert!(text.contains("Row 11"), "{text}");
+    assert!(!text.contains("Row 12"), "{text}");
     assert!(!text.contains("Row 39"), "{text}");
-    assert!(text.contains("1\u{2013}13 of 40"), "{text}");
+    assert!(text.contains("1\u{2013}12 of 40"), "{text}");
     assert_eq!(hits.option_hits.len(), 2);
     let explanation = hits.explanation.as_ref().expect("explanation hit");
     assert!(explanation.overflows);
-    assert_eq!(explanation.viewport_height, 13);
+    assert_eq!(explanation.viewport_height, 12);
     assert_eq!(explanation.total_rows, 40);
-    assert_eq!(explanation.area.height, 14);
+    assert_eq!(explanation.area.height, 13);
     assert_eq!(long.body.height as usize, long.viewport);
-    assert_eq!(long.viewport, 13);
+    assert_eq!(long.viewport, 12);
+    let bottom_blank = popup.y + popup.height - 2;
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    assert_eq!(
+        explanation.area.y + explanation.area.height,
+        bottom_blank,
+        "{text}"
+    );
 
     long.scroll(5);
     let (buffer, _) = render_explain_panel(&mut long, &question, 100, 24);
     let text = buffer_to_text(&buffer);
     assert!(text.contains("Row 05"), "{text}");
-    assert!(text.contains("6\u{2013}18 of 40"), "{text}");
+    assert!(text.contains("6\u{2013}17 of 40"), "{text}");
 
     long.scroll(1000);
     let (buffer, _) = render_explain_panel(&mut long, &question, 100, 24);
     let text = buffer_to_text(&buffer);
     assert!(text.contains("Row 39"), "{text}");
-    assert!(text.contains("28\u{2013}40 of 40"), "{text}");
+    assert!(text.contains("29\u{2013}40 of 40"), "{text}");
     let last = row_containing(&buffer, "Row 39").unwrap();
     let footer = row_containing(&buffer, "PgUp/PgDn").unwrap();
     assert!(last < footer, "last {last} footer {footer}\n{text}");
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    assert_eq!(
+        footer + 1,
+        bottom_blank,
+        "blank row sits below the range footer\n{text}"
+    );
 }
 
 #[test]
@@ -426,9 +463,10 @@ fn ordinary_dialog_is_content_sized_at_floor_cap_and_narrow_terminals() {
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
     // No eight-row minimum and no widest-dialog width: one prompt row, two
-    // separator rows, and two option rows plus borders; the Other
-    // option's natural width sets 41 columns, just above the 40-column floor.
-    assert_eq!((popup.width, popup.height), (41, 7), "{text}");
+    // separator rows, two option rows, a bottom blank row, and borders; the
+    // Other option's natural width sets 41 columns, just above the
+    // 40-column floor.
+    assert_eq!((popup.width, popup.height), (41, 8), "{text}");
     assert!(hits.explanation.is_none());
     assert!(text.contains("Explain"), "{text}");
 
@@ -437,13 +475,13 @@ fn ordinary_dialog_is_content_sized_at_floor_cap_and_narrow_terminals() {
     let (buffer, _) = render_explain_panel(&mut closed, &wide_question, 200, 60);
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
-    assert_eq!((popup.width, popup.height), (87, 7), "{text}");
+    assert_eq!((popup.width, popup.height), (87, 8), "{text}");
     assert!(text.contains(&"x".repeat(47)), "{text}");
 
     let (buffer, _) = render_explain_panel(&mut closed, &question, 30, 20);
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
-    assert_eq!((popup.width, popup.height), (30, 10), "{text}");
+    assert_eq!((popup.width, popup.height), (30, 11), "{text}");
     assert!(text.contains("Choose wisely?"), "{text}");
 }
 
@@ -529,7 +567,7 @@ fn dialog_detaches_from_task_card_when_scrolling_is_required_and_restores() {
     let (buffer, _) = render_explain_panel_anchored(&mut short, &question, 100, 24, Some(card));
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
-    assert_eq!(popup, Rect::new(0, 9, 41, 11), "{text}");
+    assert_eq!(popup, Rect::new(0, 9, 41, 12), "{text}");
 
     let mut long = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40));
     let (buffer, _) = render_explain_panel_anchored(&mut long, &question, 100, 24, Some(card));
@@ -541,7 +579,7 @@ fn dialog_detaches_from_task_card_when_scrolling_is_required_and_restores() {
 
     let (buffer, _) = render_explain_panel_anchored(&mut short, &question, 100, 24, Some(card));
     let popup = popup_rect_from_buffer(&buffer);
-    assert_eq!(popup, Rect::new(0, 9, 41, 11));
+    assert_eq!(popup, Rect::new(0, 9, 41, 12));
 }
 
 #[test]
@@ -583,7 +621,7 @@ fn inline_explanation_keys_wheel_clicks_and_editing_stay_with_question() {
     assert!(app.pending_user_question_dialog().is_some());
     let explanation_hit = app.layout.explanation_hit.clone().expect("explanation hit");
     assert!(explanation_hit.overflows);
-    assert_eq!(explanation_hit.viewport_height, 13);
+    assert_eq!(explanation_hit.viewport_height, 12);
     assert!(!app.layout.question_region_hit.as_ref().unwrap().overflows);
 
     let dialog = app.pending_user_question_dialog().unwrap();
@@ -607,12 +645,12 @@ fn inline_explanation_keys_wheel_clicks_and_editing_stay_with_question() {
 
     // PageDown scrolls the overflowing explanation by its text viewport.
     key(&mut app, KeyCode::PageDown);
-    assert_eq!(app.explanations.get(&identity.id).unwrap().offset, 13);
+    assert_eq!(app.explanations.get(&identity.id).unwrap().offset, 12);
     // Home/End no longer scroll or swallow: the explanation stays put.
     key(&mut app, KeyCode::Home);
-    assert_eq!(app.explanations.get(&identity.id).unwrap().offset, 13);
+    assert_eq!(app.explanations.get(&identity.id).unwrap().offset, 12);
     key(&mut app, KeyCode::End);
-    assert_eq!(app.explanations.get(&identity.id).unwrap().offset, 13);
+    assert_eq!(app.explanations.get(&identity.id).unwrap().offset, 12);
 
     // Digit 2 activates Other and re-enters the editor; typing and paste
     // then behave as before despite the long explanation being visible.
@@ -854,7 +892,7 @@ fn loading_explanation_reserves_no_body_and_result_grows_dialog() {
     let popup = popup_rect_from_buffer(&buffer);
     // Only the question-sized dialog: no explanation body is reserved
     // while generating, just the status beside Cancel on the border.
-    assert_eq!((popup.width, popup.height), (41, 7), "{text}");
+    assert_eq!((popup.width, popup.height), (41, 8), "{text}");
     assert!(text.contains("Cancel"), "{text}");
     assert!(hits.explanation.is_none());
     assert_eq!(loading.body.height, 0);
@@ -864,7 +902,7 @@ fn loading_explanation_reserves_no_body_and_result_grows_dialog() {
     let (buffer, hits) = render_explain_panel(&mut done, &question, 100, 30);
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
-    assert_eq!((popup.width, popup.height), (41, 11), "{text}");
+    assert_eq!((popup.width, popup.height), (41, 12), "{text}");
     assert!(text.contains("Short three"), "{text}");
     assert!(hits.explanation.is_some());
 
@@ -872,14 +910,14 @@ fn loading_explanation_reserves_no_body_and_result_grows_dialog() {
     done.close();
     let (buffer, _) = render_explain_panel(&mut done, &question, 100, 30);
     let popup = popup_rect_from_buffer(&buffer);
-    assert_eq!((popup.width, popup.height), (41, 7));
+    assert_eq!((popup.width, popup.height), (41, 8));
 
     let mut error =
         crate::tui::explain::Panel::with_error_for_test("Error one\nError two\nError three");
     let (buffer, hits) = render_explain_panel(&mut error, &question, 100, 30);
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
-    assert_eq!((popup.width, popup.height), (41, 11), "{text}");
+    assert_eq!((popup.width, popup.height), (41, 12), "{text}");
     assert!(text.contains("Error three"), "{text}");
     assert!(text.contains("Retry"), "{text}");
     assert!(hits.explanation.is_some());
@@ -890,7 +928,7 @@ fn loading_explanation_reserves_no_body_and_result_grows_dialog() {
     assert!(retry.loading());
     let (buffer, hits) = render_explain_panel(&mut retry, &question, 100, 30);
     let popup = popup_rect_from_buffer(&buffer);
-    assert_eq!((popup.width, popup.height), (41, 7));
+    assert_eq!((popup.width, popup.height), (41, 8));
     assert!(hits.explanation.is_none());
 }
 
@@ -933,7 +971,7 @@ fn content_sized_width_accounts_for_title_header_and_editor_controls() {
     let text = buffer_to_text(&buffer);
     assert_eq!(
         popup_rect_from_buffer(&buffer),
-        Rect::new(11, 11, 77, 7),
+        Rect::new(11, 11, 77, 8),
         "{text}"
     );
     assert!(text.contains(&title), "{text}");
@@ -947,7 +985,7 @@ fn content_sized_width_accounts_for_title_header_and_editor_controls() {
     let text = buffer_to_text(&buffer);
     assert_eq!(
         popup_rect_from_buffer(&buffer),
-        Rect::new(25, 9, 50, 11),
+        Rect::new(25, 9, 50, 12),
         "{text}"
     );
     assert!(
@@ -966,7 +1004,7 @@ fn content_sized_width_accounts_for_title_header_and_editor_controls() {
     let text = buffer_to_text(&buffer);
     assert_eq!(
         popup_rect_from_buffer(&buffer),
-        Rect::new(20, 9, 59, 11),
+        Rect::new(20, 9, 59, 12),
         "{text}"
     );
     assert!(
@@ -1206,8 +1244,9 @@ fn ordinary_question_has_blank_rows_around_question_and_grows() {
     let (buffer, hits) = render_explain_panel(&mut closed, &question, 100, 30);
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
-    // Border title, blank, two question rows, blank, two choices, border.
-    assert_eq!((popup.width, popup.height), (41, 8), "{text}");
+    // Border title, blank, two question rows, blank, two choices, blank,
+    // border.
+    assert_eq!((popup.width, popup.height), (41, 9), "{text}");
     let title_row = popup.y;
     assert!(interior_row_is_blank(&buffer, title_row + 1), "{text}");
     let first = row_containing(&buffer, "First line").unwrap();
@@ -1217,13 +1256,27 @@ fn ordinary_question_has_blank_rows_around_question_and_grows() {
     assert!(interior_row_is_blank(&buffer, second + 1), "{text}");
     let alpha = row_containing(&buffer, "Alpha").unwrap();
     assert_eq!(alpha, second + 2, "{text}");
-    // Choice hit areas start at the rendered choices and skip both blanks.
+    let bottom_blank = popup.y + popup.height - 2;
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    // Choice hit areas start at the rendered choices and skip all blanks.
     assert_eq!(hits.option_hits.len(), 2);
     assert_eq!(hits.option_hits[0].area.y, alpha);
+    let last_option_bottom = hits
+        .option_hits
+        .iter()
+        .map(|hit| hit.area.y + hit.area.height)
+        .max()
+        .unwrap();
+    assert_eq!(
+        last_option_bottom, bottom_blank,
+        "the row below the last option is the bottom blank\n{text}"
+    );
     assert!(
         hits.option_hits
             .iter()
-            .all(|hit| hit.area.y != title_row + 1 && hit.area.y != second + 1)
+            .all(|hit| hit.area.y != title_row + 1
+                && hit.area.y != second + 1
+                && hit.area.y != bottom_blank)
     );
 }
 
@@ -1296,7 +1349,7 @@ fn empty_body_and_boundary_blank_lines_collapse_to_one_separator() {
     let (buffer, _) = render_explain_panel(&mut closed, &empty, 100, 30);
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
-    assert_eq!((popup.width, popup.height), (41, 5), "{text}");
+    assert_eq!((popup.width, popup.height), (41, 6), "{text}");
     let alpha = row_containing(&buffer, "Alpha").unwrap();
     assert_eq!(
         alpha,
@@ -1304,6 +1357,14 @@ fn empty_body_and_boundary_blank_lines_collapse_to_one_separator() {
         "single blank below the border title\n{text}"
     );
     assert!(interior_row_is_blank(&buffer, popup.y + 1), "{text}");
+    let other = row_containing(&buffer, "Other").unwrap();
+    let bottom_blank = popup.y + popup.height - 2;
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    assert_eq!(
+        other + 1,
+        bottom_blank,
+        "single blank above the bottom border\n{text}"
+    );
 
     // Leading/trailing authored blanks collapse into the separators;
     // the internal blank line stays.
@@ -1413,17 +1474,30 @@ fn border_title_separator_is_fixed_while_question_scrolls() {
     let alpha = row_containing(&buffer, "Alpha").unwrap();
     assert_eq!(
         alpha,
-        first + 5,
-        "four visible prompt rows then the blank\n{text}"
+        first + 4,
+        "three visible prompt rows then the blank\n{text}"
     );
     assert!(interior_row_is_blank(&buffer, alpha - 1), "{text}");
+    let bottom_blank = popup.y + popup.height - 2;
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    let other = row_containing(&buffer, "Other").unwrap();
+    assert_eq!(
+        other + 1,
+        bottom_blank,
+        "blank row between the last choice and bottom border\n{text}"
+    );
+    assert!(
+        buffer_row_text(&buffer, popup.y + popup.height - 1, popup.x, popup.width)
+            .contains("PgUp/PgDn"),
+        "{text}"
+    );
     let body_hit = hits.approval_body.expect("overflowing question");
     assert_eq!(
         body_hit.text_area.y,
         popup.y + 2,
         "viewport excludes the fixed blank\n{text}"
     );
-    assert_eq!(body_hit.text_area.height, 4, "{text}");
+    assert_eq!(body_hit.text_area.height, 3, "{text}");
 
     state.question_position = (5, 0);
     let (buffer, hits) =
@@ -1435,9 +1509,13 @@ fn border_title_separator_is_fixed_while_question_scrolls() {
         interior_row_is_blank(&buffer, popup.y + 1),
         "fixed blank does not scroll\n{text}"
     );
+    assert!(
+        interior_row_is_blank(&buffer, popup.y + popup.height - 2),
+        "{text}"
+    );
     let body_hit = hits.approval_body.expect("overflowing question");
     assert_eq!(body_hit.text_area.y, popup.y + 2, "{text}");
-    assert!(text.contains("5\u{2013}8 of 20"), "{text}");
+    assert!(text.contains("5\u{2013}7 of 20"), "{text}");
 }
 
 #[test]
@@ -1445,7 +1523,23 @@ fn constrained_heights_drop_title_separator_then_answer_separator() {
     let question = explain_render_question();
     let mut closed = crate::tui::explain::Panel::default();
 
-    // Both separators fit beside one prompt row and the selected choice.
+    // All three separators fit beside one prompt row and the selected choice.
+    let (buffer, _) = render_explain_panel(&mut closed, &question, 50, 9);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (41, 7), "{text}");
+    let choose = row_containing(&buffer, "Choose wisely?").unwrap();
+    let alpha = row_containing(&buffer, "Alpha").unwrap();
+    assert_eq!(choose, popup.y + 2, "{text}");
+    assert_eq!(alpha, choose + 2, "{text}");
+    assert!(
+        interior_row_is_blank(&buffer, popup.y + popup.height - 2),
+        "{text}"
+    );
+    assert!(!text.contains("Other"), "{text}");
+
+    // One row less: the bottom separator drops first; title and answer
+    // separators remain, and the choice sits directly above the border.
     let (buffer, _) = render_explain_panel(&mut closed, &question, 50, 8);
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
@@ -1454,9 +1548,15 @@ fn constrained_heights_drop_title_separator_then_answer_separator() {
     let alpha = row_containing(&buffer, "Alpha").unwrap();
     assert_eq!(choose, popup.y + 2, "{text}");
     assert_eq!(alpha, choose + 2, "{text}");
+    assert_eq!(
+        alpha,
+        popup.y + popup.height - 2,
+        "no bottom separator\n{text}"
+    );
     assert!(!text.contains("Other"), "{text}");
 
-    // One row less: the title separator drops first.
+    // One row less: the title separator drops second; the answer separator
+    // and the choice remain.
     let (buffer, _) = render_explain_panel(&mut closed, &question, 50, 7);
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
@@ -1466,7 +1566,7 @@ fn constrained_heights_drop_title_separator_then_answer_separator() {
     assert_eq!(choose, popup.y + 1, "{text}");
     assert_eq!(alpha, choose + 2, "answer separator remains\n{text}");
 
-    // One row less again: both separators drop, the choice remains.
+    // One row less again: the answer separator drops last; the choice remains.
     let (buffer, _) = render_explain_panel(&mut closed, &question, 50, 6);
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
@@ -1674,7 +1774,8 @@ fn permission_dialogs_share_spaced_content_sized_layout() {
         }
     }
 
-    // Ordinary Q&A keeps its two separators and has no bottom blank row.
+    // Ordinary Q&A shares the three-separator layout (including the bottom
+    // blank row) while remaining distinct from permission dialogs.
     let mut ordinary = text_only_dialog(
         Some(HarnessQuestionKind::AcpOpenCodeQuestion {
             other_index: Some(1),
@@ -1699,7 +1800,7 @@ fn permission_dialogs_share_spaced_content_sized_layout() {
     let (buffer, hits) = render_permission_dialog(&ordinary, None, 100, 30, None);
     let text = buffer_to_text(&buffer);
     let popup = popup_rect_from_buffer(&buffer);
-    assert_eq!(popup.height, 7, "{text}");
+    assert_eq!(popup.height, 8, "{text}");
     assert!(interior_row_is_blank(&buffer, popup.y + 1), "{text}");
     assert!(
         buffer_row_text(&buffer, popup.y + 2, popup.x + 1, popup.width - 2)
@@ -1710,11 +1811,8 @@ fn permission_dialogs_share_spaced_content_sized_layout() {
     assert_eq!(hits.option_hits.len(), 2);
     assert_eq!(hits.option_hits[0].area.y, popup.y + 4, "{text}");
     assert_eq!(hits.option_hits[1].area.y, popup.y + 5, "{text}");
-    assert_eq!(
-        hits.option_hits[1].area.y,
-        popup.y + popup.height - 2,
-        "{text}"
-    );
+    assert!(interior_row_is_blank(&buffer, popup.y + 6), "{text}");
+    assert_eq!(popup.y + 6, popup.y + popup.height - 2, "{text}");
     assert!(
         !interior_row_is_blank(&buffer, popup.y + popup.height - 1),
         "{text}"
@@ -2359,4 +2457,549 @@ fn permission_dialog_repaints_without_io() {
         .approval_body
         .expect("expanded details scroll while repainting");
     assert!(body.scroll > 0);
+}
+
+fn choice_option(label: &str, description: &str) -> UserQuestionOption {
+    UserQuestionOption {
+        label: label.to_owned(),
+        description: description.to_owned(),
+        recommended: false,
+    }
+}
+
+fn multi_select_hint_question() -> UserQuestionDialog {
+    let mut question = text_only_dialog(
+        Some(HarnessQuestionKind::AcpQuestion {
+            other_index: Some(2),
+            multi: true,
+        }),
+        vec![
+            choice_option("Alpha", "First"),
+            choice_option("Beta", "Second"),
+            choice_option("Other", "Custom"),
+        ],
+    );
+    question.question = "Choose options?".to_owned();
+    question
+}
+
+#[test]
+fn ordinary_answer_shapes_keep_blank_row_above_bottom_border() {
+    let mut closed = crate::tui::explain::Panel::default();
+
+    // Standard single-select choices: the row below the last choice is blank
+    // and excluded from option hits.
+    let question = explain_render_question();
+    let (buffer, hits) = render_explain_panel(&mut closed, &question, 100, 30);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    let bottom_blank = popup.y + popup.height - 2;
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    let last_option_bottom = hits
+        .option_hits
+        .iter()
+        .map(|hit| hit.area.y + hit.area.height)
+        .max()
+        .unwrap();
+    assert_eq!(last_option_bottom, bottom_blank, "{text}");
+    assert!(
+        hits.option_hits
+            .iter()
+            .all(|hit| { !(hit.area.y..hit.area.y + hit.area.height).contains(&bottom_blank) }),
+        "{text}"
+    );
+
+    // A wrapped multi-line last option still ends above the blank row.
+    let mut wrapped = explain_render_question();
+    wrapped.options[1].description = "x".repeat(120);
+    let mut state =
+        UserQuestionUiState::new(wrapped.key.clone(), UserQuestionDraftState::new(), None);
+    state.selected_option = 1;
+    let (buffer, hits) =
+        render_explain_panel_with_state(&mut closed, &wrapped, Some(&mut state), 50, 30, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    let bottom_blank = popup.y + popup.height - 2;
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    let last_hit = hits
+        .option_hits
+        .iter()
+        .max_by_key(|hit| hit.area.y + hit.area.height)
+        .expect("option hits");
+    assert!(last_hit.area.height > 1, "wrapped option rows\n{text}");
+    assert_eq!(
+        last_hit.area.y + last_hit.area.height,
+        bottom_blank,
+        "{text}"
+    );
+
+    // Text-only free-form answer box.
+    let mut text_only = text_only_dialog(
+        Some(HarnessQuestionKind::AcpQuestion {
+            other_index: Some(0),
+            multi: false,
+        }),
+        text_only_option("Other", "Write a custom answer", false),
+    );
+    text_only.question = "Type answer?".to_owned();
+    let mut state =
+        UserQuestionUiState::new(text_only.key.clone(), UserQuestionDraftState::new(), None);
+    state.notes.caret_epoch = std::time::Instant::now();
+    let (buffer, hits) =
+        render_explain_panel_with_state(&mut closed, &text_only, Some(&mut state), 100, 30, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    let bottom_blank = popup.y + popup.height - 2;
+    assert_eq!(popup.height, 10, "{text}");
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    let cursor = hits.cursor_target.expect("visible text cursor");
+    assert_eq!(
+        cursor.y + 2,
+        bottom_blank,
+        "one blank row below the three-row editor box\n{text}"
+    );
+
+    // Non-text-only Other editor.
+    let editing = explain_render_question();
+    let mut state =
+        UserQuestionUiState::new(editing.key.clone(), UserQuestionDraftState::new(), None);
+    state.editing_notes = true;
+    let (buffer, hits) =
+        render_explain_panel_with_state(&mut closed, &editing, Some(&mut state), 100, 30, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    let bottom_blank = popup.y + popup.height - 2;
+    assert_eq!(popup.height, 12, "{text}");
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    let label = row_containing(&buffer, "Your answer  Up/Down select").unwrap();
+    assert!(label + 3 < bottom_blank, "{text}");
+    let cursor = hits.cursor_target.expect("editor cursor");
+    assert!(cursor.y < bottom_blank, "{text}");
+
+    // Details (optional) editor.
+    let mut details = explain_render_question();
+    details.question_kind = None;
+    let mut state =
+        UserQuestionUiState::new(details.key.clone(), UserQuestionDraftState::new(), None);
+    state.editing_notes = true;
+    let (buffer, _) =
+        render_explain_panel_with_state(&mut closed, &details, Some(&mut state), 100, 30, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    let bottom_blank = popup.y + popup.height - 2;
+    assert_eq!(popup.height, 12, "{text}");
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    let label = row_containing(&buffer, "Details (optional)  Up/Down select").unwrap();
+    assert!(label + 3 < bottom_blank, "{text}");
+
+    // ACP form question with its free-form answer box.
+    let mut form = text_only_dialog(
+        Some(HarnessQuestionKind::AcpForm),
+        text_only_option("Submit form", "Enter a JSON object in the notes", false),
+    );
+    form.question = "Form Title\nFill this form?".to_owned();
+    let mut state = UserQuestionUiState::new(form.key.clone(), UserQuestionDraftState::new(), None);
+    state.notes.caret_epoch = std::time::Instant::now();
+    let (buffer, hits) =
+        render_explain_panel_with_state(&mut closed, &form, Some(&mut state), 100, 30, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    let bottom_blank = popup.y + popup.height - 2;
+    assert_eq!(popup.height, 10, "{text}");
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    let submit = row_containing(&buffer, "Submit form").unwrap();
+    assert!(submit < bottom_blank, "{text}");
+    let cursor = hits.cursor_target.expect("form editor cursor");
+    assert_eq!(
+        cursor.y + 2,
+        bottom_blank,
+        "one blank row below the form answer box\n{text}"
+    );
+
+    // Waiting placeholder as the answer block.
+    let mut waiting = text_only_dialog(None, Vec::new());
+    waiting.question = "Working on it?".to_owned();
+    let (buffer, _) = render_explain_panel(&mut closed, &waiting, 100, 30);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    let bottom_blank = popup.y + popup.height - 2;
+    assert_eq!(popup.height, 7, "{text}");
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    assert_eq!(
+        row_containing(&buffer, "Waiting for user input."),
+        Some(bottom_blank - 1),
+        "{text}"
+    );
+
+    // Hidden waiting placeholder on an ultra-tiny height leaves no dangling
+    // bottom blank row: the room is too small to reserve one.
+    let (buffer, _) = render_explain_panel(&mut closed, &waiting, 50, 3);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 3, "{text}");
+    assert!(text.contains("Working on it?"), "{text}");
+    assert!(!text.contains("Waiting for user input."), "{text}");
+    assert_eq!(row_containing(&buffer, "Working on it?"), Some(popup.y + 1));
+    assert!(!interior_row_is_blank(&buffer, popup.y + 1), "{text}");
+
+    // Anchored dialog with the bottom-border subtask indicator keeps the
+    // blank row between the answer block and the border carrying the label.
+    let anchor = DialogAnchor {
+        task_card: true,
+        card_area: Rect::new(2, 2, 20, 5),
+        connector_style: ratatui::style::Style::default(),
+        ownership_arrow: true,
+        subtask_indicator: Some(DialogSubtaskIndicator { index: 1, total: 3 }),
+    };
+    let (buffer, hits) =
+        render_explain_panel_with_anchor(&mut closed, &question, None, 100, 24, Some(anchor));
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    let bottom_blank = popup.y + popup.height - 2;
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    assert_eq!(
+        row_containing(&buffer, "Subtask 1/3"),
+        Some(popup.y + popup.height - 1),
+        "{text}"
+    );
+    let last_option_bottom = hits
+        .option_hits
+        .iter()
+        .map(|hit| hit.area.y + hit.area.height)
+        .max()
+        .unwrap();
+    assert_eq!(last_option_bottom, bottom_blank, "{text}");
+}
+
+#[test]
+fn ordinary_bottom_blank_row_ignores_option_clicks() {
+    let (_temp, root) = temp_root();
+    let (mut app, _identity) = explain_test_app(
+        root,
+        "Choose wisely?",
+        crate::tui::explain::Panel::default(),
+    );
+    let buffer = render_to_buffer(&mut app, 100, 30);
+    let text = buffer_to_text(&buffer);
+    let region = app
+        .layout
+        .question_region_hit
+        .clone()
+        .expect("question region hit");
+    let bottom_blank = region.area.bottom();
+    assert!(
+        (region.area.x..region.area.x + region.area.width)
+            .all(|x| matches!(buffer[(x, bottom_blank)].symbol(), " " | "│")),
+        "blank row above the bottom border\n{text}"
+    );
+    let hits = app.layout.user_question_option_hits.clone();
+    assert!(!hits.is_empty(), "{text}");
+    assert!(
+        hits.iter()
+            .all(|hit| !(hit.area.y..hit.area.y + hit.area.height).contains(&bottom_blank)),
+        "{text}"
+    );
+    let column = region.area.x + region.area.width / 2;
+    assert!(
+        app.user_question_option_hit_at(column, bottom_blank)
+            .is_none(),
+        "blank row is excluded from option hit areas\n{text}"
+    );
+    let dialog = app
+        .pending_user_question_dialog()
+        .expect("pending question dialog");
+    let before = app.ensure_user_question_state(&dialog).selected_option;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        column,
+        bottom_blank,
+    ));
+    assert_eq!(
+        app.user_question_state.as_ref().unwrap().selected_option,
+        before
+    );
+    assert!(app.pending_user_question_dialog().is_some());
+}
+
+#[test]
+fn multi_select_hint_framing_and_collapse_order() {
+    let mut closed = crate::tui::explain::Panel::default();
+    let question = multi_select_hint_question();
+
+    // Natural layout: blank rows frame the hint on both sides.
+    let (buffer, hits) = render_explain_panel(&mut closed, &question, 100, 30);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 11, "{text}");
+    let hint = row_containing(&buffer, "Space toggles").unwrap();
+    let bottom_blank = popup.y + popup.height - 2;
+    assert!(interior_row_is_blank(&buffer, hint - 1), "{text}");
+    assert!(interior_row_is_blank(&buffer, hint + 1), "{text}");
+    assert_eq!(hint + 1, bottom_blank, "{text}");
+    let last_option_bottom = hits
+        .option_hits
+        .iter()
+        .map(|hit| hit.area.y + hit.area.height)
+        .max()
+        .unwrap();
+    assert_eq!(last_option_bottom, hint - 1, "{text}");
+
+    // With the Other editor open, the hint separator still sits between the
+    // editor block and the hint, with the bottom separator below the hint.
+    let mut state =
+        UserQuestionUiState::new(question.key.clone(), UserQuestionDraftState::new(), None);
+    state.selected_option = 2;
+    state.editing_notes = true;
+    state.notes.caret_epoch = std::time::Instant::now();
+    let (buffer, _) =
+        render_explain_panel_with_state(&mut closed, &question, Some(&mut state), 100, 30, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 15, "{text}");
+    assert!(text.contains("Your answer  Up/Down select"), "{text}");
+    let hint = row_containing(&buffer, "Space toggles").unwrap();
+    let bottom_blank = popup.y + popup.height - 2;
+    assert!(interior_row_is_blank(&buffer, hint - 1), "{text}");
+    assert!(interior_row_is_blank(&buffer, hint + 1), "{text}");
+    assert_eq!(hint + 1, bottom_blank, "{text}");
+
+    // Height 12 still fits all three separators and the hint while clipping a
+    // non-selected option inside the scrolling viewport.
+    let (buffer, _) = render_explain_panel(&mut closed, &question, 100, 12);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 10, "{text}");
+    let hint = row_containing(&buffer, "Space toggles").unwrap();
+    assert!(interior_row_is_blank(&buffer, hint - 1), "{text}");
+    assert_eq!(hint + 1, popup.y + popup.height - 2, "{text}");
+    assert!(
+        interior_row_is_blank(&buffer, popup.y + popup.height - 2),
+        "{text}"
+    );
+    let prompt = row_containing(&buffer, "Choose options?").unwrap();
+    assert_eq!(prompt, popup.y + 2, "{text}");
+
+    // Height 10: the bottom separator drops first; hint separator + hint
+    // and the title/answer separators remain.
+    let (buffer, _) = render_explain_panel(&mut closed, &question, 100, 10);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 8, "{text}");
+    let hint = row_containing(&buffer, "Space toggles").unwrap();
+    assert_eq!(
+        hint,
+        popup.y + popup.height - 2,
+        "no bottom separator\n{text}"
+    );
+    assert!(interior_row_is_blank(&buffer, hint - 1), "{text}");
+    let prompt = row_containing(&buffer, "Choose options?").unwrap();
+    let alpha = row_containing(&buffer, "Alpha").unwrap();
+    assert_eq!(prompt, popup.y + 2, "title separator remains\n{text}");
+    assert_eq!(alpha, prompt + 2, "answer separator remains\n{text}");
+    assert_eq!(
+        alpha + 1,
+        hint - 1,
+        "hint separator remains between answer and hint\n{text}"
+    );
+    assert!(!text.contains("Beta"), "{text}");
+    assert!(!text.contains("Other"), "{text}");
+
+    // Height 9: the hint separator drops second; the hint stays visible.
+    let (buffer, _) = render_explain_panel(&mut closed, &question, 100, 9);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 7, "{text}");
+    let hint = row_containing(&buffer, "Space toggles").unwrap();
+    assert_eq!(hint, popup.y + popup.height - 2, "{text}");
+    let prompt = row_containing(&buffer, "Choose options?").unwrap();
+    let alpha = row_containing(&buffer, "Alpha").unwrap();
+    assert_eq!(prompt, popup.y + 2, "{text}");
+    assert_eq!(alpha, prompt + 2, "{text}");
+    assert_eq!(alpha + 1, hint, "no blank hint separator\n{text}");
+
+    // Height 8: the hint drops third; title separator and answer separator
+    // remain.
+    let (buffer, _) = render_explain_panel(&mut closed, &question, 100, 8);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 6, "{text}");
+    assert!(!text.contains("Space toggles"), "{text}");
+    let prompt = row_containing(&buffer, "Choose options?").unwrap();
+    let alpha = row_containing(&buffer, "Alpha").unwrap();
+    assert_eq!(prompt, popup.y + 2, "title separator remains\n{text}");
+    assert_eq!(alpha, prompt + 2, "answer separator remains\n{text}");
+    assert_eq!(
+        alpha,
+        popup.y + popup.height - 2,
+        "option fills the final interior row\n{text}"
+    );
+
+    // Height 7: the title separator drops fourth; answer separator remains.
+    let (buffer, _) = render_explain_panel(&mut closed, &question, 100, 7);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 5, "{text}");
+    let prompt = row_containing(&buffer, "Choose options?").unwrap();
+    let alpha = row_containing(&buffer, "Alpha").unwrap();
+    assert_eq!(prompt, popup.y + 1, "no title separator\n{text}");
+    assert!(interior_row_is_blank(&buffer, prompt + 1), "{text}");
+    assert_eq!(alpha, prompt + 2, "answer separator remains\n{text}");
+    assert_eq!(alpha, popup.y + popup.height - 2, "{text}");
+
+    // Height 6: the answer separator drops last; prompt and choice remain.
+    let (buffer, _) = render_explain_panel(&mut closed, &question, 100, 6);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 4, "{text}");
+    let prompt = row_containing(&buffer, "Choose options?").unwrap();
+    let alpha = row_containing(&buffer, "Alpha").unwrap();
+    assert_eq!(prompt, popup.y + 1, "{text}");
+    assert_eq!(alpha, prompt + 1, "no answer separator\n{text}");
+    assert!((popup.y + 1..popup.y + popup.height - 1).all(|y| !interior_row_is_blank(&buffer, y)));
+}
+
+#[test]
+fn multi_select_hint_and_explain_panel_have_single_blanks() {
+    let question = multi_select_hint_question();
+    let mut panel = crate::tui::explain::Panel::with_text_for_test("Explain one\nExplain two");
+    let (buffer, hits) = render_explain_panel(&mut panel, &question, 100, 30);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 14, "{text}");
+    let hint = row_containing(&buffer, "Space toggles").unwrap();
+    let first_expl = row_containing(&buffer, "Explain one").unwrap();
+    let last_expl = row_containing(&buffer, "Explain two").unwrap();
+    let bottom_blank = popup.y + popup.height - 2;
+    assert!(interior_row_is_blank(&buffer, hint - 1), "{text}");
+    let last_option_bottom = hits
+        .option_hits
+        .iter()
+        .map(|hit| hit.area.y + hit.area.height)
+        .max()
+        .unwrap();
+    assert_eq!(last_option_bottom, hint - 1, "{text}");
+    assert!(interior_row_is_blank(&buffer, hint + 1), "{text}");
+    assert_eq!(
+        first_expl,
+        hint + 2,
+        "exactly one separation row between hint and explanation\n{text}"
+    );
+    let explanation = hits.explanation.as_ref().expect("explanation hit");
+    assert_eq!(explanation.area.y, first_expl, "{text}");
+    assert_eq!(
+        explanation.area.y + explanation.area.height,
+        bottom_blank,
+        "{text}"
+    );
+    assert_eq!(last_expl + 1, bottom_blank, "{text}");
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+}
+
+#[test]
+fn multi_select_widens_to_keep_hint_without_hint_separator() {
+    let mut question = text_only_dialog(
+        Some(HarnessQuestionKind::AcpQuestion {
+            other_index: None,
+            multi: true,
+        }),
+        vec![choice_option("Alpha", ""), choice_option("Beta", "")],
+    );
+    question.question = "Pick?".to_owned();
+    let long_explanation = "x".repeat(120);
+    let mut closed = crate::tui::explain::Panel::with_text_for_test(&long_explanation);
+
+    // At the 40-column preferred width the explanation wraps to four rows,
+    // leaving too little room for the hint at the constrained height.
+    let mut narrow = crate::tui::explain::Panel::with_text_for_test(&long_explanation);
+    let (buffer, _) = render_explain_panel(&mut narrow, &question, 40, 13);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.width, 40, "{text}");
+    assert!(!text.contains("Space toggles"), "{text}");
+
+    // Allowing a wider candidate width lets the explanation wrap to three
+    // rows; the hint is kept without its preceding separator rather than
+    // hiding the hint entirely.
+    let (buffer, _) = render_explain_panel(&mut closed, &question, 60, 13);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (46, 11), "{text}");
+    let hint = row_containing(&buffer, "Space toggles").expect("hint kept");
+    let alpha = row_containing(&buffer, "Alpha").unwrap();
+    assert_eq!(alpha + 1, hint, "hint kept without hint separator\n{text}");
+    let first_expl = row_containing(&buffer, "xxx").unwrap();
+    assert!(interior_row_is_blank(&buffer, hint + 1), "{text}");
+    assert_eq!(first_expl, hint + 2, "{text}");
+    assert_eq!(
+        popup.y + popup.height - 2,
+        row_containing(&buffer, "xxx").unwrap() + 2,
+        "{text}"
+    );
+}
+
+#[test]
+fn inline_explain_bottom_blank_row_and_cramped_degradation() {
+    let question = explain_render_question();
+
+    // Height 14 has inner_rows == all_q + separation + reserve: the bottom
+    // separator, separation row, and 3-row Explain reserve all fit.
+    let mut panel = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40));
+    let (buffer, hits) = render_explain_panel(&mut panel, &question, 100, 14);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 12, "{text}");
+    let alpha = row_containing(&buffer, "Alpha").unwrap();
+    let first = row_containing(&buffer, "Row 00").unwrap();
+    let bottom_blank = popup.y + popup.height - 2;
+    assert!(interior_row_is_blank(&buffer, bottom_blank), "{text}");
+    assert_eq!(first, alpha + 2, "separation row remains\n{text}");
+    let explanation = hits.explanation.as_ref().unwrap();
+    assert_eq!(explanation.viewport_height, 3, "{text}");
+    assert_eq!(
+        explanation.area.y + explanation.area.height,
+        bottom_blank,
+        "bottom blank is excluded from the explanation area\n{text}"
+    );
+    assert!(text.contains("PgUp/PgDn"), "{text}");
+
+    // Height 13: inner_rows == title_and_answer_q + separation + reserve,
+    // one row short of the all-separator split. The bottom separator drops
+    // first while the separation row and 3-row reserve stay intact.
+    let mut panel = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40));
+    let (buffer, hits) = render_explain_panel(&mut panel, &question, 100, 13);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 11, "{text}");
+    let alpha = row_containing(&buffer, "Alpha").unwrap();
+    let first = row_containing(&buffer, "Row 00").unwrap();
+    assert!(interior_row_is_blank(&buffer, alpha + 1), "{text}");
+    assert_eq!(
+        first,
+        alpha + 2,
+        "separation row survives the bottom-separator drop\n{text}"
+    );
+    let explanation = hits.explanation.as_ref().unwrap();
+    assert_eq!(explanation.viewport_height, 3, "{text}");
+    assert_eq!(explanation.area.height, 4, "{text}");
+    let range = row_containing(&buffer, "PgUp/PgDn").unwrap();
+    assert_eq!(range, popup.y + popup.height - 2, "no bottom blank\n{text}");
+    assert_eq!(
+        explanation.area.y + explanation.area.height,
+        popup.y + popup.height - 1,
+        "{text}"
+    );
+
+    // Below that threshold the extreme branch drops the separation row and
+    // keeps the bottom separator at zero at every step.
+    for height in (8..=12).rev() {
+        let mut panel = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40));
+        let (buffer, _) = render_explain_panel(&mut panel, &question, 100, height);
+        let text = buffer_to_text(&buffer);
+        let popup = popup_rect_from_buffer(&buffer);
+        let last_interior = popup.y + popup.height - 2;
+        assert!(
+            !interior_row_is_blank(&buffer, last_interior),
+            "bottom separator stays collapsed at height {height}\n{text}"
+        );
+    }
 }

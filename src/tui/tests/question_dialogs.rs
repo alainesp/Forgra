@@ -1499,63 +1499,864 @@ fn hidden_waiting_placeholder_has_no_separator_or_placeholder_row() {
     assert!(!text.contains("Waiting for user input."), "{text}");
 }
 
-#[test]
-fn permission_kinds_keep_existing_layout_without_spacing() {
-    let mut closed = crate::tui::explain::Panel::default();
-    for kind in [
-        HarnessQuestionKind::CodexAppServerApproval,
-        HarnessQuestionKind::AcpPermission,
-        HarnessQuestionKind::MusePermission,
-    ] {
-        let mut question = text_only_dialog(
-            Some(kind),
+fn render_permission_dialog(
+    question: &UserQuestionDialog,
+    state: Option<&mut UserQuestionUiState>,
+    width: u16,
+    height: u16,
+    card_area: Option<Rect>,
+) -> (Buffer, UserQuestionDialogHits) {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut reading = DialogReading::default();
+    let mut hits = None;
+    let anchor = card_area.map(|card_area| DialogAnchor {
+        task_card: true,
+        card_area,
+        connector_style: ratatui::style::Style::default(),
+        ownership_arrow: true,
+        subtask_indicator: None,
+    });
+    terminal
+        .draw(|frame| {
+            hits = Some(render_user_question_dialog(
+                frame,
+                frame.area(),
+                question,
+                UserQuestionDialogRenderOptions {
+                    images: None,
+                    panel: None,
+                    feedback: None,
+                    state,
+                    reading: &mut reading,
+                    selection: None,
+                    has_active_tasks: false,
+                    palette: ThemePalette::default(),
+                    icon_mode: IconMode::Unicode,
+                    anchor,
+                    focused_approval_button: None,
+                },
+            ));
+        })
+        .unwrap();
+    (terminal.backend().buffer().clone(), hits.unwrap())
+}
+
+fn permission_dialog(kind: HarnessQuestionKind) -> UserQuestionDialog {
+    let (question, options) = match kind {
+        HarnessQuestionKind::AcpPermission => (
+            "OpenCode requests permission\n{\"title\":\"git status\"}".to_owned(),
             vec![
                 UserQuestionOption {
-                    label: "Alpha".to_owned(),
-                    description: "First choice".to_owned(),
+                    label: "Allow".to_owned(),
+                    description: "Run once".to_owned(),
                     recommended: false,
                 },
                 UserQuestionOption {
-                    label: "Other".to_owned(),
-                    description: "Write a custom answer".to_owned(),
+                    label: "Deny".to_owned(),
+                    description: "Reject".to_owned(),
                     recommended: false,
                 },
             ],
-        );
-        question.question = "Choose wisely?".to_owned();
-        assert!(!ordinary_question_spacing_eligible(&question), "{kind:?}");
-        let (buffer, _) = render_explain_panel(&mut closed, &question, 100, 30);
+        ),
+        HarnessQuestionKind::CodexAppServerApproval => (
+            "Approve Codex command?\nRun command in workspace".to_owned(),
+            vec![
+                UserQuestionOption {
+                    label: "Approve".to_owned(),
+                    description: "Run it".to_owned(),
+                    recommended: false,
+                },
+                UserQuestionOption {
+                    label: "Deny".to_owned(),
+                    description: "Reject".to_owned(),
+                    recommended: false,
+                },
+            ],
+        ),
+        HarnessQuestionKind::MusePermission => (
+            "Muse permission for exec\nsubject\nAnswer with museRequest and a one-based index."
+                .to_owned(),
+            vec![
+                UserQuestionOption {
+                    label: "approved".to_owned(),
+                    description: "Once".to_owned(),
+                    recommended: false,
+                },
+                UserQuestionOption {
+                    label: "denied".to_owned(),
+                    description: "Once".to_owned(),
+                    recommended: false,
+                },
+            ],
+        ),
+        other => panic!("expected a permission kind, got {other:?}"),
+    };
+    let mut dialog = text_only_dialog(Some(kind), options);
+    dialog.question = question;
+    dialog
+}
+
+#[test]
+fn permission_dialogs_share_spaced_content_sized_layout() {
+    for (kind, border_title, body_text, first_choice, second_choice) in [
+        (
+            HarnessQuestionKind::AcpPermission,
+            "OpenCode requests permission",
+            "{\"title\":\"git status\"}",
+            "Allow",
+            "Deny",
+        ),
+        (
+            HarnessQuestionKind::CodexAppServerApproval,
+            "Approve Codex command?",
+            "Run command in workspace",
+            "Approve",
+            "Deny",
+        ),
+        (
+            HarnessQuestionKind::MusePermission,
+            "Muse permission for exec",
+            "subject",
+            "approved: Once",
+            "denied: Once",
+        ),
+    ] {
+        let question = permission_dialog(kind);
+        assert!(ordinary_question_spacing_eligible(&question), "{kind:?}");
+        assert!(permission_question_dialog(&question), "{kind:?}");
+        let (buffer, hits) = render_permission_dialog(&question, None, 100, 30, None);
         let text = buffer_to_text(&buffer);
         let popup = popup_rect_from_buffer(&buffer);
-        let prompt = row_containing(&buffer, "Choose wisely?").unwrap();
-        let alpha = row_containing(&buffer, "Alpha").unwrap();
-        // MuseConsent and MusePermission keep the permission branch's
-        // padding/gap sizing; the other excluded kinds go through the
-        // ordinary layout unchanged.
-        if matches!(
-            kind,
-            HarnessQuestionKind::CodexAppServerApproval | HarnessQuestionKind::AcpPermission
-        ) {
+        assert_eq!((popup.width, popup.height), (40, 8), "{kind:?}\n{text}");
+        let top = buffer_row_text(&buffer, popup.y, popup.x, popup.width);
+        assert!(top.contains(border_title), "{kind:?} top={top:?}\n{text}");
+        assert!(
+            interior_row_is_blank(&buffer, popup.y + 1),
+            "{kind:?}\n{text}"
+        );
+        let body_row = buffer_row_text(&buffer, popup.y + 2, popup.x + 1, popup.width - 2);
+        assert!(
+            body_row.contains(body_text),
+            "{kind:?} body={body_row:?}\n{text}"
+        );
+        assert!(
+            interior_row_is_blank(&buffer, popup.y + 3),
+            "{kind:?}\n{text}"
+        );
+        assert_eq!(hits.option_hits.len(), 2, "{kind:?}\n{text}");
+        for (index, expected) in [(0, first_choice), (1, second_choice)] {
+            let hit = &hits.option_hits[index];
             assert_eq!(
-                alpha,
-                prompt + 1,
-                "no answer separator for {kind:?}\n{text}"
+                hit.area,
+                Rect::new(popup.x + 3, popup.y + 4 + index as u16, popup.width - 6, 1),
+                "{kind:?} option {index}\n{text}"
             );
-            assert_eq!(
-                prompt,
-                popup.y + 1,
-                "no title separator for {kind:?}\n{text}"
+            let row = buffer_row_text(&buffer, hit.area.y, hit.area.x, hit.area.width);
+            assert!(
+                row.contains(expected),
+                "{kind:?} option {index} row={row:?}\n{text}"
             );
-            assert_eq!((popup.width, popup.height), (40, 5), "{kind:?}\n{text}");
+        }
+        assert!(
+            interior_row_is_blank(&buffer, popup.y + 6),
+            "{kind:?}\n{text}"
+        );
+        assert!(
+            !interior_row_is_blank(&buffer, popup.y + 7),
+            "{kind:?} bottom border\n{text}"
+        );
+        for hit in &hits.option_hits {
+            assert!(
+                ![popup.y + 1, popup.y + 3, popup.y + 6].contains(&hit.area.y),
+                "{kind:?} option hit overlaps a blank separator\n{text}"
+            );
         }
     }
 
-    // Ordinary kinds are eligible; approval presentations never are.
-    let ordinary = explain_render_question();
+    // Ordinary Q&A keeps its two separators and has no bottom blank row.
+    let mut ordinary = text_only_dialog(
+        Some(HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(1),
+            multi: false,
+        }),
+        vec![
+            UserQuestionOption {
+                label: "Alpha".to_owned(),
+                description: "First choice".to_owned(),
+                recommended: false,
+            },
+            UserQuestionOption {
+                label: "Beta".to_owned(),
+                description: "Second choice".to_owned(),
+                recommended: false,
+            },
+        ],
+    );
+    ordinary.question = "Ordinary Title\nOrdinary body".to_owned();
     assert!(ordinary_question_spacing_eligible(&ordinary));
-    let mut approval = ordinary.clone();
-    approval.presentation = UserQuestionPresentation::Checkpoint {
-        step: "gate".to_owned(),
+    assert!(!permission_question_dialog(&ordinary));
+    let (buffer, hits) = render_permission_dialog(&ordinary, None, 100, 30, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 7, "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 1), "{text}");
+    assert!(
+        buffer_row_text(&buffer, popup.y + 2, popup.x + 1, popup.width - 2)
+            .contains("Ordinary body"),
+        "{text}"
+    );
+    assert!(interior_row_is_blank(&buffer, popup.y + 3), "{text}");
+    assert_eq!(hits.option_hits.len(), 2);
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 4, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 5, "{text}");
+    assert_eq!(
+        hits.option_hits[1].area.y,
+        popup.y + popup.height - 2,
+        "{text}"
+    );
+    assert!(
+        !interior_row_is_blank(&buffer, popup.y + popup.height - 1),
+        "{text}"
+    );
+
+    // Approval presentations never use the ordinary renderer.
+    let ordinary = explain_render_question();
+    for presentation in [
+        UserQuestionPresentation::Checkpoint {
+            step: "gate".to_owned(),
+        },
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".to_owned(),
+        },
+        UserQuestionPresentation::ReviewApproval {
+            review_step: "review".to_owned(),
+        },
+        UserQuestionPresentation::Failure {
+            step: "implement".to_owned(),
+        },
+        UserQuestionPresentation::ConflictScopeApproval {
+            step: "git".to_owned(),
+        },
+        UserQuestionPresentation::GitConflictResolution {
+            step: "git".to_owned(),
+        },
+    ] {
+        let mut approval = ordinary.clone();
+        approval.presentation = presentation.clone();
+        assert!(!ordinary_question_spacing_eligible(&approval));
+        assert!(!permission_question_dialog(&approval));
+        let mut permission_approval = permission_dialog(HarnessQuestionKind::AcpPermission);
+        permission_approval.presentation = presentation;
+        assert!(!ordinary_question_spacing_eligible(&permission_approval));
+        assert!(!permission_question_dialog(&permission_approval));
+    }
+}
+
+#[test]
+fn acp_permission_details_toggle_and_scroll_keep_spacing() {
+    let title = "cargo test --workspace --all-targets -q";
+    let json_body = format!(
+        "{{\n  \"title\": \"{title}\",\n  \"command\": \"{}\"\n}}",
+        "x".repeat(160)
+    );
+    let mut question = text_only_dialog(
+        Some(HarnessQuestionKind::AcpPermission),
+        vec![
+            UserQuestionOption {
+                label: "Allow".to_owned(),
+                description: "Run once".to_owned(),
+                recommended: false,
+            },
+            UserQuestionOption {
+                label: "Deny".to_owned(),
+                description: "Reject".to_owned(),
+                recommended: false,
+            },
+        ],
+    );
+    question.question = format!("OpenCode requests permission\n{json_body}");
+    let mut state = UserQuestionUiState::new(
+        question.key.clone(),
+        UserQuestionDraftState::new(),
+        Some(title.to_owned()),
+    );
+
+    let (buffer, hits) = render_permission_dialog(&question, Some(&mut state), 100, 20, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (45, 8), "{text}");
+    assert!(
+        buffer_row_text(&buffer, popup.y, popup.x, popup.width).contains("[ D Details ]"),
+        "{text}"
+    );
+    let toggle = hits.details_toggle.as_ref().expect("details toggle");
+    assert_eq!(toggle.area.y, popup.y);
+    assert!(interior_row_is_blank(&buffer, popup.y + 1), "{text}");
+    assert!(
+        buffer_row_text(&buffer, popup.y + 2, popup.x + 1, popup.width - 2).contains(title),
+        "{text}"
+    );
+    assert!(interior_row_is_blank(&buffer, popup.y + 3), "{text}");
+    assert_eq!(hits.option_hits.len(), 2, "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 4, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 5, "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 6), "{text}");
+    assert!(!interior_row_is_blank(&buffer, popup.y + 7), "{text}");
+
+    state.details_expanded = true;
+    let (buffer, hits) = render_permission_dialog(&question, Some(&mut state), 100, 20, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert!(
+        buffer_row_text(&buffer, popup.y, popup.x, popup.width).contains("[ D Hide ]"),
+        "{text}"
+    );
+    assert!(interior_row_is_blank(&buffer, popup.y + 1), "{text}");
+    let command_row = row_containing(&buffer, title).expect("command title");
+    assert_eq!(command_row, popup.y + 2, "{text}");
+    let details_row = row_containing(&buffer, "Details").expect("details heading");
+    assert_eq!(details_row, command_row + 2, "internal blank row\n{text}");
+    assert!(
+        interior_row_is_blank(&buffer, command_row + 1),
+        "internal blank row\n{text}"
+    );
+    assert_eq!(hits.option_hits.len(), 2, "{text}");
+    let allow = hits.option_hits[0].area.y;
+    let deny = hits.option_hits[1].area.y;
+    assert_eq!(deny, allow + 1, "{text}");
+    assert!(
+        interior_row_is_blank(&buffer, allow - 1),
+        "middle blank\n{text}"
+    );
+    assert!(
+        interior_row_is_blank(&buffer, deny + 1),
+        "bottom blank\n{text}"
+    );
+    assert_eq!(deny + 2, popup.y + popup.height - 1, "{text}");
+
+    let (_, hits) = render_permission_dialog(&question, Some(&mut state), 100, 12, None);
+    let body = hits.approval_body.expect("scrollable expanded details");
+    assert!(body.max_scroll > 0, "{body:?}");
+    state.question_position = (7, 0);
+    let (buffer, hits) = render_permission_dialog(&question, Some(&mut state), 100, 12, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (100, 10), "{text}");
+    assert!(
+        interior_row_is_blank(&buffer, popup.y + 1),
+        "fixed top blank\n{text}"
+    );
+    let body = hits.approval_body.expect("scrolled body");
+    assert!(body.scroll > 0, "{text}");
+    assert_eq!(body.text_area.y, popup.y + 2, "{text}");
+    assert_eq!(hits.option_hits.len(), 2, "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 6, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 7, "{text}");
+    assert!(
+        buffer_row_text(
+            &buffer,
+            hits.option_hits[0].area.y,
+            hits.option_hits[0].area.x,
+            hits.option_hits[0].area.width,
+        )
+        .contains("Allow"),
+        "{text}"
+    );
+    assert!(
+        buffer_row_text(
+            &buffer,
+            hits.option_hits[1].area.y,
+            hits.option_hits[1].area.x,
+            hits.option_hits[1].area.width,
+        )
+        .contains("Deny"),
+        "{text}"
+    );
+    assert!(
+        interior_row_is_blank(&buffer, popup.y + 5),
+        "middle blank\n{text}"
+    );
+    assert!(
+        interior_row_is_blank(&buffer, popup.y + 8),
+        "bottom blank\n{text}"
+    );
+    assert_eq!(
+        row_containing(&buffer, "PgUp/PgDn"),
+        Some(popup.y + popup.height - 1),
+        "{text}"
+    );
+}
+
+#[test]
+fn muse_permission_unifies_sizing_formatting_and_anchoring() {
+    let token = "123e4567-e89b-12d3-a456-426614174000";
+    let mut short = text_only_dialog(
+        Some(HarnessQuestionKind::MusePermission),
+        vec![
+            UserQuestionOption {
+                label: "approved — allow once".to_owned(),
+                description: "Once".to_owned(),
+                recommended: false,
+            },
+            UserQuestionOption {
+                label: "denied — deny once".to_owned(),
+                description: "Once".to_owned(),
+                recommended: false,
+            },
+        ],
+    );
+    short.question = format!(
+        "Muse permission for exec\nRun the workspace checks\nArguments: {{\"cmd\":\"echo ok\"}}\nAnswer with museRequest and a one-based index.\nRequest {token}"
+    );
+    let (buffer, hits) = render_permission_dialog(&short, None, 100, 30, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup, Rect::new(30, 10, 40, 9), "{text}");
+    assert!(!text.contains("Answer with museRequest"), "{text}");
+    assert!(!text.contains(token), "{text}");
+    assert!(!text.contains("Request "), "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 1), "{text}");
+    assert_eq!(
+        row_containing(&buffer, "Run the workspace checks"),
+        Some(popup.y + 2),
+        "{text}"
+    );
+    assert_eq!(
+        row_containing(&buffer, "Arguments: {\"cmd\":\"echo ok\"}"),
+        Some(popup.y + 3),
+        "{text}"
+    );
+    assert!(interior_row_is_blank(&buffer, popup.y + 4), "{text}");
+    assert_eq!(hits.option_hits.len(), 2, "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 5, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 6, "{text}");
+    assert!(
+        buffer_row_text(
+            &buffer,
+            hits.option_hits[0].area.y,
+            hits.option_hits[0].area.x,
+            hits.option_hits[0].area.width,
+        )
+        .contains("approved — allow once: Once"),
+        "{text}"
+    );
+    assert!(
+        buffer_row_text(
+            &buffer,
+            hits.option_hits[1].area.y,
+            hits.option_hits[1].area.x,
+            hits.option_hits[1].area.width,
+        )
+        .contains("denied — deny once: Once"),
+        "{text}"
+    );
+    assert!(interior_row_is_blank(&buffer, popup.y + 7), "{text}");
+    assert!(!interior_row_is_blank(&buffer, popup.y + 8), "{text}");
+
+    let card_area = Rect::new(10, 12, 10, 3);
+    let (buffer, _) = render_permission_dialog(&short, None, 100, 30, Some(card_area));
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(
+        popup,
+        Rect::new(22, 9, 40, 9),
+        "{}",
+        buffer_to_text(&buffer)
+    );
+
+    let mut long = short.clone();
+    long.question = format!(
+        "Muse permission for exec\nsubject\nArguments: {}\nAnswer with museRequest and a one-based index.",
+        "a".repeat(2400)
+    );
+    let (buffer, hits) = render_permission_dialog(&long, None, 200, 16, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (120, 14), "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 1), "{text}");
+    let body = hits.approval_body.expect("scrolling long Muse arguments");
+    assert!(body.max_scroll > 0, "{body:?}");
+    assert_eq!(body.text_area.y, popup.y + 2, "{text}");
+    assert_eq!(hits.option_hits.len(), 2, "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 10, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 11, "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 9), "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 12), "{text}");
+    assert_eq!(
+        row_containing(&buffer, "PgUp/PgDn"),
+        Some(popup.y + popup.height - 1),
+        "{text}"
+    );
+}
+
+#[test]
+fn permission_dialogs_drop_bottom_then_title_then_answer_separators() {
+    let mut question = text_only_dialog(
+        Some(HarnessQuestionKind::AcpPermission),
+        vec![
+            UserQuestionOption {
+                label: "Allow".to_owned(),
+                description: "Run once".to_owned(),
+                recommended: false,
+            },
+            UserQuestionOption {
+                label: "Deny".to_owned(),
+                description: "Reject".to_owned(),
+                recommended: false,
+            },
+        ],
+    );
+    question.question = format!(
+        "OpenCode requests permission\n{}",
+        (0..8)
+            .map(|index| format!("Body line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    // 1 body row + 2 options + 3 blank rows = 6 interior rows (popup height 8).
+    let (buffer, hits) = render_permission_dialog(&question, None, 100, 10, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (40, 8), "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 1), "{text}");
+    assert!(
+        buffer_row_text(&buffer, popup.y + 2, popup.x + 1, popup.width - 2).contains("Body line 0"),
+        "{text}"
+    );
+    assert!(!text.contains("Body line 1"), "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 3), "{text}");
+    assert_eq!(hits.option_hits.len(), 2, "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 4, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 5, "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 6), "{text}");
+    assert!(hits.approval_body.is_some(), "{text}");
+
+    // One row tighter: the bottom blank row drops first.
+    let (buffer, hits) = render_permission_dialog(&question, None, 100, 9, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (40, 7), "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 1), "{text}");
+    assert!(
+        buffer_row_text(&buffer, popup.y + 2, popup.x + 1, popup.width - 2).contains("Body line 0"),
+        "{text}"
+    );
+    assert!(interior_row_is_blank(&buffer, popup.y + 3), "{text}");
+    assert_eq!(hits.option_hits.len(), 2, "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 4, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 5, "{text}");
+    assert!(!interior_row_is_blank(&buffer, popup.y + 6), "{text}");
+
+    // Next the title blank row drops while the answer separator stays.
+    let (buffer, hits) = render_permission_dialog(&question, None, 100, 8, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (40, 6), "{text}");
+    assert!(
+        buffer_row_text(&buffer, popup.y + 1, popup.x + 1, popup.width - 2).contains("Body line 0"),
+        "{text}"
+    );
+    assert!(interior_row_is_blank(&buffer, popup.y + 2), "{text}");
+    assert_eq!(hits.option_hits.len(), 2, "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 3, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 4, "{text}");
+    assert!(!interior_row_is_blank(&buffer, popup.y + 5), "{text}");
+
+    // Next the body-to-options blank row drops; both choices stay visible.
+    let (buffer, hits) = render_permission_dialog(&question, None, 100, 7, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (40, 5), "{text}");
+    assert!(
+        buffer_row_text(&buffer, popup.y + 1, popup.x + 1, popup.width - 2).contains("Body line 0"),
+        "{text}"
+    );
+    assert_eq!(hits.option_hits.len(), 2, "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 2, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 3, "{text}");
+    assert!(!interior_row_is_blank(&buffer, popup.y + 4), "{text}");
+
+    // Only one row tighter does the second choice truncate.
+    let (buffer, hits) = render_permission_dialog(&question, None, 100, 6, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (40, 4), "{text}");
+    assert!(
+        buffer_row_text(&buffer, popup.y + 1, popup.x + 1, popup.width - 2).contains("Body line 0"),
+        "{text}"
+    );
+    assert_eq!(hits.option_hits.len(), 1, "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 2, "{text}");
+    assert!(
+        buffer_row_text(&buffer, popup.y + 2, popup.x + 1, popup.width - 2).contains("Allow"),
+        "{text}"
+    );
+    assert!(!text.contains("Deny"), "{text}");
+    assert!(!interior_row_is_blank(&buffer, popup.y + 3), "{text}");
+}
+
+#[test]
+fn permission_wrapped_title_empty_body_and_boundary_blanks() {
+    let mut wrapped = text_only_dialog(
+        Some(HarnessQuestionKind::CodexAppServerApproval),
+        vec![
+            UserQuestionOption {
+                label: "Allow".to_owned(),
+                description: "Run once".to_owned(),
+                recommended: false,
+            },
+            UserQuestionOption {
+                label: "Deny".to_owned(),
+                description: "Reject".to_owned(),
+                recommended: false,
+            },
+        ],
+    );
+    wrapped.question = format!(
+        "{}\n{}",
+        "T".repeat(60),
+        (0..8)
+            .map(|index| format!("Body {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let mut state =
+        UserQuestionUiState::new(wrapped.key.clone(), UserQuestionDraftState::new(), None);
+    let (buffer, hits) = render_permission_dialog(&wrapped, Some(&mut state), 50, 12, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (50, 10), "{text}");
+    assert!(
+        buffer_row_text(&buffer, popup.y, popup.x, popup.width).contains("Permission"),
+        "{text}"
+    );
+    assert_eq!(
+        row_containing(&buffer, &"T".repeat(20)),
+        Some(popup.y + 1),
+        "wrapped title starts below the top border\n{text}"
+    );
+    assert!(
+        interior_row_is_blank(&buffer, popup.y + 3),
+        "scrollable separator below wrapped title\n{text}"
+    );
+    assert_eq!(
+        row_containing(&buffer, "Body 0"),
+        Some(popup.y + 4),
+        "{text}"
+    );
+    assert!(interior_row_is_blank(&buffer, popup.y + 5), "{text}");
+    assert_eq!(hits.option_hits.len(), 2, "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 6, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 7, "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 8), "{text}");
+    assert_eq!(
+        row_containing(&buffer, "PgUp/PgDn"),
+        Some(popup.y + popup.height - 1),
+        "{text}"
+    );
+    let body = hits.approval_body.expect("wrapped title scrolls");
+    assert_eq!(body.text_area.y, popup.y + 1, "{text}");
+    assert_eq!(body.text_area.height, 4, "{text}");
+
+    state.question_position = (8, 0);
+    let (buffer, hits) = render_permission_dialog(&wrapped, Some(&mut state), 50, 12, None);
+    let text = buffer_to_text(&buffer);
+    assert_eq!(
+        row_containing(&buffer, "Body 6"),
+        Some(popup.y + 3),
+        "scrollable separator scrolled with the title\n{text}"
+    );
+    assert!(!interior_row_is_blank(&buffer, popup.y + 3), "{text}");
+    assert!(
+        interior_row_is_blank(&buffer, popup.y + 5),
+        "middle blank stays fixed\n{text}"
+    );
+    assert!(
+        interior_row_is_blank(&buffer, popup.y + 8),
+        "bottom blank stays fixed\n{text}"
+    );
+    assert_eq!(hits.option_hits.len(), 2, "{text}");
+
+    // Empty permission body: one blank above the choices and one below.
+    let mut empty = text_only_dialog(
+        Some(HarnessQuestionKind::AcpPermission),
+        vec![
+            UserQuestionOption {
+                label: "Allow".to_owned(),
+                description: "Run once".to_owned(),
+                recommended: false,
+            },
+            UserQuestionOption {
+                label: "Deny".to_owned(),
+                description: "Reject".to_owned(),
+                recommended: false,
+            },
+        ],
+    );
+    empty.question = "OpenCode requests permission\n{}".to_owned();
+    let mut empty_state = UserQuestionUiState::new(
+        empty.key.clone(),
+        UserQuestionDraftState::new(),
+        Some(String::new()),
+    );
+    let (buffer, hits) = render_permission_dialog(&empty, Some(&mut empty_state), 100, 20, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 6, "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 1), "{text}");
+    assert_eq!(hits.option_hits.len(), 2, "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 2, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 3, "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 4), "{text}");
+    assert!(!interior_row_is_blank(&buffer, popup.y + 5), "{text}");
+
+    // Bottom blank collapses first for an empty body.
+    let (buffer, hits) = render_permission_dialog(&empty, Some(&mut empty_state), 100, 7, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 5, "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 1), "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 2, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 3, "{text}");
+    assert!(!interior_row_is_blank(&buffer, popup.y + 4), "{text}");
+
+    // Then the top/middle blank drops as well.
+    let (buffer, hits) = render_permission_dialog(&empty, Some(&mut empty_state), 100, 6, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 4, "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 1, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 2, "{text}");
+    assert!(!interior_row_is_blank(&buffer, popup.y + 3), "{text}");
+
+    // Leading and trailing blank body lines collapse into the separators.
+    let mut bounded = text_only_dialog(
+        Some(HarnessQuestionKind::CodexAppServerApproval),
+        vec![
+            UserQuestionOption {
+                label: "Allow".to_owned(),
+                description: "Run once".to_owned(),
+                recommended: false,
+            },
+            UserQuestionOption {
+                label: "Deny".to_owned(),
+                description: "Reject".to_owned(),
+                recommended: false,
+            },
+        ],
+    );
+    bounded.question = "\n\nCommand line\n\n".to_owned();
+    let (buffer, hits) = render_permission_dialog(&bounded, None, 100, 20, None);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup.height, 8, "{text}");
+    assert!(
+        buffer_row_text(&buffer, popup.y, popup.x, popup.width).contains("Permission"),
+        "{text}"
+    );
+    assert!(interior_row_is_blank(&buffer, popup.y + 1), "{text}");
+    assert_eq!(
+        row_containing(&buffer, "Command line"),
+        Some(popup.y + 2),
+        "{text}"
+    );
+    assert!(interior_row_is_blank(&buffer, popup.y + 3), "{text}");
+    assert_eq!(hits.option_hits[0].area.y, popup.y + 4, "{text}");
+    assert_eq!(hits.option_hits[1].area.y, popup.y + 5, "{text}");
+    assert!(interior_row_is_blank(&buffer, popup.y + 6), "{text}");
+}
+
+#[test]
+fn permission_dialog_repaints_without_io() {
+    let title = "cargo test --workspace --all-targets -q";
+    let json_body = format!(
+        "{{\n  \"title\": \"{title}\",\n  \"command\": \"{}\"\n}}",
+        "x".repeat(160)
+    );
+    let mut question = text_only_dialog(
+        Some(HarnessQuestionKind::AcpPermission),
+        vec![
+            UserQuestionOption {
+                label: "Allow".to_owned(),
+                description: "Run once".to_owned(),
+                recommended: false,
+            },
+            UserQuestionOption {
+                label: "Deny".to_owned(),
+                description: "Reject".to_owned(),
+                recommended: false,
+            },
+        ],
+    );
+    question.question = format!("OpenCode requests permission\n{json_body}");
+    let mut state = UserQuestionUiState::new(
+        question.key.clone(),
+        UserQuestionDraftState::new(),
+        Some(title.to_owned()),
+    );
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let backend = TestBackend::new(100, 12);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut reading = DialogReading::default();
+    let mut draw = |state: &mut UserQuestionUiState| -> UserQuestionDialogHits {
+        let mut hits = None;
+        terminal
+            .draw(|frame| {
+                hits = Some(render_user_question_dialog(
+                    frame,
+                    frame.area(),
+                    &question,
+                    UserQuestionDialogRenderOptions {
+                        images: None,
+                        panel: None,
+                        feedback: None,
+                        state: Some(state),
+                        reading: &mut reading,
+                        selection: None,
+                        has_active_tasks: false,
+                        palette: ThemePalette::default(),
+                        icon_mode: IconMode::Unicode,
+                        anchor: None,
+                        focused_approval_button: None,
+                    },
+                ));
+            })
+            .unwrap();
+        hits.unwrap()
     };
-    assert!(!ordinary_question_spacing_eligible(&approval));
+
+    let collapsed_cold = draw(&mut state);
+    let collapsed_warm = draw(&mut state);
+    assert_eq!(collapsed_cold.option_hits.len(), 2);
+    assert_eq!(
+        collapsed_cold.option_hits[0].area,
+        collapsed_warm.option_hits[0].area
+    );
+
+    state.details_expanded = true;
+    let expanded_cold = draw(&mut state);
+    let expanded_warm = draw(&mut state);
+    assert_eq!(expanded_cold.option_hits.len(), 2);
+    assert_eq!(
+        expanded_cold.option_hits[1].area,
+        expanded_warm.option_hits[1].area
+    );
+    assert!(expanded_cold.approval_body.is_some());
+
+    let last_start = state.question_row_starts.last().copied();
+    if let Some(start) = last_start {
+        state.question_position = start;
+    }
+    let scrolled_cold = draw(&mut state);
+    let scrolled_warm = draw(&mut state);
+    assert_eq!(scrolled_cold.option_hits.len(), 2);
+    assert_eq!(
+        scrolled_cold.option_hits[0].area,
+        scrolled_warm.option_hits[0].area
+    );
+    let body = scrolled_warm
+        .approval_body
+        .expect("expanded details scroll while repainting");
+    assert!(body.scroll > 0);
 }

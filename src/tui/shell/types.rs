@@ -73,6 +73,10 @@ impl ActivityRailItem {
             },
         }
     }
+
+    pub(in crate::tui) fn uses_left_column(self, mode: IconMode) -> bool {
+        matches!((self, mode), (Self::Settings, IconMode::Unicode))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

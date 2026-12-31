@@ -1338,10 +1338,14 @@ impl TuiApp {
         } else {
             side_panel_active
         };
-        let indicator = match (active, self.icon_mode) {
-            (false, _) => " ",
-            (true, IconMode::Ascii) => "|",
-            (true, _) => "▎",
+        let indicator = if item.uses_left_column(self.icon_mode) {
+            None
+        } else {
+            Some(match (active, self.icon_mode) {
+                (false, _) => " ",
+                (true, IconMode::Ascii) => "|",
+                (true, _) => "▎",
+            })
         };
         let foreground = if active {
             self.palette.accent

@@ -20,8 +20,15 @@ pub(in crate::tui) fn alternate_pane_axis(axis: PaneAxis) -> PaneAxis {
     }
 }
 
-pub(in crate::tui) fn align_activity_rail_icon(icon: &str, indicator: &str, width: u16) -> String {
+pub(in crate::tui) fn align_activity_rail_icon(
+    icon: &str,
+    indicator: Option<&str>,
+    width: u16,
+) -> String {
     let padding = usize::from(width).saturating_sub(display_width(icon));
+    let Some(indicator) = indicator else {
+        return format!("{icon}{}", " ".repeat(padding));
+    };
     if padding == 0 {
         return icon.to_owned();
     }
@@ -299,6 +306,46 @@ pub(in crate::tui) fn focused_panel_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn align_activity_rail_icon_omits_indicator_at_the_left_column() {
+        for (width, expected) in [(1, "⚙︎"), (2, "⚙︎ "), (3, "⚙︎  ")] {
+            assert_eq!(
+                align_activity_rail_icon("⚙︎", None, width),
+                expected,
+                "width {width}"
+            );
+        }
+        assert_eq!(align_activity_rail_icon("⚙︎", None, 0), "⚙︎");
+    }
+
+    #[test]
+    fn align_activity_rail_icon_places_indicator_before_icon() {
+        for indicator in [" ", "▎", "|"] {
+            for (width, expected) in [
+                (1, "⚙︎".to_owned()),
+                (2, format!("{indicator}⚙︎")),
+                (3, format!("{indicator}⚙︎ ")),
+            ] {
+                assert_eq!(
+                    align_activity_rail_icon("⚙︎", Some(indicator), width),
+                    expected,
+                    "indicator {indicator:?} width {width}"
+                );
+            }
+            for (width, expected) in [
+                (1, "◫".to_owned()),
+                (2, format!("{indicator}◫")),
+                (3, format!("{indicator}◫ ")),
+            ] {
+                assert_eq!(
+                    align_activity_rail_icon("◫", Some(indicator), width),
+                    expected,
+                    "indicator {indicator:?} width {width}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn anchored_picker_rect_places_below_above_and_on_ties() {

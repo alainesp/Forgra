@@ -73,7 +73,7 @@ The layout stores only a session ID or an Ask task ID and execution sequence for
 
 ### Responsive side panel
 
-The three-column activity rail stays visible. Centered icons use regular weight on the normal background. The active icon and its left bar (| in ASCII mode) use the theme accent. Other icons are muted. A focused side panel takes precedence over Archived Tasks, Charts, or Settings. When Dashboard has focus, the visible side panel stays marked. At two columns the trailing space disappears, and at one column only the icon remains.
+The three-column activity rail stays visible. Icons use regular weight on the normal background. In Unicode mode, Settings (`⚙︎`) sits in the left column at buffer column 0 and, when active, uses only the theme accent with no left bar so it never shifts horizontally. All other icons, and Settings in Nerd and ASCII modes, stay centered at buffer column 1; the active icon and its left bar (`▎`, or `|` in ASCII mode) use the theme accent, while inactive icons are muted. A focused side panel takes precedence over Archived Tasks, Charts, or Settings. When Dashboard has focus, the visible side panel stays marked. At two columns the trailing space disappears, and at one column only the icon remains.
 
 New workspaces start in automatic mode. Forgra shows Explorer, Git, or Backlog when fewer than five panes are open and 80 columns remain for the workspace after the rail, saved panel width, and one-column divider. The default 32-column panel appears at 116 columns and hides below 116. A 42-column panel needs 126 columns.
 

@@ -382,3 +382,262 @@ fn activity_rail_slots_preserve_compact_placement() {
         ]
     );
 }
+
+fn expected_activity_rail_row(
+    item: ActivityRailItem,
+    mode: IconMode,
+    width: u16,
+    active: bool,
+) -> String {
+    let icon = activity_icon(item, mode);
+    if item == ActivityRailItem::Settings && mode == IconMode::Unicode {
+        return format!("{icon}{}", " ".repeat(usize::from(width.saturating_sub(1))));
+    }
+    if width == 1 {
+        return icon.to_owned();
+    }
+    let indicator = if active {
+        match mode {
+            IconMode::Ascii => "|",
+            IconMode::Unicode | IconMode::Nerd => "▎",
+        }
+    } else {
+        " "
+    };
+    format!(
+        "{indicator}{icon}{}",
+        " ".repeat(usize::from(width.saturating_sub(2)))
+    )
+}
+
+#[test]
+fn activity_rail_unicode_settings_aligns_with_git_side_panel_without_io() {
+    let (_temp, root) = temp_root();
+    for (mode, settings_icon) in [
+        (IconMode::Ascii, "S"),
+        (IconMode::Unicode, "⚙︎"),
+        (IconMode::Nerd, ""),
+    ] {
+        assert_eq!(
+            activity_icon(ActivityRailItem::Settings, mode),
+            settings_icon
+        );
+        for palette in [ThemePalette::default(), ThemePalette::high_contrast()] {
+            let mut app = test_app(root.clone());
+            app.icon_mode = mode;
+            app.palette = palette;
+            app.side_panel_visible = true;
+            app.active_side_panel = SidePanel::Git;
+            app.focus_pane = FocusPane::Side;
+
+            let _guard = super::super::guarded_fs::forbid_io();
+            for width in 1..=3 {
+                let mut terminal = Terminal::new(TestBackend::new(width, 7)).unwrap();
+                let area = Rect::new(0, 0, width, 7);
+                for _ in 0..2 {
+                    terminal
+                        .draw(|frame| app.render_activity_rail(frame, area))
+                        .unwrap();
+                    let buffer = terminal.backend().buffer();
+                    for (row, item) in activity_rail_slots(7) {
+                        let active = item == ActivityRailItem::Git;
+                        let expected = expected_activity_rail_row(item, mode, width, active);
+                        assert_eq!(
+                            buffer_row_text(buffer, row, 0, width),
+                            expected,
+                            "mode {mode:?} palette {palette:?} width {width} item {item:?}"
+                        );
+                        let icon_col =
+                            if item == ActivityRailItem::Settings && mode == IconMode::Unicode {
+                                0
+                            } else {
+                                u16::from(width > 1)
+                            };
+                        let cell = &buffer[(icon_col, row)];
+                        assert_eq!(
+                            cell.symbol(),
+                            activity_icon(item, mode),
+                            "mode {mode:?} palette {palette:?} width {width} item {item:?}"
+                        );
+                        assert_eq!(
+                            cell.fg,
+                            if active {
+                                palette.accent
+                            } else {
+                                palette.muted
+                            },
+                            "mode {mode:?} palette {palette:?} width {width} item {item:?}"
+                        );
+                        if item == ActivityRailItem::Git && width > 1 {
+                            let marker = if mode == IconMode::Ascii { "|" } else { "▎" };
+                            let marker_cell = &buffer[(0, row)];
+                            assert_eq!(
+                                marker_cell.symbol(),
+                                marker,
+                                "mode {mode:?} palette {palette:?} width {width}"
+                            );
+                            assert_eq!(marker_cell.fg, palette.accent);
+                        }
+                    }
+
+                    let settings_row = 5;
+                    let settings_col = if mode == IconMode::Unicode {
+                        0
+                    } else {
+                        u16::from(width > 1)
+                    };
+                    assert_eq!(
+                        buffer[(settings_col, settings_row)].symbol(),
+                        settings_icon,
+                        "mode {mode:?} palette {palette:?} width {width}"
+                    );
+                    if mode == IconMode::Unicode {
+                        assert_eq!(
+                            buffer[(0, settings_row)].fg,
+                            palette.muted,
+                            "palette {palette:?} width {width}"
+                        );
+                        for column in 1..width {
+                            assert_eq!(
+                                buffer[(column, settings_row)].symbol(),
+                                " ",
+                                "palette {palette:?} width {width} column {column}"
+                            );
+                        }
+                    } else if width > 1 {
+                        assert_eq!(buffer[(0, settings_row)].symbol(), " ");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn activity_rail_unicode_settings_active_view_uses_accent_without_bar_without_io() {
+    let (_temp, root) = temp_root();
+    for (mode, settings_icon) in [
+        (IconMode::Ascii, "S"),
+        (IconMode::Unicode, "⚙︎"),
+        (IconMode::Nerd, ""),
+    ] {
+        for palette in [ThemePalette::default(), ThemePalette::high_contrast()] {
+            let mut app = test_app(root.clone());
+            app.icon_mode = mode;
+            app.palette = palette;
+            app.open_core_tab(MainView::Settings);
+            app.set_side_panel_visible(false);
+            app.focus_pane = FocusPane::Main;
+
+            let _guard = super::super::guarded_fs::forbid_io();
+            for width in 1..=3 {
+                let mut terminal = Terminal::new(TestBackend::new(width, 7)).unwrap();
+                let area = Rect::new(0, 0, width, 7);
+                for _ in 0..2 {
+                    terminal
+                        .draw(|frame| app.render_activity_rail(frame, area))
+                        .unwrap();
+                    let buffer = terminal.backend().buffer();
+                    for (row, item) in activity_rail_slots(7) {
+                        let active = item == ActivityRailItem::Settings;
+                        let expected = expected_activity_rail_row(item, mode, width, active);
+                        assert_eq!(
+                            buffer_row_text(buffer, row, 0, width),
+                            expected,
+                            "mode {mode:?} palette {palette:?} width {width} item {item:?}"
+                        );
+                        let icon_col =
+                            if item == ActivityRailItem::Settings && mode == IconMode::Unicode {
+                                0
+                            } else {
+                                u16::from(width > 1)
+                            };
+                        let cell = &buffer[(icon_col, row)];
+                        assert_eq!(
+                            cell.symbol(),
+                            activity_icon(item, mode),
+                            "mode {mode:?} palette {palette:?} width {width} item {item:?}"
+                        );
+                        assert_eq!(
+                            cell.fg,
+                            if active {
+                                palette.accent
+                            } else {
+                                palette.muted
+                            },
+                            "mode {mode:?} palette {palette:?} width {width} item {item:?}"
+                        );
+                    }
+
+                    let settings_row = 5;
+                    let settings_cell = &buffer[(0, settings_row)];
+                    if mode == IconMode::Unicode {
+                        assert_eq!(
+                            settings_cell.symbol(),
+                            settings_icon,
+                            "palette {palette:?} width {width}"
+                        );
+                        assert_eq!(
+                            settings_cell.fg, palette.accent,
+                            "palette {palette:?} width {width}"
+                        );
+                        assert_eq!(
+                            settings_cell.bg,
+                            Color::Reset,
+                            "palette {palette:?} width {width}"
+                        );
+                        assert!(
+                            settings_cell.modifier.is_empty(),
+                            "palette {palette:?} width {width}"
+                        );
+                        for column in 1..width {
+                            assert_eq!(
+                                buffer[(column, settings_row)].symbol(),
+                                " ",
+                                "palette {palette:?} width {width} column {column}"
+                            );
+                        }
+                    } else if width > 1 {
+                        let marker = if mode == IconMode::Ascii { "|" } else { "▎" };
+                        assert_eq!(
+                            settings_cell.symbol(),
+                            marker,
+                            "mode {mode:?} palette {palette:?} width {width}"
+                        );
+                        assert_eq!(
+                            settings_cell.fg, palette.accent,
+                            "mode {mode:?} palette {palette:?} width {width}"
+                        );
+                        let icon_cell = &buffer[(1, settings_row)];
+                        assert_eq!(
+                            icon_cell.symbol(),
+                            settings_icon,
+                            "mode {mode:?} palette {palette:?} width {width}"
+                        );
+                        assert_eq!(
+                            icon_cell.fg, palette.accent,
+                            "mode {mode:?} palette {palette:?} width {width}"
+                        );
+                        for column in 2..width {
+                            assert_eq!(
+                                buffer[(column, settings_row)].symbol(),
+                                " ",
+                                "mode {mode:?} palette {palette:?} width {width} column {column}"
+                            );
+                        }
+                    } else {
+                        assert_eq!(
+                            settings_cell.symbol(),
+                            settings_icon,
+                            "mode {mode:?} palette {palette:?} width {width}"
+                        );
+                        assert_eq!(
+                            settings_cell.fg, palette.accent,
+                            "mode {mode:?} palette {palette:?} width {width}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

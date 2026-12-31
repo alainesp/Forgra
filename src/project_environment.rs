@@ -59,6 +59,19 @@ impl ProjectCommandEnvironment {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test_vars(vars: &[(&str, &str)]) -> Self {
+        let variables = normalize_environment_variables(
+            vars.iter()
+                .map(|(key, value)| ((*key).to_owned(), OsString::from(value)))
+                .collect(),
+        );
+        Self {
+            variables,
+            fingerprint: None,
+        }
+    }
+
     pub fn apply_to_std_command(&self, command: &mut StdCommand) {
         for (key, value) in &self.variables {
             command.env(key, value);

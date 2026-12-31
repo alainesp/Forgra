@@ -979,3 +979,488 @@ async fn idle_running_tool_ignores_usage_duplicates_and_stale_progress() {
     assert_eq!(start.elapsed(), MINUTE * 120);
     assert_eq!(host.recoveries, [(0, MINUTE * 60), (1, MINUTE * 60)]);
 }
+
+#[tokio::test]
+async fn antigravity_transcript_compaction_is_chronological_and_private() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let home = root.join("home");
+    let transcript = create_antigravity_transcript(&home, "s");
+    let path = root.join("session.json");
+    let env = antigravity_home_env(&home);
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        session_file: Some(&path),
+        ..test_turn(&root, &env, &opts)
+    };
+    let (mut client, mut server) = wires();
+    let (mut host, mut questions) = test_host();
+    let guard = AcpGuard::new(
+        "antigravity_transcript_compaction_is_chronological_and_private",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","used":500,"size":1000}),
+        )
+        .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"tool_call","toolCallId":"pre","title":"Before"}),
+        )
+        .await;
+        permission(&mut server, 70).await;
+        let (_, answer) = questions.recv().await.unwrap();
+        append_antigravity_transcript(&transcript, &antigravity_checkpoint(269, "private summary"));
+        answer.send(json!({})).unwrap();
+        server
+            .expect_read("response id=70", |msg| msg["id"] == 70)
+            .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"tool_call","toolCallId":"post","title":"After"}),
+        )
+        .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"agent_message_chunk","messageId":"m1",
+                "content":{"type":"text","text":"After compaction\n"}}),
+        )
+        .await;
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
+    let result = result.unwrap();
+    assert_eq!(result.usage.context_window_compactions, 1);
+    assert!(host.progress.context.is_none());
+    let compaction = TranscriptEvent::context_compaction()
+        .with_item_id(Some(format!("acp:{}", json!(["s", "agy-checkpoint:269"]))));
+    let pre = host
+        .events
+        .iter()
+        .position(|event| event.item_id() == Some("pre"))
+        .unwrap();
+    let compacted = host
+        .events
+        .iter()
+        .position(|event| *event == compaction)
+        .unwrap();
+    let post = host
+        .events
+        .iter()
+        .position(|event| event.item_id() == Some("post"))
+        .unwrap();
+    let text = host
+        .events
+        .iter()
+        .position(|event| event.body() == "After compaction\n")
+        .unwrap();
+    assert!(pre < compacted && compacted < post && post < text);
+    assert!(
+        host.progress_updates
+            .iter()
+            .position(|update| matches!(update, crate::agent_progress::Update::Context(None)))
+            .is_some()
+    );
+    let saved = read_json::<Session>(&path).unwrap();
+    assert!(
+        saved
+            .completed_compaction_ids
+            .contains("agy-checkpoint:269")
+    );
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("private summary")
+    );
+    let retained: String = host.events.iter().map(TranscriptEvent::body).collect();
+    assert!(!retained.contains("private summary"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_transcript_poll_surfaces_compaction_during_silence_and_refreshes_idle() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let home = root.join("home");
+    let transcript = create_antigravity_transcript(&home, "s");
+    let env = antigravity_home_env(&home);
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    host.idle_timeout = Some(Duration::from_secs(4));
+    let (receipts, mut pending) = mpsc::unbounded_channel();
+    host.usage_receipts = Some(receipts);
+    let start = tokio::time::Instant::now();
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","used":800,"size":1000}),
+        )
+        .await;
+        pending.recv().await.unwrap().send(()).unwrap();
+        append_antigravity_transcript(&transcript, &antigravity_checkpoint(300, "polled private"));
+        // Periodic poll detects the checkpoint at POLL_INTERVAL (2s) during silence.
+        let compacted = pending.recv().await.unwrap();
+        assert_eq!(start.elapsed(), antigravity_compaction::POLL_INTERVAL);
+        compacted.send(()).unwrap();
+        // Advance past the original 4s idle timeout; poll activity refreshed it to 6s.
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(5500));
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    let result = result.unwrap();
+    assert_eq!(result.usage.context_window_compactions, 1);
+    assert_eq!(host.counts.last(), Some(&1));
+    assert!(host.recoveries.is_empty());
+    assert!(host.progress.context.is_none());
+    assert!(
+        host.events.contains(
+            &TranscriptEvent::context_compaction()
+                .with_item_id(Some(format!("acp:{}", json!(["s", "agy-checkpoint:300"]))))
+        )
+    );
+    assert!(
+        host.progress_updates
+            .iter()
+            .any(|update| matches!(update, crate::agent_progress::Update::Context(None)))
+    );
+}
+
+#[tokio::test]
+async fn antigravity_manual_compact_settles_for_flushed_checkpoint() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let home = root.join("home");
+    let transcript = create_antigravity_transcript(&home, "s");
+    let path = root.join("session.json");
+    let env = antigravity_home_env(&home);
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        prompt: "/compact",
+        session_file: Some(&path),
+        ..test_turn(&root, &env, &opts)
+    };
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    host.compaction = true;
+    let guard = AcpGuard::new(
+        "antigravity_manual_compact_settles_for_flushed_checkpoint",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
+    let script = async {
+        boot(&mut server, "session/new").await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"available_commands_update",
+                "availableCommands":[{"name":"/compact"}]}),
+        )
+        .await;
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
+        assert_eq!(prompt["params"]["prompt"][0]["text"], "/compact");
+        server
+            .send(json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        append_antigravity_transcript(&transcript, &antigravity_checkpoint(742, "compact private"));
+    };
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
+    let result = result.unwrap();
+    assert_eq!(result.usage.context_window_compactions, 1);
+    assert_eq!(
+        host.events,
+        [TranscriptEvent::context_compaction()
+            .with_item_id(Some(format!("acp:{}", json!(["s", "agy-checkpoint:742"]))))]
+    );
+    assert!(
+        read_json::<Session>(&path)
+            .unwrap()
+            .completed_compaction_ids
+            .contains("agy-checkpoint:742")
+    );
+}
+
+#[tokio::test]
+async fn antigravity_native_compaction_capability_disables_local_fallback() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let home = root.join("home");
+    let transcript = create_antigravity_transcript(&home, "s");
+    append_antigravity_transcript(&transcript, &antigravity_checkpoint(1, "baseline private"));
+    let path = root.join("session.json");
+    let env = antigravity_home_env(&home);
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        session_file: Some(&path),
+        ..test_turn(&root, &env, &opts)
+    };
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    let guard = AcpGuard::new(
+        "antigravity_native_compaction_capability_disables_local_fallback",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
+    let script = async {
+        let init = server
+            .expect_read("initialize", |msg| msg["method"] == "initialize")
+            .await;
+        server
+            .send(json!({"id":init["id"],"result":{"protocolVersion":1,
+                "agentCapabilities":{"sessionCapabilities":{"compaction":{}}}}}))
+            .await
+            .unwrap();
+        let open = server
+            .expect_read("session/new", |msg| msg["method"] == "session/new")
+            .await;
+        server
+            .send(json!({"id":open["id"],"result":{"sessionId":"s",
+                "modes":{"currentModeId":"default","availableModes":[{"id":"default"}]}}}))
+            .await
+            .unwrap();
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
+        append_antigravity_transcript(&transcript, &antigravity_checkpoint(2, "live private"));
+        update(
+            &mut server,
+            json!({"sessionUpdate":"tool_call","toolCallId":"tool-1","title":"Inspect"}),
+        )
+        .await;
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
+    let result = result.unwrap();
+    assert_eq!(result.usage.context_window_compactions, 0);
+    assert!(
+        !host
+            .events
+            .iter()
+            .any(|event| event.body().contains("Context compacted"))
+    );
+    let saved = read_json::<Session>(&path).unwrap();
+    assert!(saved.completed_compaction_ids.is_empty());
+}
+
+#[tokio::test]
+async fn antigravity_native_compaction_update_disables_local_fallback() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let home = root.join("home");
+    let transcript = create_antigravity_transcript(&home, "s");
+    let path = root.join("session.json");
+    let env = antigravity_home_env(&home);
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        session_file: Some(&path),
+        ..test_turn(&root, &env, &opts)
+    };
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    let guard = AcpGuard::new(
+        "antigravity_native_compaction_update_disables_local_fallback",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
+        append_antigravity_transcript(&transcript, &antigravity_checkpoint(3, "local private"));
+        update(
+            &mut server,
+            json!({"sessionUpdate":"compaction_update","status":"in_progress"}),
+        )
+        .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"tool_call","toolCallId":"tool-1","title":"Inspect"}),
+        )
+        .await;
+        update(&mut server, completion("native-1")).await;
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
+    let result = result.unwrap();
+    assert_eq!(result.usage.context_window_compactions, 1);
+    let compaction = TranscriptEvent::context_compaction()
+        .with_item_id(Some(format!("acp:{}", json!(["s", "native-1"]))));
+    assert!(host.events.contains(&compaction));
+    assert!(!host.events.iter().any(|event| {
+        event
+            .item_id()
+            .is_some_and(|id| id.contains("agy-checkpoint"))
+    }));
+    let saved = read_json::<Session>(&path).unwrap();
+    assert!(saved.completed_compaction_ids.contains("native-1"));
+    assert!(
+        !saved
+            .completed_compaction_ids
+            .iter()
+            .any(|id| id.starts_with("agy-checkpoint:"))
+    );
+}
+
+#[tokio::test]
+async fn failed_fallback_compaction_usage_ack_does_not_checkpoint_id() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let home = root.join("home");
+    let transcript = create_antigravity_transcript(&home, "s");
+    let path = root.join("session.json");
+    let env = antigravity_home_env(&home);
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        session_file: Some(&path),
+        ..test_turn(&root, &env, &opts)
+    };
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    let (receipts, mut pending) = mpsc::unbounded_channel();
+    host.usage_receipts = Some(receipts);
+    let guard = AcpGuard::new(
+        "failed_fallback_compaction_usage_ack_does_not_checkpoint_id",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let _prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
+        append_antigravity_transcript(&transcript, &antigravity_checkpoint(5, "private"));
+        update(
+            &mut server,
+            json!({"sessionUpdate":"tool_call","toolCallId":"tool-1","title":"Inspect"}),
+        )
+        .await;
+        drop(pending.recv().await.unwrap());
+    };
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(host.events.len(), 1);
+    let saved = read_json::<Session>(&path).unwrap();
+    assert!(saved.completed_compaction_ids.is_empty());
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("agy-checkpoint:5")
+    );
+}
+
+#[tokio::test]
+async fn antigravity_cancel_drains_local_checkpoint_unless_native_seen() {
+    for native_during_cancel in [false, true] {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let home = root.join("home");
+        let transcript = create_antigravity_transcript(&home, "s");
+        let path = root.join("session.json");
+        let env = antigravity_home_env(&home);
+        let opts = HarnessOptions::default();
+        let token = CancellationToken::new();
+        let turn = Turn {
+            session_file: Some(&path),
+            cancellation: token.clone(),
+            ..test_turn(&root, &env, &opts)
+        };
+        let (mut client, mut server) = wires();
+        let (mut host, _) = test_host();
+        let guard = AcpGuard::new(
+            "antigravity_cancel_drains_local_checkpoint_unless_native_seen",
+            client.provider,
+            turn.read_only,
+            server.trace(),
+        );
+        let script = async {
+            boot(&mut server, "session/new").await;
+            let prompt = server
+                .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                .await;
+            token.cancel();
+            server
+                .expect_read("session/cancel", |msg| msg["method"] == "session/cancel")
+                .await;
+            append_antigravity_transcript(
+                &transcript,
+                &antigravity_checkpoint(99, "cancel private"),
+            );
+            if native_during_cancel {
+                update(
+                    &mut server,
+                    json!({"sessionUpdate":"compaction_update","status":"in_progress"}),
+                )
+                .await;
+            }
+            server
+                .send(json!({"id":prompt["id"],"result":{"stopReason":"cancelled"}}))
+                .await
+                .unwrap();
+        };
+        let (result, ()) = guard
+            .run(
+                run_connected(&mut client, turn, &mut host, Duration::ZERO),
+                script,
+            )
+            .await;
+        assert_eq!(result.err().unwrap().to_string(), "aborted by user");
+        let saved = read_json::<Session>(&path).unwrap();
+        if native_during_cancel {
+            assert!(host.events.is_empty());
+            assert!(saved.completed_compaction_ids.is_empty());
+        } else {
+            assert_eq!(
+                host.events,
+                [TranscriptEvent::context_compaction()
+                    .with_item_id(Some(format!("acp:{}", json!(["s", "agy-checkpoint:99"]))))]
+            );
+            assert_eq!(
+                saved.completed_compaction_ids,
+                BTreeSet::from(["agy-checkpoint:99".to_owned()])
+            );
+            assert_eq!(host.counts.last(), Some(&1));
+        }
+    }
+}

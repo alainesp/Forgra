@@ -162,6 +162,8 @@ fn wire(stream: DuplexStream) -> Wire {
         setup: Default::default(),
         deferred: Default::default(),
         defer_background: false,
+        native_compaction: false,
+        compaction_watcher: antigravity_compaction::Watcher::disabled(),
     }
 }
 
@@ -180,6 +182,7 @@ fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
         images: None,
         primary_status: None,
         provider_defaults: false,
+        compaction: false,
         live: None,
         idle_timeout: None,
         recoveries: vec![],
@@ -245,6 +248,7 @@ struct TestHost {
     images: Option<crate::tui::image_history::ImageStore>,
     primary_status: Option<Delivery>,
     provider_defaults: bool,
+    compaction: bool,
     continuation: Option<String>,
     progress: crate::agent_progress::Progress,
     progress_updates: Vec<crate::agent_progress::Update>,
@@ -289,6 +293,10 @@ impl Host for TestHost {
 
     fn provider_defaults(&self) -> bool {
         self.provider_defaults
+    }
+
+    fn is_compaction(&self) -> bool {
+        self.compaction
     }
 
     async fn primary_response(&mut self, status: Delivery) -> Result<()> {
@@ -689,6 +697,58 @@ async fn assert_model_switch_delta(test_name: &str, report_switch_early: bool) {
 fn completion(id: &str) -> Value {
     json!({"sessionUpdate":"compaction_update","status":"completed","compactionId":id,
         "summary":"private summary"})
+}
+
+fn antigravity_transcript_path(home: &Utf8Path, session_id: &str) -> Utf8PathBuf {
+    home.join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join(session_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl")
+}
+
+fn antigravity_home_env(home: &Utf8Path) -> ProjectCommandEnvironment {
+    ProjectCommandEnvironment::for_test_vars(&[
+        ("USERPROFILE", home.as_str()),
+        ("HOME", home.as_str()),
+    ])
+}
+
+fn antigravity_checkpoint(step_index: u64, content: &str) -> String {
+    json!({
+        "step_index": step_index,
+        "source": "SYSTEM",
+        "type": "CHECKPOINT",
+        "status": "DONE",
+        "content": content,
+    })
+    .to_string()
+}
+
+fn create_antigravity_transcript(home: &Utf8Path, session_id: &str) -> Utf8PathBuf {
+    let path = antigravity_transcript_path(home, session_id);
+    if let Some(parent) = path.as_std_path().parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path.as_std_path(), b"").unwrap();
+    path
+}
+
+fn append_antigravity_transcript(path: &Utf8Path, line: &str) {
+    use std::io::Write;
+    if let Some(parent) = path.as_std_path().parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path.as_std_path())
+        .unwrap();
+    file.write_all(line.as_bytes()).unwrap();
+    file.write_all(b"\n").unwrap();
+    file.flush().unwrap();
 }
 
 async fn opencode_open_reply(server: &mut FakeServer, open: &Value) {

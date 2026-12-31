@@ -657,3 +657,293 @@ async fn native_acp_requires_fresh_matching_selection_before_prompt() {
         }
     }
 }
+
+#[tokio::test]
+async fn antigravity_local_checkpoints_seed_silently_and_tail_on_resume() {
+    for method in ["session/load", "session/resume"] {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let home = root.join("home");
+        let transcript = create_antigravity_transcript(&home, "s");
+        append_antigravity_transcript(&transcript, &antigravity_checkpoint(10, "seeded private"));
+        append_antigravity_transcript(
+            &transcript,
+            &antigravity_checkpoint(20, "seeded private two"),
+        );
+        let path = root.join("session.json");
+        let env = antigravity_home_env(&home);
+        let opts = HarnessOptions::default();
+        crate::artifacts::write_json(
+            &path,
+            &Session {
+                provider: Some(Provider::Antigravity.harness_kind()),
+                copilot: None,
+                session_id: "s".into(),
+                completed_compaction_ids: Default::default(),
+                last_session_usd: Some(0.0),
+                opencode_context: None,
+                cwd: root.clone(),
+                config: Value::Null,
+                commands: Value::Null,
+                images: Some(false),
+                writable_agent: None,
+            },
+        )
+        .unwrap();
+        for phase in 0..2 {
+            let (mut client, mut server) = wires();
+            let (mut host, _) = test_host();
+            let turn = Turn {
+                session_file: Some(&path),
+                resume: true,
+                ..test_turn(&root, &env, &opts)
+            };
+            let guard = AcpGuard::new(
+                "antigravity_local_checkpoints_seed_silently_and_tail_on_resume",
+                client.provider,
+                turn.read_only,
+                server.trace(),
+            );
+            let script = async {
+                let init = server
+                    .expect_read("initialize", |msg| msg["method"] == "initialize")
+                    .await;
+                let caps = if method == "session/resume" {
+                    json!({"sessionCapabilities":{"resume":{}}})
+                } else {
+                    json!({"loadSession":true})
+                };
+                server
+                    .send(json!({"id":init["id"],"result":{"protocolVersion":1,
+                        "agentCapabilities":caps}}))
+                    .await
+                    .unwrap();
+                let open = server
+                    .expect_read(method, |msg| msg["method"] == method)
+                    .await;
+                server
+                    .send(json!({"id":open["id"],"result":{"sessionId":"s",
+                        "modes":{"currentModeId":"default","availableModes":[{"id":"default"}]}}}))
+                    .await
+                    .unwrap();
+                let prompt = server
+                    .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                    .await;
+                if phase == 0 {
+                    append_antigravity_transcript(
+                        &transcript,
+                        &antigravity_checkpoint(30, "live private"),
+                    );
+                } else {
+                    append_antigravity_transcript(
+                        &transcript,
+                        &antigravity_checkpoint(30, "duplicate private"),
+                    );
+                    append_antigravity_transcript(
+                        &transcript,
+                        &antigravity_checkpoint(40, "live private two"),
+                    );
+                }
+                update(
+                    &mut server,
+                    json!({"sessionUpdate":"plan","entries":[
+                        {"content":"work","status":"in_progress"}
+                    ]}),
+                )
+                .await;
+                finish(&mut server, &prompt, Value::Null).await;
+            };
+            let (result, ()) = guard
+                .run(
+                    run_connected(&mut client, turn, &mut host, Duration::ZERO),
+                    script,
+                )
+                .await;
+            let result = result.unwrap();
+            assert_eq!(
+                result.usage.context_window_compactions, 1,
+                "{method} phase {phase}"
+            );
+            let expected_id = if phase == 0 { 30 } else { 40 };
+            let compaction = TranscriptEvent::context_compaction().with_item_id(Some(format!(
+                "acp:{}",
+                json!(["s", format!("agy-checkpoint:{expected_id}")])
+            )));
+            assert_eq!(host.events, [compaction], "{method} phase {phase}");
+            let saved = read_json::<Session>(&path).unwrap();
+            let expected_ids: Vec<_> = if phase == 0 {
+                vec![10, 20, 30]
+            } else {
+                vec![10, 20, 30, 40]
+            };
+            for id in expected_ids {
+                assert!(
+                    saved
+                        .completed_compaction_ids
+                        .contains(&format!("agy-checkpoint:{id}")),
+                    "{method} phase {phase}"
+                );
+            }
+            assert!(
+                saved
+                    .completed_compaction_ids
+                    .iter()
+                    .all(|id| id.starts_with("agy-checkpoint:")),
+                "{method} phase {phase}"
+            );
+            assert!(
+                !std::fs::read_to_string(&path).unwrap().contains("private"),
+                "{method} phase {phase}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn antigravity_setup_replay_native_compaction_disables_local_fallback() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let home = root.join("home");
+    let transcript = create_antigravity_transcript(&home, "s");
+    append_antigravity_transcript(&transcript, &antigravity_checkpoint(10, "baseline private"));
+    let path = root.join("session.json");
+    let env = antigravity_home_env(&home);
+    let opts = HarnessOptions::default();
+    crate::artifacts::write_json(
+        &path,
+        &Session {
+            provider: Some(Provider::Antigravity.harness_kind()),
+            copilot: None,
+            session_id: "s".into(),
+            completed_compaction_ids: Default::default(),
+            last_session_usd: Some(0.0),
+            opencode_context: None,
+            cwd: root.clone(),
+            config: Value::Null,
+            commands: Value::Null,
+            images: Some(false),
+            writable_agent: None,
+        },
+    )
+    .unwrap();
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    let turn = Turn {
+        session_file: Some(&path),
+        resume: true,
+        ..test_turn(&root, &env, &opts)
+    };
+    let guard = AcpGuard::new(
+        "antigravity_setup_replay_native_compaction_disables_local_fallback",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
+    let script = async {
+        let init = server
+            .expect_read("initialize", |msg| msg["method"] == "initialize")
+            .await;
+        server
+            .send(json!({"id":init["id"],"result":{"protocolVersion":1,
+                "agentCapabilities":{"loadSession":true}}}))
+            .await
+            .unwrap();
+        let open = server
+            .expect_read("session/load", |msg| msg["method"] == "session/load")
+            .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"compaction_update","status":"in_progress"}),
+        )
+        .await;
+        server
+            .send(json!({"id":open["id"],"result":{"sessionId":"s",
+                "modes":{"currentModeId":"default","availableModes":[{"id":"default"}]}}}))
+            .await
+            .unwrap();
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
+        append_antigravity_transcript(&transcript, &antigravity_checkpoint(11, "live private"));
+        update(
+            &mut server,
+            json!({"sessionUpdate":"plan","entries":[
+                {"content":"work","status":"in_progress"}
+            ]}),
+        )
+        .await;
+        update(&mut server, completion("live")).await;
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
+    let result = result.unwrap();
+    assert_eq!(result.usage.context_window_compactions, 1);
+    let compaction = TranscriptEvent::context_compaction()
+        .with_item_id(Some(format!("acp:{}", json!(["s", "live"]))));
+    assert!(host.events.contains(&compaction));
+    assert!(!host.events.iter().any(|event| {
+        event
+            .item_id()
+            .is_some_and(|id| id.contains("agy-checkpoint"))
+    }));
+    let saved = read_json::<Session>(&path).unwrap();
+    assert_eq!(
+        saved.completed_compaction_ids,
+        BTreeSet::from(["live".to_owned()])
+    );
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("private"));
+}
+
+#[tokio::test]
+async fn non_antigravity_provider_ignores_antigravity_transcript_checkpoints() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let home = root.join("home");
+    let transcript = create_antigravity_transcript(&home, "s");
+    append_antigravity_transcript(&transcript, &antigravity_checkpoint(1, "baseline private"));
+    let path = root.join("session.json");
+    let env = antigravity_home_env(&home);
+    let opts = HarnessOptions::default();
+    let mut turn = opencode_writable_turn(&root, &env, &opts);
+    turn.session_file = Some(&path);
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (mut host, _) = test_host();
+    host.provider = Provider::OpenCode;
+    let guard = AcpGuard::new(
+        "non_antigravity_provider_ignores_antigravity_transcript_checkpoints",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
+    let script = async {
+        let prompt = opencode_writable_boot(&mut server).await;
+        append_antigravity_transcript(&transcript, &antigravity_checkpoint(2, "live private"));
+        update(
+            &mut server,
+            json!({"sessionUpdate":"plan","entries":[
+                {"content":"work","status":"in_progress"}
+            ]}),
+        )
+        .await;
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
+    let result = result.unwrap();
+    assert_eq!(result.usage.context_window_compactions, 0);
+    assert!(!host.events.iter().any(|event| {
+        event.body().contains("Context compacted")
+            || event
+                .item_id()
+                .is_some_and(|id| id.contains("agy-checkpoint"))
+    }));
+    let saved = read_json::<Session>(&path).unwrap();
+    assert!(saved.completed_compaction_ids.is_empty());
+}

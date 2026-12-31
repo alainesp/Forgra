@@ -1,4 +1,5 @@
 //! Bidirectional ACP v1 connection owned by one Forgra turn.
+mod antigravity_compaction;
 pub(crate) mod chat_host;
 pub(crate) mod claude;
 pub(crate) mod copilot;
@@ -679,6 +680,8 @@ struct Connection<W = ChildStdin, R = ChildStdout> {
     /// Only the persistent chat host re-routes non-current updates; one-shot
     /// callers keep their original ignore/child-update behavior.
     defer_background: bool,
+    native_compaction: bool,
+    compaction_watcher: antigravity_compaction::Watcher,
 }
 
 #[derive(Default)]
@@ -690,6 +693,15 @@ struct SetupUpdates {
     usd: Option<f64>,
     context: Option<(u64, Option<u64>, Option<String>)>,
     clear_context: bool,
+}
+
+fn is_native_compaction_update(msg: &Value) -> bool {
+    msg["method"] == "session/update"
+        && msg.get("id").is_none()
+        && msg["params"]["update"]["sessionUpdate"] == "compaction_update"
+        && msg["params"]["update"]["_meta"]
+            .get("opencode/child-session")
+            .is_none()
 }
 
 fn completed_compaction_id(update: &Value) -> Option<&str> {
@@ -963,6 +975,8 @@ impl Connection {
             setup: BTreeMap::new(),
             deferred: VecDeque::new(),
             defer_background: false,
+            native_compaction: false,
+            compaction_watcher: antigravity_compaction::Watcher::disabled(),
         })
     }
 }
@@ -1312,7 +1326,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             .with_context(|| {
                 format!("{} acp closed its connection", self.provider.command_name())
             })?;
-        serde_json::from_str(&line).context("invalid ACP message")
+        let msg: Value = serde_json::from_str(&line).context("invalid ACP message")?;
+        if is_native_compaction_update(&msg) {
+            self.native_compaction = true;
+        }
+        Ok(msg)
     }
     async fn unsupported(&mut self, id: &Value) -> Result<()> {
         self.send(json!({"id":id,"error":{"code":-32601,"message":"Unsupported ACP request"}}))
@@ -1538,6 +1556,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         if provider == Provider::Copilot {
             copilot::handshake(&init)?;
         }
+        self.native_compaction |= antigravity_compaction::agent_advertises_compaction(&init);
         let caps = &init["agentCapabilities"];
         self.steering = provider != Provider::Claude
             && (init["_meta"]["steering"]["supported"] == true
@@ -1843,6 +1862,16 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 config_changed = true;
             }
         }
+        let mut watcher = antigravity_compaction::Watcher::new(
+            provider,
+            turn.environment,
+            &session.session_id,
+            self.native_compaction,
+        );
+        for id in watcher.seed_baseline().await {
+            config_changed |= session.completed_compaction_ids.insert(id);
+        }
+        self.compaction_watcher = watcher;
         if provider == Provider::OpenCode && !turn.read_only {
             host.opencode_writable_warning()?;
         }
@@ -2448,6 +2477,81 @@ fn is_opencode_activity(update: &Value) -> bool {
     )
 }
 
+async fn record_completed_compaction(
+    id: &str,
+    turn: &Turn<'_>,
+    session: &mut Session,
+    usage: &mut TurnUsage,
+    result: &mut Outcome,
+    host: &mut impl Host,
+) -> Result<bool> {
+    if session.completed_compaction_ids.contains(id) {
+        return Ok(false);
+    }
+    host.progress(crate::agent_progress::Update::Context(None));
+
+    // Leave partial lines buffered so redaction still spans message chunks.
+    let item_id = format!("acp:{}", json!([session.session_id, id]));
+    host.event(TranscriptEvent::context_compaction().with_item_id(Some(item_id)))?;
+    usage.record_compaction();
+    session.opencode_context = None;
+    usage.publish(result, turn, session, host).await?;
+    session.completed_compaction_ids.insert(id.to_owned());
+    save_session(turn, host, session)?;
+    Ok(true)
+}
+
+async fn drain_antigravity_compactions(
+    watcher: &mut antigravity_compaction::Watcher,
+    turn: &Turn<'_>,
+    session: &mut Session,
+    usage: &mut TurnUsage,
+    result: &mut Outcome,
+    host: &mut impl Host,
+) -> Result<usize> {
+    if !watcher.is_enabled() {
+        return Ok(0);
+    }
+    let mut recorded = 0;
+    for id in watcher.poll_new_ids().await {
+        if record_completed_compaction(&id, turn, session, usage, result, host).await? {
+            recorded += 1;
+        }
+    }
+    Ok(recorded)
+}
+
+async fn settle_antigravity_compaction(
+    watcher: &mut antigravity_compaction::Watcher,
+    turn: &Turn<'_>,
+    session: &mut Session,
+    usage: &mut TurnUsage,
+    result: &mut Outcome,
+    host: &mut impl Host,
+) -> Result<()> {
+    if !watcher.is_enabled() || !watcher.might_exist().await {
+        return Ok(());
+    }
+    let settle_deadline =
+        tokio::time::Instant::now() + antigravity_compaction::COMPACT_SETTLE_TIMEOUT;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= settle_deadline {
+            break;
+        }
+        let next = (now + antigravity_compaction::COMPACT_SETTLE_STEP).min(settle_deadline);
+        tokio::select! {
+            biased;
+            _ = turn.cancellation.cancelled() => break,
+            _ = tokio::time::sleep_until(next) => {}
+        }
+        if drain_antigravity_compactions(watcher, turn, session, usage, result, host).await? > 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn handle_compaction(
     message: &Value,
     outstanding: &BTreeMap<u64, PromptKind>,
@@ -2479,19 +2583,8 @@ async fn handle_compaction(
     let Some(id) = completed_compaction_id(update) else {
         return Ok(());
     };
-    if session.completed_compaction_ids.contains(id) {
-        return Ok(());
-    }
-    host.progress(crate::agent_progress::Update::Context(None));
-
-    // Leave partial lines buffered so redaction still spans message chunks.
-    let item_id = format!("acp:{}", json!([session.session_id, id]));
-    host.event(TranscriptEvent::context_compaction().with_item_id(Some(item_id)))?;
-    usage.record_compaction();
-    session.opencode_context = None;
-    usage.publish(result, turn, session, host).await?;
-    session.completed_compaction_ids.insert(id.to_owned());
-    save_session(turn, host, session)
+    record_completed_compaction(id, turn, session, usage, result, host).await?;
+    Ok(())
 }
 
 fn steering_delivery(reply: &Value, steering_rpc: bool) -> Delivery {
@@ -2532,6 +2625,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             }
         } => result?,
     };
+    let mut compaction_watcher = std::mem::take(&mut client.compaction_watcher);
     ensure!(
         image_cap || turn.images.is_empty(),
         "ACP session does not accept images"
@@ -2647,6 +2741,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         host.idle_timeout()
     };
     let mut idle = idle::Idle::new(idle_timeout);
+    let mut compaction_poll_at =
+        tokio::time::Instant::now() + antigravity_compaction::POLL_INTERVAL;
     let mut retry_at: Option<tokio::time::Instant> = None;
     let mut retry_label = String::new();
     let mut next_tick = tokio::time::Instant::now();
@@ -2827,6 +2923,24 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 }
                 result => TurnEvent::Message(result?),
             },
+            _=tokio::time::sleep_until(compaction_poll_at), if compaction_watcher.is_enabled() && !outstanding_prompts.is_empty() && !finished && pending.is_none() => {
+                compaction_poll_at =
+                    tokio::time::Instant::now() + antigravity_compaction::POLL_INTERVAL;
+                if drain_antigravity_compactions(
+                    &mut compaction_watcher,
+                    &turn,
+                    &mut session,
+                    &mut usage,
+                    &mut result,
+                    host,
+                )
+                .await?
+                    > 0
+                {
+                    idle.ordinary_activity(host);
+                }
+                continue;
+            }
             input = crate::workflow_steering::Turn::receive(&mut workflow),
                 if !outstanding_prompts.is_empty() && workflow.is_some() && pending.is_none() && dialogs.is_empty() => {
                     let Some((id, input)) = input else {continue};
@@ -2847,6 +2961,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         match event {
             TurnEvent::Prompt(kind, input, steer) => {
                 idle.prompt(kind, host);
+                compaction_watcher.reset_bursts();
                 settlement_done = false;
                 settlement_deadline = None;
                 if kind == PromptKind::Primary {
@@ -2918,6 +3033,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 while (!outstanding_prompts.is_empty() || !steers.is_empty())
                     && let Ok(Ok(message)) = tokio::time::timeout_at(deadline, client.read()).await
                 {
+                    if client.native_compaction {
+                        compaction_watcher.disable();
+                    }
                     handle_compaction(
                         &message,
                         &outstanding_prompts,
@@ -2951,6 +3069,15 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         .publish(&mut result, &turn, &mut session, host)
                         .await?;
                 }
+                let _ = drain_antigravity_compactions(
+                    &mut compaction_watcher,
+                    &turn,
+                    &mut session,
+                    &mut usage,
+                    &mut result,
+                    host,
+                )
+                .await;
                 bail!("aborted by user")
             }
             TurnEvent::Answer(answer) => {
@@ -2975,6 +3102,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 }
             }
             TurnEvent::Message(mut msg) => {
+                if client.native_compaction {
+                    compaction_watcher.disable();
+                }
                 if settling {
                     if open_code
                         && msg["method"] == "session/update"
@@ -3098,6 +3228,22 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 )
                 .await?;
                 usage.observe_message(&msg, &outstanding_prompts, &session);
+                if current_update
+                    && compaction_watcher
+                        .is_update_boundary(&msg["params"]["update"], assistant_message.as_deref())
+                {
+                    drain_antigravity_compactions(
+                        &mut compaction_watcher,
+                        &turn,
+                        &mut session,
+                        &mut usage,
+                        &mut result,
+                        host,
+                    )
+                    .await?;
+                    compaction_poll_at =
+                        tokio::time::Instant::now() + antigravity_compaction::POLL_INTERVAL;
+                }
                 let Some(method) = msg["method"].as_str() else {
                     if steering_rpc
                         && let Some(reply_id) = msg["id"].as_u64()
@@ -3145,7 +3291,36 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             host.primary_response(state).await?;
                         }
                         let surviving_steer_active = post_completion_activity || already_confirmed;
-                        let done = match response(&msg, "session/prompt", provider) {
+                        let prompt_reply = response(&msg, "session/prompt", provider);
+                        drain_antigravity_compactions(
+                            &mut compaction_watcher,
+                            &turn,
+                            &mut session,
+                            &mut usage,
+                            &mut result,
+                            host,
+                        )
+                        .await?;
+                        compaction_poll_at =
+                            tokio::time::Instant::now() + antigravity_compaction::POLL_INTERVAL;
+                        if let Ok(done) = &prompt_reply
+                            && host.is_compaction()
+                            && result.usage.context_window_compactions == 0
+                            && done["stopReason"] == "end_turn"
+                        {
+                            settle_antigravity_compaction(
+                                &mut compaction_watcher,
+                                &turn,
+                                &mut session,
+                                &mut usage,
+                                &mut result,
+                                host,
+                            )
+                            .await?;
+                            compaction_poll_at =
+                                tokio::time::Instant::now() + antigravity_compaction::POLL_INTERVAL;
+                        }
+                        let done = match prompt_reply {
                             Err(error) => {
                                 usage
                                     .publish(&mut result, &turn, &mut session, host)

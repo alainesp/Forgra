@@ -163,6 +163,8 @@ fn opencode_wire(stream: DuplexStream) -> Wire {
         setup: Default::default(),
         deferred: Default::default(),
         defer_background: false,
+        native_compaction: false,
+        compaction_watcher: antigravity_compaction::Watcher::disabled(),
     }
 }
 

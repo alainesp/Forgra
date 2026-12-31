@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 const FOR_EACH_DEFAULT_MAX_ITEMS: usize = 50;
 pub(in crate::tui) const FOR_EACH_ITEM_PLACEHOLDER: &str = "{{item}}";
@@ -305,10 +306,10 @@ fn slash_command_generic_hint(command: &SlashCommandMetadata) -> Option<&'static
         SlashCommandKind::Backlog => Some("[--depends-on <task>] [item text]"),
         SlashCommandKind::ForEachTemplate {
             template: ForEachTemplateKind::Items,
-        } => Some("--do 'Do {{item}}' [--serial] [--max-items <n>] [leading --depends-on <task>]"),
-        SlashCommandKind::ForEachTemplate {
+        }
+        | SlashCommandKind::ForEachTemplate {
             template: ForEachTemplateKind::FromPrompt,
-        } => Some("--do 'Do {{item}}' [--serial] [--max-items <n>] [leading --depends-on <task>]"),
+        } => Some("[--serial] [--max-items <n>] --do Do {{item}} [leading --depends-on <task>]"),
         SlashCommandKind::Git => Some("[--queue-commit] <git args>; commit [--stage-all]"),
         SlashCommandKind::Serial => Some("[--depends-on <task>] <task>"),
         SlashCommandKind::SuggestFeatures => Some("[focus]"),
@@ -365,7 +366,6 @@ enum SlashHistoryScanMode {
 enum SlashHistoryFlagValue {
     None,
     Word,
-    BracketList,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,9 +378,14 @@ fn extract_slash_history_options(
     kind: &SlashCommandKind,
     input: &str,
 ) -> Result<Option<SlashHistoryOptions>> {
+    if matches!(
+        kind,
+        SlashCommandKind::ForEachTemplate { .. } | SlashCommandKind::ForEach
+    ) {
+        return Ok(extract_for_each_history_options(input));
+    }
     let mut cursor = 0;
     let mut parts = Vec::new();
-    let mut for_each_template = None;
     let scan_mode = slash_history_scan_mode(kind);
 
     while let Some(word) = next_slash_history_word(input, cursor)? {
@@ -394,19 +399,6 @@ fn extract_slash_history_options(
         }
 
         let base_flag = slash_history_flag_base(raw);
-        if matches!(
-            kind,
-            SlashCommandKind::ForEachTemplate { .. } | SlashCommandKind::ForEach
-        ) && slash_history_flag_value(kind, base_flag).is_none()
-        {
-            return Ok(None);
-        }
-        if let Some(template) = for_each_template_for_flag(base_flag)
-            && for_each_template.replace(template).is_some()
-        {
-            return Ok(None);
-        }
-
         parts.push(raw.to_owned());
         cursor = word.end;
         if !raw.contains('=')
@@ -424,12 +416,6 @@ fn extract_slash_history_options(
                     }
                     Some((raw_value.to_owned(), value.end))
                 }
-                SlashHistoryFlagValue::BracketList => {
-                    let Some((start, end)) = next_slash_history_bracket_list(input, cursor)? else {
-                        return Ok(None);
-                    };
-                    Some((input[start..end].to_owned(), end))
-                }
             };
             if let Some((value, next_cursor)) = value {
                 parts.push(value);
@@ -443,16 +429,14 @@ fn extract_slash_history_options(
     }
     Ok(Some(SlashHistoryOptions {
         options: parts.join(" "),
-        for_each_template,
+        for_each_template: None,
     }))
 }
 
 fn slash_history_scan_mode(kind: &SlashCommandKind) -> SlashHistoryScanMode {
     match kind {
         SlashCommandKind::Git => SlashHistoryScanMode::Anywhere,
-        SlashCommandKind::AuditCodebase | SlashCommandKind::ForEachTemplate { .. } => {
-            SlashHistoryScanMode::UntilFreeText
-        }
+        SlashCommandKind::AuditCodebase => SlashHistoryScanMode::UntilFreeText,
         SlashCommandKind::WorkflowSelector { .. }
         | SlashCommandKind::InteractiveSelector { .. }
         | SlashCommandKind::ChatPicker(_)
@@ -460,6 +444,7 @@ fn slash_history_scan_mode(kind: &SlashCommandKind) -> SlashHistoryScanMode {
         | SlashCommandKind::Acp
         | SlashCommandKind::Exit
         | SlashCommandKind::ForEach
+        | SlashCommandKind::ForEachTemplate { .. }
         | SlashCommandKind::Backlog
         | SlashCommandKind::SuggestFeatures
         | SlashCommandKind::Serial
@@ -477,14 +462,6 @@ fn slash_history_flag_value(kind: &SlashCommandKind, flag: &str) -> Option<Slash
             "--deep" | "--yes" => Some(SlashHistoryFlagValue::None),
             _ => None,
         },
-        SlashCommandKind::ForEachTemplate { .. } | SlashCommandKind::ForEach => match flag {
-            "--depends-on" | "--from-prompt" | "--do" | "--max-items" => {
-                Some(SlashHistoryFlagValue::Word)
-            }
-            "--items" => Some(SlashHistoryFlagValue::BracketList),
-            "--serial" => Some(SlashHistoryFlagValue::None),
-            _ => None,
-        },
         SlashCommandKind::Backlog
         | SlashCommandKind::Serial
         | SlashCommandKind::WorkflowSelector { .. } => match flag {
@@ -498,7 +475,9 @@ fn slash_history_flag_value(kind: &SlashCommandKind, flag: &str) -> Option<Slash
             }
             _ => None,
         },
-        SlashCommandKind::InteractiveSelector { .. }
+        SlashCommandKind::ForEach
+        | SlashCommandKind::ForEachTemplate { .. }
+        | SlashCommandKind::InteractiveSelector { .. }
         | SlashCommandKind::ChatPicker(_)
         | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::Acp
@@ -506,14 +485,6 @@ fn slash_history_flag_value(kind: &SlashCommandKind, flag: &str) -> Option<Slash
         | SlashCommandKind::SuggestFeatures
         | SlashCommandKind::Terminal
         | SlashCommandKind::Skill { .. } => None,
-    }
-}
-
-fn for_each_template_for_flag(flag: &str) -> Option<ForEachTemplateKind> {
-    match flag {
-        "--items" => Some(ForEachTemplateKind::Items),
-        "--from-prompt" => Some(ForEachTemplateKind::FromPrompt),
-        _ => None,
     }
 }
 
@@ -575,32 +546,63 @@ fn next_slash_history_word(input: &str, start: usize) -> Result<Option<SlashHist
     }))
 }
 
-fn next_slash_history_bracket_list(input: &str, start: usize) -> Result<Option<(usize, usize)>> {
-    let mut cursor = skip_composer_syntax_whitespace(input, start);
-    if cursor >= input.len() || !input[cursor..].starts_with('[') {
-        return Ok(None);
-    }
+/// Hints only entries that pass the same token validation as submission, so a
+/// failed typo never replaces the last working `/for-each` hint.
+fn extract_for_each_history_options(input: &str) -> Option<SlashHistoryOptions> {
+    let tokens = scan_for_each_tokens(input, 0, true);
+    let command = parse_for_each_tokens(input, &tokens).ok()?;
+    let template = match command.source {
+        ForEachCommandSource::Literal(_) => ForEachTemplateKind::Items,
+        ForEachCommandSource::Prompt(_) => ForEachTemplateKind::FromPrompt,
+    };
 
-    let list_start = cursor;
-    cursor += '['.len_utf8();
-    let mut escaped = false;
-    while cursor < input.len() {
-        let ch = input[cursor..]
-            .chars()
-            .next()
-            .expect("cursor is within history input");
-        cursor += ch.len_utf8();
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            ']' => return Ok(Some((list_start, cursor))),
-            _ => {}
+    let mut parts = Vec::new();
+    for token in tokens {
+        match token {
+            ForEachToken::LeadingDependsOn {
+                value: Some(value), ..
+            } => {
+                parts.push("--depends-on".to_owned());
+                parts.push(value.span.slice(input).to_owned());
+            }
+            ForEachToken::Items {
+                value: ForEachItemsValue::BracketList { span, .. },
+                ..
+            } => {
+                parts.push("--items".to_owned());
+                parts.push(collapse_whitespace(span.slice(input)));
+            }
+            ForEachToken::PromptFlag { kind, value, .. } => {
+                parts.push(kind.flag().to_owned());
+                let raw_span = match value {
+                    ForEachPromptValue::Quoted { raw_span, .. } => Some(raw_span),
+                    ForEachPromptValue::Unquoted { span } => span,
+                    ForEachPromptValue::VerbatimAfterTerminator { span, .. } => {
+                        parts.push("--".to_owned());
+                        span
+                    }
+                };
+                parts.extend(raw_span.map(|span| collapse_whitespace(span.slice(input))));
+            }
+            ForEachToken::Serial { .. } => parts.push("--serial".to_owned()),
+            ForEachToken::MaxItems {
+                value: Some(value), ..
+            } => {
+                parts.push("--max-items".to_owned());
+                parts.push(value.span.slice(input).to_owned());
+            }
+            // Validation above rejects every remaining shape.
+            ForEachToken::LeadingDependsOn { value: None, .. }
+            | ForEachToken::Items { .. }
+            | ForEachToken::MaxItems { value: None, .. }
+            | ForEachToken::FlagPrefix { .. }
+            | ForEachToken::Other { .. } => return None,
         }
     }
-    bail!("slash history bracket list is missing a closing ']'");
+    Some(SlashHistoryOptions {
+        options: parts.join(" "),
+        for_each_template: Some(template),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -619,7 +621,7 @@ pub(in crate::tui) fn completed_slash_prompt(
         | SlashCommandKind::ForEachTemplate {
             template: ForEachTemplateKind::Items,
         } => {
-            let insertion = "/for-each --items [] --do 'Do {{item}}' ";
+            let insertion = "/for-each --items [] --do Do {{item}}";
             let prompt = format!("{}{}", &prompt[..leading_len], insertion);
             return CompletedSlashPrompt {
                 prompt,
@@ -629,11 +631,11 @@ pub(in crate::tui) fn completed_slash_prompt(
         SlashCommandKind::ForEachTemplate {
             template: ForEachTemplateKind::FromPrompt,
         } => {
-            let insertion = "/for-each --from-prompt '' --do 'Do {{item}}' ";
+            let insertion = "/for-each --from-prompt  --do Do {{item}}";
             let prompt = format!("{}{}", &prompt[..leading_len], insertion);
             return CompletedSlashPrompt {
                 prompt,
-                cursor: leading_len + "/for-each --from-prompt '".len(),
+                cursor: leading_len + "/for-each --from-prompt ".len(),
             };
         }
         _ => {}
@@ -680,64 +682,834 @@ pub(in crate::tui) fn slash_command_spec(prompt: &str) -> Result<Option<ProcessC
     Ok(Some(spec))
 }
 
-pub(in crate::tui) fn parse_for_each_command(args: &str) -> Result<ForEachCommand> {
-    let mut literal_items = None;
-    let mut from_prompt = None;
-    let mut prompt_template = None;
-    let mut serial = false;
-    let mut max_items = FOR_EACH_DEFAULT_MAX_ITEMS;
-    let mut parser = ForEachArgParser::new(args);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ForEachSpan {
+    pub(super) start: usize,
+    pub(super) end: usize,
+}
 
-    while let Some(flag) = parser.next_word()? {
-        match flag.as_str() {
+impl ForEachSpan {
+    pub(super) fn slice<'a>(&self, input: &'a str) -> &'a str {
+        &input[self.start..self.end]
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.start >= self.end
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ForEachSeenFlags {
+    pub(super) items: bool,
+    pub(super) from_prompt: bool,
+    pub(super) do_template: bool,
+    pub(super) serial: bool,
+    pub(super) max_items: bool,
+}
+
+impl ForEachSeenFlags {
+    pub(super) fn has_source(&self) -> bool {
+        self.items || self.from_prompt
+    }
+
+    pub(super) fn is_valid_remaining_flag(&self, token: &str) -> bool {
+        match token {
+            "--do" => !self.do_template,
+            "--items" | "--from-prompt" => !self.has_source(),
+            "--serial" => !self.serial,
+            "--max-items" => !self.max_items,
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_remaining_flag_prefix(&self, token: &str, leading_depends: bool) -> bool {
+        if token.len() <= 2 || !token.starts_with("--") {
+            return false;
+        }
+        const REMAINING_FLAGS: [&str; 5] = [
+            "--do",
+            "--items",
+            "--from-prompt",
+            "--serial",
+            "--max-items",
+        ];
+        REMAINING_FLAGS
+            .into_iter()
+            .filter(|flag| self.is_valid_remaining_flag(flag))
+            .chain(leading_depends.then_some("--depends-on"))
+            .any(|flag| flag.starts_with(token))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ForEachWordValue {
+    pub(super) span: ForEachSpan,
+    pub(super) quoted: Option<char>,
+    pub(super) closed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForEachPromptFlagKind {
+    FromPrompt,
+    Do,
+}
+
+impl ForEachPromptFlagKind {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::FromPrompt => "--from-prompt",
+            Self::Do => "--do",
+        }
+    }
+
+    fn missing_value_message(self) -> &'static str {
+        match self {
+            Self::FromPrompt => "--from-prompt requires a prompt",
+            Self::Do => "--do requires a prompt template",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForEachQuotedStatus {
+    Closed,
+    Unclosed(char),
+    TrailingCharsAfterClose,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForEachPromptValue {
+    Quoted {
+        quote: char,
+        raw_span: ForEachSpan,
+        status: ForEachQuotedStatus,
+    },
+    Unquoted {
+        span: Option<ForEachSpan>,
+    },
+    VerbatimAfterTerminator {
+        terminator_span: ForEachSpan,
+        span: Option<ForEachSpan>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForEachItemsValue {
+    Missing,
+    NotBracket,
+    BracketList {
+        span: ForEachSpan,
+        closed: bool,
+        trailing_non_whitespace: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForEachToken {
+    LeadingDependsOn {
+        flag_span: ForEachSpan,
+        value: Option<ForEachWordValue>,
+    },
+    Items {
+        flag_span: ForEachSpan,
+        value: ForEachItemsValue,
+    },
+    PromptFlag {
+        kind: ForEachPromptFlagKind,
+        flag_span: ForEachSpan,
+        value: ForEachPromptValue,
+    },
+    Serial {
+        flag_span: ForEachSpan,
+    },
+    MaxItems {
+        flag_span: ForEachSpan,
+        value: Option<ForEachWordValue>,
+    },
+    FlagPrefix {
+        span: ForEachSpan,
+    },
+    Other {
+        span: ForEachSpan,
+    },
+}
+
+pub(super) fn scan_for_each_tokens(
+    input: &str,
+    start: usize,
+    allow_leading_depends_on: bool,
+) -> Vec<ForEachToken> {
+    let mut tokens = Vec::new();
+    let mut cursor = clamp_to_char_boundary(input, start);
+    let mut seen = ForEachSeenFlags::default();
+    let mut leading_depends = allow_leading_depends_on;
+
+    while cursor < input.len() {
+        cursor = skip_composer_syntax_whitespace(input, cursor);
+        if cursor >= input.len() {
+            break;
+        }
+        let token_start = cursor;
+        let token_end = next_for_each_token_end(input, cursor);
+        let raw = &input[token_start..token_end];
+        let flag_span = ForEachSpan {
+            start: token_start,
+            end: token_end,
+        };
+        cursor = token_end;
+
+        if leading_depends && raw == "--depends-on" {
+            let (value, next_cursor) = scan_for_each_word_value(input, cursor);
+            tokens.push(ForEachToken::LeadingDependsOn { flag_span, value });
+            cursor = next_cursor;
+            continue;
+        }
+
+        match raw {
             "--items" => {
-                reject_duplicate_flag(&literal_items, "--items")?;
-                literal_items = Some(parser.next_items()?);
+                leading_depends = false;
+                seen.items = true;
+                let (value, next_cursor) = scan_for_each_items_value(input, cursor);
+                tokens.push(ForEachToken::Items { flag_span, value });
+                cursor = next_cursor;
             }
-            "--from-prompt" => {
-                reject_duplicate_flag(&from_prompt, "--from-prompt")?;
-                let value = parser
-                    .next_word()?
-                    .ok_or_else(|| anyhow!("--from-prompt requires a prompt"))?;
-                let value = value.trim();
-                if value.is_empty() {
-                    bail!("--from-prompt cannot be blank");
-                }
-                from_prompt = Some(value.to_owned());
-            }
-            "--do" => {
-                reject_duplicate_flag(&prompt_template, "--do")?;
-                let value = parser
-                    .next_word()?
-                    .ok_or_else(|| anyhow!("--do requires a prompt template"))?;
-                let value = value.trim();
-                if value.is_empty() {
-                    bail!("--do cannot be blank");
-                }
-                if !value.contains(FOR_EACH_ITEM_PLACEHOLDER) {
-                    bail!("--do must include {FOR_EACH_ITEM_PLACEHOLDER}");
-                }
-                prompt_template = Some(value.to_owned());
+            "--from-prompt" | "--do" => {
+                leading_depends = false;
+                let kind = if raw == "--from-prompt" {
+                    seen.from_prompt = true;
+                    ForEachPromptFlagKind::FromPrompt
+                } else {
+                    seen.do_template = true;
+                    ForEachPromptFlagKind::Do
+                };
+                let (value, next_cursor) = scan_for_each_prompt_value(input, cursor, &seen);
+                tokens.push(ForEachToken::PromptFlag {
+                    kind,
+                    flag_span,
+                    value,
+                });
+                cursor = next_cursor;
             }
             "--serial" => {
+                leading_depends = false;
+                seen.serial = true;
+                tokens.push(ForEachToken::Serial { flag_span });
+            }
+            "--max-items" => {
+                leading_depends = false;
+                seen.max_items = true;
+                let (value, next_cursor) = scan_for_each_word_value(input, cursor);
+                tokens.push(ForEachToken::MaxItems { flag_span, value });
+                cursor = next_cursor;
+            }
+            _ => {
+                let is_prefix = seen.is_remaining_flag_prefix(raw, leading_depends);
+                leading_depends = false;
+                if is_prefix {
+                    tokens.push(ForEachToken::FlagPrefix { span: flag_span });
+                } else {
+                    tokens.push(ForEachToken::Other { span: flag_span });
+                }
+            }
+        }
+    }
+    tokens
+}
+
+fn next_for_each_token_end(input: &str, start: usize) -> usize {
+    input[start..]
+        .find(char::is_whitespace)
+        .map_or(input.len(), |offset| start + offset)
+}
+
+fn is_for_each_known_flag(raw: &str) -> bool {
+    matches!(
+        raw,
+        "--items" | "--from-prompt" | "--do" | "--serial" | "--max-items" | "--depends-on"
+    )
+}
+
+fn scan_for_each_word_value(input: &str, start: usize) -> (Option<ForEachWordValue>, usize) {
+    let cursor = skip_composer_syntax_whitespace(input, start);
+    if cursor >= input.len() {
+        return (None, cursor);
+    }
+    let first = input[cursor..].chars().next().expect("cursor within input");
+    if matches!(first, '\'' | '"') {
+        let (pos, closed) = scan_for_each_quoted_end(input, cursor, first);
+        let value_end = if closed && is_followed_by_non_whitespace(input, pos) {
+            next_for_each_token_end(input, pos)
+        } else {
+            pos
+        };
+        return (
+            Some(ForEachWordValue {
+                span: ForEachSpan {
+                    start: cursor,
+                    end: value_end,
+                },
+                quoted: Some(first),
+                closed,
+            }),
+            value_end,
+        );
+    }
+    let token_end = next_for_each_token_end(input, cursor);
+    let raw = &input[cursor..token_end];
+    if is_for_each_known_flag(raw) || raw == "--" {
+        return (None, cursor);
+    }
+    (
+        Some(ForEachWordValue {
+            span: ForEachSpan {
+                start: cursor,
+                end: token_end,
+            },
+            quoted: None,
+            closed: true,
+        }),
+        token_end,
+    )
+}
+
+fn scan_for_each_items_value(input: &str, start: usize) -> (ForEachItemsValue, usize) {
+    let cursor = skip_composer_syntax_whitespace(input, start);
+    if cursor >= input.len() {
+        return (ForEachItemsValue::Missing, cursor);
+    }
+    let token_end = next_for_each_token_end(input, cursor);
+    let raw = &input[cursor..token_end];
+    if !raw.starts_with('[') {
+        if is_for_each_known_flag(raw) || raw == "--" {
+            return (ForEachItemsValue::Missing, cursor);
+        }
+        return (ForEachItemsValue::NotBracket, cursor);
+    }
+
+    let list_start = cursor;
+    let mut pos = cursor + '['.len_utf8();
+    let mut escaped = false;
+    let mut closed = false;
+    let mut list_end = input.len();
+    while pos < input.len() {
+        let ch = input[pos..].chars().next().expect("cursor within input");
+        pos += ch.len_utf8();
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            ']' => {
+                closed = true;
+                list_end = pos;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let span = ForEachSpan {
+        start: list_start,
+        end: list_end,
+    };
+    let trailing_non_whitespace = closed && is_followed_by_non_whitespace(input, list_end);
+    (
+        ForEachItemsValue::BracketList {
+            span,
+            closed,
+            trailing_non_whitespace,
+        },
+        list_end,
+    )
+}
+
+/// Returns the byte after the closing `quote` (or the input end) and whether it
+/// closed. A backslash always skips the next character, matching
+/// `unescape_for_each_quoted`.
+fn scan_for_each_quoted_end(input: &str, start: usize, quote: char) -> (usize, bool) {
+    let content_start = start + quote.len_utf8();
+    let mut escaped = false;
+    for (offset, ch) in input[content_start..].char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return (content_start + offset + ch.len_utf8(), true);
+        }
+    }
+    (input.len(), false)
+}
+
+fn is_followed_by_non_whitespace(input: &str, position: usize) -> bool {
+    input[position..]
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_whitespace())
+}
+
+fn is_for_each_terminator_at(input: &str, cursor: usize) -> bool {
+    input[cursor..].starts_with("--")
+        && input[cursor + 2..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+}
+
+fn trim_for_each_span(input: &str, start: usize, end: usize) -> Option<ForEachSpan> {
+    let mut start = start.min(input.len());
+    let mut end = end.min(input.len());
+    while start < end {
+        let ch = input[start..].chars().next().expect("start within input");
+        if !ch.is_whitespace() {
+            break;
+        }
+        start += ch.len_utf8();
+    }
+    while end > start {
+        let ch = input[..end].chars().next_back().expect("end within input");
+        if !ch.is_whitespace() {
+            break;
+        }
+        end -= ch.len_utf8();
+    }
+    (start < end).then_some(ForEachSpan { start, end })
+}
+
+fn scan_for_each_prompt_value(
+    input: &str,
+    start: usize,
+    seen: &ForEachSeenFlags,
+) -> (ForEachPromptValue, usize) {
+    let cursor = skip_composer_syntax_whitespace(input, start);
+    if cursor >= input.len() {
+        return (ForEachPromptValue::Unquoted { span: None }, input.len());
+    }
+    if is_for_each_terminator_at(input, cursor) {
+        let terminator_span = ForEachSpan {
+            start: cursor,
+            end: cursor + 2,
+        };
+        let span = trim_for_each_span(input, cursor + 2, input.len());
+        return (
+            ForEachPromptValue::VerbatimAfterTerminator {
+                terminator_span,
+                span,
+            },
+            input.len(),
+        );
+    }
+    let first = input[cursor..].chars().next().expect("cursor within input");
+    if matches!(first, '\'' | '"') {
+        let (end, closed) = scan_for_each_quoted_end(input, cursor, first);
+        let status = if !closed {
+            ForEachQuotedStatus::Unclosed(first)
+        } else if is_followed_by_non_whitespace(input, end) {
+            ForEachQuotedStatus::TrailingCharsAfterClose
+        } else {
+            ForEachQuotedStatus::Closed
+        };
+        let value = ForEachPromptValue::Quoted {
+            quote: first,
+            raw_span: ForEachSpan { start: cursor, end },
+            status,
+        };
+        return (value, end);
+    }
+    let (span, next_cursor) = scan_for_each_unquoted_prompt_value(input, cursor, seen);
+    (ForEachPromptValue::Unquoted { span }, next_cursor)
+}
+
+fn scan_for_each_unquoted_prompt_value(
+    input: &str,
+    value_start: usize,
+    seen: &ForEachSeenFlags,
+) -> (Option<ForEachSpan>, usize) {
+    let mut cursor = value_start;
+    let mut at_word_start = true;
+    let mut line_start_spaces: Option<usize> = Some(0);
+    let mut failed_fence_min_len: Option<usize> = None;
+    let mut paragraph_end: Option<usize> = None;
+    let mut failed_inline_lens = BTreeSet::new();
+
+    while cursor < input.len() {
+        let ch = input[cursor..].chars().next().expect("cursor within input");
+        if ch.is_whitespace() {
+            cursor += ch.len_utf8();
+            match ch {
+                '\n' => line_start_spaces = Some(0),
+                ' ' => {
+                    if let Some(count) = line_start_spaces {
+                        line_start_spaces = Some(count + 1);
+                    }
+                }
+                _ => line_start_spaces = None,
+            }
+            at_word_start = true;
+            continue;
+        }
+
+        if at_word_start {
+            let token_end = next_for_each_token_end(input, cursor);
+            if seen.is_valid_remaining_flag(&input[cursor..token_end]) {
+                break;
+            }
+            at_word_start = false;
+        }
+
+        if ch == '`' {
+            let run_start = cursor;
+            let mut run_end = cursor;
+            while run_end < input.len() && input.as_bytes()[run_end] == b'`' {
+                run_end += 1;
+            }
+            let k = run_end - run_start;
+            let mut jump_to = None;
+
+            if k >= 3
+                && line_start_spaces.is_some_and(|count| count <= 3)
+                && !for_each_line_remainder_has_backtick(input, run_end)
+                && failed_fence_min_len.is_none_or(|failed| k < failed)
+            {
+                if let Some(closing_end) = find_for_each_closing_fence(input, run_end, k) {
+                    jump_to = Some(closing_end);
+                } else {
+                    failed_fence_min_len = Some(k);
+                }
+            }
+
+            if jump_to.is_none() {
+                let end = match paragraph_end {
+                    Some(end) if cursor <= end => end,
+                    _ => {
+                        failed_inline_lens.clear();
+                        let end = for_each_paragraph_end(input, cursor);
+                        paragraph_end = Some(end);
+                        end
+                    }
+                };
+                if !failed_inline_lens.contains(&k) {
+                    if let Some(closing_end) =
+                        find_for_each_exact_backtick_run(input, run_end, end, k)
+                    {
+                        jump_to = Some(closing_end);
+                    } else {
+                        failed_inline_lens.insert(k);
+                    }
+                }
+            }
+
+            cursor = jump_to.unwrap_or(run_end);
+            line_start_spaces = None;
+            at_word_start = false;
+            continue;
+        }
+
+        cursor += ch.len_utf8();
+        line_start_spaces = None;
+    }
+
+    let span = trim_for_each_span(input, value_start, cursor);
+    (span, cursor)
+}
+
+fn for_each_line_remainder_has_backtick(input: &str, from: usize) -> bool {
+    let line_end = input[from..]
+        .find('\n')
+        .map_or(input.len(), |offset| from + offset);
+    input[from..line_end].contains('`')
+}
+
+fn find_for_each_closing_fence(input: &str, from: usize, min_ticks: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let first_newline = input[from..].find('\n')?;
+    let mut line_start = from + first_newline + 1;
+    while line_start < bytes.len() {
+        let mut pos = line_start;
+        let mut spaces = 0;
+        while spaces < 4 && pos < bytes.len() && bytes[pos] == b' ' {
+            spaces += 1;
+            pos += 1;
+        }
+        if spaces <= 3 {
+            let ticks_start = pos;
+            while pos < bytes.len() && bytes[pos] == b'`' {
+                pos += 1;
+            }
+            if pos - ticks_start >= min_ticks {
+                let mut check = pos;
+                let mut valid = true;
+                while check < bytes.len() {
+                    match bytes[check] {
+                        b'\n' => break,
+                        b' ' | b'\t' | b'\r' => check += 1,
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid {
+                    return Some(pos);
+                }
+            }
+        }
+        let offset = input[line_start..].find('\n')?;
+        line_start += offset + 1;
+    }
+    None
+}
+
+fn find_for_each_exact_backtick_run(
+    input: &str,
+    from: usize,
+    limit: usize,
+    run_len: usize,
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut pos = from;
+    let limit = limit.min(bytes.len());
+    while pos < limit {
+        if bytes[pos] == b'`' {
+            let start = pos;
+            while pos < limit && bytes[pos] == b'`' {
+                pos += 1;
+            }
+            if pos - start == run_len {
+                return Some(pos);
+            }
+        } else {
+            let offset = input[pos..limit].find('`')?;
+            pos += offset;
+        }
+    }
+    None
+}
+
+fn for_each_paragraph_end(input: &str, from: usize) -> usize {
+    let bytes = input.as_bytes();
+    let mut index = from.min(bytes.len());
+    while index < bytes.len() {
+        if let Some(mut pos) = for_each_skip_newline(bytes, index) {
+            while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+                pos += 1;
+            }
+            if for_each_skip_newline(bytes, pos).is_some() {
+                return index;
+            }
+        }
+        index += 1;
+    }
+    input.len()
+}
+
+fn for_each_skip_newline(bytes: &[u8], position: usize) -> Option<usize> {
+    if position >= bytes.len() {
+        return None;
+    }
+    if bytes[position] == b'\r' {
+        (position + 1 < bytes.len() && bytes[position + 1] == b'\n').then_some(position + 2)
+    } else if bytes[position] == b'\n' {
+        Some(position + 1)
+    } else {
+        None
+    }
+}
+
+fn unescape_for_each_quoted(raw: &str, quote: char) -> String {
+    let content = raw
+        .strip_prefix(quote)
+        .and_then(|value| value.strip_suffix(quote))
+        .unwrap_or(raw);
+    let mut result = String::with_capacity(content.len());
+    let mut chars = content.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(next) if next == quote || next == '\\' => result.push(next),
+                Some(next) => {
+                    result.push('\\');
+                    result.push(next);
+                }
+                None => result.push('\\'),
+            }
+        } else {
+            result.push(ch);
+        }
+    }
+    result
+}
+
+fn extract_for_each_prompt_value(
+    input: &str,
+    kind: ForEachPromptFlagKind,
+    value: ForEachPromptValue,
+) -> Result<String> {
+    let flag = kind.flag();
+    let text = match value {
+        ForEachPromptValue::Quoted {
+            quote,
+            raw_span,
+            status,
+        } => {
+            match status {
+                ForEachQuotedStatus::Closed => {}
+                ForEachQuotedStatus::Unclosed(missing) => {
+                    bail!("/for-each parse failed: missing closing {missing} quote");
+                }
+                ForEachQuotedStatus::TrailingCharsAfterClose => {
+                    bail!("{flag} quoted value must be followed by whitespace");
+                }
+            }
+            unescape_for_each_quoted(raw_span.slice(input), quote)
+        }
+        ForEachPromptValue::Unquoted { span } => {
+            let Some(span) = span else {
+                bail!("{}", kind.missing_value_message());
+            };
+            span.slice(input).to_owned()
+        }
+        ForEachPromptValue::VerbatimAfterTerminator { span, .. } => {
+            let Some(span) = span else {
+                bail!("{flag} cannot be blank");
+            };
+            span.slice(input).to_owned()
+        }
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("{flag} cannot be blank");
+    }
+    Ok(text.to_owned())
+}
+
+fn extract_for_each_word_value(input: &str, flag: &str, value: ForEachWordValue) -> Result<String> {
+    let raw = value.span.slice(input);
+    let decoded = match value.quoted {
+        Some(quote) => {
+            if !value.closed {
+                bail!("/for-each parse failed: missing closing {quote} quote");
+            }
+            unescape_for_each_quoted(raw, quote)
+        }
+        None => raw.to_owned(),
+    };
+    if decoded.trim().is_empty() {
+        bail!("{flag} cannot be blank");
+    }
+    Ok(decoded)
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    let mut result = String::new();
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            pending_space = !result.is_empty();
+        } else {
+            if pending_space {
+                result.push(' ');
+                pending_space = false;
+            }
+            result.push(ch);
+        }
+    }
+    result
+}
+
+pub(in crate::tui) fn parse_for_each_command(args: &str) -> Result<ForEachCommand> {
+    parse_for_each_tokens(args, &scan_for_each_tokens(args, 0, false))
+}
+
+/// Validates scanned `/for-each` tokens. Submission scans after leading
+/// dependencies were stripped; history hints scan them in place, so leading
+/// `--depends-on` values must name task UUIDs here.
+fn parse_for_each_tokens(args: &str, tokens: &[ForEachToken]) -> Result<ForEachCommand> {
+    let mut literal_items: Option<Vec<String>> = None;
+    let mut from_prompt: Option<String> = None;
+    let mut prompt_template: Option<String> = None;
+    let mut serial = false;
+    let mut max_items: Option<usize> = None;
+
+    for &token in tokens {
+        match token {
+            ForEachToken::LeadingDependsOn { value, .. } => {
+                let value = value.ok_or_else(|| anyhow!("--depends-on requires a task id"))?;
+                let raw = extract_for_each_word_value(args, "--depends-on", value)?;
+                raw.parse::<Uuid>()
+                    .with_context(|| format!("--depends-on requires a task id, got '{raw}'"))?;
+            }
+            ForEachToken::Items { value, .. } => {
+                reject_duplicate_flag(&literal_items, "--items")?;
+                let raw = match value {
+                    ForEachItemsValue::Missing => {
+                        bail!("--items requires a bracket list");
+                    }
+                    ForEachItemsValue::NotBracket => {
+                        bail!("--items value must begin with '['");
+                    }
+                    ForEachItemsValue::BracketList {
+                        span,
+                        closed,
+                        trailing_non_whitespace,
+                    } => {
+                        if !closed {
+                            bail!("--items is missing a closing ']'");
+                        }
+                        if trailing_non_whitespace {
+                            bail!("--items bracket list must be followed by whitespace");
+                        }
+                        span.slice(args)
+                    }
+                };
+                literal_items = Some(parse_for_each_items(raw)?);
+            }
+            ForEachToken::PromptFlag {
+                kind: kind @ ForEachPromptFlagKind::FromPrompt,
+                value,
+                ..
+            } => {
+                reject_duplicate_flag(&from_prompt, kind.flag())?;
+                from_prompt = Some(extract_for_each_prompt_value(args, kind, value)?);
+            }
+            ForEachToken::PromptFlag {
+                kind: kind @ ForEachPromptFlagKind::Do,
+                value,
+                ..
+            } => {
+                reject_duplicate_flag(&prompt_template, kind.flag())?;
+                let template = extract_for_each_prompt_value(args, kind, value)?;
+                if !template.contains(FOR_EACH_ITEM_PLACEHOLDER) {
+                    bail!("--do must include {FOR_EACH_ITEM_PLACEHOLDER}");
+                }
+                prompt_template = Some(template);
+            }
+            ForEachToken::Serial { .. } => {
                 if serial {
                     bail!("--serial was provided more than once");
                 }
                 serial = true;
             }
-            "--max-items" => {
-                let value = parser
-                    .next_word()?
-                    .ok_or_else(|| anyhow!("--max-items requires a positive integer"))?;
-                max_items = value
+            ForEachToken::MaxItems { value, .. } => {
+                reject_duplicate_flag(&max_items, "--max-items")?;
+                let value =
+                    value.ok_or_else(|| anyhow!("--max-items requires a positive integer"))?;
+                let raw = extract_for_each_word_value(args, "--max-items", value)?;
+                let parsed = raw
                     .parse::<usize>()
                     .with_context(|| "--max-items requires a positive integer")?;
-                if max_items == 0 {
+                if parsed == 0 {
                     bail!("--max-items must be greater than zero");
                 }
+                max_items = Some(parsed);
             }
-            _ if flag.starts_with("--") => bail!("unknown /for-each flag '{flag}'"),
-            _ => bail!("unexpected /for-each argument '{flag}'"),
+            ForEachToken::FlagPrefix { span } | ForEachToken::Other { span } => {
+                let raw = span.slice(args);
+                if raw.starts_with("--") {
+                    bail!("unknown /for-each flag '{raw}'");
+                }
+                bail!("unexpected /for-each argument '{raw}'");
+            }
         }
     }
 
@@ -753,7 +1525,7 @@ pub(in crate::tui) fn parse_for_each_command(args: &str) -> Result<ForEachComman
         source,
         prompt_template,
         serial,
-        max_items,
+        max_items: max_items.unwrap_or(FOR_EACH_DEFAULT_MAX_ITEMS),
     })
 }
 
@@ -948,39 +1720,6 @@ impl<'a> ForEachArgParser<'a> {
             bail!("/for-each parse failed: missing closing {quote_char} quote");
         }
         Ok(started.then_some(word))
-    }
-
-    fn next_items(&mut self) -> Result<Vec<String>> {
-        self.skip_whitespace();
-        if self.position >= self.input.len() {
-            bail!("--items requires a bracket list");
-        }
-        if !self.input[self.position..].starts_with('[') {
-            bail!("--items value must begin with '['");
-        }
-
-        let start = self.position;
-        self.position += '['.len_utf8();
-        let mut escaped = false;
-        while let Some(ch) = self.peek_char() {
-            self.advance_char(ch);
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match ch {
-                '\\' => escaped = true,
-                ']' => {
-                    let raw = &self.input[start..self.position];
-                    if self.peek_char().is_some_and(|next| !next.is_whitespace()) {
-                        bail!("--items bracket list must be followed by whitespace");
-                    }
-                    return parse_for_each_items(raw);
-                }
-                _ => {}
-            }
-        }
-        bail!("--items is missing a closing ']'");
     }
 
     fn skip_whitespace(&mut self) {
@@ -1442,6 +2181,545 @@ mod tests {
             r#"--items [one] --do 'Do {{item}}' --parallel --serial"#,
         ] {
             assert!(parse_for_each_command(args).is_err(), "{args}");
+        }
+    }
+
+    fn for_each_template_command(template: ForEachTemplateKind) -> SlashCommandMetadata {
+        SlashCommandMetadata {
+            name: "/for-each".to_owned(),
+            description: String::new(),
+            kind: SlashCommandKind::ForEachTemplate { template },
+        }
+    }
+
+    fn for_each_command() -> SlashCommandMetadata {
+        SlashCommandMetadata {
+            name: "/for-each".to_owned(),
+            description: String::new(),
+            kind: SlashCommandKind::ForEach,
+        }
+    }
+
+    #[test]
+    fn for_each_parser_accepts_quote_free_items_and_templates() {
+        let command = parse_for_each_command(
+            r#"--items [auth, billing] --do Update {{item}}'s docs and don't break "v1" APIs"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Literal(vec!["auth".to_owned(), "billing".to_owned()])
+        );
+        assert_eq!(
+            command.prompt_template,
+            r#"Update {{item}}'s docs and don't break "v1" APIs"#
+        );
+        assert!(!command.serial);
+        assert_eq!(command.max_items, FOR_EACH_DEFAULT_MAX_ITEMS);
+    }
+
+    #[test]
+    fn for_each_parser_accepts_quote_free_prompt_and_template_special_characters() {
+        let source_prompt = "Find 'static usages, C:\\Users\\dev\\notes, JSON {\"a\": \"b\"}, and don't break \"v1\"\nline two with --release flags";
+        let args = format!(
+            "--from-prompt {source_prompt} --do Update {{{{item}}}}'s docs and don't break \"v1\" APIs --serial --max-items 5"
+        );
+        let command = parse_for_each_command(&args).unwrap();
+
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Prompt(source_prompt.to_owned())
+        );
+        assert_eq!(
+            command.prompt_template,
+            "Update {{item}}'s docs and don't break \"v1\" APIs"
+        );
+        assert!(command.serial);
+        assert_eq!(command.max_items, 5);
+    }
+
+    #[test]
+    fn for_each_parser_allows_remaining_flags_after_quote_free_values() {
+        let command = parse_for_each_command(
+            "--from-prompt List forms --do Do {{item}} --serial --max-items 5",
+        )
+        .unwrap();
+
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Prompt("List forms".to_owned())
+        );
+        assert_eq!(command.prompt_template, "Do {{item}}");
+        assert!(command.serial);
+        assert_eq!(command.max_items, 5);
+    }
+
+    #[test]
+    fn for_each_parser_keeps_seen_flags_literal_inside_unquoted_prompts() {
+        let command = parse_for_each_command(
+            "--serial --max-items 5 --items [a] --do Handle --serial, --max-items, --from-prompt, and --do for {{item}}",
+        )
+        .unwrap();
+        assert_eq!(
+            command.prompt_template,
+            "Handle --serial, --max-items, --from-prompt, and --do for {{item}}"
+        );
+        assert!(command.serial);
+        assert_eq!(command.max_items, 5);
+
+        let command =
+            parse_for_each_command("--from-prompt List --items [a] --do Do {{item}}").unwrap();
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Prompt("List --items [a]".to_owned())
+        );
+        assert_eq!(command.prompt_template, "Do {{item}}");
+
+        for args in [
+            "--items [a] --from-prompt list --do Do {{item}}",
+            "--from-prompt 'list' --items [a] --do 'Do {{item}}'",
+        ] {
+            let error = parse_for_each_command(args).unwrap_err().to_string();
+            assert!(
+                error.contains("use either --items or --from-prompt"),
+                "{args}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn for_each_parser_ignores_flags_inside_inline_code_spans() {
+        let cases = [
+            (
+                "--from-prompt List `--serial` forms --do Do {{item}}",
+                "List `--serial` forms",
+            ),
+            (
+                "--from-prompt Run `cmd --serial --max-items 5` now --do Do {{item}}",
+                "Run `cmd --serial --max-items 5` now",
+            ),
+            (
+                "--from-prompt Use ``code ` --serial`` now --do Do {{item}}",
+                "Use ``code ` --serial`` now",
+            ),
+        ];
+        for (args, expected) in cases {
+            let command = parse_for_each_command(args).unwrap();
+            assert_eq!(
+                command.source,
+                ForEachCommandSource::Prompt(expected.to_owned()),
+                "{args}"
+            );
+            assert!(!command.serial, "{args}");
+            assert_eq!(command.max_items, FOR_EACH_DEFAULT_MAX_ITEMS, "{args}");
+            assert_eq!(command.prompt_template, "Do {{item}}", "{args}");
+        }
+    }
+
+    #[test]
+    fn for_each_parser_ignores_flags_inside_fenced_code_blocks() {
+        let command = parse_for_each_command(
+            "--from-prompt ```\nline with --serial\n\ninner ` backtick\n``\n```\nList crates --do Do {{item}}",
+        )
+        .unwrap();
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Prompt(
+                "```\nline with --serial\n\ninner ` backtick\n``\n```\nList crates".to_owned()
+            )
+        );
+        assert!(!command.serial);
+        assert_eq!(command.prompt_template, "Do {{item}}");
+
+        let command = parse_for_each_command(
+            "--from-prompt Intro\n   ```\n--serial\n   ````\nAfter fence --serial --do Do {{item}}",
+        )
+        .unwrap();
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Prompt(
+                "Intro\n   ```\n--serial\n   ````\nAfter fence".to_owned()
+            )
+        );
+        assert!(command.serial);
+        assert_eq!(command.prompt_template, "Do {{item}}");
+
+        let command =
+            parse_for_each_command("--items [a] --do ```\n--serial\n```\nDo {{item}} --serial")
+                .unwrap();
+        assert_eq!(command.prompt_template, "```\n--serial\n```\nDo {{item}}");
+        assert!(command.serial);
+    }
+
+    #[test]
+    fn for_each_parser_does_not_let_unmatched_backticks_swallow_flags() {
+        let command =
+            parse_for_each_command("--from-prompt List ` stray --serial --do Do {{item}}").unwrap();
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Prompt("List ` stray".to_owned())
+        );
+        assert!(command.serial);
+        assert_eq!(command.prompt_template, "Do {{item}}");
+
+        let command =
+            parse_for_each_command("--from-prompt ```\nList --serial --do Do {{item}}").unwrap();
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Prompt("```\nList".to_owned())
+        );
+        assert!(command.serial);
+        assert_eq!(command.prompt_template, "Do {{item}}");
+
+        let input = "--from-prompt `List\n\n--serial and closing` --do Do {{item}}";
+        let tokens = scan_for_each_tokens(input, 0, false);
+        match tokens.first().copied() {
+            Some(ForEachToken::PromptFlag {
+                value: ForEachPromptValue::Unquoted { span: Some(span) },
+                ..
+            }) => assert_eq!(span.slice(input), "`List"),
+            other => panic!("unexpected first token {other:?}"),
+        }
+        assert!(matches!(
+            tokens.get(1).copied(),
+            Some(ForEachToken::Serial { .. })
+        ));
+    }
+
+    #[test]
+    fn for_each_parser_supports_standalone_terminator() {
+        let command = parse_for_each_command(
+            r#"--from-prompt List crates --do -- Fix --serial and "quoted" start for {{item}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Prompt("List crates".to_owned())
+        );
+        assert_eq!(
+            command.prompt_template,
+            r#"Fix --serial and "quoted" start for {{item}}"#
+        );
+        assert!(!command.serial);
+
+        let command = parse_for_each_command(
+            r#"--from-prompt List crates --do -- "quoted" start for {{item}}"#,
+        )
+        .unwrap();
+        assert_eq!(command.prompt_template, r#""quoted" start for {{item}}"#);
+
+        for args in [
+            "--items [a] --do --",
+            "--from-prompt --",
+            "--from-prompt -- --do Do {{item}}",
+            "--from-prompt -- List crates --do Do {{item}}",
+        ] {
+            assert!(parse_for_each_command(args).is_err(), "{args}");
+        }
+
+        let command =
+            parse_for_each_command("--do Do {{item}} --from-prompt -- List --serial crates")
+                .unwrap();
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Prompt("List --serial crates".to_owned())
+        );
+        assert_eq!(command.prompt_template, "Do {{item}}");
+        assert!(!command.serial);
+    }
+
+    #[test]
+    fn for_each_parser_rejects_blank_unquoted_values_before_remaining_flags() {
+        for args in [
+            "--from-prompt  --do Do {{item}}",
+            "--items [a] --do --serial",
+            "--from-prompt --do Do {{item}}",
+            "--items [a] --from-prompt  --do Do {{item}}",
+        ] {
+            assert!(parse_for_each_command(args).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn for_each_parser_rejects_duplicate_max_items_but_keeps_seen_flag_in_prompt() {
+        let error =
+            parse_for_each_command("--items [a] --do Do {{item}} --max-items 5 --max-items 3")
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("provided more than once"), "{error}");
+
+        let command = parse_for_each_command(
+            "--items [a] --max-items 5 --do Use --max-items once for {{item}}",
+        )
+        .unwrap();
+        assert_eq!(command.max_items, 5);
+        assert_eq!(command.prompt_template, "Use --max-items once for {{item}}");
+    }
+
+    #[test]
+    fn for_each_parser_preserves_explicit_quote_compatibility() {
+        let command =
+            parse_for_each_command(r#"--items [a] --do 'It\'s \\fine {{item}} \n C:\Users\dev'"#)
+                .unwrap();
+        assert_eq!(
+            command.prompt_template,
+            "It's \\fine {{item}} \\n C:\\Users\\dev"
+        );
+
+        let command = parse_for_each_command(
+            r#"--from-prompt "don't \"quotes\" at C:\Users\dev \d+ \n" --do "Do {{item}} \\ and \"ok\" done""#,
+        )
+        .unwrap();
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Prompt("don't \"quotes\" at C:\\Users\\dev \\d+ \\n".to_owned())
+        );
+        assert_eq!(command.prompt_template, "Do {{item}} \\ and \"ok\" done");
+
+        let command = parse_for_each_command(
+            r#"--from-prompt 'C:\Users\dev\files' --do 'Write C:\Users\dev\{{item}}'"#,
+        )
+        .unwrap();
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Prompt(r"C:\Users\dev\files".to_owned())
+        );
+        assert_eq!(command.prompt_template, r"Write C:\Users\dev\{{item}}");
+
+        for args in [
+            r#"--items [a] --do 'Do {{item}}"#,
+            r#"--items [a] --do "Do {{item}}"#,
+        ] {
+            let error = parse_for_each_command(args).unwrap_err().to_string();
+            assert!(error.contains("missing closing"), "{args}: {error}");
+        }
+
+        let error = parse_for_each_command("--items [a] --do 'Do {{item}}'extra")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must be followed by whitespace"), "{error}");
+
+        assert!(parse_for_each_command("--items [one] --do 'Do {{item}}' --parallel").is_err());
+    }
+
+    #[test]
+    fn for_each_parser_handles_unicode_values_and_scanner_clamps_start() {
+        let command = parse_for_each_command(
+            "--from-prompt café 🎉 \"smart\" --do Fix {{item}}'s café --serial",
+        )
+        .unwrap();
+        assert_eq!(
+            command.source,
+            ForEachCommandSource::Prompt("café 🎉 \"smart\"".to_owned())
+        );
+        assert_eq!(command.prompt_template, "Fix {{item}}'s café");
+        assert!(command.serial);
+
+        let input =
+            "--items [é, 日本] --from-prompt café 🎉 \"smart\" --do Fix {{item}}'s café --serial";
+        for start in 0..=input.len() {
+            let tokens = scan_for_each_tokens(input, start, true);
+            for token in tokens {
+                let mut spans = Vec::new();
+                match token {
+                    ForEachToken::LeadingDependsOn { flag_span, value } => {
+                        spans.push(flag_span);
+                        if let Some(value) = value {
+                            spans.push(value.span);
+                        }
+                    }
+                    ForEachToken::Items { flag_span, value } => {
+                        spans.push(flag_span);
+                        if let ForEachItemsValue::BracketList { span, .. } = value {
+                            spans.push(span);
+                        }
+                    }
+                    ForEachToken::PromptFlag {
+                        flag_span, value, ..
+                    } => {
+                        spans.push(flag_span);
+                        match value {
+                            ForEachPromptValue::Quoted { raw_span, .. } => spans.push(raw_span),
+                            ForEachPromptValue::Unquoted { span: Some(span) } => spans.push(span),
+                            ForEachPromptValue::VerbatimAfterTerminator {
+                                terminator_span,
+                                span,
+                            } => {
+                                spans.push(terminator_span);
+                                if let Some(span) = span {
+                                    spans.push(span);
+                                }
+                            }
+                            ForEachPromptValue::Unquoted { span: None } => {}
+                        }
+                    }
+                    ForEachToken::Serial { flag_span } => spans.push(flag_span),
+                    ForEachToken::MaxItems { flag_span, value } => {
+                        spans.push(flag_span);
+                        if let Some(value) = value {
+                            spans.push(value.span);
+                        }
+                    }
+                    ForEachToken::FlagPrefix { span } | ForEachToken::Other { span } => {
+                        spans.push(span);
+                    }
+                }
+                for span in spans {
+                    assert!(input.is_char_boundary(span.start), "{input:?} {span:?}");
+                    assert!(input.is_char_boundary(span.end), "{input:?} {span:?}");
+                    assert!(span.start <= span.end, "{input:?} {span:?}");
+                    assert!(span.end <= input.len(), "{input:?} {span:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completed_slash_prompt_uses_quote_free_for_each_templates() {
+        let expected_items = "/for-each --items [] --do Do {{item}}";
+        let expected_from_prompt = "/for-each --from-prompt  --do Do {{item}}";
+        for (prefix, leading_len) in [("", 0), ("  ", 2)] {
+            let prompt = format!("{prefix}/for");
+            for command in [
+                for_each_command(),
+                for_each_template_command(ForEachTemplateKind::Items),
+            ] {
+                let completed = completed_slash_prompt(&prompt, &command);
+                assert_eq!(completed.prompt, format!("{prefix}{expected_items}"));
+                assert_eq!(completed.cursor, leading_len + "/for-each --items [".len());
+            }
+
+            let completed = completed_slash_prompt(
+                &prompt,
+                &for_each_template_command(ForEachTemplateKind::FromPrompt),
+            );
+            assert_eq!(completed.prompt, format!("{prefix}{expected_from_prompt}"));
+            assert_eq!(
+                completed.cursor,
+                leading_len + "/for-each --from-prompt ".len()
+            );
+        }
+    }
+
+    #[test]
+    fn for_each_generic_and_row_hints_use_quote_free_templates() {
+        let generic = "[--serial] [--max-items <n>] --do Do {{item}} [leading --depends-on <task>]";
+        for template in [ForEachTemplateKind::Items, ForEachTemplateKind::FromPrompt] {
+            let command = for_each_template_command(template);
+            assert_eq!(slash_command_generic_hint(&command), Some(generic));
+            assert_eq!(
+                slash_command_row_hint(&command, &[]),
+                Some(generic.to_owned())
+            );
+        }
+        assert_eq!(slash_command_generic_hint(&for_each_command()), None);
+
+        let items = for_each_template_command(ForEachTemplateKind::Items);
+        let from_prompt = for_each_template_command(ForEachTemplateKind::FromPrompt);
+        let legacy = vec!["/for-each --items [a, b] --do 'Do {{item}}'".to_owned()];
+        assert_eq!(
+            slash_command_row_hint(&items, &legacy),
+            Some("last: --items [a, b] --do 'Do {{item}}'".to_owned())
+        );
+        assert_eq!(
+            slash_command_row_hint(&from_prompt, &legacy),
+            Some(generic.to_owned())
+        );
+    }
+
+    #[test]
+    fn for_each_history_hints_collapse_whitespace_and_filter_templates() {
+        let items = for_each_template_command(ForEachTemplateKind::Items);
+        let from_prompt = for_each_template_command(ForEachTemplateKind::FromPrompt);
+        let history = vec![
+            "/for-each --items [auth, billing] --do Update   {{item}}'s \"quoted\"\n  docs"
+                .to_owned(),
+            "/for-each --from-prompt List\n  forms --do How does {{item}} \"handle\" it?"
+                .to_owned(),
+        ];
+        assert_eq!(
+            slash_command_row_hint(&items, &history),
+            Some("last: --items [auth, billing] --do Update {{item}}'s \"quoted\" docs".to_owned())
+        );
+        assert_eq!(
+            slash_command_row_hint(&from_prompt, &history),
+            Some("last: --from-prompt List forms --do How does {{item}} \"handle\" it?".to_owned())
+        );
+
+        let terminator_history = vec![
+            "/for-each --items [a] --do -- Fix --serial and \"quoted\" {{item}}".to_owned(),
+            "/for-each --do Do {{item}} --from-prompt -- List --serial crates".to_owned(),
+        ];
+        assert_eq!(
+            slash_command_row_hint(&items, &terminator_history),
+            Some("last: --items [a] --do -- Fix --serial and \"quoted\" {{item}}".to_owned())
+        );
+        assert_eq!(
+            slash_command_row_hint(&from_prompt, &terminator_history),
+            Some("last: --do Do {{item}} --from-prompt -- List --serial crates".to_owned())
+        );
+
+        let dependency = Uuid::new_v4();
+        let depends_history = vec![
+            format!("/for-each --depends-on {dependency} --items [a] --do Do {{{{item}}}}"),
+            format!(
+                "/for-each --depends-on '{dependency}' --from-prompt List crates --do Do {{{{item}}}}"
+            ),
+        ];
+        assert_eq!(
+            slash_command_row_hint(&items, &depends_history),
+            Some(format!(
+                "last: --depends-on {dependency} --items [a] --do Do {{{{item}}}}"
+            ))
+        );
+        assert_eq!(
+            slash_command_row_hint(&from_prompt, &depends_history),
+            Some(format!(
+                "last: --depends-on '{dependency}' --from-prompt List crates --do Do {{{{item}}}}"
+            ))
+        );
+    }
+
+    #[test]
+    fn for_each_history_hints_skip_invalid_entries_and_fall_back() {
+        let generic = "[--serial] [--max-items <n>] --do Do {{item}} [leading --depends-on <task>]";
+        let items = for_each_template_command(ForEachTemplateKind::Items);
+        let valid = "/for-each --items [old] --do Old {{item}}".to_owned();
+        let expected_old = "last: --items [old] --do Old {{item}}".to_owned();
+        let invalid_entries = [
+            "/for-each --from-prompt  --do Do {{item}}".to_owned(),
+            "/for-each --items [a] --do 'Do {{item}}".to_owned(),
+            "/for-each --items [a] --do Do".to_owned(),
+            "/for-each --items [a] --do Do {{item}} --max-items 5 --max-items 3".to_owned(),
+            "/for-each --depends-on not-a-uuid --items [a] --do Do {{item}}".to_owned(),
+            "/for-each --depends-on --items [a] --do Do {{item}}".to_owned(),
+            "/for-each --items [a] --parallel --do 'Do {{item}}'".to_owned(),
+            "/for-each --items [] --do Do {{item}}".to_owned(),
+            "/for-each --from-prompt ' ' --do Do {{item}}".to_owned(),
+            "/for-each --items [a] --do Do {{item}} --max-items 0".to_owned(),
+            "/for-each --items [a] --items [b] --do Do {{item}}".to_owned(),
+            "/for-each --items [a] --from-prompt list --do Do {{item}}".to_owned(),
+            "/for-each --items [a] --do Do {{item}} --max-items --serial".to_owned(),
+        ];
+        for invalid in invalid_entries {
+            let history = vec![valid.clone(), invalid.clone()];
+            assert_eq!(
+                slash_command_row_hint(&for_each_command(), &history),
+                Some(expected_old.clone()),
+                "history entry {invalid:?}"
+            );
+            let only_invalid = vec![invalid.clone()];
+            assert_eq!(
+                slash_command_row_hint(&for_each_command(), &only_invalid),
+                None,
+                "history entry {invalid:?}"
+            );
+            assert_eq!(
+                slash_command_row_hint(&items, &only_invalid),
+                Some(generic.to_owned()),
+                "history entry {invalid:?}"
+            );
         }
     }
 }

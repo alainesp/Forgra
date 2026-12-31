@@ -455,95 +455,116 @@ fn push_generic_option_syntax_ranges(
 }
 
 fn push_for_each_syntax_ranges(prompt: &str, start: usize, ranges: &mut Vec<ComposerSyntaxRange>) {
-    let mut cursor = start;
-    let mut leading_depends = true;
-    while let Some(word) = next_composer_syntax_word(prompt, cursor) {
-        let raw = &prompt[word.start..word.end];
-        if leading_depends && raw == "--depends-on" {
-            push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
-            if let Some(value) = next_composer_syntax_word(prompt, word.end) {
-                push_string_value_ranges_with_placeholders(ranges, prompt, value.start, value.end);
-                cursor = value.end;
-            } else {
-                cursor = word.end;
-            }
-            continue;
-        }
-
-        leading_depends = false;
-        match raw {
-            "--items" => {
-                push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
-                if let Some((list_start, list_end)) = next_for_each_bracket_list(prompt, word.end) {
-                    push_bracket_list_syntax_ranges(ranges, prompt, list_start, list_end);
-                    cursor = list_end;
-                } else {
-                    cursor = word.end;
-                }
-            }
-            "--from-prompt" | "--do" => {
-                push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
-                if let Some(value) = next_composer_syntax_word(prompt, word.end) {
+    for token in scan_for_each_tokens(prompt, start, true) {
+        match token {
+            ForEachToken::LeadingDependsOn { flag_span, value } => {
+                push_composer_syntax_range(
+                    ranges,
+                    flag_span.start,
+                    flag_span.end,
+                    ComposerSyntaxKind::Flag,
+                );
+                if let Some(value) = value {
                     push_string_value_ranges_with_placeholders(
                         ranges,
                         prompt,
-                        value.start,
-                        value.end,
+                        value.span.start,
+                        value.span.end,
                     );
-                    cursor = value.end;
-                } else {
-                    cursor = word.end;
                 }
             }
-            "--serial" => {
-                push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
-                cursor = word.end;
+            ForEachToken::Items { flag_span, value } => {
+                push_composer_syntax_range(
+                    ranges,
+                    flag_span.start,
+                    flag_span.end,
+                    ComposerSyntaxKind::Flag,
+                );
+                if let ForEachItemsValue::BracketList { span, .. } = value {
+                    push_bracket_list_syntax_ranges(ranges, prompt, span.start, span.end);
+                }
             }
-            "--max-items" => {
-                push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
-                if let Some(value) = next_composer_syntax_word(prompt, word.end) {
-                    if prompt[value.start..value.end]
-                        .chars()
-                        .all(|ch| ch.is_ascii_digit())
-                    {
-                        push_composer_syntax_range(
+            ForEachToken::PromptFlag {
+                flag_span, value, ..
+            } => {
+                push_composer_syntax_range(
+                    ranges,
+                    flag_span.start,
+                    flag_span.end,
+                    ComposerSyntaxKind::Flag,
+                );
+                match value {
+                    ForEachPromptValue::Quoted { raw_span, .. } => {
+                        push_string_value_ranges_with_placeholders(
                             ranges,
-                            value.start,
-                            value.end,
-                            ComposerSyntaxKind::Number,
+                            prompt,
+                            raw_span.start,
+                            raw_span.end,
                         );
                     }
-                    cursor = value.end;
-                } else {
-                    cursor = word.end;
+                    ForEachPromptValue::Unquoted { span: Some(span) } => {
+                        push_string_value_ranges_with_placeholders(
+                            ranges, prompt, span.start, span.end,
+                        );
+                    }
+                    ForEachPromptValue::Unquoted { span: None } => {}
+                    ForEachPromptValue::VerbatimAfterTerminator {
+                        terminator_span,
+                        span,
+                    } => {
+                        push_composer_syntax_range(
+                            ranges,
+                            terminator_span.start,
+                            terminator_span.end,
+                            ComposerSyntaxKind::Flag,
+                        );
+                        if let Some(span) = span {
+                            push_string_value_ranges_with_placeholders(
+                                ranges, prompt, span.start, span.end,
+                            );
+                        }
+                    }
                 }
             }
-            _ if for_each_flag_is_known_prefix(raw, leading_depends) => {
-                push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
-                cursor = word.end;
+            ForEachToken::Serial { flag_span } => {
+                push_composer_syntax_range(
+                    ranges,
+                    flag_span.start,
+                    flag_span.end,
+                    ComposerSyntaxKind::Flag,
+                );
             }
-            _ => {
-                cursor = word.end;
+            ForEachToken::MaxItems { flag_span, value } => {
+                push_composer_syntax_range(
+                    ranges,
+                    flag_span.start,
+                    flag_span.end,
+                    ComposerSyntaxKind::Flag,
+                );
+                if let Some(value) = value
+                    && value.quoted.is_none()
+                    && !value.span.is_empty()
+                    && value
+                        .span
+                        .slice(prompt)
+                        .chars()
+                        .all(|ch| ch.is_ascii_digit())
+                {
+                    push_composer_syntax_range(
+                        ranges,
+                        value.span.start,
+                        value.span.end,
+                        ComposerSyntaxKind::Number,
+                    );
+                }
             }
+            ForEachToken::FlagPrefix { span } => {
+                push_composer_syntax_range(ranges, span.start, span.end, ComposerSyntaxKind::Flag);
+            }
+            ForEachToken::Other { .. } => {}
         }
     }
     push_placeholder_syntax_ranges(ranges, prompt, start, prompt.len());
-}
-
-fn for_each_flag_is_known_prefix(raw: &str, leading_depends: bool) -> bool {
-    if raw.len() <= 2 || !raw.starts_with("--") {
-        return false;
-    }
-    [
-        "--items",
-        "--from-prompt",
-        "--do",
-        "--serial",
-        "--max-items",
-    ]
-    .into_iter()
-    .chain(leading_depends.then_some("--depends-on"))
-    .any(|flag| flag.starts_with(raw))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -612,34 +633,6 @@ pub(in crate::tui) fn skip_composer_syntax_whitespace(prompt: &str, start: usize
         cursor += ch.len_utf8();
     }
     cursor
-}
-
-fn next_for_each_bracket_list(prompt: &str, start: usize) -> Option<(usize, usize)> {
-    let mut cursor = skip_composer_syntax_whitespace(prompt, start);
-    if !prompt[cursor..].starts_with('[') {
-        return None;
-    }
-
-    let list_start = cursor;
-    cursor += '['.len_utf8();
-    let mut escaped = false;
-    while cursor < prompt.len() {
-        let ch = prompt[cursor..]
-            .chars()
-            .next()
-            .expect("cursor is within prompt");
-        cursor += ch.len_utf8();
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            ']' => return Some((list_start, cursor)),
-            _ => {}
-        }
-    }
-    Some((list_start, prompt.len()))
 }
 
 fn push_bracket_list_syntax_ranges(
@@ -1383,4 +1376,347 @@ pub(in crate::tui) fn composer_caret_visible(caret_epoch: Instant, now: Instant)
         .checked_duration_since(caret_epoch)
         .unwrap_or(Duration::ZERO);
     (elapsed.as_millis() / COMPOSER_CARET_BLINK_INTERVAL.as_millis()).is_multiple_of(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn syntax_ranges(prompt: &str) -> Vec<(usize, usize, ComposerSyntaxKind)> {
+        composer_prompt_syntax_ranges(prompt, &[], &[], false)
+            .into_iter()
+            .map(|range| (range.start, range.end, range.kind))
+            .collect()
+    }
+
+    fn kind_at(
+        ranges: &[(usize, usize, ComposerSyntaxKind)],
+        index: usize,
+    ) -> Option<ComposerSyntaxKind> {
+        ranges
+            .iter()
+            .find(|(start, end, _)| *start <= index && index < *end)
+            .map(|(_, _, kind)| *kind)
+    }
+
+    fn kind_of_occurrence(
+        prompt: &str,
+        ranges: &[(usize, usize, ComposerSyntaxKind)],
+        needle: &str,
+        occurrence: usize,
+    ) -> Option<ComposerSyntaxKind> {
+        let index = prompt
+            .match_indices(needle)
+            .nth(occurrence)
+            .unwrap_or_else(|| {
+                panic!("missing occurrence {occurrence} of {needle:?} in {prompt:?}")
+            })
+            .0;
+        kind_at(ranges, index)
+    }
+
+    fn assert_valid_ranges(prompt: &str, ranges: &[(usize, usize, ComposerSyntaxKind)]) {
+        for &(start, end, _) in ranges {
+            assert!(start < end, "{prompt:?} range {start}..{end}");
+            assert!(end <= prompt.len(), "{prompt:?} range {start}..{end}");
+            assert!(prompt.is_char_boundary(start), "{prompt:?} {start}");
+            assert!(prompt.is_char_boundary(end), "{prompt:?} {end}");
+        }
+        for pair in ranges.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "{prompt:?} overlapping ranges {:?} {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn quote_free_for_each_prompt_highlights_values_placeholders_and_trailing_flags() {
+        let prompt = "/for-each --items [auth, billing] --do Update {{item}}'s \"v1\" docs --serial --max-items 5";
+        let ranges = syntax_ranges(prompt);
+        assert_valid_ranges(prompt, &ranges);
+
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "/for-each", 0),
+            Some(ComposerSyntaxKind::Command)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--items", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "auth", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "billing", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--do", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "Update", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "{{item}}", 0),
+            Some(ComposerSyntaxKind::Placeholder)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "'s \"v1\" docs", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--serial", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--max-items", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "5", 0),
+            Some(ComposerSyntaxKind::Number)
+        );
+    }
+
+    #[test]
+    fn leading_depends_on_and_quote_free_values_highlight_consistently() {
+        let prompt = "/for-each --depends-on 11111111-1111-1111-1111-111111111111 --from-prompt List crates --do Do {{item}}";
+        let ranges = syntax_ranges(prompt);
+        assert_valid_ranges(prompt, &ranges);
+
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--depends-on", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "11111111-1111-1111-1111-111111111111", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--from-prompt", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "List crates", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--do", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "Do", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "{{item}}", 0),
+            Some(ComposerSyntaxKind::Placeholder)
+        );
+    }
+
+    #[test]
+    fn already_seen_flags_inside_unquoted_prompt_values_stay_string_values() {
+        let prompt = "/for-each --serial --max-items 5 --items [a] --do Handle --serial, --max-items, --from-prompt, and --do for {{item}}";
+        let ranges = syntax_ranges(prompt);
+        assert_valid_ranges(prompt, &ranges);
+
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--serial", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--serial", 1),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--max-items", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--max-items", 1),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--from-prompt", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--do", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--do", 1),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+    }
+
+    #[test]
+    fn live_flag_prefixes_highlight_only_at_top_level() {
+        for prefix in ["--dep", "--it", "--fr", "--d", "--ser", "--max"] {
+            let prompt = format!("/for-each {prefix}");
+            let ranges = syntax_ranges(&prompt);
+            assert_valid_ranges(&prompt, &ranges);
+            assert_eq!(
+                kind_of_occurrence(&prompt, &ranges, prefix, 0),
+                Some(ComposerSyntaxKind::Flag),
+                "{prefix}"
+            );
+        }
+
+        let partial = "/for-each --items [a] --do Do {{item}} --ser";
+        let ranges = syntax_ranges(partial);
+        assert_valid_ranges(partial, &ranges);
+        assert_eq!(
+            kind_of_occurrence(partial, &ranges, "--ser", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+
+        let complete = "/for-each --items [a] --do Do {{item}} --serial";
+        let ranges = syntax_ranges(complete);
+        assert_valid_ranges(complete, &ranges);
+        assert_eq!(
+            kind_of_occurrence(complete, &ranges, "--serial", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+    }
+
+    #[test]
+    fn backticked_flags_highlight_as_string_values_unless_unmatched() {
+        let inline = "/for-each --from-prompt List `--serial` forms --do Do {{item}}";
+        let ranges = syntax_ranges(inline);
+        assert_valid_ranges(inline, &ranges);
+        assert_eq!(
+            kind_of_occurrence(inline, &ranges, "--serial", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(inline, &ranges, "--do", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert_eq!(
+            kind_of_occurrence(inline, &ranges, "{{item}}", 0),
+            Some(ComposerSyntaxKind::Placeholder)
+        );
+
+        let fenced = "/for-each --from-prompt ```\n--serial\n```\nList crates --do Do {{item}}";
+        let ranges = syntax_ranges(fenced);
+        assert_valid_ranges(fenced, &ranges);
+        assert_eq!(
+            kind_of_occurrence(fenced, &ranges, "--serial", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(fenced, &ranges, "--do", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+
+        let unmatched = "/for-each --from-prompt List ` stray --serial --do Do {{item}}";
+        let ranges = syntax_ranges(unmatched);
+        assert_valid_ranges(unmatched, &ranges);
+        assert_eq!(
+            kind_of_occurrence(unmatched, &ranges, "--serial", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert_eq!(
+            kind_of_occurrence(unmatched, &ranges, "--do", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+    }
+
+    #[test]
+    fn standalone_terminator_highlights_as_flag_and_rest_as_string_value() {
+        let prompt = "/for-each --items [a] --do -- Fix --serial and \"quoted\" {{item}}";
+        let ranges = syntax_ranges(prompt);
+        assert_valid_ranges(prompt, &ranges);
+
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--do", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+        assert!(
+            ranges
+                .iter()
+                .any(|&(start, end, kind)| &prompt[start..end] == "--"
+                    && kind == ComposerSyntaxKind::Flag),
+            "{ranges:?}"
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--serial", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "\"quoted\"", 0),
+            Some(ComposerSyntaxKind::StringValue)
+        );
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "{{item}}", 0),
+            Some(ComposerSyntaxKind::Placeholder)
+        );
+    }
+
+    #[test]
+    fn missing_values_before_next_flag_keep_later_flags_highlighted() {
+        for (prompt, flag) in [
+            ("/for-each --from-prompt  --do Do {{item}}", "--from-prompt"),
+            ("/for-each --max-items  --do Do {{item}}", "--max-items"),
+            ("/for-each --items  --do Do {{item}}", "--items"),
+        ] {
+            let ranges = syntax_ranges(prompt);
+            assert_valid_ranges(prompt, &ranges);
+            assert_eq!(
+                kind_of_occurrence(prompt, &ranges, flag, 0),
+                Some(ComposerSyntaxKind::Flag),
+                "{prompt:?}"
+            );
+            assert_eq!(
+                kind_of_occurrence(prompt, &ranges, "--do", 0),
+                Some(ComposerSyntaxKind::Flag),
+                "{prompt:?}"
+            );
+            assert_eq!(
+                kind_of_occurrence(prompt, &ranges, "Do", 0),
+                Some(ComposerSyntaxKind::StringValue),
+                "{prompt:?}"
+            );
+            assert_eq!(
+                kind_of_occurrence(prompt, &ranges, "{{item}}", 0),
+                Some(ComposerSyntaxKind::Placeholder),
+                "{prompt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unclosed_drafts_and_multibyte_prompts_have_valid_syntax_ranges() {
+        for prompt in [
+            "",
+            "/",
+            "/for",
+            "/for-each",
+            "/for-each --items [one",
+            "/for-each --items [é",
+            "/for-each --do 'Do {{item}}",
+            "/for-each --do \"Do {{item}}",
+            "/for-each --from-prompt café 日本語 🎉 “smart” --serial",
+            "/for-each --do -- Fix café 🎉 {{item}}",
+            "/for-each --max-items 5é --do Do {{item}}",
+            "/for-each --depends-on café --do Do {{item}}",
+        ] {
+            let ranges = syntax_ranges(prompt);
+            assert_valid_ranges(prompt, &ranges);
+        }
+
+        let prompt = "/for-each --from-prompt café 日本語 🎉 “smart” --serial";
+        let ranges = syntax_ranges(prompt);
+        assert_eq!(
+            kind_of_occurrence(prompt, &ranges, "--serial", 0),
+            Some(ComposerSyntaxKind::Flag)
+        );
+    }
 }

@@ -295,6 +295,153 @@ fn git_command_with_unterminated_quote_shows_inline_error_and_keeps_draft() {
 }
 
 #[test]
+fn for_each_quote_free_prompt_submits_on_enter() {
+    let (_temp, mut app, tx, logs) = workflow_submission_app();
+    let prompt = r#"/for-each --items [auth, billing] --do Update {{item}}'s docs and don't break "v1" APIs"#;
+
+    let should_quit = submit_prompt_with_enter(&mut app, &tx, &logs, prompt);
+
+    assert!(!should_quit);
+    assert_eq!(app.error_message, None);
+    assert!(app.composer.prompt.is_empty());
+    for (item, expected_prompt) in [
+        ("auth", r#"Update auth's docs and don't break "v1" APIs"#),
+        (
+            "billing",
+            r#"Update billing's docs and don't break "v1" APIs"#,
+        ),
+    ] {
+        let metadata = prepared_metadata(&app, expected_prompt);
+        let input = metadata.input.as_ref().unwrap();
+        assert_eq!(input.user_prompt, expected_prompt);
+        let for_each = &input.input.as_ref().unwrap()["for_each"];
+        assert_eq!(for_each["item"].as_str(), Some(item));
+        assert_eq!(
+            for_each["prompt_template"].as_str(),
+            Some(r#"Update {{item}}'s docs and don't break "v1" APIs"#)
+        );
+        assert!(metadata.depends_on.is_empty());
+    }
+    assert_eq!(app.active_tasks.len(), 2);
+}
+
+#[test]
+fn for_each_quote_free_prompt_with_leading_dependency_submits_on_enter() {
+    let (_temp, mut app, tx, logs) = workflow_submission_app();
+    assert!(!submit_prompt_with_enter(
+        &mut app,
+        &tx,
+        &logs,
+        "prepare predecessor task"
+    ));
+    assert_eq!(app.error_message, None);
+    let dependency = prepared_metadata(&app, "prepare predecessor task").id;
+    let prompt = format!(
+        "/for-each --depends-on {dependency} --items [auth, billing] --do Update {{{{item}}}}'s docs and don't break \"v1\" APIs"
+    );
+
+    let should_quit = submit_prompt_with_enter(&mut app, &tx, &logs, &prompt);
+
+    assert!(!should_quit);
+    assert_eq!(app.error_message, None);
+    assert!(app.composer.prompt.is_empty());
+    for (item, expected_prompt) in [
+        ("auth", r#"Update auth's docs and don't break "v1" APIs"#),
+        (
+            "billing",
+            r#"Update billing's docs and don't break "v1" APIs"#,
+        ),
+    ] {
+        let metadata = prepared_metadata(&app, expected_prompt);
+        let input = metadata.input.as_ref().unwrap();
+        assert_eq!(input.user_prompt, expected_prompt);
+        let for_each = &input.input.as_ref().unwrap()["for_each"];
+        assert_eq!(for_each["item"].as_str(), Some(item));
+        assert_eq!(
+            for_each["prompt_template"].as_str(),
+            Some(r#"Update {{item}}'s docs and don't break "v1" APIs"#)
+        );
+        assert_eq!(metadata.depends_on, vec![dependency]);
+    }
+}
+
+#[test]
+fn invalid_for_each_input_shows_inline_error_and_keeps_draft() {
+    let (_temp, mut app, tx, logs) = workflow_submission_app();
+    for (prompt, expected_error) in [
+        (
+            "/for-each --from-prompt  --do Do {{item}}",
+            "--from-prompt requires a prompt",
+        ),
+        (
+            "/for-each --items [a] --do Do {{item}} --max-items 5 --max-items 3",
+            "provided more than once",
+        ),
+    ] {
+        let should_quit = submit_prompt_with_enter(&mut app, &tx, &logs, prompt);
+
+        assert!(!should_quit);
+        let error = app
+            .error_message
+            .as_deref()
+            .unwrap_or_else(|| panic!("expected /for-each error for {prompt:?}"));
+        assert!(error.contains(expected_error), "{prompt:?}: {error}");
+        assert_eq!(app.composer.prompt, prompt);
+        assert!(app.active_tasks.is_empty());
+        assert!(
+            QueueStore::new(app.state_dir.clone())
+                .list_items()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(app.queue_items.is_empty());
+        app.error_message = None;
+    }
+}
+
+#[test]
+fn typing_quote_free_for_each_and_rendering_slash_hints_performs_no_ui_thread_io() {
+    let (_temp, mut app, tx, logs) = workflow_submission_app();
+    app.composer.prompt_history = vec![
+        r#"/for-each --items [auth, billing] --do Update {{item}}'s docs and don't break "v1" APIs"#
+            .to_owned(),
+    ];
+    let typed = "/for-each --from-prompt List `--serial` flags --do -- Update {{item}}'s \"quoted\" APIs --serial";
+
+    let guard = super::super::guarded_fs::forbid_io();
+    for ch in typed.chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        let _ = render_to_buffer(&mut app, 160, 36);
+    }
+    let _ = render_to_buffer(&mut app, 160, 36);
+    assert_eq!(app.composer.prompt, typed);
+
+    app.composer.set_prompt("/for-each".to_owned());
+    app.composer.cursor = app.composer.prompt.len();
+    app.refresh_slash_completion(false);
+    let screen = render_to_text(&mut app, 200, 40);
+    assert!(screen.contains("/for-each --items"), "{screen}");
+    assert!(
+        screen.contains("last: --items [auth, billing] --do"),
+        "{screen}"
+    );
+    drop(guard);
+
+    let guard = super::super::guarded_fs::forbid_io();
+    let screen = render_to_text(&mut app, 200, 40);
+    assert!(
+        screen.contains("last: --items [auth, billing] --do"),
+        "{screen}"
+    );
+    drop(guard);
+}
+
+#[test]
 fn non_git_workspace_discovers_claude_skills_for_default_chat_autocomplete() {
     let (_temp, root) = temp_root();
     let skill_dir = root.join(".claude").join("skills").join("non-git-skill");

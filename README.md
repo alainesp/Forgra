@@ -188,7 +188,7 @@ Use the Dashboard to track tasks, open diffs, and inspect earlier attempts. Type
 Suppose you want every account form in a web app to flag invalid email addresses. Select `plan_implement_review` in the Dashboard composer and run one command.
 
 ```text
-/for-each --items [login, signup, password reset] --do 'Add inline email validation and tests to the {{item}} form'
+/for-each --items [login, signup, password reset] --do Add inline email validation and tests to the {{item}} form
 ```
 
 Forgra replaces `{{item}}` with each form name and queues **three independent tasks**, each with its own worktree, review, and patch. You can approve the login change while the password reset task is still running. Append `--serial` to run them in order.
@@ -200,13 +200,13 @@ Forgra first inspects the repository in read-only mode. It then runs the selecte
 Select **`ask`** to get a separate read-only report for every form that accepts an email address.
 
 ```text
-/for-each --from-prompt 'List forms with an email field' --do 'How does {{item}} handle an invalid email?'
+/for-each --from-prompt List forms with an email field --do How does {{item}} handle an invalid email?
 ```
 
 Select **`plan_implement_review`** to write missing package documentation in a monorepo.
 
 ```text
-/for-each --from-prompt 'List package paths missing README.md' --do 'Write {{item}}/README.md with usage examples'
+/for-each --from-prompt List package paths missing README.md --do Write {{item}}/README.md with usage examples
 ```
 
 If Forgra finds `packages/cli` and `packages/sdk`, it queues two tasks, one for `packages/cli/README.md` and one for `packages/sdk/README.md`. You can review and deliver each patch independently.

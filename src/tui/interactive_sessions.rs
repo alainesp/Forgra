@@ -2041,9 +2041,8 @@ impl TuiApp {
                 .map(crate::artifacts::encode_transcript_event)
                 .collect::<Result<String>>()
             {
-                tab.markdown_preview_cache = None;
                 *tab.layout = Default::default();
-                tab.content = file_content_from_bytes(text.into_bytes());
+                tab.replace_content(file_content_from_bytes(text.into_bytes()));
             }
         }
     }

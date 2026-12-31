@@ -180,6 +180,7 @@ mod selectable_text;
 mod shared;
 mod shell;
 mod state;
+mod syntax;
 mod tabs;
 mod task_cost;
 mod task_labels;

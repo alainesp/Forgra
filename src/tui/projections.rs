@@ -2213,9 +2213,8 @@ impl TuiApp {
                         ..
                     }) = self.tabs.iter_mut().find(|tab| tab.id == tab_id)
                     {
-                        file.content = content;
+                        file.replace_content(content);
                         file.layout.reloading = false;
-                        file.markdown_preview_cache = None;
                     }
                 }
             }

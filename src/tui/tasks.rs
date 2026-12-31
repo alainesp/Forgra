@@ -1,4 +1,4 @@
-use super::diff_view::highlighted_file_text_without_line_numbers;
+use super::syntax::highlighted_file_text_without_line_numbers;
 
 use super::task_labels::active_task_display_name;
 use super::*;

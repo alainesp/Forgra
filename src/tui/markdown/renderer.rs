@@ -12,7 +12,7 @@ use super::{
 };
 use super::{mermaid, render_mermaid_lines};
 use crate::tui::config::ThemePalette;
-use crate::tui::diff_view::highlight_code_lines;
+use crate::tui::syntax::highlight_code_lines;
 
 #[derive(Debug)]
 pub(super) struct MarkdownRenderer {

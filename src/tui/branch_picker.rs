@@ -514,7 +514,7 @@ impl TuiApp {
             {
                 file.begin_branch_reload();
                 if app_tx.is_none() {
-                    file.content = load_file_content(&file.path);
+                    file.replace_content(load_file_content(&file.path));
                     file.layout.reloading = false;
                 }
             }

@@ -72,6 +72,7 @@ Use these entrypoints to find the owner of a change.
 | Background reads and writes | `src/tui/projections.rs` owns generation checks and snapshots. `src/tui/runtime.rs` services refreshes and drains the `src/tui/workspace_state.rs` writer at shutdown. |
 | Repaint and input checks | `src/tui/shell/render.rs`, `src/tui/shell/input.rs`, `src/tui/guarded_fs.rs`, `src/tui/tests.rs` |
 | Task output and transcript previews | `src/tui/tasks.rs`, `src/tui/tasks/output_entries.rs`, `src/tui/tasks/output_preview.rs`, `src/tui/tasks/transcript_reader.rs`, `src/tui/tasks/transcript_replay.rs` |
+| Syntax highlighting | `src/tui/syntax.rs` is shared by File tabs, Git diff tabs, Markdown code blocks, and Task output previews. |
 | TUI state and surfaces | `src/tui/config.rs`, `src/tui/state.rs`, `src/tui/workspace_state.rs`, `src/tui/composer.rs`, `src/tui/panes.rs`, `src/tui/tabs.rs` |
 | Provider check health | `src/tui/provider_health.rs` owns per-provider model-discovery and usage availability history, evidence seeding, warning projection, and notice transitions; catalog and usage owners emit structured outcomes. |
 | Usage and pricing | `src/acp/live_usage.rs`, `src/acp/usage.rs`, `src/tui/task_cost.rs`, `src/tui/task_cost/`, including `src/tui/task_cost/opencode.rs`. See [live estimates](docs/tui.md#api-equivalent-cost-estimates). |

@@ -166,6 +166,7 @@ use super::runtime::handle_terminal_event_batch_direct;
 use super::shared::soft_wrap_text_with_gutter;
 use super::shell::*;
 use super::state::*;
+use super::syntax::*;
 use super::tabs::*;
 use super::task_labels::*;
 use super::tasks::*;

@@ -2,6 +2,7 @@ mod icons;
 mod trace;
 pub(in crate::tui) use trace::*;
 
+use super::syntax::highlighted_file_text;
 use super::*;
 use crate::path_containment::ContainmentRoots;
 
@@ -282,8 +283,12 @@ impl TuiApp {
             );
             return;
         }
-        let render_text = file_tab_render_text(file, palette, options);
-        let text = wrap_file_tab_text(&render_text, inner_width);
+        let text = if let Some(wrapped) = cached_inline_source_wrapped(file, palette, inner_width) {
+            wrapped
+        } else {
+            let render_text = file_tab_render_text(file, palette, options);
+            std::sync::Arc::new(wrap_file_tab_text(&render_text, inner_width))
+        };
         if !file.layout.reloading {
             file.scroll = file
                 .layout
@@ -293,7 +298,7 @@ impl TuiApp {
         file.horizontal_scroll = 0;
         frame.render_widget(
             Paragraph::new(tasks::artifact_preview_viewport_text(
-                &text,
+                text.as_ref(),
                 file.scroll,
                 area.height.saturating_sub(2),
             ))
@@ -629,11 +634,20 @@ pub(super) enum FileTarget {
     Heading(String),
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct InlineSourceCache {
+    pub(super) palette: ThemePalette,
+    pub(super) highlighted: std::sync::Arc<Text<'static>>,
+    pub(super) gutter_width: usize,
+    pub(super) wrapped: Option<(u16, std::sync::Arc<Text<'static>>)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct FileLayout {
     pub job: preview_layout::Job<FileKey, FileRows>,
     ready: Option<FileKey>,
     rows: Option<std::sync::Arc<Text<'static>>>,
+    pub(super) inline_source: Option<InlineSourceCache>,
     pub nav: preview_layout::Navigation,
     pub reloading: bool,
     pub target: Option<FileTarget>,
@@ -707,7 +721,18 @@ impl FileTab {
     pub(super) fn evict_layout(&mut self) {
         self.layout.ready = None;
         self.layout.rows = None;
+        self.layout.inline_source = None;
         self.layout.job.use_cached();
+        self.markdown_preview_cache = None;
+    }
+
+    pub(super) fn clear_inline_source_cache(&mut self) {
+        self.layout.inline_source = None;
+    }
+
+    pub(super) fn replace_content(&mut self, content: FileContent) {
+        self.content = content;
+        self.clear_inline_source_cache();
         self.markdown_preview_cache = None;
     }
 }
@@ -763,6 +788,57 @@ fn wrap_file_tab_text(render: &FileTabRenderText, width: u16) -> Text<'static> {
     }
 }
 
+fn cached_inline_source_highlighted(
+    file: &mut FileTab,
+    palette: ThemePalette,
+) -> Option<(std::sync::Arc<Text<'static>>, usize)> {
+    if !matches!(file.content, FileContent::Text(_)) || file_tab_preview_lines(file).is_some() {
+        return None;
+    }
+    if let Some(cache) = &file.layout.inline_source
+        && cache.palette == palette
+    {
+        return Some((cache.highlighted.clone(), cache.gutter_width));
+    }
+    let (highlighted, gutter_width) = {
+        let FileContent::Text(lines) = &file.content else {
+            return None;
+        };
+        (
+            std::sync::Arc::new(highlighted_file_text(&file.path, lines, palette)),
+            file_line_number_gutter_width(lines),
+        )
+    };
+    file.layout.inline_source = Some(InlineSourceCache {
+        palette,
+        highlighted: highlighted.clone(),
+        gutter_width,
+        wrapped: None,
+    });
+    Some((highlighted, gutter_width))
+}
+
+fn cached_inline_source_wrapped(
+    file: &mut FileTab,
+    palette: ThemePalette,
+    width: u16,
+) -> Option<std::sync::Arc<Text<'static>>> {
+    let (highlighted, gutter_width) = cached_inline_source_highlighted(file, palette)?;
+    let cache = file.layout.inline_source.as_mut()?;
+    if let Some((cached_width, wrapped)) = &cache.wrapped
+        && *cached_width == width
+    {
+        return Some(wrapped.clone());
+    }
+    let wrapped = std::sync::Arc::new(soft_wrap_text_with_gutter(
+        &highlighted,
+        width,
+        gutter_width,
+    ));
+    cache.wrapped = Some((width, wrapped.clone()));
+    Some(wrapped)
+}
+
 pub(super) fn source_scroll_for_line(
     file: &mut FileTab,
     n: usize,
@@ -775,6 +851,13 @@ pub(super) fn source_scroll_for_line(
     if matches!(file.content, FileContent::Large(_)) {
         file.layout.target = Some(FileTarget::Source(n));
         return 0;
+    }
+    if let Some((highlighted, gutter_width)) = cached_inline_source_highlighted(file, palette) {
+        let mut truncated = (*highlighted).clone();
+        truncated.lines.truncate(n - 1);
+        return soft_wrap_text_with_gutter(&truncated, width, gutter_width)
+            .lines
+            .len();
     }
     let mut render = file_tab_render_text(file, palette, MarkdownPreviewOptions::default());
     render.text.lines.truncate(n - 1);
@@ -989,14 +1072,15 @@ pub(super) fn file_tab_max_scroll(
             .as_ref()
             .map_or(0, |rows| rows.lines.len().saturating_sub(1));
     }
+    let width = visible_width.min(usize::from(u16::MAX)) as u16;
+    if let Some(wrapped) = cached_inline_source_wrapped(file, palette, width) {
+        return wrapped.lines.len().saturating_sub(1);
+    }
     let render_text = file_tab_render_text(file, palette, options);
-    wrap_file_tab_text(
-        &render_text,
-        visible_width.min(usize::from(u16::MAX)) as u16,
-    )
-    .lines
-    .len()
-    .saturating_sub(1)
+    wrap_file_tab_text(&render_text, width)
+        .lines
+        .len()
+        .saturating_sub(1)
 }
 
 pub(super) fn scroll_file_tab(

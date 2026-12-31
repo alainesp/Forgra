@@ -1531,11 +1531,7 @@ mod strict_config_tests {
     #[test]
     fn markdown_light_syntax_survives_diff_background_override() {
         let syntax = |theme| {
-            crate::tui::diff_view::highlight_code_lines(
-                Some("rust"),
-                &["fn main() {}".into()],
-                theme,
-            )
+            crate::tui::syntax::highlight_code_lines(Some("rust"), &["fn main() {}".into()], theme)
         };
         let mut light = ThemePalette::light();
         let expected = syntax(light);

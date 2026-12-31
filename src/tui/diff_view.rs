@@ -1,4 +1,5 @@
 use super::git_panel::git_command::{run_tui_git_bytes_at, run_tui_git_raw_at};
+use super::syntax::{highlight_lines_with_backgrounds, style_with_bg};
 use super::*;
 mod conflict;
 mod saved;
@@ -9,9 +10,6 @@ use std::sync::{Arc, OnceLock};
 use crate::path_containment::{ContainmentRoots, normalize_untrusted_relative_path};
 use similar::{DiffTag, TextDiff};
 use std::ops::Range;
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{Color as SyntectColor, Style as SyntectStyle, Theme, ThemeSet};
-use syntect::parsing::SyntaxSet;
 
 const DIFF_HUNK_CONTEXT: usize = 3;
 const DIFF_FOLD_CONTEXT: usize = 3;
@@ -1351,42 +1349,6 @@ impl TuiApp {
         }
     }
 }
-pub(super) fn highlighted_file_text(
-    path: &Utf8Path,
-    lines: &[String],
-    palette: ThemePalette,
-) -> Text<'static> {
-    let width = lines.len().max(1).to_string().len();
-    let highlighted = highlight_lines(Some(path), lines, palette, None);
-    Text::from(
-        highlighted
-            .into_iter()
-            .enumerate()
-            .map(|(index, spans)| {
-                let mut line = vec![Span::styled(
-                    format!("{:>width$} ", index + 1),
-                    Style::default().fg(palette.muted),
-                )];
-                line.extend(spans);
-                Line::from(line)
-            })
-            .collect::<Vec<_>>(),
-    )
-}
-
-pub(super) fn highlighted_file_text_without_line_numbers(
-    path: &Utf8Path,
-    lines: &[String],
-    palette: ThemePalette,
-) -> Text<'static> {
-    Text::from(
-        highlight_lines(Some(path), lines, palette, None)
-            .into_iter()
-            .map(Line::from)
-            .collect::<Vec<_>>(),
-    )
-}
-
 #[cfg(test)]
 pub(super) fn load_git_diff_content(base: &Utf8Path, entry: &GitChangeEntry) -> GitDiffContent {
     load_git_diff_target_content(base, &GitDiffTarget::Worktree(entry.clone()))
@@ -3349,16 +3311,42 @@ fn highlighted_diff_side_lines(
                 &diff_emphasis_ranges(row, side),
                 diff_emphasis_background(row.kind, side, palette),
             );
+            let syntax_light = palette.markdown_light_syntax;
             for span in &mut prepared {
                 let bg = span.style.bg.unwrap_or(palette.composer_bg);
                 let light = color_rgb(bg).is_some_and(|(r, g, b)| {
                     u32::from(r) * 3 + u32::from(g) * 6 + u32::from(b) > 1450
                 });
-                if light || palette.text == Color::White {
+                if palette.text == Color::White {
                     let ink = if light { Color::Black } else { Color::White };
                     span.style.fg = Some(
                         blend_colors(ink, span.style.fg.unwrap_or(ink), 70, 100).unwrap_or(ink),
                     );
+                } else if light && !syntax_light {
+                    let ink = Color::Black;
+                    span.style.fg = Some(
+                        blend_colors(ink, span.style.fg.unwrap_or(ink), 70, 100).unwrap_or(ink),
+                    );
+                } else if !light && syntax_light {
+                    let ink = Color::White;
+                    span.style.fg = Some(
+                        blend_colors(ink, span.style.fg.unwrap_or(ink), 70, 100).unwrap_or(ink),
+                    );
+                } else if light
+                    && syntax_light
+                    && let (Some((br, bg_g, bb)), Some((fr, fg, fb))) =
+                        (color_rgb(bg), span.style.fg.and_then(color_rgb))
+                {
+                    let background_brightness =
+                        u32::from(br) * 3 + u32::from(bg_g) * 6 + u32::from(bb);
+                    let foreground_brightness =
+                        u32::from(fr) * 3 + u32::from(fg) * 6 + u32::from(fb);
+                    if foreground_brightness * 4 > background_brightness * 3 {
+                        let ink = Color::Black;
+                        span.style.fg = Some(
+                            blend_colors(ink, span.style.fg.unwrap_or(ink), 70, 100).unwrap_or(ink),
+                        );
+                    }
                 }
             }
             prepared
@@ -4837,129 +4825,6 @@ fn diff_next_icon(mode: IconMode) -> &'static str {
     }
 }
 
-fn highlight_lines_with_backgrounds(
-    path: Option<&Utf8Path>,
-    lines: &[String],
-    palette: ThemePalette,
-    backgrounds: &[Option<Color>],
-) -> Vec<Vec<Span<'static>>> {
-    let Some(syntax) =
-        syntax_for_path(path).or_else(|| syntax_set().find_syntax_by_first_line(lines.first()?))
-    else {
-        return lines
-            .iter()
-            .zip(backgrounds)
-            .map(|(line, background)| {
-                vec![Span::styled(
-                    line.clone(),
-                    style_with_bg(palette.text_style(), *background),
-                )]
-            })
-            .collect();
-    };
-    let mut highlighter = HighlightLines::new(syntax, syntax_theme(false));
-    lines
-        .iter()
-        .zip(backgrounds)
-        .map(
-            |(line, background)| match highlighter.highlight_line(line, syntax_set()) {
-                Ok(ranges) => ranges
-                    .into_iter()
-                    .map(|(style, text)| {
-                        Span::styled(
-                            text.to_owned(),
-                            style_with_bg(syntect_style(style), *background),
-                        )
-                    })
-                    .collect(),
-                Err(_) => vec![Span::styled(
-                    line.clone(),
-                    style_with_bg(palette.text_style(), *background),
-                )],
-            },
-        )
-        .collect()
-}
-
-fn highlight_lines(
-    path: Option<&Utf8Path>,
-    lines: &[String],
-    palette: ThemePalette,
-    background: Option<Color>,
-) -> Vec<Vec<Span<'static>>> {
-    let backgrounds = vec![background; lines.len()];
-    highlight_lines_with_backgrounds(path, lines, palette, &backgrounds)
-}
-
-pub(super) fn highlight_code_lines(
-    language: Option<&str>,
-    lines: &[String],
-    palette: ThemePalette,
-) -> Vec<Vec<Span<'static>>> {
-    let backgrounds = vec![None; lines.len()];
-    let Some(syntax) = syntax_for_language(language) else {
-        return lines
-            .iter()
-            .map(|line| vec![Span::styled(line.clone(), palette.text_style())])
-            .collect();
-    };
-    let mut highlighter = HighlightLines::new(syntax, syntax_theme(palette.markdown_light_syntax));
-    lines
-        .iter()
-        .zip(backgrounds)
-        .map(
-            |(line, background)| match highlighter.highlight_line(line, syntax_set()) {
-                Ok(ranges) => ranges
-                    .into_iter()
-                    .map(|(style, text)| {
-                        Span::styled(
-                            text.to_owned(),
-                            style_with_bg(syntect_style(style), background),
-                        )
-                    })
-                    .collect(),
-                Err(_) => vec![Span::styled(line.clone(), palette.text_style())],
-            },
-        )
-        .collect()
-}
-
-fn syntax_set() -> &'static SyntaxSet {
-    static SYNTAX_SET: std::sync::OnceLock<SyntaxSet> = std::sync::OnceLock::new();
-    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
-}
-
-fn syntax_theme(light: bool) -> &'static Theme {
-    static THEME_SET: std::sync::OnceLock<ThemeSet> = std::sync::OnceLock::new();
-    let themes = THEME_SET.get_or_init(ThemeSet::load_defaults);
-    themes
-        .themes
-        .get(if light {
-            "InspiredGitHub"
-        } else {
-            "base16-ocean.dark"
-        })
-        .or_else(|| themes.themes.values().next())
-        .expect("syntect default themes are available")
-}
-
-fn syntax_for_path(path: Option<&Utf8Path>) -> Option<&'static syntect::parsing::SyntaxReference> {
-    let path = path?;
-    syntax_set()
-        .find_syntax_by_extension(path.file_name()?)
-        .or_else(|| syntax_set().find_syntax_by_extension(path.extension()?))
-}
-
-fn syntax_for_language(
-    language: Option<&str>,
-) -> Option<&'static syntect::parsing::SyntaxReference> {
-    let token = language?.split_whitespace().next()?;
-    if token.is_empty() {
-        return None;
-    }
-    syntax_set().find_syntax_by_token(token)
-}
-
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod presentation_tests {
@@ -5132,6 +4997,82 @@ mod presentation_tests {
             assert_eq!(starts, [2]);
         }
         assert_eq!(source.unwrap().text, "\t雪abc ");
+    }
+
+    #[test]
+    fn cpp_diff_highlighting_survives_preprocessor_and_comments() {
+        let doc = GitDiffDocument {
+            large: false,
+            clean: false,
+            newline_note: String::new(),
+            left_title: "base:widget.cpp".to_owned(),
+            right_title: "result:widget.cpp".to_owned(),
+            left_path: Some(Utf8PathBuf::from("widget.cpp")),
+            right_path: Some(Utf8PathBuf::from("widget.cpp")),
+            rows: align_diff_lines(
+                &[
+                    "#include <iostream>".to_owned(),
+                    "// comment".to_owned(),
+                    "namespace demo {".to_owned(),
+                    "}".to_owned(),
+                ],
+                &[
+                    "#include <iostream>".to_owned(),
+                    "// comment".to_owned(),
+                    "namespace demo {".to_owned(),
+                    "    class Widget { public: int value = 42; };".to_owned(),
+                    "}".to_owned(),
+                ],
+            ),
+        };
+        let spans = highlighted_diff_side_lines(&doc, DiffSide::Right, ThemePalette::dark());
+        let right_lines = doc
+            .rows
+            .iter()
+            .map(|row| {
+                diff_row_side(row, DiffSide::Right)
+                    .map(|line| line.text.clone())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        for (line, line_spans) in right_lines.iter().zip(&spans) {
+            let joined = line_spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            assert_eq!(joined.replace('·', " "), *line, "diff row bytes changed");
+        }
+        let comment_row = right_lines
+            .iter()
+            .position(|line| line == "// comment")
+            .expect("comment row");
+        let class_row = right_lines
+            .iter()
+            .position(|line| line.contains("class Widget"))
+            .expect("class row");
+        let row_colors = |index: usize| {
+            let mut colors = Vec::new();
+            for span in &spans[index] {
+                if let Some(fg) = span.style.fg
+                    && !colors.contains(&fg)
+                {
+                    colors.push(fg);
+                }
+            }
+            colors
+        };
+        let comment_colors = row_colors(comment_row);
+        let class_colors = row_colors(class_row);
+        assert!(
+            class_colors
+                .iter()
+                .any(|color| !comment_colors.contains(color)),
+            "C++ row stayed in comment color {comment_colors:?}: {class_colors:?}"
+        );
+        assert!(
+            class_colors.len() >= 3,
+            "C++ class row should have multiple token colors: {class_colors:?}"
+        );
     }
 
     #[test]
@@ -5331,22 +5272,6 @@ mod presentation_tests {
             },
         ]);
         assert_eq!(diff_line_totals(&document), (2, 1));
-    }
-}
-
-fn syntect_style(style: SyntectStyle) -> Style {
-    Style::default().fg(syntect_color(style.foreground))
-}
-
-fn syntect_color(color: SyntectColor) -> Color {
-    Color::Rgb(color.r, color.g, color.b)
-}
-
-fn style_with_bg(style: Style, background: Option<Color>) -> Style {
-    if let Some(background) = background {
-        style.bg(background)
-    } else {
-        style
     }
 }
 

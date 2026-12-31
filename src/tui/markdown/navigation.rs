@@ -422,7 +422,7 @@ impl TuiApp {
         if (target.scope.leased() || source.is_some())
             && file.transcript_max_scroll.take().is_some()
         {
-            file.content = load_file_content(&file.path);
+            file.replace_content(load_file_content(&file.path));
         }
         target.verify()?;
         if matches!(file.content, FileContent::Binary | FileContent::TooLarge(_))

@@ -116,6 +116,11 @@ fn harness_limits_stale_and_expired_samples_block_even_pending_confirmation() {
             text.contains("stale: sampled") && text.contains("offline"),
             "{text}"
         );
+        assert_eq!(app.harness_limits_warning, None);
+        assert!(
+            !text.contains("warning: harness limits unavailable:"),
+            "{text}"
+        );
         assert!(app.layout.banked_reset_hits.is_empty());
         assert_eq!(
             harness_limits_footer(&app.harness_limits, false).unwrap().0,

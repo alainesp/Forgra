@@ -798,7 +798,11 @@ impl TuiApp {
         } else if entry.is_none() {
             rows.push(Text("limits unavailable".into()));
         }
-        if let Some(warning) = &self.harness_limits_warning {
+        if let Some(warning) = self
+            .harness_limits_warning
+            .as_deref()
+            .filter(|warning| !warning.trim().is_empty())
+        {
             rows.push(Text(format!("warning: {warning}")));
         }
         if let Some(entry) = entry {
@@ -1168,19 +1172,6 @@ fn harness_limits_footer_segments(
         }
     }
     Some(segments)
-}
-
-pub(super) fn harness_limit_error_summary(entries: &[HarnessLimitEntry]) -> Option<String> {
-    let errors = entries
-        .iter()
-        .filter_map(|entry| match &entry.status {
-            HarnessLimitStatus::Error { message } => {
-                Some(format!("{} {message}", harness_limit_label(entry.harness)))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    (!errors.is_empty()).then(|| format!("harness limits unavailable: {}", errors.join("; ")))
 }
 
 pub(super) fn limit_percent_tone(

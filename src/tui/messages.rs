@@ -1447,10 +1447,9 @@ impl TuiApp {
                         );
                     }
                 }
-                let entry_warning = harness_limit_error_summary(&entries);
                 self.harness_limits = entries;
                 self.harness_limits_last_refresh = Some(Instant::now());
-                self.harness_limits_warning = refresh.warning.or(entry_warning);
+                self.harness_limits_warning = refresh.warning;
                 self.observe_usage_limits(OffsetDateTime::now_utc());
             }
             TuiRefreshMessage::Project { request_id, result } => {

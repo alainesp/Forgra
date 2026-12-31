@@ -618,3 +618,222 @@ fn codex_limits_view_refreshes_stale_failed_and_expired_limits_and_renders_refre
             .codex_read_due
     );
 }
+
+fn publish_harness_limits_refresh(
+    app: &mut TuiApp,
+    entries: Option<Vec<HarnessLimitEntry>>,
+    warning: Option<&str>,
+) {
+    let generation = app.begin_harness_limits_refresh();
+    app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+        generation,
+        HarnessLimitsRefresh {
+            entries,
+            warning: warning.map(str::to_owned),
+        },
+    )));
+}
+
+fn popup_inner_rows(buffer: &Buffer, popup: Rect) -> Vec<String> {
+    (popup.y + 1..popup.y + popup.height.saturating_sub(1))
+        .map(|y| {
+            buffer_row_text(buffer, y, popup.x + 1, popup.width.saturating_sub(2))
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn assert_codex_error_rows(rows: &[String], message: &str, context: &str) {
+    let start = rows
+        .iter()
+        .position(|row| row.starts_with("  error: "))
+        .unwrap_or_else(|| panic!("{context}: missing error row:\n{}", rows.join("\n")));
+    let error_rows: Vec<String> = rows[start..]
+        .iter()
+        .take_while(|row| row.starts_with("  "))
+        .cloned()
+        .collect();
+    assert!(error_rows.len() >= 2, "{context}: {error_rows:?}");
+    for row in &error_rows {
+        assert!(
+            UnicodeWidthStr::width(row.as_str()) <= CODEX_ERROR_LINE_MAX_WIDTH,
+            "{context}: {row:?}"
+        );
+    }
+    assert_eq!(
+        normalized_words(&error_rows, "  error: "),
+        message.split_whitespace().collect::<Vec<_>>().join(" "),
+        "{context}: {}",
+        rows.join("\n")
+    );
+}
+
+#[test]
+fn fresh_codex_error_omits_warning_keeps_width_and_footer_availability() {
+    let (_temp, root) = temp_root();
+    let (mut app, _tx, _logs) = test_app_with_channels(root);
+    clear_panel_warnings(&mut app);
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::Codex;
+    app.sync_limit_relevance();
+    assert!(app.limit_relevance.codex);
+
+    let long_message = "the provider credential was rejected before any usage window \
+could be read from the remote service for this workspace account";
+    for view in [LimitsView::Codex, LimitsView::Overview] {
+        app.open_limits_view(Rect::default(), view);
+        publish_harness_limits_refresh(
+            &mut app,
+            Some(vec![HarnessLimitEntry {
+                harness: HarnessKind::Codex,
+                status: HarnessLimitStatus::Error {
+                    message: long_message.to_owned(),
+                },
+            }]),
+            None,
+        );
+        assert_eq!(app.harness_limits_warning, None, "{view:?}");
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let popup = app.harness_limits_overlay.as_ref().unwrap().area.unwrap();
+        let popup_text = buffer_area_text(&buffer, popup);
+        let rows = popup_inner_rows(&buffer, popup);
+        let context = format!("{view:?} cold");
+        assert_codex_error_rows(&rows, long_message, &context);
+        assert!(popup_text.contains("Refreshed:"), "{context}\n{popup_text}");
+        assert!(!popup_text.contains("warning:"), "{context}\n{popup_text}");
+        assert!(
+            !popup_text.contains("harness limits unavailable"),
+            "{context}\n{popup_text}"
+        );
+        if view == LimitsView::Codex {
+            assert!(popup.width <= 62, "{popup:?}\n{popup_text}");
+        }
+
+        let warm_buffer = render_to_buffer(&mut app, 140, 40);
+        let warm_popup = app.harness_limits_overlay.as_ref().unwrap().area.unwrap();
+        let warm_text = buffer_area_text(&warm_buffer, warm_popup);
+        let warm_rows = popup_inner_rows(&warm_buffer, warm_popup);
+        let warm_context = format!("{view:?} warm");
+        assert_codex_error_rows(&warm_rows, long_message, &warm_context);
+        assert!(
+            warm_text.contains("Refreshed:"),
+            "{warm_context}\n{warm_text}"
+        );
+        assert!(
+            !warm_text.contains("warning:"),
+            "{warm_context}\n{warm_text}"
+        );
+        assert!(
+            !warm_text.contains("harness limits unavailable"),
+            "{warm_context}\n{warm_text}"
+        );
+        if view == LimitsView::Codex {
+            assert!(warm_popup.width <= 62, "{warm_popup:?}\n{warm_text}");
+        }
+    }
+
+    app.harness_limits_overlay = None;
+    let dashboard = render_to_text(&mut app, 140, 40);
+    assert!(
+        !dashboard.contains("harness limits unavailable"),
+        "{dashboard}"
+    );
+    assert!(
+        !app.footer_message()
+            .is_some_and(|(message, _)| message.contains("harness limits unavailable")),
+        "{:?}",
+        app.footer_message()
+    );
+    assert_eq!(
+        app.footer_field(FooterField::HarnessLimits),
+        Some(("Codex unavailable".to_owned(), FooterTone::Error))
+    );
+}
+
+#[test]
+fn non_entry_harness_limits_warnings_still_render_and_surface_in_footer_message() {
+    let (_temp, root) = temp_root();
+    let (mut app, _tx, _logs) = test_app_with_channels(root);
+    clear_panel_warnings(&mut app);
+    app.status_message = None;
+    app.error_message = None;
+    let warning = "invalid harness_profiles.git.harness";
+
+    for view in [LimitsView::Codex, LimitsView::Overview] {
+        app.open_limits_view(Rect::default(), view);
+        publish_harness_limits_refresh(&mut app, Some(Vec::new()), Some(warning));
+        assert_eq!(
+            app.harness_limits_warning.as_deref(),
+            Some(warning),
+            "{view:?}"
+        );
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let popup = app.harness_limits_overlay.as_ref().unwrap().area.unwrap();
+        let popup_text = buffer_area_text(&buffer, popup);
+        assert!(
+            popup_text.contains(&format!("warning: {warning}")),
+            "{view:?}\n{popup_text}"
+        );
+    }
+    assert_eq!(
+        app.footer_message(),
+        Some((warning.to_owned(), FooterTone::Warning))
+    );
+}
+
+#[test]
+fn codex_error_with_config_warning_and_whitespace_warnings_render_correctly() {
+    let (_temp, root) = temp_root();
+    let (mut app, _tx, _logs) = test_app_with_channels(root);
+    let long_message = "the provider credential was rejected before any usage window \
+could be read from the remote service for this workspace account";
+
+    for view in [LimitsView::Codex, LimitsView::Overview] {
+        app.open_limits_view(Rect::default(), view);
+        publish_harness_limits_refresh(
+            &mut app,
+            Some(vec![HarnessLimitEntry {
+                harness: HarnessKind::Codex,
+                status: HarnessLimitStatus::Error {
+                    message: long_message.to_owned(),
+                },
+            }]),
+            Some("config warning"),
+        );
+        assert_eq!(
+            app.harness_limits_warning.as_deref(),
+            Some("config warning"),
+            "{view:?}"
+        );
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let popup = app.harness_limits_overlay.as_ref().unwrap().area.unwrap();
+        let popup_text = buffer_area_text(&buffer, popup);
+        assert!(
+            popup_text.contains("warning: config warning"),
+            "{view:?}\n{popup_text}"
+        );
+        assert_codex_error_rows(
+            &popup_inner_rows(&buffer, popup),
+            long_message,
+            &format!("{view:?} config warning"),
+        );
+        assert!(
+            !popup_text.contains("harness limits unavailable"),
+            "{view:?}\n{popup_text}"
+        );
+        if view == LimitsView::Codex {
+            assert!(popup.width <= 62, "{popup:?}\n{popup_text}");
+        }
+    }
+
+    for view in [LimitsView::Codex, LimitsView::Overview] {
+        app.open_limits_view(Rect::default(), view);
+        publish_harness_limits_refresh(&mut app, Some(Vec::new()), Some("   "));
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let popup = app.harness_limits_overlay.as_ref().unwrap().area.unwrap();
+        let popup_text = buffer_area_text(&buffer, popup);
+        assert!(!popup_text.contains("warning:"), "{view:?}\n{popup_text}");
+    }
+}

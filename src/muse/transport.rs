@@ -628,9 +628,18 @@ impl RoutedConnection {
         self.buffer.push_front(v);
     }
 
-    pub(super) fn buffered_rev_find(&mut self, f: impl Fn(&Value) -> bool) -> Option<Value> {
+    pub(super) fn buffered_len(&mut self) -> usize {
         let _ = self.sync_buffer();
-        self.buffer.iter().rev().find(|e| f(e)).cloned()
+        self.buffer.len()
+    }
+
+    pub(super) fn buffered_rev_find_from(
+        &mut self,
+        start: usize,
+        f: impl Fn(&Value) -> bool,
+    ) -> Option<Value> {
+        let _ = self.sync_buffer();
+        self.buffer.iter().skip(start).rev().find(|e| f(e)).cloned()
     }
 
     pub(super) fn buffered_position(
@@ -764,10 +773,21 @@ impl Wire<'_> {
         }
     }
 
-    pub(super) fn buffered_rev_find(&mut self, f: impl Fn(&Value) -> bool) -> Option<Value> {
+    pub(super) fn buffered_len(&mut self) -> usize {
         match self {
-            Wire::Ephemeral(rpc) => rpc.events.iter().rev().find(|e| f(e)).cloned(),
-            Wire::Persistent(rpc) => rpc.buffered_rev_find(f),
+            Wire::Ephemeral(rpc) => rpc.events.len(),
+            Wire::Persistent(rpc) => rpc.buffered_len(),
+        }
+    }
+
+    pub(super) fn buffered_rev_find_from(
+        &mut self,
+        start: usize,
+        f: impl Fn(&Value) -> bool,
+    ) -> Option<Value> {
+        match self {
+            Wire::Ephemeral(rpc) => rpc.events.iter().skip(start).rev().find(|e| f(e)).cloned(),
+            Wire::Persistent(rpc) => rpc.buffered_rev_find_from(start, f),
         }
     }
 
@@ -1047,6 +1067,72 @@ mod tests {
         assert_eq!(observed.allowance.five_hour().unwrap().used_percent(), 42.0);
         let routed = client.event().await.unwrap();
         assert_eq!(routed["method"], "usage/changed");
+        host.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn buffered_search_from_ignores_earlier_events() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (client_in, mut host_out) = tokio::io::duplex(4096);
+        let (mut host_in, client_out) = tokio::io::duplex(4096);
+        let mut client =
+            RoutedConnection::from_parts(tokio::io::BufReader::new(client_in), client_out);
+        client
+            .buffer
+            .push_back(json!({"method":"session/reasoningEffortChanged","params":{"value":0}}));
+        let start = client.buffered_len();
+        assert_eq!(start, 1);
+
+        let host = tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(&mut host_in);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            host_out
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"session/reasoningEffortChanged\",\"params\":{\"value\":1}}\n",
+                )
+                .await
+                .unwrap();
+            host_out
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"session/reasoningEffortChanged\",\"params\":{\"value\":2}}\n",
+                )
+                .await
+                .unwrap();
+            host_out
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        assert_eq!(
+            client.call("session/read", json!({})).await.unwrap(),
+            json!({"ok": true})
+        );
+        assert_eq!(client.buffered_len(), 3);
+        assert!(
+            client
+                .buffered_rev_find_from(start, |e| e["params"]["value"] == 0)
+                .is_none()
+        );
+        assert_eq!(
+            client
+                .buffered_rev_find_from(start, |e| e["method"] == "session/reasoningEffortChanged")
+                .unwrap()["params"]["value"],
+            2
+        );
+
+        let mut wire = Wire::Persistent(&mut client);
+        assert_eq!(wire.buffered_len(), 3);
+        assert!(
+            wire.buffered_rev_find_from(start, |e| e["params"]["value"] == 0)
+                .is_none()
+        );
+        assert_eq!(
+            wire.buffered_rev_find_from(start, |e| e["method"] == "session/reasoningEffortChanged")
+                .unwrap()["params"]["value"],
+            2
+        );
         host.await.unwrap();
     }
 }

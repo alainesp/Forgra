@@ -1600,6 +1600,13 @@ fn muse_head_cursor(state: &Path) -> String {
         .unwrap_or_else(|| "done".to_owned())
 }
 
+fn muse_reasoning_effort(state: &Path) -> Option<String> {
+    std::fs::read_to_string(state.join("reasoning-effort"))
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 fn muse_append_event(state: &Path, line: &str) {
     let _ = std::fs::create_dir_all(state);
     let _ = OpenOptions::new()
@@ -1808,23 +1815,57 @@ fn muse_chat() {
             } else {
                 "[]".to_owned()
             };
-            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"status":"{}","modelId":"{}","activeTurnId":{},"createdByClient":{{"name":"forgra"}}}},"lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{{"mode":"inline","items":[{history}]}},"viewCursor":{},"pendingRequests":{}}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),status,selected_model,active,json_string(&turn),json_string(&head),pending)
+            let history_json = if line.contains("\"excludeItems\":false") {
+                format!(r#"{{"mode":"inline","items":[{history}],"snapshot":null}}"#)
+            } else {
+                r#"{"mode":"none","items":null,"snapshot":null,"noneReason":"excluded"}"#.to_owned()
+            };
+            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"status":"{}","modelId":"{}","activeTurnId":{},"createdByClient":{{"name":"forgra"}}}},"lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{},"viewCursor":{},"pendingRequests":{}}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),status,selected_model,active,json_string(&turn),history_json,json_string(&head),pending)
         }
         "session/resume"=>{
             let turn = muse_last_turn(&state);
             let history = muse_history(&state);
             let head = muse_head_cursor(&state);
-            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"createdByClient":{{"name":"forgra"}},"providerId":"meta","modelId":"{}","activeTurnId":null,"status":"idle","approvalMode":{{"mode":"onRequest"}}}},"pendingRequests":[],"viewCursor":{},"lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{{"mode":"inline","items":[{history}]}}}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),selected_model,json_string(&head),json_string(&turn))
+            let effort = muse_reasoning_effort(&state);
+            let history_json = if line.contains("\"history\":\"snapshot\"") {
+                let effort_field = effort
+                    .map(|effort| {
+                        format!(
+                            r#","reasoningEffort":{{"reasoningEffort":{},"source":"user"}}"#,
+                            json_string(&effort)
+                        )
+                    })
+                    .unwrap_or_default();
+                format!(
+                    r#"{{"mode":"snapshot","items":null,"snapshot":{{"schemaVersion":1,"viewCursor":{},"state":{{"items":[{history}]{effort_field}}}}}}}"#,
+                    json_string(&head)
+                )
+            } else {
+                format!(r#"{{"mode":"inline","items":[{history}],"snapshot":null}}"#)
+            };
+            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"createdByClient":{{"name":"forgra"}},"providerId":"meta","modelId":"{}","activeTurnId":null,"status":"idle","approvalMode":{{"mode":"onRequest"}}}},"pendingRequests":[],"viewCursor":{},"lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{}}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),selected_model,json_string(&head),json_string(&turn),history_json)
         }
         "session/fork"=>format!(r#"{{"session":{{"sessionId":"child","workspaceRoot":{},"status":"idle","modelId":"{}","forkedFrom":{{"sessionId":"chat","commandId":"{command}","isRewind":false}}}},"pendingRequests":[],"viewCursor":"child-head"}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),selected_model),
-        "session/start"=>format!(r#"{{"viewCursor":"head","session":{{"sessionId":"chat","status":"idle","activeTurnId":null,"providerId":"meta","modelId":"{}","workspaceRoot":"{}","approvalMode":{{"mode":"onRequest"}}}}}}"#,selected_model,json_string_field(&line,"workspaceRoot").unwrap()),
+        "session/start"=>{
+            let _ = std::fs::remove_file(state.join("reasoning-effort"));
+            format!(r#"{{"viewCursor":"head","session":{{"sessionId":"chat","status":"idle","activeTurnId":null,"providerId":"meta","modelId":"{}","workspaceRoot":"{}","approvalMode":{{"mode":"onRequest"}}}}}}"#,selected_model,json_string_field(&line,"workspaceRoot").unwrap())
+        }
         "session/setApprovalMode"=>format!(r#"{{"commandId":"{command}","status":"accepted","applyOutcome":"completed","effectiveMode":{{"mode":"{}","source":"approvalReconfigure","lastCommandId":"{command}"}}}}"#,json_string_field(&line,"mode").unwrap()),
         "model/list"=>r#"{"providerId":"meta","source":"providerCatalog","profileId":null,"models":[{"modelId":"muse-ember-1.1","displayLabel":"muse-ember-1.1","providerId":"meta","profileId":null,"variants":["low","medium","high","xhigh","max"]},{"modelId":"muse-wonder-1.0","displayLabel":"muse-wonder-1.0","providerId":"meta","profileId":null,"variants":["low","medium","high","xhigh","max"]},{"modelId":"muse-spark-1.3","displayLabel":"muse-spark-1.3","providerId":"meta","profileId":null,"variants":["low","medium","high","xhigh","max"]}]}"#.into(),
         "session/setModel"=>{selected_model=json_string_field(&line,"modelId").unwrap_or(selected_model);format!(r#"{{"commandId":"{command}","status":"accepted"}}"#)},
         "session/setReasoningEffort"=>{
-            let effort=json_string_field(&line,"reasoningEffort").unwrap_or_default();
+            let requested=json_string_field(&line,"reasoningEffort");
+            let previous=muse_reasoning_effort(&state);
             println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"commandId":"{command}","status":"accepted"}}}}"#);
-            println!(r#"{{"jsonrpc":"2.0","method":"session/reasoningEffortChanged","params":{{"sessionId":"chat","reasoningEffort":"{effort}","viewCursor":"effort"}}}}"#);
+            if requested!=previous {
+                let _ = std::fs::create_dir_all(&state);
+                match &requested {
+                    Some(effort) => { let _ = std::fs::write(state.join("reasoning-effort"), effort); }
+                    None => { let _ = std::fs::remove_file(state.join("reasoning-effort")); }
+                }
+                let effort_json=requested.as_deref().map(json_string).unwrap_or_else(|| "null".to_owned());
+                println!(r#"{{"jsonrpc":"2.0","method":"session/reasoningEffortChanged","params":{{"sessionId":"chat","reasoningEffort":{effort_json},"viewCursor":"effort"}}}}"#);
+            }
             continue;
         }
         "approval/listPending"|"userInput/listPending"=>{

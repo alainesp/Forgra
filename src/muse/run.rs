@@ -296,11 +296,13 @@ async fn confirm_mode(rpc: &mut Rpc<'_>, session: &Value, mode_name: &str) -> Re
 
 pub(crate) async fn configure(
     rpc: &mut Rpc<'_>,
-    session: &Value,
+    session: &mut Value,
     req: &HarnessRequest,
     clear_effort: bool,
+    confirmed_effort: &mut ConfirmedEffort,
+    saved_effort: Option<&str>,
 ) -> Result<()> {
-    let id = &session["sessionId"];
+    let id = session["sessionId"].clone();
     if req.options.model.is_some() || req.options.effort.is_some() {
         let list = rpc.call("model/list", json!({"sessionId":id})).await?;
         let catalog = parse_catalog(&list, session)?;
@@ -334,6 +336,7 @@ pub(crate) async fn configure(
                 catalog.models.iter().any(|m| m.value == *model),
                 "Muse model {model} not available"
             );
+            let before_model = rpc.buffered_len();
             let command = Uuid::now_v7();
             let params = json!({
             "sessionId":id,"commandId":command,
@@ -344,14 +347,24 @@ pub(crate) async fn configure(
             ensure!(
                 response["commandId"] == json!(command)
                     && response["status"] == "accepted"
-                    && current["session"]["sessionId"] == *id
+                    && current["session"]["sessionId"] == id
                     && current["session"]["modelId"] == *model,
                 "Muse model not confirmed"
             );
+            session["modelId"] = json!(model);
+            if let Some(event) = rpc.buffered_rev_find_from(before_model, |e| {
+                e["method"] == "session/reasoningEffortChanged" && e["params"]["sessionId"] == id
+            }) {
+                confirmed_effort.observe(event["params"].get("reasoningEffort"));
+            }
         }
     }
     if req.options.effort.is_some() || clear_effort {
         let effort = &req.options.effort;
+        if *confirmed_effort == ConfirmedEffort::Known(req.options.effort.clone()) {
+            return Ok(());
+        }
+        let before = rpc.buffered_len();
         let command = Uuid::now_v7();
         let response = rpc
             .call(
@@ -364,12 +377,27 @@ pub(crate) async fn configure(
             "Muse effort not accepted"
         );
         rpc.call("session/read", json!({"sessionId":id})).await?;
-        let confirmed = rpc
-            .buffered_rev_find(|e| {
-                e["method"] == "session/reasoningEffortChanged" && e["params"]["sessionId"] == *id
-            })
-            .is_some_and(|e| e["params"].get("reasoningEffort") == Some(&json!(effort)));
-        ensure!(confirmed, "Muse effort not confirmed");
+        let changed = rpc.buffered_rev_find_from(before, |e| {
+            e["method"] == "session/reasoningEffortChanged" && e["params"]["sessionId"] == id
+        });
+        match changed {
+            Some(event) => {
+                let observed = event["params"].get("reasoningEffort");
+                confirmed_effort.observe(observed);
+                ensure!(
+                    observed == Some(&json!(effort)),
+                    "Muse effort not confirmed"
+                );
+            }
+            None => {
+                ensure!(
+                    *confirmed_effort == ConfirmedEffort::Unknown
+                        && saved_effort == req.options.effort.as_deref(),
+                    "Muse effort not confirmed"
+                );
+                *confirmed_effort = ConfirmedEffort::Known(req.options.effort.clone());
+            }
+        }
     }
     Ok(())
 }
@@ -620,7 +648,12 @@ pub(super) fn catch_up_key(session: &str, turn: &str, items: &ItemTexts) -> Stri
     )
 }
 
-async fn drain_background(rpc: &mut Rpc<'_>, saved: &State, resumed: &Value) -> Result<Value> {
+async fn drain_background(
+    rpc: &mut Rpc<'_>,
+    saved: &State,
+    resumed: &Value,
+    confirmed_effort: &mut ConfirmedEffort,
+) -> Result<Value> {
     let saved_turn = saved_turn_id(saved);
     let mut view = resumed.clone();
     for _ in 0..4 {
@@ -663,6 +696,11 @@ async fn drain_background(rpc: &mut Rpc<'_>, saved: &State, resumed: &Value) -> 
                 "session/closed" | "session/modelRouteUnserved" => {
                     return Err(conflict("Muse session closed"));
                 }
+                "session/reasoningEffortChanged"
+                    if event["params"]["sessionId"].as_str() == Some(saved.session.as_str()) =>
+                {
+                    confirmed_effort.observe(event["params"].get("reasoningEffort"));
+                }
                 "turn/completed" if event["params"]["turnId"] == active => {
                     ensure!(
                         event["params"]["sessionId"].as_str() == Some(saved.session.as_str()),
@@ -675,7 +713,10 @@ async fn drain_background(rpc: &mut Rpc<'_>, saved: &State, resumed: &Value) -> 
             }
         }
         let read = rpc
-            .call("session/read", json!({"sessionId":saved.session}))
+            .call(
+                "session/read",
+                json!({"sessionId":saved.session,"excludeItems":false}),
+            )
             .await?;
         ensure!(
             saved.owns_session(&read["session"]),
@@ -696,17 +737,94 @@ async fn drain_background(rpc: &mut Rpc<'_>, saved: &State, resumed: &Value) -> 
     Ok(view)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfirmedEffort {
+    Known(Option<String>),
+    Unknown,
+}
+
+impl ConfirmedEffort {
+    pub(crate) fn as_effort(&self) -> Option<&str> {
+        match self {
+            Self::Known(Some(effort)) => Some(effort),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, value: Option<&Value>) {
+        if let Some(value) = value
+            && (value.is_null() || value.is_string())
+        {
+            *self = Self::Known(value.as_str().map(str::to_owned));
+        }
+    }
+}
+
+fn snapshot_effort(view: &Value) -> ConfirmedEffort {
+    if matches!(
+        view["history"]["mode"].as_str(),
+        Some("snapshot" | "anchoredSnapshot")
+    ) && view["history"]["snapshot"]["schemaVersion"] == 1
+        && view["history"]["snapshot"]["state"].is_object()
+    {
+        ConfirmedEffort::Known(
+            view["history"]["snapshot"]["state"]["reasoningEffort"]["reasoningEffort"]
+                .as_str()
+                .map(str::to_owned),
+        )
+    } else {
+        ConfirmedEffort::Unknown
+    }
+}
+
 /// Attached session state retained by a persistent host between turns.
 /// Ephemeral hosts drop it with the host at turn end.
 pub(crate) struct Attached {
     pub state: State,
     pub id: String,
     pub session: Value,
-    /// Full session/start or session/resume result, retained for
-    /// effort evidence readers.
-    pub view: Value,
     pub audit: crate::harness_adapters::approval::Resolution,
     pub continuing: bool,
+    pub confirmed_effort: ConfirmedEffort,
+}
+
+fn observe_session_change(
+    confirmed_effort: &mut ConfirmedEffort,
+    session: &mut Value,
+    method: &str,
+    params: &Value,
+) {
+    match method {
+        "session/reasoningEffortChanged" => {
+            confirmed_effort.observe(params.get("reasoningEffort"));
+        }
+        "session/modelChanged" => {
+            if let Some(model) = params["modelId"]
+                .as_str()
+                .filter(|model| !model.trim().is_empty())
+            {
+                session["modelId"] = json!(model);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Attached {
+    pub(crate) fn observe_session_event(&mut self, event: &Value) {
+        let params = &event["params"];
+        if params["sessionId"].as_str() != Some(self.id.as_str()) {
+            return;
+        }
+        if let Some(method) = event["method"].as_str() {
+            observe_session_change(
+                &mut self.confirmed_effort,
+                &mut self.session,
+                method,
+                params,
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -765,7 +883,7 @@ pub(crate) async fn attach(
         SessionStart::Resume(saved) => Some(*saved),
     };
     let mut sync_head: Option<String> = None;
-    let start = if let Some(saved) = &old {
+    let (start, mut confirmed_effort) = if let Some(saved) = &old {
         let read = rpc
             .call("session/read", json!({"sessionId":saved.session}))
             .await?;
@@ -786,9 +904,10 @@ pub(crate) async fn attach(
             "{}",
             conflict("Muse session ownership mismatch")
         );
+        let mut confirmed_effort = snapshot_effort(&resumed);
         if completed {
             if resumed["session"]["status"] == "running" {
-                resumed = drain_background(rpc, saved, &resumed).await?;
+                resumed = drain_background(rpc, saved, &resumed, &mut confirmed_effort).await?;
             }
             ensure!(
                 resumed["pendingRequests"] == json!([])
@@ -889,21 +1008,24 @@ pub(crate) async fn attach(
             }
             sync_head = Some(head.to_owned());
         }
-        resumed
+        (resumed, confirmed_effort)
     } else {
-        rpc.call(
-            "session/start",
-            json!({"workspaceRoot":root,"commandId":Uuid::now_v7(),"approvalMode":policy.mode}),
+        (
+            rpc.call(
+                "session/start",
+                json!({"workspaceRoot":root,"commandId":Uuid::now_v7(),"approvalMode":policy.mode}),
+            )
+            .await?,
+            ConfirmedEffort::Known(None),
         )
-        .await?
     };
-    let session = &start["session"];
-    let id = string(session, "sessionId")?;
+    let mut session = start["session"].clone();
+    let id = string(&session, "sessionId")?.to_owned();
     ensure!(
         session["workspaceRoot"].as_str().map(Utf8Path::new) == Some(root)
             && old.as_ref().map_or_else(
                 || session["forkedFrom"].is_null(),
-                |s| s.owns_session(session)
+                |s| s.owns_session(&session)
             )
             && session["sideFrom"].is_null(),
         "Mismatched Muse session"
@@ -920,7 +1042,7 @@ pub(crate) async fn attach(
         target: ws.catalog_root.clone(),
         invocation: req.step_id.clone(),
         policy: policy.clone(),
-        session: id.into(),
+        session: id.clone(),
         cursor: String::new(),
         command: None,
         turn: None,
@@ -976,11 +1098,11 @@ pub(crate) async fn attach(
         }
     }
     let mut audit = policy.audit();
-    if let Err(e) = confirm_mode(rpc, session, &policy.mode).await {
+    if let Err(e) = confirm_mode(rpc, &session, &policy.mode).await {
         if policy.mode != "onRequest" {
             return Err(e);
         }
-        confirm_mode(rpc, session, "promptUnmatched").await?;
+        confirm_mode(rpc, &session, "promptUnmatched").await?;
         audit.effective = crate::harness_adapters::EffectiveApproval::LocalAuto;
         audit.provider_setting = "promptUnmatched".into();
         let reason = "Muse provider-native Auto could not be confirmed. Using local Auto";
@@ -1009,9 +1131,11 @@ pub(crate) async fn attach(
     } else {
         configure(
             rpc,
-            session,
+            &mut session,
             req,
             state.effort.is_some() && req.options.effort.is_none(),
+            &mut confirmed_effort,
+            state.effort.as_deref(),
         )
         .await?;
         state.model = req.options.model.clone();
@@ -1019,11 +1143,11 @@ pub(crate) async fn attach(
     }
     Ok(Attached {
         state,
-        id: id.to_owned(),
-        session: session.clone(),
-        view: start.clone(),
+        id,
+        session,
         audit,
         continuing,
+        confirmed_effort,
     })
 }
 
@@ -1043,15 +1167,12 @@ pub(crate) async fn turn_loop(
 ) -> Result<Outcome> {
     let deadline = (!req.timeout.is_zero()).then(|| tokio::time::Instant::now() + req.timeout);
     let id = &attached.id;
-    let start = &attached.view;
     let audit = attached.audit.clone();
     let state = &mut attached.state;
     let mut continuing = attached.continuing;
     let mut out = Outcome::default();
     out.actual.approval = Some(audit);
-    out.actual.effort = start["history"]["snapshot"]["state"]["reasoningEffort"]["reasoningEffort"]
-        .as_str()
-        .map(str::to_owned);
+    out.actual.effort = attached.confirmed_effort.as_effort().map(str::to_owned);
     out.actual.thread_id = Some(id.clone());
     out.actual.provider = Some(format!("muse/{}", string(&attached.session, "providerId")?));
     let mut text = prompt.to_owned();
@@ -1251,6 +1372,12 @@ pub(crate) async fn turn_loop(
                     state
                         .activity
                         .observe(method, p, &turn, &mut out, req, chat)?;
+                    observe_session_change(
+                        &mut attached.confirmed_effort,
+                        &mut attached.session,
+                        method,
+                        p,
+                    );
                 }
                 _ => {}
             }

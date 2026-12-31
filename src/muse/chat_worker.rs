@@ -14,8 +14,8 @@ use super::history::{BackgroundTracker, Classification, LiveWindow, classify_liv
 use super::host::{HostSpec, PersistentHost};
 use super::policy::Policy;
 use super::run::{
-    Chat, Outcome, Prepared, SessionStart, attach, configure, initialize, page_history,
-    prepare_start, saved_turn_id, string, turn_loop, validate_workspace,
+    Chat, ConfirmedEffort, Outcome, Prepared, SessionStart, attach, configure, initialize,
+    page_history, prepare_start, saved_turn_id, string, turn_loop, validate_workspace,
 };
 use super::transport::Wire;
 use crate::artifacts::TranscriptEvent;
@@ -119,6 +119,11 @@ enum Reconcile {
     Conflict(String),
 }
 
+enum HostLease {
+    Reused,
+    Launched,
+}
+
 enum SteerNow {
     Accepted { turn: String },
     Uncertain,
@@ -153,7 +158,6 @@ pub(crate) struct ChatWorker {
     pump_started: bool,
     last_activity_sent: bool,
     turn_uncertain: bool,
-    force_fresh: bool,
     cancelled_turns: Vec<String>,
     question_auto_answer: crate::harness_config::ModelQuestionMode,
     self_arc: Option<Weak<TokioMutex<ChatWorker>>>,
@@ -173,7 +177,6 @@ impl ChatWorker {
             pump_started: false,
             last_activity_sent: false,
             turn_uncertain: false,
-            force_fresh: false,
             cancelled_turns: Vec::new(),
             question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
             self_arc: None,
@@ -260,7 +263,7 @@ impl ChatWorker {
         validate_workspace(req)?;
         ensure!(!self.shutdown, "Muse chat worker is shut down");
         self.question_auto_answer = req.execution.control.question_auto_answer;
-        let fresh_submission = self.force_fresh || Self::fresh_flag(req);
+        let fresh_submission = Self::fresh_flag(req);
         if !fresh_submission
             && self.record.is_none()
             && self.record_path.try_exists().unwrap_or(false)
@@ -333,9 +336,6 @@ impl ChatWorker {
                 }
             }
         }
-        if handoff_fresh {
-            self.force_fresh = true;
-        }
         if !handoff_fresh && intent == PromptIntent::SteerAttempt {
             match self.try_steer_now(req, prompt, chat).await? {
                 SteerNow::Accepted { turn } => {
@@ -349,15 +349,9 @@ impl ChatWorker {
             }
         }
         let effective_prompt: &str = handoff_prompt.as_deref().unwrap_or(prompt);
-        let policy = match self.ensure_host(req, &root, effective_prompt, chat).await {
-            Ok(policy) => policy,
-            Err(error) => {
-                if handoff_fresh {
-                    self.force_fresh = false;
-                }
-                return Err(error);
-            }
-        };
+        let (policy, lease) = self
+            .ensure_host(req, &root, effective_prompt, chat, handoff_fresh)
+            .await?;
         if !fresh_submission && let Some(record) = &self.record {
             ensure!(
                 record.blocked.is_none(),
@@ -368,29 +362,9 @@ impl ChatWorker {
                 "Muse prompt delivery is unconfirmed. Retry or discard it explicitly."
             );
         }
-        if let Err(error) = self.reconcile_before_prompt(req).await {
-            if handoff_fresh {
-                self.force_fresh = false;
-            }
-            return Err(error);
-        }
-        // Model/effort are per-turn configuration where supported.
-        {
-            let host = self.host.as_mut().expect("host after ensure");
-            let attached = host.attached.as_mut().expect("attached host");
-            let clear = attached.state.effort.is_some() && req.options.effort.is_none();
-            let session = attached.session.clone();
-            let mut wire = Wire::Persistent(&mut host.wire);
-            configure(&mut wire, &session, req, clear).await?;
-            let attached = self
-                .host
-                .as_mut()
-                .expect("host")
-                .attached
-                .as_mut()
-                .expect("attached");
-            attached.state.model = req.options.model.clone();
-            attached.state.effort = req.options.effort.clone();
+        if matches!(lease, HostLease::Reused) {
+            self.reconcile_before_prompt(req).await?;
+            self.configure_reused_host(req).await?;
         }
         let mut active = None;
         let result = {
@@ -457,16 +431,48 @@ impl ChatWorker {
         }
     }
 
+    async fn configure_reused_host(&mut self, req: &HarnessRequest) -> Result<()> {
+        let host = self.host.as_mut().expect("host after ensure");
+        let attached = host.attached.as_mut().expect("attached host");
+        let clear = attached.state.effort.is_some() && req.options.effort.is_none();
+        let model_changed = attached.state.model != req.options.model
+            || req
+                .options
+                .model
+                .as_deref()
+                .is_some_and(|model| attached.session["modelId"].as_str() != Some(model));
+        let effort_needs_config = (req.options.effort.is_some() || clear)
+            && attached.confirmed_effort != ConfirmedEffort::Known(req.options.effort.clone());
+        if !(model_changed || effort_needs_config) {
+            return Ok(());
+        }
+        let saved_effort = attached.state.effort.clone();
+        let mut wire = Wire::Persistent(&mut host.wire);
+        configure(
+            &mut wire,
+            &mut attached.session,
+            req,
+            clear,
+            &mut attached.confirmed_effort,
+            saved_effort.as_deref(),
+        )
+        .await?;
+        attached.state.model = req.options.model.clone();
+        attached.state.effort = req.options.effort.clone();
+        Ok(())
+    }
+
     async fn ensure_host(
         &mut self,
         req: &HarnessRequest,
         root: &camino::Utf8Path,
         prompt: &str,
         chat: &mut Option<&mut dyn Chat>,
-    ) -> Result<Policy> {
+        force_fresh: bool,
+    ) -> Result<(Policy, HostLease)> {
         let policy = Policy::resolve(req, true)?;
         let desired = Self::spec_for(req, root, &policy);
-        let fresh = self.force_fresh || Self::fresh_flag(req);
+        let fresh = force_fresh || Self::fresh_flag(req);
         if self.host.as_mut().is_some_and(|host| host.failed()) {
             let _ = self.drop_failed_host().await;
         }
@@ -478,7 +484,7 @@ impl ChatWorker {
                     !self.turn_uncertain,
                     "Muse delivery uncertain. Inspect the workspace and retry explicitly or use /fresh."
                 );
-                return Ok(policy);
+                return Ok((policy, HostLease::Reused));
             }
             let active = self.tracker.is_active();
             if active {
@@ -491,7 +497,7 @@ impl ChatWorker {
         }
         self.launch_and_attach(req, root, &policy, desired, prompt, chat, fresh)
             .await?;
-        Ok(policy)
+        Ok((policy, HostLease::Launched))
     }
 
     async fn confirm_replacement(&mut self, chat: &mut Option<&mut dyn Chat>) -> Result<bool> {
@@ -554,7 +560,6 @@ impl ChatWorker {
         chat: &mut Option<&mut dyn Chat>,
         fresh: bool,
     ) -> Result<()> {
-        let fresh = fresh || self.force_fresh;
         // Resolve local recovery before opening a process. An explicit
         // fresh start bypasses the saved-policy resume checks by design.
         let start = if fresh {
@@ -672,12 +677,13 @@ impl ChatWorker {
             if let Some(head) = head {
                 attach_cursor = head;
             }
+            if let Some(attached) = host.attached.as_mut() {
+                attached.state.cursor = attach_cursor.clone();
+            }
         }
         let record = (|| -> Result<ChatRecord> {
-            if fresh {
-                let record = ChatRecord::seed(self.record_path.clone(), &session, &attach_cursor);
-                record.save()?;
-                Ok(record)
+            let record = if fresh {
+                ChatRecord::seed(self.record_path.clone(), &session, &attach_cursor)
             } else if let Some((expected, cursor)) = resume_seed {
                 ensure!(
                     expected == session,
@@ -685,14 +691,12 @@ impl ChatWorker {
                 );
                 // Re-read after settling, which may have updated a
                 // durable blocked request through the same record.
-                let record = ChatRecord::load_or_seed(&self.record_path, &session, &cursor)?;
-                record.save()?;
-                Ok(record)
+                ChatRecord::load_or_seed(&self.record_path, &session, &cursor)?
             } else {
-                let record = ChatRecord::load_or_seed(&self.record_path, &session, &attach_cursor)?;
-                record.save()?;
-                Ok(record)
-            }
+                ChatRecord::load_or_seed_fresh(&self.record_path, &session, &attach_cursor)?
+            };
+            record.save()?;
+            Ok(record)
         })();
         let record = match record {
             Ok(record) => record,
@@ -703,13 +707,14 @@ impl ChatWorker {
         };
         self.host = Some(host);
         self.record = Some(record);
-        // A brand-new session has no saved turn or background history to
-        // reconcile yet; its seeded head is the initial checkpoint.
-        if !fresh_session && let Err(error) = self.reconcile_before_prompt(req).await {
+        if fresh_session {
+            // Fold setup notifications queued during attach into the
+            // attached state before the turn loop observes live events.
+            self.drain_wire_available().await;
+        } else if let Err(error) = self.reconcile_before_prompt(req).await {
             let host = self.host.take().expect("host");
             return Err(self.fail_launched_host(host, error).await);
         }
-        self.force_fresh = false;
         self.turn_uncertain = false;
         if fresh {
             self.snapshot.lock().expect("snapshot").conflict = false;
@@ -835,6 +840,12 @@ impl ChatWorker {
         }
     }
 
+    fn observe_attached_session_event(&mut self, event: &Value) {
+        if let Some(attached) = self.host.as_mut().and_then(|host| host.attached.as_mut()) {
+            attached.observe_session_event(event);
+        }
+    }
+
     /// Reconcile at a safe point: fetch the authoritative snapshot
     /// and ordered delta since the checkpoint, classify, persist
     /// imports durably, then advance the checkpoint. Never advances
@@ -862,6 +873,7 @@ impl ChatWorker {
                 Some(Ok(event)) => {
                     let method = event["method"].as_str().unwrap_or_default();
                     self.tracker.observe_event(&event, saved_turn.as_deref());
+                    self.observe_attached_session_event(&event);
                     if method == "approval/request" || method == "userInput/request" {
                         if let Some(host) = self.host.as_mut() {
                             host.wire.push_front_event(event);
@@ -890,8 +902,11 @@ impl ChatWorker {
         let read = {
             let host = self.host.as_mut().expect("host");
             let mut wire = Wire::Persistent(&mut host.wire);
-            wire.call("session/read", json!({"sessionId": session}))
-                .await
+            wire.call(
+                "session/read",
+                json!({"sessionId": session, "excludeItems": false}),
+            )
+            .await
         };
         let read = match read {
             Ok(read) => read,
@@ -1110,6 +1125,7 @@ impl ChatWorker {
                         .await;
                 }
                 self.tracker.observe_event(&event, saved_turn.as_deref());
+                self.observe_attached_session_event(&event);
                 self.update_activity();
                 Ok(())
             }
@@ -1468,7 +1484,7 @@ impl ChatWorker {
     ) -> Result<()> {
         Policy::resolve(req, true)?;
         let root = Self::root_of(req).to_owned();
-        self.ensure_host(req, &root, prompt, chat).await?;
+        self.ensure_host(req, &root, prompt, chat, false).await?;
         // Attach-time settling may already have answered the stored
         // request through the durable path during relaunch.
         let Some(blocked) = self
@@ -1804,6 +1820,7 @@ impl ChatWorker {
                             .as_deref()
                             .is_some_and(|turn| event["params"]["turnId"] == turn);
                     self.tracker.observe_event(&event, saved.as_deref());
+                    self.observe_attached_session_event(&event);
                     self.update_activity();
                     if done {
                         break;
@@ -1912,6 +1929,7 @@ impl ChatWorker {
             Some(Ok(event)) => {
                 let method = event["method"].as_str().unwrap_or_default().to_owned();
                 self.tracker.observe_event(&event, saved_turn.as_deref());
+                self.observe_attached_session_event(&event);
                 if method == "approval/request" || method == "userInput/request" {
                     let params = event["params"].clone();
                     let approval = method == "approval/request";
@@ -2913,6 +2931,447 @@ mod tests {
         record.validate(&record_path)?;
         let script = root.join(".git/muse-fixture");
         wait_until(|| script.join("auto-answers").exists()).await?;
+        shutdown_worker(&worker).await;
+        Ok(())
+    }
+
+    fn configured_request(root: &Utf8Path, model: &str, effort: Option<&str>) -> HarnessRequest {
+        let mut req = request(root);
+        req.options.model = Some(model.to_owned());
+        req.options.effort = effort.map(str::to_owned);
+        req
+    }
+
+    #[tokio::test]
+    async fn explicit_model_and_effort_survive_turn_reuse_and_strict_wire() -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let recorder = Arc::new(Recorder::new());
+        let worker = make_worker(&root, recorder).await;
+        let req = configured_request(&root, "muse-ember-1.1", Some("max"));
+        let mut chat = test_chat(&root);
+        let mut guard = worker.lock().await;
+        let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+        let first = guard
+            .run_turn(&req, "one", false, &mut chat_opt, PromptIntent::Normal)
+            .await?;
+        assert!(
+            matches!(first, WorkerOutcome::Turn(out) if out.text.contains("one") && out.actual.effort.as_deref() == Some("max"))
+        );
+        let second = guard
+            .run_turn(&req, "two", false, &mut chat_opt, PromptIntent::Normal)
+            .await?;
+        assert!(
+            matches!(second, WorkerOutcome::Turn(out) if out.text.contains("two") && out.actual.effort.as_deref() == Some("max"))
+        );
+        drop(guard);
+        assert_eq!(requests(&root, "turn/start").len(), 2);
+        assert_eq!(requests(&root, "model/list").len(), 1);
+        assert_eq!(requests(&root, "session/setModel").len(), 1);
+        assert_eq!(requests(&root, "session/setReasoningEffort").len(), 1);
+        let reads = requests(&root, "session/read");
+        assert!(
+            reads
+                .iter()
+                .any(|read| read["params"]["excludeItems"] == false),
+            "{reads:?}"
+        );
+        shutdown_worker(&worker).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn model_switch_keeps_effort_without_redundant_effort_rpc() -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let recorder = Arc::new(Recorder::new());
+        let worker = make_worker(&root, recorder).await;
+        let first_req = configured_request(&root, "muse-ember-1.1", Some("max"));
+        let mut second_req = first_req.clone();
+        second_req.options.model = Some("muse-spark-1.3".into());
+        let mut chat = test_chat(&root);
+        let mut guard = worker.lock().await;
+        let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+        let first = guard
+            .run_turn(
+                &first_req,
+                "one",
+                false,
+                &mut chat_opt,
+                PromptIntent::Normal,
+            )
+            .await?;
+        assert!(
+            matches!(first, WorkerOutcome::Turn(out) if out.actual.effort.as_deref() == Some("max"))
+        );
+        let second = guard
+            .run_turn(
+                &second_req,
+                "two",
+                false,
+                &mut chat_opt,
+                PromptIntent::Normal,
+            )
+            .await?;
+        assert!(
+            matches!(second, WorkerOutcome::Turn(out) if out.text.contains("two") && out.actual.effort.as_deref() == Some("max"))
+        );
+        let model = guard
+            .host
+            .as_ref()
+            .and_then(|host| host.attached.as_ref())
+            .map(|attached| attached.session["modelId"].clone());
+        assert_eq!(model, Some(json!("muse-spark-1.3")));
+        drop(guard);
+        assert_eq!(requests(&root, "model/list").len(), 2);
+        assert_eq!(requests(&root, "session/setModel").len(), 2);
+        assert_eq!(requests(&root, "session/setReasoningEffort").len(), 1);
+        shutdown_worker(&worker).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn effort_changes_and_clear_are_confirmed_and_reported() -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let recorder = Arc::new(Recorder::new());
+        let worker = make_worker(&root, recorder).await;
+        let max_req = configured_request(&root, "muse-ember-1.1", Some("max"));
+        let mut high_req = max_req.clone();
+        high_req.options.effort = Some("high".into());
+        let mut clear_req = max_req.clone();
+        clear_req.options.effort = None;
+        let mut chat = test_chat(&root);
+        let mut guard = worker.lock().await;
+        let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+        let first = guard
+            .run_turn(&max_req, "one", false, &mut chat_opt, PromptIntent::Normal)
+            .await?;
+        assert!(
+            matches!(first, WorkerOutcome::Turn(out) if out.actual.effort.as_deref() == Some("max"))
+        );
+        let second = guard
+            .run_turn(&high_req, "two", false, &mut chat_opt, PromptIntent::Normal)
+            .await?;
+        assert!(
+            matches!(second, WorkerOutcome::Turn(out) if out.actual.effort.as_deref() == Some("high"))
+        );
+        let third = guard
+            .run_turn(
+                &clear_req,
+                "three",
+                false,
+                &mut chat_opt,
+                PromptIntent::Normal,
+            )
+            .await?;
+        assert!(matches!(third, WorkerOutcome::Turn(out) if out.actual.effort.is_none()));
+        drop(guard);
+        let efforts = requests(&root, "session/setReasoningEffort");
+        assert_eq!(efforts.len(), 3);
+        assert_eq!(efforts[0]["params"]["reasoningEffort"], "max");
+        assert_eq!(efforts[1]["params"]["reasoningEffort"], "high");
+        assert!(efforts[2]["params"]["reasoningEffort"].is_null());
+        shutdown_worker(&worker).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snapshot_resume_with_unchanged_effort_confirms_without_noop_rpc() -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let recorder = Arc::new(Recorder::new());
+        let worker = make_worker(&root, recorder).await;
+        let req = configured_request(&root, "muse-ember-1.1", Some("max"));
+        let mut chat = test_chat(&root);
+        {
+            let mut guard = worker.lock().await;
+            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+            let first = guard
+                .run_turn(&req, "one", false, &mut chat_opt, PromptIntent::Normal)
+                .await?;
+            assert!(
+                matches!(first, WorkerOutcome::Turn(out) if out.actual.effort.as_deref() == Some("max"))
+            );
+            guard.stop_host().await?;
+        }
+        {
+            let mut guard = worker.lock().await;
+            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+            let second = guard
+                .run_turn(&req, "two", false, &mut chat_opt, PromptIntent::Normal)
+                .await?;
+            assert!(
+                matches!(second, WorkerOutcome::Turn(out) if out.text.contains("two") && out.actual.effort.as_deref() == Some("max"))
+            );
+        }
+        let script = root.join(".git/muse-fixture");
+        assert_eq!(
+            fs::read_to_string(script.join("launches"))?.lines().count(),
+            2
+        );
+        assert_eq!(requests(&root, "session/resume").len(), 1);
+        assert_eq!(requests(&root, "session/setReasoningEffort").len(), 1);
+        shutdown_worker(&worker).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn orphan_empty_chat_record_reseeds_on_retry() -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let req = request(&root);
+        let script = root.join(".git/muse-fixture");
+        let record_path = script.join("muse-chat.json");
+        ChatRecord::seed(record_path.clone(), "old-session", "old-cursor").save()?;
+        let recorder = Arc::new(Recorder::new());
+        let worker = make_worker(&root, recorder).await;
+        let mut chat = test_chat(&root);
+        {
+            let mut guard = worker.lock().await;
+            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+            let out = guard
+                .run_turn(&req, "one", false, &mut chat_opt, PromptIntent::Normal)
+                .await?;
+            assert!(matches!(out, WorkerOutcome::Turn(out) if out.text.contains("one")));
+        }
+        let record = ChatRecord::load(&record_path)?;
+        assert_eq!(record.session, "chat");
+        assert!(record.prompts.is_empty());
+        assert!(record.blocked.is_none());
+        assert_eq!(record.checkpoint, "done");
+        assert_eq!(requests(&root, "turn/start").len(), 1);
+        shutdown_worker(&worker).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupt_or_nonempty_orphan_chat_records_block_without_overwrite() -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let req = request(&root);
+        let script = root.join(".git/muse-fixture");
+        let record_path = script.join("muse-chat.json");
+        let corrupt = "{\"version\":9}";
+        fs::write(&record_path, corrupt)?;
+        let recorder = Arc::new(Recorder::new());
+        let worker = make_worker(&root, recorder).await;
+        let mut chat = test_chat(&root);
+        {
+            let mut guard = worker.lock().await;
+            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+            assert!(
+                guard
+                    .run_turn(&req, "one", false, &mut chat_opt, PromptIntent::Normal)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(fs::read_to_string(&record_path)?, corrupt);
+        assert!(requests(&root, "turn/start").is_empty());
+        shutdown_worker(&worker).await;
+
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let req = request(&root);
+        let script = root.join(".git/muse-fixture");
+        let record_path = script.join("muse-chat.json");
+        let mut record = ChatRecord::seed(record_path.clone(), "old-session", "old-cursor");
+        record.prompts.push(ForgraPrompt {
+            command_id: Uuid::now_v7(),
+            text: "prior".into(),
+            text_sha256: crate::hashing::sha256_hex(b"prior"),
+            delivery: PromptDelivery::Accepted,
+            turn_id: Some("t1".into()),
+        });
+        record.save()?;
+        let saved = fs::read(&record_path)?;
+        let recorder = Arc::new(Recorder::new());
+        let worker = make_worker(&root, recorder).await;
+        let mut chat = test_chat(&root);
+        {
+            let mut guard = worker.lock().await;
+            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+            let error = guard
+                .run_turn(&req, "one", false, &mut chat_opt, PromptIntent::Normal)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("belongs to another session"),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains("/fresh"), "{error:#}");
+        }
+        assert_eq!(fs::read(&record_path)?, saved);
+        assert!(requests(&root, "turn/start").is_empty());
+        shutdown_worker(&worker).await;
+
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let req = request(&root);
+        let script = root.join(".git/muse-fixture");
+        let record_path = script.join("muse-chat.json");
+        let mut record = ChatRecord::seed(record_path.clone(), "old-session", "old-cursor");
+        record.blocked = Some(crate::muse::chat_record::BlockedRequest {
+            identity: ChatRecord::scoped_blocked_identity(1, "deadbeef"),
+            epoch: 1,
+            approval: true,
+            request_id: "ap1".into(),
+            turn_id: "bg1".into(),
+            request_sha256: "deadbeef".into(),
+            question: HarnessUserQuestion {
+                kind: crate::harness_adapters::HarnessQuestionKind::MusePermission,
+                question: "Muse permission?".into(),
+                options: vec![crate::workflows::types::UserQuestionOption {
+                    label: "approved — Run".into(),
+                    description: "Once".into(),
+                    recommended: false,
+                }],
+                explain: None,
+                restored_indices: vec![],
+            },
+            choices: vec!["c1".into()],
+            answer: None,
+            submitted: None,
+            unavailable: false,
+        });
+        record.save()?;
+        let saved = fs::read(&record_path)?;
+        let recorder = Arc::new(Recorder::new());
+        let worker = make_worker(&root, recorder).await;
+        let mut chat = test_chat(&root);
+        {
+            let mut guard = worker.lock().await;
+            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+            let error = guard
+                .run_turn(&req, "one", false, &mut chat_opt, PromptIntent::Normal)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("background request is unresolved"),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains("/fresh"), "{error:#}");
+        }
+        assert_eq!(fs::read(&record_path)?, saved);
+        assert!(requests(&root, "turn/start").is_empty());
+        shutdown_worker(&worker).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snapshot_resume_clearing_effort_drops_stale_snapshot_effort() -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let recorder = Arc::new(Recorder::new());
+        let worker = make_worker(&root, recorder).await;
+        let max_req = configured_request(&root, "muse-ember-1.1", Some("max"));
+        let clear_req = configured_request(&root, "muse-ember-1.1", None);
+        let mut chat = test_chat(&root);
+        {
+            let mut guard = worker.lock().await;
+            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+            let first = guard
+                .run_turn(&max_req, "one", false, &mut chat_opt, PromptIntent::Normal)
+                .await?;
+            assert!(
+                matches!(first, WorkerOutcome::Turn(out) if out.actual.effort.as_deref() == Some("max"))
+            );
+            guard.stop_host().await?;
+        }
+        {
+            let mut guard = worker.lock().await;
+            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+            let second = guard
+                .run_turn(
+                    &clear_req,
+                    "two",
+                    false,
+                    &mut chat_opt,
+                    PromptIntent::Normal,
+                )
+                .await?;
+            assert!(
+                matches!(second, WorkerOutcome::Turn(out) if out.text.contains("two") && out.actual.effort.is_none())
+            );
+        }
+        let efforts = requests(&root, "session/setReasoningEffort");
+        assert_eq!(efforts.len(), 2);
+        assert_eq!(efforts[0]["params"]["reasoningEffort"], "max");
+        assert!(efforts[1]["params"]["reasoningEffort"].is_null());
+        shutdown_worker(&worker).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reused_host_reapplies_model_after_partial_configure_failure() -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let recorder = Arc::new(Recorder::new());
+        let worker = make_worker(&root, recorder).await;
+        let ember_req = configured_request(&root, "muse-ember-1.1", Some("max"));
+        let spark_high_req = configured_request(&root, "muse-spark-1.3", Some("high"));
+        let mut chat = test_chat(&root);
+        let script = root.join(".git/muse-fixture");
+        {
+            let mut guard = worker.lock().await;
+            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+            let first = guard
+                .run_turn(
+                    &ember_req,
+                    "one",
+                    false,
+                    &mut chat_opt,
+                    PromptIntent::Normal,
+                )
+                .await?;
+            assert!(
+                matches!(first, WorkerOutcome::Turn(out) if out.actual.effort.as_deref() == Some("max"))
+            );
+
+            // Model switch succeeds, then effort confirmation fails with no event.
+            fs::write(
+                script.join("session-setReasoningEffort"),
+                r#"{"jsonrpc":"2.0","id":"$id","result":{"commandId":"$command","status":"accepted"}}"#,
+            )?;
+            let err = guard
+                .run_turn(
+                    &spark_high_req,
+                    "two",
+                    false,
+                    &mut chat_opt,
+                    PromptIntent::Normal,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("Muse effort not confirmed"),
+                "{err:#}"
+            );
+            fs::remove_file(script.join("session-setReasoningEffort"))?;
+
+            // Returning to the original model/effort must still switch the live host back.
+            let third = guard
+                .run_turn(
+                    &ember_req,
+                    "three",
+                    false,
+                    &mut chat_opt,
+                    PromptIntent::Normal,
+                )
+                .await?;
+            assert!(
+                matches!(third, WorkerOutcome::Turn(out) if out.text.contains("three") && out.actual.effort.as_deref() == Some("max"))
+            );
+            let model = guard
+                .host
+                .as_ref()
+                .and_then(|host| host.attached.as_ref())
+                .map(|attached| attached.session["modelId"].clone());
+            assert_eq!(model, Some(json!("muse-ember-1.1")));
+        }
+        let models: Vec<_> = requests(&root, "session/setModel")
+            .into_iter()
+            .map(|r| r["params"]["model"]["modelId"].clone())
+            .collect();
+        assert_eq!(
+            models,
+            vec![
+                json!("muse-ember-1.1"),
+                json!("muse-spark-1.3"),
+                json!("muse-ember-1.1")
+            ]
+        );
         shutdown_worker(&worker).await;
         Ok(())
     }

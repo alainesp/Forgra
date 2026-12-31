@@ -571,7 +571,8 @@ fn resume_view(
     active: Value,
 ) -> Value {
     json!({"session":{"sessionId":"chat","workspaceRoot":root,"createdByClient":{"name":"forgra"},
-        "providerId":"meta","activeTurnId":active,"status":status,"approvalMode":{"mode":"onRequest"}},
+        "providerId":"meta","modelId":"muse-ember-1.1","activeTurnId":active,"status":status,
+        "approvalMode":{"mode":"onRequest"}},
         "pendingRequests":[],"viewCursor":cursor,"lastTurn":last_turn,
         "history":{"mode":"inline","items":items}})
 }
@@ -1497,5 +1498,233 @@ async fn image_history_muse_fragment_and_correction_recover_only_the_final_revis
             assert!(crate::tui::image_history::reference(&event).is_none());
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_inline_resume_confirms_unchanged_saved_effort_but_not_changed_or_fresh() -> Result<()>
+{
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "chat");
+    req.options.effort = Some("max".into());
+    turn(&root, "reply one");
+    let mut chat = TestChat(&root, vec![]);
+    execute(&req, "First", false, Some(&mut chat)).await?;
+    let item = agent_item("t", "agent", "reply one", "completed");
+    let inline = resume_view(
+        &root,
+        "done",
+        vec![item],
+        json!({"turnId":"t","terminal":"completed"}),
+        "idle",
+        json!(null),
+    );
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(&root, "session/resume", inline, &[]);
+    second_turn(&root, "reply two");
+    let out = execute(&req, "Next", false, Some(&mut chat)).await?;
+    assert_eq!(out.text, "reply two");
+    assert_eq!(out.actual.effort.as_deref(), Some("max"));
+    assert_eq!(requests(&root, "session/setReasoningEffort").len(), 2);
+    assert_eq!(requests(&root, "turn/start").len(), 2);
+
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "chat");
+    req.options.effort = Some("max".into());
+    turn(&root, "reply one");
+    let mut chat = TestChat(&root, vec![]);
+    execute(&req, "First", false, Some(&mut chat)).await?;
+    let item = agent_item("t", "agent", "reply one", "completed");
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "done",
+            vec![item],
+            json!({"turnId":"t","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    reply(
+        &root,
+        "session/setReasoningEffort",
+        json!({"commandId":"$command","status":"accepted"}),
+        &[],
+    );
+    let mut changed = req.clone();
+    changed.options.effort = Some("high".into());
+    let error = execute(&changed, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("Muse effort not confirmed"),
+        "{error:#}"
+    );
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "chat");
+    req.options.effort = Some("max".into());
+    reply(
+        &root,
+        "session/setReasoningEffort",
+        json!({"commandId":"$command","status":"accepted"}),
+        &[],
+    );
+    let mut chat = TestChat(&root, vec![]);
+    let error = execute(&req, "First", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("Muse effort not confirmed"),
+        "{error:#}"
+    );
+    assert!(requests(&root, "turn/start").is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_drain_background_reads_inline_history_and_preserves_snapshot_effort() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "chat");
+    req.options.effort = Some("max".into());
+    turn(&root, "reply one");
+    let mut chat = TestChat(&root, vec![]);
+    execute(&req, "First", false, Some(&mut chat)).await?;
+    let item = agent_item("t", "agent", "reply one", "completed");
+    let mut running = resume_view(
+        &root,
+        "done",
+        vec![item.clone()],
+        json!({"turnId":"t","terminal":"completed"}),
+        "running",
+        json!("bg"),
+    );
+    running["history"] = json!({
+        "mode":"snapshot",
+        "items":null,
+        "snapshot":{
+            "schemaVersion":1,
+            "viewCursor":"done",
+            "state":{
+                "items":[item.clone()],
+                "reasoningEffort":{"reasoningEffort":"max","source":"user"}
+            }
+        }
+    });
+    reply(
+        &root,
+        "session/read",
+        resume_view(
+            &root,
+            "done",
+            vec![item],
+            json!({"turnId":"t","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    reply(
+        &root,
+        "session/resume",
+        running,
+        &[delta_ev(
+            "turn/completed",
+            json!({"sessionId":"chat","turnId":"bg","terminal":"completed","viewCursor":"done-a4"}),
+        )],
+    );
+    second_turn(&root, "reply two");
+    let inserted = requests(&root, "session/setReasoningEffort").len();
+    let out = execute(&req, "Next", false, Some(&mut chat)).await?;
+    assert_eq!(out.text, "reply two");
+    assert_eq!(out.actual.effort.as_deref(), Some("max"));
+    assert_eq!(
+        requests(&root, "session/setReasoningEffort").len(),
+        inserted
+    );
+    let reads = requests(&root, "session/read");
+    assert_eq!(
+        reads.last().unwrap()["params"]["excludeItems"],
+        json!(false),
+        "{reads:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_drain_background_observes_effort_change_before_configure() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "chat");
+    req.options.effort = Some("max".into());
+    turn(&root, "reply one");
+    let mut chat = TestChat(&root, vec![]);
+    execute(&req, "First", false, Some(&mut chat)).await?;
+    let item = agent_item("t", "agent", "reply one", "completed");
+    let mut running = resume_view(
+        &root,
+        "done",
+        vec![item.clone()],
+        json!({"turnId":"t","terminal":"completed"}),
+        "running",
+        json!("bg"),
+    );
+    running["history"] = json!({
+        "mode":"snapshot",
+        "items":null,
+        "snapshot":{
+            "schemaVersion":1,
+            "viewCursor":"done",
+            "state":{
+                "items":[item.clone()],
+                "reasoningEffort":{"reasoningEffort":"max","source":"user"}
+            }
+        }
+    });
+    // Simulate Muse lowering the session's standing effort during the background turn.
+    std::fs::write(root.join(".git/muse-fixture/reasoning-effort"), "low")?;
+    reply(
+        &root,
+        "session/read",
+        resume_view(
+            &root,
+            "done",
+            vec![item],
+            json!({"turnId":"t","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    reply(
+        &root,
+        "session/resume",
+        running,
+        &[
+            delta_ev(
+                "session/reasoningEffortChanged",
+                json!({"sessionId":"chat","reasoningEffort":"low","viewCursor":"done-a3"}),
+            ),
+            delta_ev(
+                "turn/completed",
+                json!({"sessionId":"chat","turnId":"bg","terminal":"completed","viewCursor":"done-a4"}),
+            ),
+        ],
+    );
+    second_turn(&root, "reply two");
+    let before = requests(&root, "session/setReasoningEffort").len();
+    let out = execute(&req, "Next", false, Some(&mut chat)).await?;
+    assert_eq!(out.text, "reply two");
+    assert_eq!(out.actual.effort.as_deref(), Some("max"));
+    assert_eq!(
+        requests(&root, "session/setReasoningEffort").len(),
+        before + 1
+    );
     Ok(())
 }

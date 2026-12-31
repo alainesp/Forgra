@@ -118,6 +118,27 @@ impl ChatRecord {
         Ok(record)
     }
 
+    /// Load an existing record for a brand-new session with no saved
+    /// `muse.json`, re-seeding only when an orphan record carries no
+    /// steered prompts or blocked requests (e.g. a pre-turn failure).
+    pub(crate) fn load_or_seed_fresh(
+        path: &Utf8Path,
+        session: &str,
+        seed_checkpoint: &str,
+    ) -> Result<Self> {
+        if !path.try_exists()? {
+            return Ok(Self::seed(path.to_owned(), session, seed_checkpoint));
+        }
+        let existing = Self::load(path)?;
+        if existing.session == session {
+            Ok(existing)
+        } else if existing.prompts.is_empty() && existing.blocked.is_none() {
+            Ok(Self::seed(path.to_owned(), session, seed_checkpoint))
+        } else {
+            anyhow::bail!("Muse chat record belongs to another session at {path}. Use /fresh.")
+        }
+    }
+
     pub(crate) fn validate(&self, path: &Utf8Path) -> Result<()> {
         let invalid = |what: &str| anyhow::anyhow!("invalid Muse chat record at {path}: {what}");
         if self.version != CHAT_RECORD_VERSION {
@@ -271,6 +292,57 @@ mod tests {
         std::fs::write(&path, "{\"version\":9}")?;
         assert!(ChatRecord::load_or_seed(&path, "sess", "c").is_err());
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_record_fresh_reseeds_empty_orphan_and_blocks_active_or_corrupt() -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_utf8_dir();
+        let path = root.join(CHAT_RECORD_NAME);
+        let seeded = ChatRecord::load_or_seed_fresh(&path, "sess-1", "head-1")?;
+        assert_eq!(seeded.session, "sess-1");
+        assert_eq!(seeded.checkpoint, "head-1");
+        seeded.save()?;
+
+        let same = ChatRecord::load_or_seed_fresh(&path, "sess-1", "ignored")?;
+        assert_eq!(same, seeded);
+
+        let reseeded = ChatRecord::load_or_seed_fresh(&path, "sess-2", "head-2")?;
+        assert_eq!(reseeded.session, "sess-2");
+        assert_eq!(reseeded.checkpoint, "head-2");
+
+        let mut with_prompt = ChatRecord::seed(path.clone(), "sess-old", "head-old");
+        with_prompt.prompts.push(ForgraPrompt {
+            command_id: Uuid::now_v7(),
+            text: "steered".into(),
+            text_sha256: "abc".into(),
+            delivery: PromptDelivery::Accepted,
+            turn_id: Some("bg1".into()),
+        });
+        with_prompt.save()?;
+        let err = ChatRecord::load_or_seed_fresh(&path, "sess-new", "head-new").unwrap_err();
+        assert!(format!("{err:#}").contains("belongs to another session"));
+
+        let mut with_blocked = ChatRecord::seed(path.clone(), "sess-old", "head-old");
+        with_blocked.blocked = Some(BlockedRequest {
+            identity: ChatRecord::scoped_blocked_identity(1, "deadbeef"),
+            epoch: 1,
+            approval: true,
+            request_id: "ap1".into(),
+            turn_id: "bg1".into(),
+            request_sha256: "deadbeef".into(),
+            question: question(),
+            choices: vec!["c1".into()],
+            answer: None,
+            submitted: None,
+            unavailable: false,
+        });
+        with_blocked.save()?;
+        let err = ChatRecord::load_or_seed_fresh(&path, "sess-new", "head-new").unwrap_err();
+        assert!(format!("{err:#}").contains("belongs to another session"));
+
+        std::fs::write(&path, "{\"version\":9}")?;
+        assert!(ChatRecord::load_or_seed_fresh(&path, "sess-new", "head-new").is_err());
         Ok(())
     }
 }

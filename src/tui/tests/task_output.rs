@@ -1544,6 +1544,371 @@ fn active_tab_id(app: &TuiApp) -> u64 {
     app.tabs[app.active_tab].id
 }
 
+const STEERING_COMPOSER_HINT: &str = "Type a steering prompt to guide this step";
+const NORMAL_COMPOSER_HINT: &str = "Ask Forgra to work on this repository";
+
+fn steering_prompt_rect(app: &TuiApp, tab_id: u64) -> Rect {
+    steering_hit(app, tab_id, |action| action == SteeringAction::Prompt)
+        .expect("steering prompt hit is rendered")
+        .area
+}
+
+fn assert_rect_bg(buffer: &Buffer, area: Rect, bg: Color) {
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let cell = &buffer[(x, y)];
+            assert_eq!(
+                cell.bg, bg,
+                "cell ({x}, {y}) in {area:?} has bg {:?}, expected {bg:?}",
+                cell.bg
+            );
+        }
+    }
+}
+
+fn assert_shaded_prompt(buffer: &Buffer, app: &TuiApp, prompt: Rect, expected_height: u16) {
+    assert_eq!(prompt.height, expected_height, "prompt area: {prompt:?}");
+    assert_rect_bg(buffer, prompt, app.palette.composer_bg);
+}
+
+fn open_steering_editor_by_click(
+    app: &mut TuiApp,
+    tab_id: u64,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    log_tx: &mpsc::UnboundedSender<crate::task_runner::TaskEvent>,
+) {
+    let _ = render_to_text(app, 140, 40);
+    let steer = steering_hit(app, tab_id, |action| {
+        matches!(action, SteeringAction::Open(_))
+    })
+    .expect("Steer hit is rendered");
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            steer.area.x,
+            steer.area.y,
+        ),
+        app_tx,
+        log_tx,
+    )
+    .unwrap();
+}
+
+fn press_steering_key(
+    app: &mut TuiApp,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    log_tx: &mpsc::UnboundedSender<crate::task_runner::TaskEvent>,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) {
+    app.handle_key(KeyEvent::new(code, modifiers), app_tx, log_tx)
+        .unwrap();
+}
+
+fn type_steering_text(
+    app: &mut TuiApp,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    log_tx: &mpsc::UnboundedSender<crate::task_runner::TaskEvent>,
+    text: &str,
+) {
+    for ch in text.chars() {
+        press_steering_key(app, app_tx, log_tx, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+}
+
+#[test]
+fn steerable_composer_renders_three_shaded_rows_and_hint() {
+    let (_temp, root) = temp_root();
+    let (mut app, fixture) = steerable_app(&root, write_steerable_task(&root, true, 1));
+    let (app_tx, log_tx) = test_channels();
+    app.open_task_tab(fixture.task_id);
+    let tab_id = active_tab_id(&app);
+
+    open_steering_editor_by_click(&mut app, tab_id, &app_tx, &log_tx);
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    assert_shaded_prompt(&buffer, &app, prompt, 3);
+
+    let divider_y = prompt.y.checked_sub(1).expect("divider row above prompt");
+    let divider = buffer_row_text(&buffer, divider_y, prompt.x, prompt.width);
+    let rule = if app.icon_mode == IconMode::Ascii {
+        '-'
+    } else {
+        '─'
+    };
+    assert!(
+        divider.chars().all(|ch| ch == rule),
+        "divider row: {divider:?}"
+    );
+    let middle = buffer_row_text(&buffer, prompt.y + 1, prompt.x, prompt.width);
+    assert!(
+        middle.contains(STEERING_COMPOSER_HINT),
+        "middle row: {middle:?}"
+    );
+    assert!(
+        !buffer_to_text(&buffer).contains(NORMAL_COMPOSER_HINT),
+        "steering editor must replace the generic hint"
+    );
+
+    app.workflow_steering.dismiss(tab_id);
+    let _ = render_to_buffer(&mut app, 140, 40);
+    press_steering_key(
+        &mut app,
+        &app_tx,
+        &log_tx,
+        KeyCode::Char('S'),
+        KeyModifiers::SHIFT,
+    );
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    assert_shaded_prompt(&buffer, &app, prompt, 3);
+    let middle = buffer_row_text(&buffer, prompt.y + 1, prompt.x, prompt.width);
+    assert!(
+        middle.contains(STEERING_COMPOSER_HINT),
+        "middle row: {middle:?}"
+    );
+    assert!(
+        !buffer_to_text(&buffer).contains(NORMAL_COMPOSER_HINT),
+        "Shift+S steering editor must replace the generic hint"
+    );
+
+    app.open_core_tab(MainView::Dashboard);
+    let dashboard = render_to_text(&mut app, 140, 40);
+    assert!(
+        dashboard.contains(NORMAL_COMPOSER_HINT),
+        "dashboard composer keeps the generic hint: {dashboard}"
+    );
+}
+
+#[test]
+fn steerable_composer_multiline_grows_and_short_pane_clamps() {
+    let (_temp, root) = temp_root();
+    let (mut app, fixture) = steerable_app(&root, write_steerable_task(&root, true, 1));
+    let (app_tx, log_tx) = test_channels();
+    app.open_task_tab(fixture.task_id);
+    let tab_id = active_tab_id(&app);
+
+    open_steering_editor_by_click(&mut app, tab_id, &app_tx, &log_tx);
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    assert_shaded_prompt(&buffer, &app, steering_prompt_rect(&app, tab_id), 3);
+
+    type_steering_text(&mut app, &app_tx, &log_tx, "one");
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    assert_shaded_prompt(&buffer, &app, prompt, 3);
+    assert!(
+        buffer_row_text(&buffer, prompt.y + 1, prompt.x, prompt.width).contains("one"),
+        "single-line input is centered in the 3-row box"
+    );
+
+    press_steering_key(
+        &mut app,
+        &app_tx,
+        &log_tx,
+        KeyCode::Enter,
+        KeyModifiers::SHIFT,
+    );
+    type_steering_text(&mut app, &app_tx, &log_tx, "two");
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    assert_shaded_prompt(&buffer, &app, prompt, 3);
+    assert!(buffer_row_text(&buffer, prompt.y, prompt.x, prompt.width).contains("one"));
+    assert!(buffer_row_text(&buffer, prompt.y + 1, prompt.x, prompt.width).contains("two"));
+    assert!(
+        buffer_row_text(&buffer, prompt.y + 2, prompt.x, prompt.width)
+            .chars()
+            .all(|ch| ch == ' '),
+        "blank trailing row stays empty but shaded"
+    );
+
+    press_steering_key(
+        &mut app,
+        &app_tx,
+        &log_tx,
+        KeyCode::Enter,
+        KeyModifiers::SHIFT,
+    );
+    type_steering_text(&mut app, &app_tx, &log_tx, "three");
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    assert_shaded_prompt(&buffer, &app, prompt, 3);
+    assert!(buffer_row_text(&buffer, prompt.y + 2, prompt.x, prompt.width).contains("three"));
+
+    press_steering_key(
+        &mut app,
+        &app_tx,
+        &log_tx,
+        KeyCode::Enter,
+        KeyModifiers::SHIFT,
+    );
+    type_steering_text(&mut app, &app_tx, &log_tx, "four");
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    assert_shaded_prompt(&buffer, &app, prompt, 4);
+    assert!(buffer_row_text(&buffer, prompt.y, prompt.x, prompt.width).contains("one"));
+    assert!(buffer_row_text(&buffer, prompt.y + 3, prompt.x, prompt.width).contains("four"));
+
+    let short = render_to_buffer(&mut app, 140, 9);
+    let short_prompt = steering_prompt_rect(&app, tab_id);
+    assert!(
+        short_prompt.height < 3,
+        "short pane clamps the expanded steering box: {short_prompt:?}"
+    );
+    assert_rect_bg(&short, short_prompt, app.palette.composer_bg);
+
+    let _ = render_to_buffer(&mut app, 140, 6);
+}
+
+#[test]
+fn steerable_composer_hides_hint_on_turn_end_and_shades_copy_chips() {
+    let (_temp, root) = temp_root();
+    let (mut app, mut fixture) = steerable_app(&root, write_steerable_task(&root, true, 1));
+    let (app_tx, log_tx) = test_channels();
+    app.open_task_tab(fixture.task_id);
+    let tab_id = active_tab_id(&app);
+
+    open_steering_editor_by_click(&mut app, tab_id, &app_tx, &log_tx);
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    assert_shaded_prompt(&buffer, &app, prompt, 3);
+    assert!(
+        buffer_row_text(&buffer, prompt.y + 1, prompt.x, prompt.width)
+            .contains(STEERING_COMPOSER_HINT)
+    );
+
+    fixture.turn.pause(true);
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    assert_shaded_prompt(&buffer, &app, prompt, 3);
+    let notice = buffer_row_text(&buffer, prompt.y - 1, prompt.x, prompt.width);
+    assert!(
+        notice.contains("Waiting for a question or approval"),
+        "{notice:?}"
+    );
+    let middle = buffer_row_text(&buffer, prompt.y + 1, prompt.x, prompt.width);
+    assert!(
+        middle.contains(STEERING_COMPOSER_HINT),
+        "paused draft remains writable: {middle:?}"
+    );
+
+    fixture.turn.close_input();
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    assert_shaded_prompt(&buffer, &app, prompt, 3);
+    let notice = buffer_row_text(&buffer, prompt.y - 1, prompt.x, prompt.width);
+    assert!(notice.contains("Turn ended · Ctrl+C copy"), "{notice:?}");
+    assert!(
+        !buffer_to_text(&buffer).contains(STEERING_COMPOSER_HINT),
+        "ended empty steering draft hides the hint"
+    );
+
+    app.workflow_steering.attach_image_for_test(
+        tab_id,
+        crate::workflows::types::PngAttachment {
+            name: "image.png".to_owned(),
+            width: 1,
+            height: 1,
+            size_bytes: 4,
+            png_bytes: vec![1, 2, 3, 4],
+        },
+    );
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    assert_shaded_prompt(&buffer, &app, prompt, 3);
+    let notice = buffer_row_text(&buffer, prompt.y - 1, prompt.x, prompt.width);
+    assert!(notice.contains("Turn ended · Ctrl+C copy"), "{notice:?}");
+    let chips_y = prompt.bottom();
+    assert_rect_bg(
+        &buffer,
+        Rect::new(prompt.x, chips_y, prompt.width, 1),
+        app.palette.composer_bg,
+    );
+    let chips = buffer_row_text(&buffer, chips_y, prompt.x, prompt.width);
+    assert!(chips.contains("[Copy 1]"), "chips row: {chips:?}");
+    let copy = steering_hit(&app, tab_id, |action| action == SteeringAction::Image(0))
+        .expect("Copy 1 image hit is rendered");
+    assert_eq!(copy.area.y, chips_y);
+}
+
+#[test]
+fn steerable_composer_repaint_and_typing_do_no_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, mut fixture) = steerable_app(&root, write_steerable_task(&root, true, 1));
+    let (app_tx, _app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+    app.open_task_tab(fixture.task_id);
+    let tab_id = active_tab_id(&app);
+    let generation = {
+        let active = app
+            .active_tasks
+            .get(&fixture.task_key)
+            .expect("active task");
+        active
+            .steering
+            .as_ref()
+            .expect("steering subscription")
+            .borrow()
+            .clone()
+            .expect("published steering endpoint")
+            .target
+            .generation
+    };
+    app.steering_action(tab_id, SteeringAction::Open(generation), 0, 0);
+    assert!(
+        app.steering_caret().is_some(),
+        "steering editor opens before the guard"
+    );
+    app.runtime_tx = Some(app_tx.clone());
+
+    let guard = crate::tui::guarded_fs::forbid_io();
+
+    let cold = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    assert_shaded_prompt(&cold, &app, prompt, 3);
+    let middle = buffer_row_text(&cold, prompt.y + 1, prompt.x, prompt.width);
+    assert!(middle.contains(STEERING_COMPOSER_HINT), "{middle:?}");
+
+    let warm = render_to_buffer(&mut app, 140, 40);
+    let warm_prompt = steering_prompt_rect(&app, tab_id);
+    let middle = buffer_row_text(&warm, warm_prompt.y + 1, warm_prompt.x, warm_prompt.width);
+    assert!(middle.contains(STEERING_COMPOSER_HINT), "{middle:?}");
+
+    press_steering_key(
+        &mut app,
+        &app_tx,
+        &log_tx,
+        KeyCode::Char('x'),
+        KeyModifiers::NONE,
+    );
+    let typed = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    let row = buffer_row_text(&typed, prompt.y + 1, prompt.x, prompt.width);
+    assert!(row.contains('x'), "typed character renders: {row:?}");
+
+    press_steering_key(
+        &mut app,
+        &app_tx,
+        &log_tx,
+        KeyCode::Backspace,
+        KeyModifiers::NONE,
+    );
+    let cleared = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    let middle = buffer_row_text(&cleared, prompt.y + 1, prompt.x, prompt.width);
+    assert!(middle.contains(STEERING_COMPOSER_HINT), "{middle:?}");
+
+    fixture.turn.close_input();
+    let ended = render_to_buffer(&mut app, 140, 40);
+    let prompt = steering_prompt_rect(&app, tab_id);
+    assert_shaded_prompt(&ended, &app, prompt, 3);
+    let middle = buffer_row_text(&ended, prompt.y + 1, prompt.x, prompt.width);
+    assert!(!middle.contains(STEERING_COMPOSER_HINT), "{middle:?}");
+    let notice = buffer_row_text(&ended, prompt.y - 1, prompt.x, prompt.width);
+    assert!(notice.contains("Turn ended · Ctrl+C copy"), "{notice:?}");
+
+    drop(guard);
+}
+
 #[test]
 fn steerable_task_tab_resolves_active_key_and_renders_steer() {
     let (_temp, root) = temp_root();

@@ -188,6 +188,7 @@ pub(in crate::tui) struct ComposerPromptRenderCacheKey {
     pub(in crate::tui) prompt_width: usize,
     pub(in crate::tui) workflow_ids: Vec<String>,
     pub(in crate::tui) skill_names: Vec<String>,
+    pub(in crate::tui) empty_hint: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -212,12 +213,14 @@ impl ComposerPromptRenderCache {
         prompt_width: usize,
         workflow_ids: &[String],
         skill_names: &[String],
+        empty_hint: Option<&'static str>,
     ) -> bool {
         self.key.prompt == prompt
             && self.key.collapsed_pastes == collapsed_pastes
             && self.key.prompt_width == prompt_width
             && self.key.workflow_ids == workflow_ids
             && self.key.skill_names == skill_names
+            && self.key.empty_hint == empty_hint
     }
 }
 

@@ -4,6 +4,8 @@ use super::*;
 use crate::acp::Delivery;
 use crate::workflow_steering::{Endpoint, Original, Receipt, Target};
 
+const STEERING_COMPOSER_HINT: &str = "Type a steering prompt to guide this step";
+
 #[derive(Default)]
 pub(in crate::tui) struct State {
     editors: BTreeMap<u64, Editor>,
@@ -57,6 +59,17 @@ impl State {
     #[cfg(test)]
     pub(in crate::tui) fn push_receipt_for_test(&mut self, receipt: Receipt) {
         self.receipts.push(receipt);
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn attach_image_for_test(
+        &mut self,
+        tab: u64,
+        image: ComposerImageAttachment,
+    ) {
+        if let Some(editor) = self.editors.get_mut(&tab) {
+            editor.input.image_attachments.push(image);
+        }
     }
 }
 
@@ -114,10 +127,12 @@ impl Editor {
             mode: ComposerMode::Interactive,
             ..Default::default()
         };
+        let mut input = ComposerState::from_config_with_history(config, vec![]);
+        input.empty_hint = Some(STEERING_COMPOSER_HINT);
         Self {
             id: Uuid::new_v4(),
             target,
-            input: ComposerState::from_config_with_history(config, vec![]),
+            input,
             area: Rect::default(),
             warning: false,
             error: None,
@@ -740,12 +755,17 @@ impl TuiApp {
                 None
             };
             editor.area = area;
+            editor.input.empty_hint = active.is_some().then_some(STEERING_COMPOSER_HINT);
             let focused =
                 self.active_pane_tab_id() == Some(tab) && self.focus_pane == FocusPane::Main;
             editor.with_prompt(self, focused, |app| {
                 app.render_composer_prompt(frame, area);
                 if let Some(row) = chips {
                     if active.is_none() {
+                        frame.render_widget(
+                            Paragraph::new("").style(Style::default().bg(app.palette.composer_bg)),
+                            row,
+                        );
                         let mut x = row.x;
                         for index in 0..images {
                             let label = format!(" [Copy {}]", index + 1);

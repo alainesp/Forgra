@@ -425,6 +425,7 @@ pub(super) struct ComposerState {
     pub(super) implementation_target: Option<(InteractiveHarness, ComposerTargetConfig)>,
     pub(super) failed_inputs: Vec<FailedChatInput>,
     pub(super) prompt: String,
+    pub(super) empty_hint: Option<&'static str>,
     pub(super) cursor: usize,
     pub(super) selection: Option<ComposerTextSelection>,
     pub(super) selection_preferred_column: Option<ComposerSelectionColumn>,
@@ -499,6 +500,7 @@ impl ComposerState {
         Self {
             text_files: vec![],
             prompt: String::new(),
+            empty_hint: Some(COMPOSER_HINT),
             cursor: 0,
             selection: None,
             selection_preferred_column: None,
@@ -1841,6 +1843,10 @@ impl TuiApp {
         if prompt_area.width == 0 || prompt_area.height == 0 {
             return;
         }
+        frame.render_widget(
+            Paragraph::new("").style(Style::default().bg(self.palette.composer_bg)),
+            prompt_area,
+        );
         let prompt_height = prompt_area.height;
         let prompt_row_count = usize::from(prompt_height);
 
@@ -1977,6 +1983,7 @@ impl TuiApp {
             .map(|workflow| workflow.id.clone())
             .collect::<Vec<_>>();
         let skill_names = self.discovered_skill_names().to_vec();
+        let empty_hint = self.composer.empty_hint;
         if let Some(cache) = self.composer.prompt_render_cache.as_ref()
             && cache.matches(
                 &self.composer.prompt,
@@ -1984,6 +1991,7 @@ impl TuiApp {
                 prompt_width,
                 &workflow_ids,
                 &skill_names,
+                empty_hint,
             )
         {
             return cache.data.clone();
@@ -1991,7 +1999,7 @@ impl TuiApp {
 
         let display_model = composer_prompt_display_model(&self.composer);
         let visual_rows =
-            prompt_visual_rows_for_viewport(&display_model.text, prompt_width, Some(COMPOSER_HINT));
+            prompt_visual_rows_for_viewport(&display_model.text, prompt_width, empty_hint);
         let mention_ranges = prompt_file_mention_ranges(&display_model.text);
         let syntax_ranges = composer_prompt_syntax_ranges(
             &display_model.text,
@@ -2019,6 +2027,7 @@ impl TuiApp {
                 prompt_width,
                 workflow_ids,
                 skill_names,
+                empty_hint,
             },
             data: data.clone(),
         });

@@ -11,7 +11,6 @@ pub struct TuiApp {
     pub(super) queue_order: queue_order::QueueOrder,
     pub(super) parked_launches: BTreeMap<Uuid, ParkedLaunch>,
     pub(super) recent_tasks: Vec<RecentTask>,
-    pub(super) terminal_title_counts: TerminalTitleCounts,
     pub(super) recent_task_cache: RecentTaskCache,
     pub(super) dashboard_audit_cache: DashboardAuditCache,
     pub(super) live_acp_usage: crate::acp::live_usage::LiveUsageStore,
@@ -555,7 +554,6 @@ impl TuiApp {
         let mut app = Self {
             workflows,
             recent_tasks,
-            terminal_title_counts: TerminalTitleCounts::default(),
             recent_task_cache,
             dashboard_audit_cache: DashboardAuditCache::default(),
             queue_order,

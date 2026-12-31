@@ -39,6 +39,7 @@ pub(in crate::tui) struct DashboardCard {
     action_selection: TaskCardSelection,
     queued_active_fallback: bool,
     aggregate_metadata: DashboardAggregateMetadata,
+    starting: bool,
     running: bool,
     waiting_for_user: bool,
     done: bool,
@@ -1033,6 +1034,7 @@ impl TuiApp {
                     card.queue_presentation,
                     run_ref,
                     is_selected,
+                    card.starting,
                     card.running,
                     blink_on,
                 )
@@ -1220,6 +1222,11 @@ impl TuiApp {
                 .unix_timestamp_nanos()
                 .hash(&mut hasher);
             format!("{:?}", run.metadata.status).hash(&mut hasher);
+            run.metadata
+                .worktree_recovery
+                .as_ref()
+                .is_some_and(|saved| saved.restore_in_progress)
+                .hash(&mut hasher);
             run.metadata.favorite.hash(&mut hasher);
             run.metadata.labels.hash(&mut hasher);
             run.metadata
@@ -1777,6 +1784,7 @@ impl TuiApp {
             card.queue_presentation,
             run,
             is_selected,
+            card.starting,
             card.running,
             running_blink_on(),
         )
@@ -1787,10 +1795,18 @@ impl TuiApp {
         queue: Option<TaskDeliveryQueuePresentation>,
         run: Option<&RecentTask>,
         is_selected: bool,
+        starting: bool,
         running: bool,
         blink_on: bool,
     ) -> Style {
         let palette = self.palette;
+        if starting {
+            return if blink_on {
+                palette.focus_border_style()
+            } else {
+                palette.border_style()
+            };
+        }
         if run.is_some_and(|run| run.metadata.status == TaskStatus::Blocked) {
             return Style::default().fg(palette.error);
         }
@@ -2184,6 +2200,7 @@ impl TuiApp {
             action_selection: TaskCardSelection::Session(record.id),
             queued_active_fallback: false,
             aggregate_metadata,
+            starting: false,
             running,
             waiting_for_user: false,
             done,
@@ -2211,7 +2228,7 @@ impl TuiApp {
                 let recent = active.task_id.and_then(|task_id| indexes.recent(task_id));
                 if recent.is_some_and(|run| {
                     subtask_parent_task(run, indexes).is_some()
-                        && !separate_blocked_subtask_card(run, indexes)
+                        && !self.separate_blocked_subtask_card(run, indexes)
                 }) {
                     return None;
                 }
@@ -2265,6 +2282,7 @@ impl TuiApp {
                             DashboardProgressSource::ActiveTask(*task_key),
                             &active.progress,
                         ))),
+                        starting,
                         running: dashboard_active_card_running(recent),
                         waiting_for_user: dashboard_waiting_for_user(active, recent),
                         done: false,
@@ -2273,6 +2291,7 @@ impl TuiApp {
                             recent,
                             visible_user_question_owner
                                 == Some(TaskCardSelection::Active(*task_key)),
+                            starting,
                         ),
                         steps: recent
                             .map(|run| self.dashboard_step_summaries_for_task(run))
@@ -2295,7 +2314,8 @@ impl TuiApp {
             .iter()
             .filter(|run| !indexes.active_task_ids.contains(&run.metadata.id))
             .filter(|run| {
-                run.metadata.parent_subtask.is_none() || separate_blocked_subtask_card(run, indexes)
+                run.metadata.parent_subtask.is_none()
+                    || self.separate_blocked_subtask_card(run, indexes)
             })
             .map(|run| DashboardRecentCardSnapshot::new(run, indexes))
             .filter(|snapshot| feed.visible(self, snapshot.basis, now))
@@ -2484,6 +2504,7 @@ impl TuiApp {
             action_selection: snapshot.action_selection,
             queued_active_fallback: false,
             aggregate_metadata,
+            starting,
             waiting_for_user: active
                 .is_some_and(|active| dashboard_waiting_for_user(active, Some(snapshot.display))),
             running: replying || snapshot.display.metadata.status == TaskStatus::Running,
@@ -2550,6 +2571,28 @@ impl TuiApp {
             && run
                 .and_then(|run| self.dashboard_task_projection(run))
                 .is_none_or(|projection| projection.git_wait.is_none())
+    }
+
+    fn separate_blocked_subtask_card(
+        &self,
+        run: &RecentTask,
+        indexes: &DashboardTaskIndexes<'_>,
+    ) -> bool {
+        if run.metadata.status != TaskStatus::Blocked {
+            return false;
+        }
+        if let Some((_, active)) = indexes.active_for_run(run.metadata.id)
+            && self.task_is_starting(active, Some(run))
+        {
+            return false;
+        }
+        subtask_parent_task(run, indexes).is_none_or(|parent| {
+            DashboardRecentCardSnapshot::new(parent, indexes)
+                .display
+                .metadata
+                .id
+                != run.metadata.id
+        })
     }
 
     fn dashboard_active_status_text(
@@ -2664,8 +2707,10 @@ impl TuiApp {
         active: &ActiveTask,
         run: Option<&RecentTask>,
         hide_resume: bool,
+        starting: bool,
     ) -> Vec<DashboardCardAction> {
-        if let Some(run) = run
+        if !starting
+            && let Some(run) = run
             && run.metadata.status == TaskStatus::Blocked
         {
             return self.task_card_actions_for_feed(
@@ -2696,7 +2741,8 @@ impl TuiApp {
         if let TaskCardSelection::Active(task_key) = selection
             && let Some(active) = self.active_tasks.get(&task_key)
         {
-            return self.dashboard_actions_for_active(active, Some(run), hide_resume);
+            let starting = self.task_is_starting(active, Some(run));
+            return self.dashboard_actions_for_active(active, Some(run), hide_resume, starting);
         }
         let mut actions = vec![DashboardCardAction::Favorite(run.metadata.favorite)];
         if self
@@ -2990,13 +3036,22 @@ impl TuiApp {
                 continue;
             };
             let status = run.metadata.status;
-            let base = dashboard_subtask_status_label(status);
-            let step = dashboard_subtask_relevant_step(run);
-            let text = match step {
-                Some(step) => format!("{base} · {step}"),
-                None => base.to_owned(),
+            let starting = indexes
+                .active_for_run(child.task_id)
+                .is_some_and(|(_, active)| self.task_is_starting(active, Some(run)));
+            let (text, status_color) = if starting {
+                ("Starting".to_owned(), Some(self.palette.accent))
+            } else {
+                let base = dashboard_subtask_status_label(status);
+                let step = dashboard_subtask_relevant_step(run);
+                let text = match step {
+                    Some(step) => format!("{base} · {step}"),
+                    None => base.to_owned(),
+                };
+                let status_color =
+                    Some(self.palette.tone_color(self.task_status_tone_for_task(run)));
+                (text, status_color)
             };
-            let status_color = Some(self.palette.tone_color(self.task_status_tone_for_task(run)));
             let started = dashboard_subtask_execution_started(run);
             let (cost, elapsed) = if started {
                 let cost = self.dashboard_task_cost_summary(run).text();
@@ -3022,10 +3077,24 @@ impl TuiApp {
         // complete only when its own status is Completed, and it stays
         // visible (with `—` metrics) even without execution output.
         let parent_status = parent.metadata.status;
-        let parent_base = dashboard_subtask_status_label(parent_status);
-        let parent_text = match dashboard_subtask_relevant_step(parent) {
-            Some(step) => format!("{parent_base} · {step}"),
-            None => parent_base.to_owned(),
+        let parent_starting = indexes
+            .active_for_run(parent.metadata.id)
+            .is_some_and(|(_, active)| self.task_is_starting(active, Some(parent)));
+        let (parent_text, parent_status_color) = if parent_starting {
+            ("Starting".to_owned(), Some(self.palette.accent))
+        } else {
+            let parent_base = dashboard_subtask_status_label(parent_status);
+            let parent_text = match dashboard_subtask_relevant_step(parent) {
+                Some(step) => format!("{parent_base} · {step}"),
+                None => parent_base.to_owned(),
+            };
+            (
+                parent_text,
+                Some(
+                    self.palette
+                        .tone_color(self.task_status_tone_for_task(parent)),
+                ),
+            )
         };
         let parent_started = dashboard_subtask_execution_started(parent);
         let (parent_cost, parent_elapsed) = if parent_started {
@@ -3043,10 +3112,7 @@ impl TuiApp {
                 self.projected_task_display_name(parent)
             )),
             status: parent_text,
-            status_color: Some(
-                self.palette
-                    .tone_color(self.task_status_tone_for_task(parent)),
-            ),
+            status_color: parent_status_color,
             cost: parent_cost,
             elapsed: parent_elapsed,
             completed: parent_status == TaskStatus::Completed,
@@ -4239,14 +4305,14 @@ impl TuiApp {
     fn cleanup_task_id_for_selection(&self, selection: TaskCardSelection) -> Option<Uuid> {
         match selection {
             TaskCardSelection::Recent(task_id) => Some(task_id),
-            TaskCardSelection::Active(task_key) => self
-                .active_tasks
-                .get(&task_key)
-                .and_then(|active| active.task_id)
-                .filter(|task_id| {
-                    self.recent_task(*task_id)
-                        .is_some_and(|run| run.metadata.status == TaskStatus::Blocked)
-                }),
+            TaskCardSelection::Active(task_key) => {
+                let active = self.active_tasks.get(&task_key)?;
+                let task_id = active.task_id?;
+                let run = self.recent_task(task_id)?;
+                (run.metadata.status == TaskStatus::Blocked
+                    && !self.task_is_starting(active, Some(run)))
+                .then_some(task_id)
+            }
             TaskCardSelection::Session(_) => None,
         }
     }
@@ -4265,9 +4331,12 @@ impl TuiApp {
                 {
                     return Some(task_id);
                 }
-                self.recent_task(task_id)
-                    .filter(|run| self.dashboard_task_card_resume_action_available(run))
-                    .map(|run| run.metadata.id)
+                let run = self.recent_task(task_id)?;
+                if self.task_is_starting(active, Some(run)) {
+                    return None;
+                }
+                self.dashboard_task_card_resume_action_available(run)
+                    .then_some(run.metadata.id)
             }
             TaskCardSelection::Session(_) => None,
         }
@@ -4769,19 +4838,6 @@ fn subtask_parent_task<'a>(
 ) -> Option<&'a RecentTask> {
     let parent = run.metadata.parent_subtask.as_ref()?;
     indexes.recent(parent.parent_task_id)
-}
-
-// The group card presents one child. Concurrently blocked siblings still need
-// their own visible recovery actions.
-fn separate_blocked_subtask_card(run: &RecentTask, indexes: &DashboardTaskIndexes<'_>) -> bool {
-    run.metadata.status == TaskStatus::Blocked
-        && subtask_parent_task(run, indexes).is_none_or(|parent| {
-            DashboardRecentCardSnapshot::new(parent, indexes)
-                .display
-                .metadata
-                .id
-                != run.metadata.id
-        })
 }
 
 fn dashboard_card_section_for_basis(
@@ -11478,7 +11534,10 @@ mod tests {
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
         app.set_side_panel_visible(false);
-        let run = dashboard_test_task(&root, "plan", TaskStatus::Queued);
+        let mut run = dashboard_test_task(&root, "plan", TaskStatus::Queued);
+        let mut retry_step = dashboard_idle_test_step(crate::artifacts::StepStatus::Completed);
+        retry_step.attempts = 2;
+        run.metadata.steps.push(retry_step);
         let key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Queued);
         let event = TaskEvent::Started {
             task_id: run.metadata.id,
@@ -11493,6 +11552,33 @@ mod tests {
             assert!(render(&mut app).contains("QUEUED"));
             app.active_tasks.get_mut(&key).unwrap().live_answer_sender =
                 Some(tokio::sync::mpsc::unbounded_channel().0);
+            let card = app.dashboard_cards().remove(0);
+            assert!(card.starting);
+            assert_eq!(card.section, DashboardCardSection::Active);
+            assert_eq!(card.status, "STARTING");
+            assert_eq!(card.status_color, Some(app.palette.accent));
+            assert!(!card.running);
+            assert!(card.actions.contains(&DashboardCardAction::Abort));
+            assert!(!card.actions.contains(&DashboardCardAction::Resume));
+            assert!(!card.actions.contains(&DashboardCardAction::Cleanup));
+            let blink = app.dashboard_card_border_style(
+                card.queue_presentation,
+                Some(&app.recent_tasks[0]),
+                false,
+                card.starting,
+                card.running,
+                true,
+            );
+            let dim = app.dashboard_card_border_style(
+                card.queue_presentation,
+                Some(&app.recent_tasks[0]),
+                false,
+                card.starting,
+                card.running,
+                false,
+            );
+            assert_eq!(blink, app.palette.focus_border_style());
+            assert_eq!(dim, app.palette.border_style());
             for _ in 0..2 {
                 let text = render(&mut app);
                 assert!(text.contains("STARTING"), "{text}");
@@ -12300,5 +12386,199 @@ mod tests {
 
         assert!(!dashboard_active_card_running(None));
         assert!(!dashboard_active_card_running(Some(&stopped)));
+    }
+
+    #[test]
+    fn dashboard_resumed_blocked_worktree_restore_stays_starting_without_io() {
+        use crate::artifacts::{BlockedWorktreeRecovery, StepStatus};
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        let mut run = dashboard_test_task(&root, "plan", TaskStatus::Blocked);
+        let mut retry_step = dashboard_idle_test_step(StepStatus::Completed);
+        retry_step.attempts = 2;
+        run.metadata.steps.push(retry_step);
+        run.metadata.worktree_recovery = Some(BlockedWorktreeRecovery {
+            folder: root.join("recovery"),
+            steps: vec!["implement".to_owned()],
+            pending_release: None,
+            release_step: None,
+            restore_step: None,
+            restore_in_progress: true,
+        });
+        let key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Queued);
+        app.active_tasks.get_mut(&key).unwrap().live_answer_sender =
+            Some(tokio::sync::mpsc::unbounded_channel().0);
+        app.recent_tasks.push(run.clone());
+        app.selected_task_card = Some(TaskCardSelection::Active(key));
+        let render =
+            |app: &mut TuiApp| dashboard_buffer_text(&render_dashboard_test_buffer(app, 140, 40));
+
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let cards = app.dashboard_cards();
+            assert_eq!(cards.len(), 1);
+            let card = cards
+                .iter()
+                .find(|card| card.selection == TaskCardSelection::Active(key))
+                .expect("active card");
+            assert_eq!(card.section, DashboardCardSection::Active);
+            assert_eq!(card.status, "STARTING");
+            assert_eq!(card.status_color, Some(app.palette.accent));
+            assert!(card.starting);
+            assert!(!card.running);
+            assert!(card.actions.contains(&DashboardCardAction::Abort));
+            assert!(!card.actions.contains(&DashboardCardAction::Resume));
+            assert!(!card.actions.contains(&DashboardCardAction::Cleanup));
+            let blink = app.dashboard_card_border_style(
+                card.queue_presentation,
+                Some(&run),
+                false,
+                card.starting,
+                card.running,
+                true,
+            );
+            let dim = app.dashboard_card_border_style(
+                card.queue_presentation,
+                Some(&run),
+                false,
+                card.starting,
+                card.running,
+                false,
+            );
+            assert_eq!(blink, app.palette.focus_border_style());
+            assert_eq!(dim, app.palette.border_style());
+            assert_ne!(blink, Style::default().fg(app.palette.error));
+            assert_eq!(
+                app.cleanup_task_id_for_selection(TaskCardSelection::Active(key)),
+                None
+            );
+            assert_eq!(
+                app.dashboard_resume_task_id_for_selection(TaskCardSelection::Active(key)),
+                None
+            );
+
+            let cold = render(&mut app);
+            assert!(cold.contains("STARTING"), "{cold}");
+            assert!(!cold.contains("BLOCKED"), "{cold}");
+            assert_eq!(cold, render(&mut app), "warm render matches cold");
+        }
+
+        let now = Instant::now();
+        let restoring_signature = app.dashboard_runtime_signature(now);
+        app.recent_tasks[0]
+            .metadata
+            .worktree_recovery
+            .as_mut()
+            .unwrap()
+            .restore_in_progress = false;
+        assert_ne!(
+            restoring_signature,
+            app.dashboard_runtime_signature(now),
+            "restore state participates in the runtime signature"
+        );
+        app.dashboard_frame_cache.clear();
+        let card = app
+            .dashboard_cards()
+            .into_iter()
+            .find(|card| card.selection == TaskCardSelection::Active(key))
+            .expect("active card while capturing");
+        assert!(!card.starting);
+        assert_eq!(card.section, DashboardCardSection::Queued);
+        assert!(card.status.contains("BLOCKED"), "{}", card.status);
+        assert!(!card.actions.contains(&DashboardCardAction::Abort));
+        assert!(card.actions.contains(&DashboardCardAction::Cleanup));
+        let border = app.dashboard_card_border_style(
+            card.queue_presentation,
+            Some(&app.recent_tasks[0]),
+            false,
+            card.starting,
+            card.running,
+            true,
+        );
+        assert_eq!(border, Style::default().fg(app.palette.error));
+    }
+
+    #[test]
+    fn dashboard_restoring_subtask_stays_folded_and_shows_starting_details() {
+        use crate::artifacts::BlockedWorktreeRecovery;
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        let (mut parent, mut first, mut second) =
+            group_totals_test_group(&root, TaskStatus::Running, false);
+        parent.metadata.status = TaskStatus::Running;
+        first.metadata.status = TaskStatus::Running;
+        second.metadata.status = TaskStatus::Blocked;
+        second.metadata.worktree_recovery = Some(BlockedWorktreeRecovery {
+            folder: root.join("recovery"),
+            steps: vec!["implement".to_owned()],
+            pending_release: None,
+            release_step: None,
+            restore_step: None,
+            restore_in_progress: true,
+        });
+        let parent_id = parent.metadata.id;
+        let second_id = second.metadata.id;
+        let second_run = second.clone();
+        app.recent_tasks = vec![parent, first, second];
+        let key = insert_dashboard_test_active(&mut app, &second_run, ActiveTaskPhase::Queued);
+        app.active_tasks.get_mut(&key).unwrap().live_answer_sender =
+            Some(tokio::sync::mpsc::unbounded_channel().0);
+
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let cards = app.dashboard_cards();
+            assert_eq!(cards.len(), 1, "only the folded parent card is shown");
+            assert_eq!(cards[0].selection, TaskCardSelection::Recent(parent_id));
+            let details = app
+                .dashboard_subtask_details(
+                    TaskCardSelection::Recent(parent_id),
+                    OffsetDateTime::now_utc(),
+                )
+                .expect("subtask details");
+            let row = details.row(second_id).expect("restoring child row");
+            assert_eq!(row.status, "Starting");
+            assert_eq!(row.status_color, Some(app.palette.accent));
+        }
+
+        let parent_index = app
+            .recent_tasks
+            .iter()
+            .position(|run| run.metadata.id == parent_id)
+            .expect("parent task");
+        let mut parent_run = app.recent_tasks[parent_index].clone();
+        parent_run.metadata.status = TaskStatus::Blocked;
+        parent_run.metadata.worktree_recovery = Some(BlockedWorktreeRecovery {
+            folder: root.join("recovery"),
+            steps: vec!["implement".to_owned()],
+            pending_release: None,
+            release_step: None,
+            restore_step: None,
+            restore_in_progress: true,
+        });
+        app.recent_tasks[parent_index].metadata = parent_run.metadata.clone();
+        let parent_key =
+            insert_dashboard_test_active(&mut app, &parent_run, ActiveTaskPhase::Queued);
+        app.active_tasks
+            .get_mut(&parent_key)
+            .unwrap()
+            .live_answer_sender = Some(tokio::sync::mpsc::unbounded_channel().0);
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let details = app
+                .dashboard_subtask_details(
+                    TaskCardSelection::Recent(parent_id),
+                    OffsetDateTime::now_utc(),
+                )
+                .expect("subtask details");
+            let row = details.row(parent_id).expect("parent row");
+            assert_eq!(row.status, "Starting");
+            assert_eq!(row.status_color, Some(app.palette.accent));
+        }
     }
 }

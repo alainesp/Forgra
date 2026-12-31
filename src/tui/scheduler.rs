@@ -530,6 +530,33 @@ impl TuiApp {
             tab.kind = MainTabKind::ActiveTask(restored);
             active_tab_id = Some(tab_id);
         }
+        if active_tab_id.is_none() {
+            let matching_task = |tab: &MainTab| matches!(&tab.kind, MainTabKind::Task(view) if view.task_id == registration.task_id);
+            let tab_id = self
+                .pane_tree
+                .active_tab_ids()
+                .into_iter()
+                .find(|tab_id| self.tab_by_id(*tab_id).is_some_and(matching_task))
+                .or_else(|| {
+                    self.tabs
+                        .iter()
+                        .find(|tab| matching_task(tab))
+                        .map(|tab| tab.id)
+                });
+            if let Some(tab_id) = tab_id
+                && let Some(tab) = self.tab_mut_by_id(tab_id)
+                && let MainTabKind::Task(view) = &tab.kind
+            {
+                let mut restored = active_task_tab(
+                    Some(registration.task_key),
+                    workflow_id.clone(),
+                    Some(view.task_id),
+                );
+                restored.output = view.output.clone();
+                tab.kind = MainTabKind::ActiveTask(restored);
+                active_tab_id = Some(tab_id);
+            }
+        }
         self.set_active_task_tab_task_id(active_tab_id, registration.task_id);
         let terminal_size = self.active_task_terminal_size_for_launch(active_tab_id);
         let mut active = ActiveTask::queued(

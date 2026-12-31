@@ -21,10 +21,23 @@ pub(super) fn format_terminal_title(counts: TerminalTitleCounts) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn terminal_title_counts(tasks: &[RecentTask]) -> TerminalTitleCounts {
+    terminal_title_counts_with_starting(tasks, &BTreeSet::new(), 0)
+}
+
+pub(super) fn terminal_title_counts_with_starting(
+    tasks: &[RecentTask],
+    starting_task_ids: &BTreeSet<Uuid>,
+    unprojected_starting: usize,
+) -> TerminalTitleCounts {
     let mut counts = TerminalTitleCounts::default();
     for task in tasks {
         if !matches!(task.metadata.kind, TaskKind::Workflow) {
+            continue;
+        }
+        if starting_task_ids.contains(&task.metadata.id) {
+            counts.running += 1;
             continue;
         }
         match task.metadata.status {
@@ -39,6 +52,7 @@ pub(super) fn terminal_title_counts(tasks: &[RecentTask]) -> TerminalTitleCounts
             | TaskStatus::Completed => {}
         }
     }
+    counts.running += unprojected_starting;
     counts
 }
 
@@ -145,6 +159,57 @@ mod tests {
         assert_eq!(
             format_terminal_title(terminal_title_counts(&tasks)),
             "Forgra \u{2014} 1 running, 2 queued"
+        );
+    }
+
+    #[test]
+    fn starting_tasks_count_as_running_and_keep_blocked_restore_visible() {
+        use crate::artifacts::BlockedWorktreeRecovery;
+        let queued = recent_task(TaskStatus::Queued, TaskKind::Workflow);
+        let waiting = recent_task(TaskStatus::WaitingForDependencies, TaskKind::Workflow);
+        let blocked = recent_task(TaskStatus::Blocked, TaskKind::Workflow);
+        let mut restoring = recent_task(TaskStatus::Blocked, TaskKind::Workflow);
+        restoring.metadata.worktree_recovery = Some(BlockedWorktreeRecovery {
+            folder: Utf8PathBuf::from("/tmp/recovery"),
+            steps: Vec::new(),
+            pending_release: None,
+            release_step: None,
+            restore_step: None,
+            restore_in_progress: true,
+        });
+        let tasks = vec![queued, waiting, blocked, restoring];
+
+        assert_eq!(
+            format_terminal_title(terminal_title_counts_with_starting(
+                &tasks,
+                &BTreeSet::new(),
+                0,
+            )),
+            "Forgra \u{2014} 2 queued"
+        );
+
+        let starting = BTreeSet::from([tasks[0].metadata.id, tasks[3].metadata.id]);
+        assert_eq!(
+            format_terminal_title(terminal_title_counts_with_starting(&tasks, &starting, 1,)),
+            "Forgra \u{2014} 3 running, 1 queued"
+        );
+
+        let restoring_only = BTreeSet::from([tasks[3].metadata.id]);
+        assert_eq!(
+            format_terminal_title(terminal_title_counts_with_starting(
+                &tasks,
+                &restoring_only,
+                0,
+            )),
+            "Forgra \u{2014} 1 running, 2 queued"
+        );
+        assert_ne!(
+            format_terminal_title(terminal_title_counts_with_starting(
+                &tasks,
+                &restoring_only,
+                0,
+            )),
+            INITIAL_TERMINAL_TITLE
         );
     }
 

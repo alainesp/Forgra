@@ -19,6 +19,47 @@ fn image_history_validation_rejects_payloads_without_echoing_them() -> Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn graph_execution_emits_running_event_before_step_started() {
+    let (_temp, target) = temp_git_repo();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "plan".into(),
+        vec![FakeAction::json(plan_value("## Plan\n- one"))],
+    )]));
+    let runner = fake_runner(Box::new(TestWorkflow { mutating: false }), fake);
+    let (event_sender, mut events) = mpsc::unbounded_channel();
+    let outcome = runner
+        .start_controlled(
+            "readonly",
+            workflow_input(&target, "test"),
+            1,
+            TaskControl {
+                event_sender: Some(event_sender),
+                ..TaskControl::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, TaskStatus::Completed);
+    let mut collected = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        collected.push(event);
+    }
+    let running_index = collected
+        .iter()
+        .position(
+            |event| matches!(event, TaskEvent::Running { task_id } if *task_id == outcome.task_id),
+        )
+        .expect("running event");
+    let step_started_index = collected
+        .iter()
+        .position(
+            |event| matches!(event, TaskEvent::StepStarted { task_id, .. } if *task_id == outcome.task_id),
+        )
+        .expect("step started event");
+    assert!(running_index < step_started_index, "{collected:?}");
+}
+
 #[test]
 fn step_started_transcript_boundary_is_stable_across_later_appends() {
     let (_temp, root) = temp_utf8_dir();

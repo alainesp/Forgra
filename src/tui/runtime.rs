@@ -1214,9 +1214,8 @@ fn sync_terminal_title<W: std::io::Write>(
     app: &TuiApp,
     writer: &mut W,
 ) {
-    let _ = emitter.sync(app.terminal_title_counts, |title| {
-        write_terminal_title(writer, title)
-    });
+    let counts = app.current_terminal_title_counts();
+    let _ = emitter.sync(counts, |title| write_terminal_title(writer, title));
 }
 
 async fn run_loop(

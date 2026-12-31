@@ -368,6 +368,7 @@ fn task_event_message_effects(event: &TaskEvent) -> TuiMessageEffects {
             | crate::harness_adapters::HarnessStreamEvent::RateLimit { .. },
         )
         | TaskEvent::Started { .. }
+        | TaskEvent::Running { .. }
         | TaskEvent::StepStarted { .. }
         | TaskEvent::StepFinished { .. } => TuiMessageEffects::redraw(),
     }

@@ -2116,11 +2116,11 @@ impl TuiApp {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let (area, notice) = self.task_output_notice(area, run);
+        let selected = selected_output.min(entries.len().saturating_sub(1));
+        let (area, notice) = self.task_output_notice(area, run, entries.get(selected));
         if let Some((text, notice_area)) = notice {
             frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), notice_area);
         }
-        let selected = selected_output.min(entries.len().saturating_sub(1));
         let compact = task_output_split_layout(area).is_none();
         let show_list = !compact || output_focus == TaskOutputFocus::List;
         let (list_area, content_area) =
@@ -3017,8 +3017,11 @@ impl TuiApp {
         if let Some(tab_id) = existing_tab_id
             && let Some(index) = self.tab_index_by_id(tab_id)
         {
-            self.tabs[index].kind =
-                MainTabKind::ActiveTask(active_task_tab(Some(task_key), workflow_id, None));
+            let mut restored = active_task_tab(Some(task_key), workflow_id, None);
+            if let MainTabKind::Task(view) = &self.tabs[index].kind {
+                restored.output = view.output.clone();
+            }
+            self.tabs[index].kind = MainTabKind::ActiveTask(restored);
             self.activate_tab_by_index(index);
             return tab_id;
         }
@@ -4583,6 +4586,8 @@ impl TuiApp {
             {
                 return self.launch_resume_task(id, app_tx);
             }
+            self.request_workflow_refresh(false);
+            self.status_message = Some(format!("resuming task {task_id}"));
             return Ok(());
         }
         if matches!(metadata.kind, TaskKind::SubtaskGroup { .. }) {
@@ -4637,7 +4642,7 @@ impl TuiApp {
             )?;
             drop(lock);
             self.try_start_queued_tasks(app_tx);
-            self.status_message = Some(format!("queued resume {task_id}"));
+            self.set_resume_queued_status_if_not_started(task_id);
             return Ok(());
         }
         let options = self.workflow_options_for_metadata(&metadata);
@@ -4705,8 +4710,27 @@ impl TuiApp {
         )?;
         drop(lock);
         self.try_start_queued_tasks(app_tx);
-        self.status_message = Some(format!("queued resume {task_id}"));
+        self.set_resume_queued_status_if_not_started(task_id);
         Ok(())
+    }
+
+    fn set_resume_queued_status_if_not_started(&mut self, task_id: Uuid) {
+        let still_queued = self.recent_task(task_id).is_some_and(|run| {
+            matches!(
+                run.metadata.status,
+                TaskStatus::Queued | TaskStatus::WaitingForDependencies
+            )
+        });
+        if !still_queued {
+            return;
+        }
+        if let Some(key) = self.active_task_key_for_task_id(task_id) {
+            let active = &self.active_tasks[&key];
+            if active.has_worker() || active.pending_limit_risk_confirmation.is_some() {
+                return;
+            }
+        }
+        self.status_message = Some(format!("queued resume {task_id}"));
     }
 
     pub(super) fn request_workflow_refresh(&mut self, project: bool) {
@@ -4746,6 +4770,24 @@ impl TuiApp {
                 }
                 if !self.is_active_diagnostic(task_key) {
                     self.selected_task_card = Some(TaskCardSelection::Active(task_key));
+                }
+                self.request_workflow_refresh(false);
+                return;
+            }
+            TaskEvent::Running { task_id } => {
+                let tab_id = if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                    active.phase = ActiveTaskPhase::Running;
+                    active.task_id = Some(task_id);
+                    active.last_activity_at = Some(OffsetDateTime::now_utc());
+                    active.tab_id
+                } else {
+                    None
+                };
+                if let Some(tab_id) = tab_id
+                    && let Some(tab) = self.tab_mut_by_id(tab_id)
+                    && let MainTabKind::ActiveTask(tab) = &mut tab.kind
+                {
+                    tab.task_id = Some(task_id);
                 }
                 self.request_workflow_refresh(false);
                 return;
@@ -4946,8 +4988,29 @@ impl TuiApp {
     }
 
     pub(super) fn set_recent_tasks(&mut self, tasks: Vec<RecentTask>) {
-        self.terminal_title_counts = terminal_title_counts(&tasks);
         self.recent_tasks = tasks;
+    }
+
+    pub(super) fn current_terminal_title_counts(&self) -> TerminalTitleCounts {
+        let mut starting_task_ids = BTreeSet::new();
+        let mut unprojected_starting = 0_usize;
+        for active in self.active_tasks.values() {
+            let run = active.task_id.and_then(|task_id| self.recent_task(task_id));
+            if !self.task_is_starting(active, run) {
+                continue;
+            }
+            match (active.task_id, run) {
+                (Some(task_id), Some(_)) => {
+                    starting_task_ids.insert(task_id);
+                }
+                _ => unprojected_starting += 1,
+            }
+        }
+        terminal_title_counts_with_starting(
+            &self.recent_tasks,
+            &starting_task_ids,
+            unprojected_starting,
+        )
     }
 
     pub(super) fn refresh_tasks(&mut self) {
@@ -5301,7 +5364,8 @@ impl TuiApp {
             _ => None,
         };
         let content = self.progress_content_area(content, tab_id);
-        let (content, _) = self.task_output_notice(content, id.and_then(|id| self.recent_task(id)));
+        let (content, _) =
+            self.task_output_notice(content, id.and_then(|id| self.recent_task(id)), None);
         let area = match task_output_split_layout(content) {
             Some((_, content)) => content,
             None if focus == TaskOutputFocus::Content => content,
@@ -5566,6 +5630,7 @@ fn task_event_batch_bytes(event: &TaskEvent) -> usize {
         )
         | TaskEvent::TranscriptAdvanced { .. }
         | TaskEvent::Started { .. }
+        | TaskEvent::Running { .. }
         | TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Selection { .. })
         | TaskEvent::StepStarted { .. }
         | TaskEvent::StepFinished { .. } => 0,
@@ -5749,11 +5814,34 @@ impl TuiApp {
         &self,
         area: Rect,
         task: Option<&RecentTask>,
+        selected_entry: Option<&TaskOutputEntry>,
     ) -> (Rect, Option<(String, Rect)>) {
         let Some(task) = task else {
             return (area, None);
         };
+        let active = self
+            .active_task_key_for_task_id(task.metadata.id)
+            .and_then(|key| self.active_tasks.get(&key));
+        let is_starting = active.is_some_and(|active| self.task_is_starting(active, Some(task)));
+        let restoring_worktree = is_starting && task_is_restoring_worktree(task);
+        let pre_step_running = active.is_some_and(|active| active.has_worker())
+            && task.metadata.status == TaskStatus::Running
+            && !task.metadata.steps.iter().any(|step| {
+                matches!(
+                    step.status,
+                    crate::artifacts::StepStatus::Running
+                        | crate::artifacts::StepStatus::WaitingForUser
+                )
+            });
+        let startup = is_starting || pre_step_running;
         let mut lines = Vec::new();
+        if startup && !matches!(selected_entry, Some(TaskOutputEntry::LiveTranscript { .. })) {
+            lines.push(if restoring_worktree {
+                "Restoring saved worktree...".to_owned()
+            } else {
+                "Starting task...".to_owned()
+            });
+        }
         if let Some(wait) = self
             .dashboard_task_projections
             .get(&task.metadata.id)
@@ -5761,14 +5849,16 @@ impl TuiApp {
         {
             lines.push(sanitize_plain_text(wait));
         }
-        if let Some(error) = blocked_step_error(&task.metadata) {
-            lines.push(format!("Blocked: {}", sanitize_plain_text(error)));
-        }
-        if let Some(saved) = &task.metadata.worktree_recovery {
-            lines.push(format!("Recovery folder: {}", saved.folder));
-        }
-        if let Some(error) = &task.metadata.worktree_recovery_error {
-            lines.push(format!("Worktree recovery: {}", sanitize_plain_text(error)));
+        if !startup {
+            if let Some(error) = blocked_step_error(&task.metadata) {
+                lines.push(format!("Blocked: {}", sanitize_plain_text(error)));
+            }
+            if let Some(saved) = &task.metadata.worktree_recovery {
+                lines.push(format!("Recovery folder: {}", saved.folder));
+            }
+            if let Some(error) = &task.metadata.worktree_recovery_error {
+                lines.push(format!("Worktree recovery: {}", sanitize_plain_text(error)));
+            }
         }
         if lines.is_empty() {
             return (area, None);
@@ -6086,7 +6176,7 @@ mod task_event_batching_tests {
         let area = Rect::new(0, 0, 80, 24);
 
         let guard = crate::tui::guarded_fs::forbid_io();
-        let (_, notice) = app.task_output_notice(area, Some(&run));
+        let (_, notice) = app.task_output_notice(area, Some(&run), None);
         drop(guard);
         let (text, _) = notice.expect("blocked notice");
         assert!(
@@ -6098,10 +6188,277 @@ mod task_event_batching_tests {
         let mut stopped = run.clone();
         stopped.metadata.status = TaskStatus::Stopped;
         let guard = crate::tui::guarded_fs::forbid_io();
-        let (_, notice) = app.task_output_notice(area, Some(&stopped));
+        let (_, notice) = app.task_output_notice(area, Some(&stopped), None);
         drop(guard);
         let (text, _) = notice.expect("stopped notice");
         assert!(text.contains("Blocked: patch capture rejected"), "{text}");
         assert!(text.contains("Recovery folder:"), "{text}");
+    }
+
+    fn notice_test_run(root: &Utf8Path, restore_in_progress: bool) -> RecentTask {
+        use crate::artifacts::{BlockedWorktreeRecovery, StepStatus, StepTaskMetadata};
+        use crate::workflows::types::{HarnessKind, PermissionPosture, Step, StepMode};
+        let step = Step::harness_markdown(
+            "implement",
+            HarnessKind::FakeCodex,
+            "implement",
+            Vec::new(),
+            StepMode::Mutating,
+            Duration::from_secs(1),
+            PermissionPosture::WorkspaceWrite,
+        )
+        .unwrap();
+        let mut metadata = TaskMetadata::new(
+            "test",
+            root.to_path_buf(),
+            None,
+            crate::artifacts::TaskKind::Workflow,
+            1,
+        );
+        metadata.status = TaskStatus::Blocked;
+        let mut blocked = StepTaskMetadata::pending(&step);
+        blocked.status = StepStatus::Blocked;
+        blocked.error = Some("patch capture rejected".into());
+        metadata.steps.push(blocked);
+        metadata.worktree_recovery = Some(BlockedWorktreeRecovery {
+            folder: root.join(".forgra/tasks/run/files"),
+            steps: vec!["implement".into()],
+            pending_release: None,
+            release_step: None,
+            restore_step: None,
+            restore_in_progress,
+        });
+        RecentTask {
+            metadata,
+            task_dir: root.join(".forgra/tasks/run"),
+        }
+    }
+
+    #[test]
+    fn task_output_notice_shows_restoring_and_starting_cues_without_io() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let mut app = crate::tui::tests::test_app(root.clone());
+        let run = notice_test_run(&root, true);
+        let task_id = run.metadata.id;
+        app.recent_tasks = vec![run.clone()];
+        let key = app.allocate_task_key();
+        let mut active = ActiveTask::queued(
+            task_id,
+            run.task_dir.clone(),
+            "test".into(),
+            None,
+            None,
+            HarnessTerminalSize::default(),
+            false,
+        );
+        active.live_answer_sender = Some(mpsc::unbounded_channel().0);
+        app.active_tasks.insert(key, active);
+        let area = Rect::new(0, 0, 80, 24);
+        let live_entry = TaskOutputEntry::LiveTranscript {
+            step_id: "task".into(),
+            path: None,
+        };
+
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let (_, notice) = app.task_output_notice(area, Some(&run), None);
+            let (text, _) = notice.expect("restoring notice");
+            assert_eq!(text, "Restoring saved worktree...");
+            assert!(!text.contains("Blocked:"), "{text}");
+            assert!(!text.contains("Recovery folder:"), "{text}");
+            let (_, live_notice) = app.task_output_notice(area, Some(&run), Some(&live_entry));
+            assert!(live_notice.is_none(), "live transcript omits banner");
+        }
+
+        let mut capturing = run.clone();
+        capturing
+            .metadata
+            .worktree_recovery
+            .as_mut()
+            .unwrap()
+            .restore_in_progress = false;
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let (_, notice) = app.task_output_notice(area, Some(&capturing), None);
+            let (text, _) = notice.expect("capture notice");
+            assert!(text.contains("Blocked: patch capture rejected"), "{text}");
+            assert!(text.contains("Recovery folder:"), "{text}");
+            assert!(!text.contains("Starting task..."), "{text}");
+        }
+
+        let mut queued = run.clone();
+        queued.metadata.status = TaskStatus::Queued;
+        queued.metadata.worktree_recovery = None;
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let (_, notice) = app.task_output_notice(area, Some(&queued), None);
+            let (text, _) = notice.expect("queued starting notice");
+            assert_eq!(text, "Starting task...");
+        }
+
+        let mut running = run.clone();
+        running.metadata.status = TaskStatus::Running;
+        running.metadata.worktree_recovery = None;
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let (_, notice) = app.task_output_notice(area, Some(&running), None);
+            let (text, _) = notice.expect("running starting notice");
+            assert_eq!(text, "Starting task...");
+        }
+
+        let mut step_running = running.clone();
+        step_running.metadata.steps[0].status = crate::artifacts::StepStatus::Running;
+        step_running.metadata.steps[0].error = None;
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let (_, notice) = app.task_output_notice(area, Some(&step_running), None);
+            assert!(notice.is_none(), "banner clears once a step runs");
+        }
+
+        app.active_tasks.get_mut(&key).unwrap().worker_exited = true;
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let (_, notice) = app.task_output_notice(area, Some(&run), None);
+            let (text, _) = notice.expect("blocked notice after worker exit");
+            assert!(text.contains("Blocked: patch capture rejected"), "{text}");
+            assert!(text.contains("Recovery folder:"), "{text}");
+            assert!(!text.contains("Restoring saved worktree..."), "{text}");
+        }
+    }
+
+    #[test]
+    fn resume_queued_status_preserves_started_and_limit_confirmation_states() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = crate::tui::tests::test_app(root.clone());
+        let metadata = TaskMetadata::new(
+            "queued",
+            root.clone(),
+            None,
+            crate::artifacts::TaskKind::Workflow,
+            1,
+        );
+        let task_id = metadata.id;
+        let mut queued = RecentTask {
+            metadata,
+            task_dir: root.join(".forgra/tasks/queued"),
+        };
+        queued.metadata.status = TaskStatus::Queued;
+        app.recent_tasks = vec![queued.clone()];
+
+        app.status_message = None;
+        app.set_resume_queued_status_if_not_started(task_id);
+        assert_eq!(app.status_message, Some(format!("queued resume {task_id}")));
+
+        let key = app.allocate_task_key();
+        let mut active = ActiveTask::queued(
+            task_id,
+            queued.task_dir.clone(),
+            "test".into(),
+            None,
+            None,
+            HarnessTerminalSize::default(),
+            false,
+        );
+        active.live_answer_sender = Some(mpsc::unbounded_channel().0);
+        app.active_tasks.insert(key, active);
+        app.status_message = Some(format!("checking task {task_id}"));
+        app.set_resume_queued_status_if_not_started(task_id);
+        assert_eq!(app.status_message, Some(format!("checking task {task_id}")));
+
+        let active = app.active_tasks.get_mut(&key).unwrap();
+        active.live_answer_sender = None;
+        active.pending_limit_risk_confirmation = Some("limit risk".into());
+        app.status_message = Some(format!("task {task_id} waiting for limit confirmation"));
+        app.set_resume_queued_status_if_not_started(task_id);
+        assert_eq!(
+            app.status_message,
+            Some(format!("task {task_id} waiting for limit confirmation"))
+        );
+
+        app.recent_tasks[0].metadata.status = TaskStatus::Stopped;
+        app.active_tasks.clear();
+        app.status_message = Some("task failed to start".into());
+        app.set_resume_queued_status_if_not_started(task_id);
+        assert_eq!(app.status_message.as_deref(), Some("task failed to start"));
+    }
+
+    #[test]
+    fn current_terminal_title_counts_includes_starting_and_restoring_tasks() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let mut app = crate::tui::tests::test_app(root.clone());
+        let mut queued_metadata = TaskMetadata::new(
+            "queued",
+            root.clone(),
+            None,
+            crate::artifacts::TaskKind::Workflow,
+            1,
+        );
+        queued_metadata.status = TaskStatus::Queued;
+        let queued = RecentTask {
+            metadata: queued_metadata,
+            task_dir: root.join(".forgra/tasks/queued"),
+        };
+        let restoring = notice_test_run(&root, true);
+        app.recent_tasks = vec![queued.clone(), restoring.clone()];
+
+        let key_queued = app.allocate_task_key();
+        let mut active_queued = ActiveTask::queued(
+            queued.metadata.id,
+            queued.task_dir.clone(),
+            "test".into(),
+            None,
+            None,
+            HarnessTerminalSize::default(),
+            false,
+        );
+        active_queued.live_answer_sender = Some(mpsc::unbounded_channel().0);
+        app.active_tasks.insert(key_queued, active_queued);
+        let key_restoring = app.allocate_task_key();
+        let mut active_restoring = ActiveTask::queued(
+            restoring.metadata.id,
+            restoring.task_dir.clone(),
+            "test".into(),
+            None,
+            None,
+            HarnessTerminalSize::default(),
+            false,
+        );
+        active_restoring.live_answer_sender = Some(mpsc::unbounded_channel().0);
+        app.active_tasks.insert(key_restoring, active_restoring);
+
+        assert_eq!(
+            crate::tui::terminal_title::format_terminal_title(app.current_terminal_title_counts()),
+            "Forgra \u{2014} 2 running"
+        );
+
+        app.active_tasks
+            .get_mut(&key_queued)
+            .unwrap()
+            .live_answer_sender = None;
+        app.active_tasks
+            .get_mut(&key_restoring)
+            .unwrap()
+            .live_answer_sender = None;
+        assert_eq!(
+            crate::tui::terminal_title::format_terminal_title(app.current_terminal_title_counts()),
+            "Forgra \u{2014} 1 queued"
+        );
+
+        let key_unprojected = app.allocate_task_key();
+        let mut active_unprojected = ActiveTask::queued(
+            Uuid::new_v4(),
+            root.join(".forgra/tasks/unprojected"),
+            "test".into(),
+            None,
+            None,
+            HarnessTerminalSize::default(),
+            false,
+        );
+        active_unprojected.live_answer_sender = Some(mpsc::unbounded_channel().0);
+        app.active_tasks.insert(key_unprojected, active_unprojected);
+        assert_eq!(
+            crate::tui::terminal_title::format_terminal_title(app.current_terminal_title_counts()),
+            "Forgra \u{2014} 1 running, 1 queued"
+        );
     }
 }

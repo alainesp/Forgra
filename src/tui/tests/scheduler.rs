@@ -832,3 +832,218 @@ mod planning {
         exercise(Case::ForceAuto).await;
     }
 }
+
+#[test]
+fn register_queued_task_reattaches_open_task_tabs_without_stealing_focus() {
+    let (_temp, root) = temp_root();
+    let first = queued_recent_task(&root, "first_workflow", OffsetDateTime::UNIX_EPOCH);
+    write_resume_manifest(&first);
+    let second = queued_recent_task(
+        &root,
+        "second_workflow",
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+    );
+    write_resume_manifest(&second);
+    let (mut app, tx, _) = test_app_with_channels(root);
+    app.set_display_unavailable(true);
+    app.next_pane_id = 2;
+
+    let dashboard_tab = app.push_tab(MainTabKind::Core(MainView::Dashboard));
+    let mut background_output = TaskOutputViewState::saved_default();
+    background_output.selected = 2;
+    background_output.content_scroll = 5;
+    background_output.focus = TaskOutputFocus::List;
+    background_output
+        .expanded_folders
+        .insert("exec:1".to_owned());
+    let background_tab = app.push_tab(MainTabKind::Task(TaskTab {
+        task_id: first.metadata.id,
+        output: background_output,
+    }));
+    let mut foreground_output = TaskOutputViewState::saved_default();
+    foreground_output.selected = 4;
+    foreground_output.content_scroll = 9;
+    foreground_output.focus = TaskOutputFocus::List;
+    foreground_output
+        .expanded_folders
+        .insert("exec:2".to_owned());
+    let foreground_tab = app.push_tab(MainTabKind::Task(TaskTab {
+        task_id: first.metadata.id,
+        output: foreground_output,
+    }));
+    let mut second_output = TaskOutputViewState::saved_default();
+    second_output.selected = 6;
+    second_output.content_scroll = 11;
+    second_output.expanded_folders.insert("exec:3".to_owned());
+    let second_tab = app.push_tab(MainTabKind::Task(TaskTab {
+        task_id: second.metadata.id,
+        output: second_output,
+    }));
+
+    app.set_active_pane_tab(Some(foreground_tab));
+    let new_pane_id = app.next_pane_id;
+    app.next_pane_id += 1;
+    let split = app
+        .pane_tree
+        .split_pane(
+            1,
+            PaneAxis::Horizontal,
+            new_pane_id,
+            PaneSplitSource::MoveActiveTab,
+        )
+        .expect("split pane");
+    assert_eq!(split.tab_id, foreground_tab);
+    assert!(
+        app.pane_tree
+            .set_active_tab_for_pane(1, Some(dashboard_tab))
+    );
+    app.active_pane_id = 1;
+    app.focus_pane = FocusPane::Main;
+    app.sync_active_tab_index_from_pane();
+    assert_eq!(app.active_pane_tab_id(), Some(dashboard_tab));
+
+    app.restore_queued_tasks(&tx);
+
+    assert_eq!(app.active_pane_id, 1);
+    assert_eq!(app.active_pane_tab_id(), Some(dashboard_tab));
+    let first_key = app
+        .active_task_key_for_task_id(first.metadata.id)
+        .expect("first active task");
+    let second_key = app
+        .active_task_key_for_task_id(second.metadata.id)
+        .expect("second active task");
+    assert_eq!(app.active_tasks[&first_key].tab_id, Some(foreground_tab));
+    assert_eq!(app.active_tasks[&second_key].tab_id, Some(second_tab));
+
+    assert!(matches!(
+        &app.tab_by_id(background_tab).unwrap().kind,
+        MainTabKind::Task(view) if view.task_id == first.metadata.id && view.output.selected == 2
+    ));
+    let MainTabKind::ActiveTask(active) = &app.tab_by_id(foreground_tab).unwrap().kind else {
+        panic!("preferred active task tab becomes ActiveTask");
+    };
+    assert_eq!(active.task_key, Some(first_key));
+    assert_eq!(active.task_id, Some(first.metadata.id));
+    assert_eq!(active.output.selected, 4);
+    assert_eq!(active.output.content_scroll, 9);
+    assert_eq!(active.output.focus, TaskOutputFocus::List);
+    assert!(active.output.expanded_folders.contains("exec:2"));
+
+    let MainTabKind::ActiveTask(active) = &app.tab_by_id(second_tab).unwrap().kind else {
+        panic!("background fallback task tab becomes ActiveTask");
+    };
+    assert_eq!(active.task_key, Some(second_key));
+    assert_eq!(active.task_id, Some(second.metadata.id));
+    assert_eq!(active.output.selected, 6);
+    assert_eq!(active.output.content_scroll, 11);
+    assert!(active.output.expanded_folders.contains("exec:3"));
+}
+
+#[tokio::test]
+async fn resume_started_immediately_preserves_checking_status() {
+    use crate::tui::scheduler::ResumeReason;
+
+    let (_temp, root) = temp_root();
+    let mut run = queued_recent_task(&root, "test_workflow", OffsetDateTime::UNIX_EPOCH);
+    set_recent_task_status(&mut run, TaskStatus::Stopped);
+    let task_id = run.metadata.id;
+    let (mut app, tx, _) = test_app_with_channels(root);
+    app.launch_resume_with_reason(task_id, ResumeReason::Recovery, &tx)
+        .unwrap();
+    assert_eq!(app.status_message, Some(format!("checking task {task_id}")));
+    let key = app
+        .active_task_key_for_task_id(task_id)
+        .expect("resumed task hydrated");
+    assert!(app.active_tasks[&key].has_worker());
+}
+
+#[tokio::test]
+async fn resume_kept_queued_by_dependencies_sets_queued_resume_status() {
+    use crate::tui::scheduler::ResumeReason;
+
+    let (_temp, root) = temp_root();
+    let mut blocker = queued_recent_task(&root, "blocker", OffsetDateTime::UNIX_EPOCH);
+    let mut resumed = queued_recent_task(
+        &root,
+        "resumed",
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+    );
+    resumed.metadata.depends_on = vec![blocker.metadata.id];
+    set_recent_task_status(&mut resumed, TaskStatus::Stopped);
+    let resumed_id = resumed.metadata.id;
+    let (mut app, tx, _) = test_app_with_channels(root);
+    set_recent_task_status(&mut blocker, TaskStatus::Running);
+
+    app.launch_resume_with_reason(resumed_id, ResumeReason::Recovery, &tx)
+        .unwrap();
+    assert_eq!(
+        app.status_message,
+        Some(format!("queued resume {resumed_id}"))
+    );
+    let resumed_key = app
+        .active_task_key_for_task_id(resumed_id)
+        .expect("resumed task hydrated");
+    assert!(!app.active_tasks[&resumed_key].has_worker());
+    assert!(
+        app.active_tasks[&resumed_key]
+            .pending_limit_risk_confirmation
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn resuming_paused_plan_group_requests_immediate_refresh() {
+    use crate::artifacts::{GroupPhase, PlanGroup, TaskSubtasks};
+    use crate::tui::scheduler::ResumeReason;
+
+    let (_temp, root) = temp_root();
+    let mut metadata = TaskMetadata::new(
+        crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
+        root.clone(),
+        None,
+        TaskKind::Workflow,
+        1,
+    );
+    metadata.status = TaskStatus::Stopped;
+    metadata.subtasks = Some(TaskSubtasks {
+        workflow: Some(PlanGroup {
+            sequence: 1,
+            attempt: 1,
+            question: None,
+            markdown_digest: "digest".to_owned(),
+            review_override: None,
+            assessment_digest: "assessment".to_owned(),
+            outcomes: Vec::new(),
+            generation: 1,
+            prepared: 0,
+            phase: GroupPhase::Executing,
+            pause: Some("paused".to_owned()),
+            answer_order: None,
+            serial_predecessors: Vec::new(),
+            results: Vec::new(),
+            superseded: Vec::new(),
+            retry_input: None,
+            integration: None,
+            instructions: String::new(),
+        }),
+        parallel: false,
+        children: Vec::new(),
+    });
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    let task_id = metadata.id;
+    let (mut app, tx, _) = test_app_with_channels(root);
+    app.runtime_tx = Some(tx.clone());
+    assert!(!app.task_dashboard_projection.is_loading());
+
+    app.launch_resume_with_reason(task_id, ResumeReason::Recovery, &tx)
+        .unwrap();
+
+    assert_eq!(app.status_message, Some(format!("resuming task {task_id}")));
+    let saved = store.read_metadata().unwrap();
+    assert_eq!(saved.status, TaskStatus::WaitingForDependencies);
+    assert!(saved.plan_group().unwrap().pause.is_none());
+    assert!(
+        app.task_dashboard_projection.is_loading(),
+        "workflow projection refresh starts immediately"
+    );
+}

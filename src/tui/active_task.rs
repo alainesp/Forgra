@@ -362,7 +362,20 @@ impl ActiveTaskSemanticTranscriptState {
     }
 }
 
+pub(super) fn task_is_restoring_worktree(run: &RecentTask) -> bool {
+    run.metadata
+        .worktree_recovery
+        .as_ref()
+        .is_some_and(|saved| saved.restore_in_progress)
+}
+
 impl ActiveTask {
+    fn has_live_starting_worker(&self) -> bool {
+        self.live_answer_sender.is_some()
+            && !self.worker_exited
+            && self.pending_limit_risk_confirmation.is_none()
+    }
+
     pub(super) fn slot_reserved(&self) -> bool {
         match self.reservation {
             Some(SlotReservation::Until(deadline)) => tokio::time::Instant::now() < deadline,
@@ -381,10 +394,12 @@ impl ActiveTask {
     }
 
     pub(super) fn is_starting(&self, run: Option<&RecentTask>) -> bool {
-        self.live_answer_sender.is_some()
-            && !self.worker_exited
-            && self.pending_limit_risk_confirmation.is_none()
-            && run.is_none_or(|run| run.metadata.status == TaskStatus::Queued)
+        self.has_live_starting_worker()
+            && run.is_none_or(|run| {
+                run.metadata.status == TaskStatus::Queued
+                    || (run.metadata.status == TaskStatus::Blocked
+                        && task_is_restoring_worktree(run))
+            })
     }
 
     #[allow(clippy::too_many_arguments)]

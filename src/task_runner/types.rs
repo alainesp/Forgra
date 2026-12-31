@@ -77,6 +77,9 @@ pub enum TaskEvent {
         task_id: Uuid,
         task_dir: Utf8PathBuf,
     },
+    Running {
+        task_id: Uuid,
+    },
     TranscriptAdvanced {
         step_id: String,
         boundary: u64,

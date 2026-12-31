@@ -3951,6 +3951,7 @@ impl TaskRunner {
                 metadata.step_mut(id)?.worktree = Some(run_worktree.clone());
             }
             store.set_task_status(&mut metadata, TaskStatus::Running)?;
+            send_run_running(&control, metadata.id);
             let process_cwd =
                 mirrored_task_process_cwd(&repo.root, &run_worktree, &metadata.target)?;
             let project_environment = resolve_project_environment(
@@ -9533,6 +9534,12 @@ fn reset_descendant_steps_after_checkpoint(
 pub(crate) fn send_run_started(control: &TaskControl, task_id: Uuid, task_dir: Utf8PathBuf) {
     if let Some(sender) = &control.event_sender {
         let _ = sender.send(TaskEvent::Started { task_id, task_dir });
+    }
+}
+
+fn send_run_running(control: &TaskControl, task_id: Uuid) {
+    if let Some(sender) = &control.event_sender {
+        let _ = sender.send(TaskEvent::Running { task_id });
     }
 }
 

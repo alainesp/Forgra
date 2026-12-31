@@ -221,6 +221,341 @@ fn settings_default_mode_approval_change_clears_preview_cache_and_displayed_snap
 }
 
 #[test]
+fn settings_plan_classification_defaults_enabled_and_toggles_with_persistence() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+
+    let buffer = render_to_buffer(&mut app, 180, 44);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Plan classification"), "{text}");
+    assert!(
+        text.contains("Rates plan difficulty for models, Replan, Refactor, and auto-subtasks."),
+        "{text}"
+    );
+    let (_, classification_y) = text_position(&buffer, "Plan classification").unwrap();
+    let (_, replan_y) = text_position(&buffer, "Minimum replan difficulty").unwrap();
+    let (_, subtasks_y) = text_position(&buffer, "Minimum auto-subtask difficulty").unwrap();
+    assert!(classification_y < replan_y);
+    assert!(classification_y < subtasks_y);
+    assert!(app.layout.main_content_hits.iter().any(|hit| matches!(
+        hit.kind,
+        MainContentHitKind::SettingsAction(SettingsAction::PlanClassification)
+    )));
+    assert!(app.layout.main_content_hits.iter().any(|hit| matches!(
+        hit.kind,
+        MainContentHitKind::SettingsAction(SettingsAction::MinimumAutoSubtaskDifficulty)
+    )));
+
+    app.settings.selection = SettingsSelection::Action(SettingsAction::PlanClassification);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::PlanClassification { selected: 0 })
+    ));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert!(app.forgra_config.classification.enabled);
+    assert!(
+        !forgra_config_path(&root).exists(),
+        "cancelled picker must not write configuration"
+    );
+
+    app.settings.selection = SettingsSelection::Action(SettingsAction::PlanClassification);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert!(!app.forgra_config.classification.enabled);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["classification"]["enabled"], false);
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("Plan classification disabled")
+    );
+
+    let text = render_to_text(&mut app, 180, 44);
+    assert!(text.contains("Disabled"), "{text}");
+    assert!(
+        text.contains("Skips rating; uses 9–10 fallback and skips auto-subtasks."),
+        "{text}"
+    );
+
+    app.settings.selection = SettingsSelection::Action(SettingsAction::PlanClassification);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::PlanClassification { selected: 1 })
+    ));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.forgra_config.classification.enabled);
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("Plan classification enabled")
+    );
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["classification"]["enabled"], true);
+}
+
+#[test]
+fn settings_disabled_plan_classification_gates_subtasks_and_keeps_other_controls_editable() {
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{"classification":{"enabled":false},
+            "replan":{"minimum_difficulty":"high"},
+            "refactor":{"minimum_difficulty":"xhigh"},
+            "subtasks":{"minimum_difficulty":"medium"}}"#,
+    );
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+
+    assert!(!app.settings_classification_enabled());
+    assert!(app.settings_action_disabled(SettingsAction::MinimumAutoSubtaskDifficulty));
+    assert!(!app.settings_action_disabled(SettingsAction::MinimumReplanDifficulty));
+    assert!(!app.settings_action_disabled(SettingsAction::MinimumRefactorDifficulty));
+    assert_eq!(
+        app.forgra_config.subtasks.minimum_difficulty,
+        crate::harness_config::RefactorMinimum::Medium
+    );
+
+    let buffer = render_to_buffer(&mut app, 180, 44);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Requires Plan classification."), "{text}");
+    assert!(
+        text.contains("Runs Replan on all plans (9–10 fallback while classification is disabled)."),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Runs Refactor on all plans (9–10 fallback while classification is disabled)."
+        ),
+        "{text}"
+    );
+    let (subtasks_x, subtasks_y) =
+        text_position(&buffer, "Minimum auto-subtask difficulty").unwrap();
+    assert_eq!(buffer[(subtasks_x, subtasks_y)].fg, app.palette.muted);
+    assert!(!buffer_to_text(&buffer).contains("[4+ ▾]"));
+    assert!(
+        !app.layout.main_content_hits.iter().any(|hit| matches!(
+            hit.kind,
+            MainContentHitKind::SettingsAction(SettingsAction::MinimumAutoSubtaskDifficulty)
+        )),
+        "disabled subtasks row must not register a click target"
+    );
+    assert!(app.layout.main_content_hits.iter().any(|hit| matches!(
+        hit.kind,
+        MainContentHitKind::SettingsAction(SettingsAction::MinimumReplanDifficulty)
+    )));
+    assert!(app.layout.main_content_hits.iter().any(|hit| matches!(
+        hit.kind,
+        MainContentHitKind::SettingsAction(SettingsAction::MinimumRefactorDifficulty)
+    )));
+
+    // Keyboard navigation skips the grayed-out subtasks row.
+    app.settings.selection = SettingsSelection::Action(SettingsAction::MinimumReplanDifficulty);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(SettingsAction::MinimumRefactorDifficulty)
+    );
+    app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(SettingsAction::MinimumReplanDifficulty)
+    );
+
+    // Mouse wheel navigation skips it as well.
+    let preference = app.layout.preference_panels[0];
+    app.handle_mouse_event(mouse(
+        MouseEventKind::ScrollDown,
+        preference.x + 1,
+        preference.y + 1,
+    ));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(SettingsAction::MinimumRefactorDifficulty)
+    );
+
+    // Dispatching the disabled row does nothing; replan/refactor remain editable.
+    app.settings.selection =
+        SettingsSelection::Action(SettingsAction::MinimumAutoSubtaskDifficulty);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    app.settings.selection = SettingsSelection::Action(SettingsAction::MinimumReplanDifficulty);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::MinimumDifficulty {
+            action: SettingsAction::MinimumReplanDifficulty,
+            selected: 2
+        })
+    ));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.settings.selection = SettingsSelection::Action(SettingsAction::MinimumRefactorDifficulty);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::MinimumDifficulty {
+            action: SettingsAction::MinimumRefactorDifficulty,
+            selected: 3
+        })
+    ));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    // A stale subtasks popover closes instead of rendering or accepting input.
+    app.settings.popover = Some(SettingsPopover::MinimumDifficulty {
+        action: SettingsAction::MinimumAutoSubtaskDifficulty,
+        selected: 1,
+    });
+    let _ = render_to_buffer(&mut app, 180, 44);
+    assert!(app.settings.popover.is_none());
+    app.settings.popover = Some(SettingsPopover::MinimumDifficulty {
+        action: SettingsAction::MinimumAutoSubtaskDifficulty,
+        selected: 1,
+    });
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert_eq!(
+        app.forgra_config.subtasks.minimum_difficulty,
+        crate::harness_config::RefactorMinimum::Medium
+    );
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["subtasks"]["minimum_difficulty"], "medium");
+
+    // The classification role row and Plan Difficulty panel stay available.
+    assert!(
+        app.layout.main_content_hits.iter().any(|hit| matches!(
+            hit.kind,
+            MainContentHitKind::SettingsCell {
+                role_index,
+                ..
+            } if settings_roles()[role_index].role == HarnessRole::Classification
+        )),
+        "classification role row must remain editable"
+    );
+    render_to_text(&mut app, 180, 44);
+    assert!(buffer_to_text(&render_to_buffer(&mut app, 180, 44)).contains("Plan Difficulty"));
+}
+
+#[test]
+fn settings_plan_classification_mouse_toggle() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    render_to_text(&mut app, 180, 44);
+    let hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::PlanClassification)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::PlanClassification { selected: 0 })
+    ));
+    let _ = render_to_buffer(&mut app, 180, 44);
+    let option = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::PlanClassificationOption(1))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        option.area.x,
+        option.area.y,
+    ));
+    assert!(app.settings.popover.is_none());
+    assert!(!app.forgra_config.classification.enabled);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["classification"]["enabled"], false);
+}
+
+#[test]
+fn settings_plan_classification_owner_gating_and_failure() {
+    let (_passive_temp, passive_root) = temp_root();
+    let mut app = test_app(passive_root.clone());
+    app.open_core_tab(MainView::Settings);
+    app.workspace_owner = None;
+    app.settings.selection = SettingsSelection::Action(SettingsAction::PlanClassification);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Passive TUI cannot update TUI settings"))
+    );
+    assert!(app.forgra_config.classification.enabled);
+
+    let (_temp, root) = temp_root();
+    write_forgra_config(&root, r#"{"classification":{"enabled":true}}"#);
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    let path = forgra_config_path(&root);
+    let original = fs::read(&path).unwrap();
+    let fault_path = path.clone();
+    let _fault = set_before_persist_fault_hook(move |persist_path| {
+        if persist_path == fault_path.as_std_path() {
+            anyhow::bail!("injected classification failure");
+        }
+        Ok(())
+    });
+    app.settings.selection = SettingsSelection::Action(SettingsAction::PlanClassification);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert!(app.forgra_config.classification.enabled);
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("injected classification failure")),
+        "{:?}",
+        app.error_message
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn settings_plan_classification_render_and_navigation_are_disk_free() {
+    for enabled in [true, false] {
+        let (_temp, root) = temp_root();
+        write_forgra_config(
+            &root,
+            &serde_json::json!({
+                "classification": {"enabled": enabled},
+                "replan": {"minimum_difficulty": "high"},
+                "refactor": {"minimum_difficulty": "high"},
+                "subtasks": {"minimum_difficulty": "low"},
+            })
+            .to_string(),
+        );
+        let mut app = test_app(root);
+        app.open_core_tab(MainView::Settings);
+        app.settings.selection = SettingsSelection::Action(SettingsAction::PlanClassification);
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            for _ in 0..2 {
+                let _buffer = render_to_buffer(&mut app, 180, 44);
+                app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+                app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            }
+        }
+    }
+}
+
+#[test]
 fn settings_subtasks_without_saved_threshold_displays_disabled_and_saves_choice() {
     use crate::harness_config::RefactorMinimum;
 

@@ -41,6 +41,7 @@ pub(super) const PREFERENCES: &[PreferenceRow] = &[
     PreferenceRow::Control("Max active tasks", SettingsAction::MaxActiveTasks),
     PreferenceRow::Control("Dashboard task age", SettingsAction::DashboardTaskAge),
     PreferenceRow::Heading("Workflow"),
+    PreferenceRow::Control("Plan classification", SettingsAction::PlanClassification),
     PreferenceRow::Control(
         "Minimum replan difficulty",
         SettingsAction::MinimumReplanDifficulty,
@@ -101,6 +102,7 @@ pub(in crate::tui) fn settings_first_action() -> SettingsAction {
 pub(in crate::tui) fn settings_next_action(
     action: SettingsAction,
     review_enabled: bool,
+    classification_enabled: bool,
 ) -> SettingsAction {
     let actions = preference_actions().collect::<Vec<_>>();
     let Some(index) = actions.iter().position(|&item| item == action) else {
@@ -109,13 +111,17 @@ pub(in crate::tui) fn settings_next_action(
     actions[index.saturating_add(1)..]
         .iter()
         .copied()
-        .find(|item| !item.requires_review() || review_enabled)
+        .find(|item| {
+            (!item.requires_review() || review_enabled)
+                && (!item.requires_classification() || classification_enabled)
+        })
         .unwrap_or(action)
 }
 
 pub(in crate::tui) fn settings_previous_action(
     action: SettingsAction,
     review_enabled: bool,
+    classification_enabled: bool,
 ) -> SettingsSelection {
     let actions = preference_actions().collect::<Vec<_>>();
     let index = actions.iter().position(|&item| item == action).unwrap_or(0);
@@ -123,7 +129,10 @@ pub(in crate::tui) fn settings_previous_action(
         .iter()
         .rev()
         .copied()
-        .find(|item| !item.requires_review() || review_enabled)
+        .find(|item| {
+            (!item.requires_review() || review_enabled)
+                && (!item.requires_classification() || classification_enabled)
+        })
         .map(SettingsSelection::Action)
         .unwrap_or_else(|| SettingsSelection::Role(settings_roles().len().saturating_sub(1)))
 }

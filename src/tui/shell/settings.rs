@@ -4,6 +4,15 @@ use crate::harness_config::RefactorMinimum;
 use crate::workflows::types::ReviewMinimum;
 
 const AUTO_REWORK_LABELS: [&str; 4] = ["0 — Ask immediately", "1 — Default", "2", "3"];
+pub(in crate::tui) const PLAN_CLASSIFICATION_LABELS: [&str; 2] = ["Enabled", "Disabled"];
+
+pub(in crate::tui) fn plan_classification_hint(enabled: bool) -> &'static str {
+    if enabled {
+        "Rates plan difficulty for models, Replan, Refactor, and auto-subtasks."
+    } else {
+        "Skips rating; uses 9–10 fallback and skips auto-subtasks."
+    }
+}
 
 pub(in crate::tui) const MINIMUM_DIFFICULTIES: [RefactorMinimum; 5] = [
     RefactorMinimum::Low,
@@ -32,9 +41,26 @@ pub(in crate::tui) fn subtasks_minimum_hint(minimum: RefactorMinimum) -> &'stati
     }
 }
 
-pub(in crate::tui) fn difficulty_minimum_hint(step: &str, minimum: RefactorMinimum) -> String {
+pub(in crate::tui) fn difficulty_minimum_hint(
+    step: &str,
+    minimum: RefactorMinimum,
+    classification_enabled: bool,
+) -> String {
     if step == "Subtasks" {
+        if !classification_enabled {
+            return "Requires Plan classification.".to_owned();
+        }
         return subtasks_minimum_hint(minimum).to_owned();
+    }
+    if !classification_enabled
+        && matches!(
+            minimum,
+            RefactorMinimum::Medium | RefactorMinimum::High | RefactorMinimum::XHigh
+        )
+    {
+        return format!(
+            "Runs {step} on all plans (9–10 fallback while classification is disabled)."
+        );
     }
     match minimum {
         RefactorMinimum::Low => format!("Runs {step} on all plans."),

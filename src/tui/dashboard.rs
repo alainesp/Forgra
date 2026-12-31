@@ -12581,4 +12581,38 @@ mod tests {
             assert_eq!(row.status_color, Some(app.palette.accent));
         }
     }
+
+    #[test]
+    fn dashboard_omits_difficulty_badge_when_classification_disabled() {
+        use crate::artifacts::StepStatus;
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        let mut run = plan_review_test_run(&root, &["plan", "implement"]);
+        let mut options = crate::task_options::TaskOptions::default();
+        options.plan_classification_enabled = false;
+        run.metadata.runtime_options = Some(options);
+        run.metadata
+            .record_step_execution_start("plan", 1, OffsetDateTime::UNIX_EPOCH);
+        assert!(run.metadata.step_executions[0].difficulty.is_none());
+        let plan = run
+            .metadata
+            .steps
+            .iter_mut()
+            .find(|step| step.id == "plan")
+            .unwrap();
+        plan.status = StepStatus::Completed;
+        plan.attempts = 1;
+        assert!(current_difficulty(&run).is_none());
+        app.recent_tasks = vec![run];
+        app.open_core_tab(MainView::Dashboard);
+        let _buffer = render_dashboard_test_buffer(&mut app, 96, 40);
+        assert!(
+            !app.layout
+                .main_content_hits
+                .iter()
+                .any(|hit| matches!(hit.kind, MainContentHitKind::Difficulty(..))),
+            "no difficulty badge should render without a rating"
+        );
+    }
 }

@@ -120,6 +120,7 @@ fn portable(config: &Value, tui: &Value) -> Result<Snapshot> {
             "harnesses",
             "roles",
             "harness_profiles",
+            "classification",
             "review",
             "replan",
             "refactor",
@@ -640,6 +641,98 @@ mod tests {
             legacy_config.refactor.minimum_difficulty,
             RefactorMinimum::High
         );
+    }
+
+    #[test]
+    fn global_defaults_classification_export_initialize_and_legacy_default() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join("defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(
+            harness::config_path(&base),
+            r#"{"classification":{"enabled":false}}"#,
+        )
+        .unwrap();
+        write_atomic_text(tui_document::tui_config_path(&base), "{}").unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["config"]["classification"], json!({"enabled": false}));
+        // A fresh project seeded from the defaults resolves to the same value.
+        let (_fresh, fresh) = temp_utf8_dir();
+        assert!(initialize(&fresh, &path).unwrap());
+        assert!(
+            !harness::load_validated_forgra_config(&fresh)
+                .unwrap()
+                .classification
+                .enabled
+        );
+        // An existing project configuration takes precedence over the defaults.
+        let (_existing, existing) = temp_utf8_dir();
+        let existing_config = harness::config_path(&existing);
+        let existing_raw = r#"{"classification":{"enabled":true}}"#;
+        write_atomic_text(&existing_config, existing_raw).unwrap();
+        initialize(&existing, &path).unwrap();
+        assert_eq!(fs::read_to_string(&existing_config).unwrap(), existing_raw);
+        assert!(
+            harness::load_validated_forgra_config(&existing)
+                .unwrap()
+                .classification
+                .enabled
+        );
+        // An older version 1 snapshot without `classification` seeds enabled.
+        let (_legacy, legacy) = temp_utf8_dir();
+        fs::write(
+            &path,
+            json!({"version": 1, "config": {}, "tui": {}}).to_string(),
+        )
+        .unwrap();
+        assert!(initialize(&legacy, &path).unwrap());
+        assert!(
+            harness::load_validated_forgra_config(&legacy)
+                .unwrap()
+                .classification
+                .enabled
+        );
+    }
+
+    #[test]
+    fn global_defaults_classification_rejects_invalid_before_writing() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join("defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(
+            harness::config_path(&base),
+            r#"{"classification":{"enabled":true}}"#,
+        )
+        .unwrap();
+        write_atomic_text(tui_document::tui_config_path(&base), "{}").unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let original = fs::read_to_string(&path).unwrap();
+        for invalid in [
+            r#"{"classification":null}"#,
+            r#"{"classification":[]}"#,
+            r#"{"classification":"true"}"#,
+            r#"{"classification":1}"#,
+            r#"{"classification":{"enabled":"bogus"}}"#,
+            r#"{"classification":{"enabled":true,"extra":1}}"#,
+        ] {
+            fs::write(harness::config_path(&base), invalid).unwrap();
+            assert!(save(&base, &path, true).is_err(), "{invalid}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        let (_fresh, fresh) = temp_utf8_dir();
+        for invalid in [
+            json!({"version": 1, "config": {"classification": null}, "tui": {}}).to_string(),
+            json!({"version": 1, "config": {"classification": {"enabled": 1}}, "tui": {}})
+                .to_string(),
+            json!({"version": 1, "config": {"classification": {"unknown": true}}, "tui": {}})
+                .to_string(),
+        ] {
+            fs::write(&path, &invalid).unwrap();
+            assert!(initialize(&fresh, &path).is_err(), "{invalid}");
+            assert!(!harness::config_path(&fresh).exists());
+            assert!(!tui_document::tui_config_path(&fresh).exists());
+        }
     }
 
     #[test]

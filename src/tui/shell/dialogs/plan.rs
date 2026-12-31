@@ -141,14 +141,23 @@ impl CheckpointBody {
                     doc.changes = Some(plan_diff(&original, &doc.markdown));
                     doc.origin = Some((plan.sequence, original));
                 }
-                if doc.reason().is_none()
-                    && run
-                        .metadata
-                        .graph
-                        .as_ref()
-                        .is_some_and(|g| g.step("refactor").is_some())
-                {
-                    doc.unavailable = Some("No difficulty rating required.".into());
+                let classification_disabled = run
+                    .metadata
+                    .runtime_options
+                    .as_ref()
+                    .is_some_and(|options| !options.plan_classification_enabled);
+                let has_refactor = run
+                    .metadata
+                    .graph
+                    .as_ref()
+                    .is_some_and(|g| g.step("refactor").is_some());
+                if doc.reason().is_none() {
+                    if classification_disabled && (has_refactor || !doc.forecast.rows().is_empty())
+                    {
+                        doc.unavailable = Some("Plan classification disabled.".into());
+                    } else if has_refactor {
+                        doc.unavailable = Some("No difficulty rating required.".into());
+                    }
                 }
                 doc
             }),

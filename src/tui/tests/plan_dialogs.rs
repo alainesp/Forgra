@@ -51,6 +51,74 @@ fn plan_approval_dialog_anchors_and_keeps_controls_visible() {
 }
 
 #[test]
+fn plan_approval_shows_classification_disabled_with_fallback_forecast() {
+    use crate::artifacts::{ModelSelection, SelectionOrigin};
+    use crate::workflows::types::HarnessRole;
+
+    let (_temp, root) = temp_root();
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "plan_implement_review",
+        "approval",
+        "Continue?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let selection = |step: &str, role: HarnessRole| ModelSelection {
+        step: step.to_owned(),
+        role: Some(role),
+        plan: Some(1),
+        difficulty: None,
+        manual: false,
+        harness: HarnessKind::Codex,
+        model: Some("gpt-6.3-astra".to_owned()),
+        effort: Some("high".to_owned()),
+        provider_origin: SelectionOrigin::Profile,
+        model_origin: SelectionOrigin::Profile,
+        effort_origin: SelectionOrigin::Profile,
+        fallback: None,
+        rework: None,
+        disabled: false,
+    };
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    let mut options = crate::task_options::TaskOptions::default();
+    options.plan_classification_enabled = false;
+    metadata.runtime_options = Some(options);
+    let execution = metadata
+        .step_executions
+        .iter_mut()
+        .find(|execution| execution.step_id == "plan")
+        .expect("plan execution");
+    execution.difficulty = None;
+    execution.forecast = vec![
+        selection("implement", HarnessRole::ImplementXHigh),
+        selection("review", HarnessRole::ReviewXHigh),
+    ];
+    store.replace_metadata(&metadata).unwrap();
+    run.metadata = metadata;
+
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run.clone()];
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let buffer = render_to_buffer(&mut app, 200, 48);
+    assert!(app.pending_user_question_dialog().is_some());
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .expect("question state")
+            .plan_reading
+            .expanded
+    );
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Plan classification disabled."), "{text}");
+    assert!(text.contains("9–10 fallback"), "{text}");
+}
+
+#[test]
 fn plan_approval_dialog_mouse_wheel_scrolls_only_over_body() {
     let (_temp, root) = temp_root();
     let run = waiting_question_task_with_id(

@@ -715,6 +715,79 @@ fn subtasks_minimum_preparation_freezes_missing_default_and_explicit_threshold()
 }
 
 #[test]
+fn classification_preparation_freezes_target_setting() {
+    let (_workspace, base) = temp_git_repo();
+    let (_repo, target) = temp_git_repo();
+    crate::harness_config::update_classification_enabled(&target, false).unwrap();
+    let (task, manifest) = crate::launch_manifest::prepare_triggered_workflow_launch(
+        &base,
+        "plan_implement_review",
+        workflow_input(&target, "classification disabled"),
+        1,
+        TaskOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        !manifest
+            .workflow_options()
+            .unwrap()
+            .plan_classification_enabled
+    );
+    let persisted = crate::launch_manifest::read_tui_launch_manifest(&task.task_dir).unwrap();
+    assert!(
+        !persisted
+            .workflow_options()
+            .unwrap()
+            .plan_classification_enabled
+    );
+    // Later Settings edits do not alter an already-prepared task or manifest.
+    crate::harness_config::update_classification_enabled(&target, true).unwrap();
+    let store = ArtifactStore::open(&base, task.task_id).unwrap();
+    let metadata = store.read_metadata().unwrap();
+    assert!(
+        !metadata
+            .runtime_options
+            .as_ref()
+            .unwrap()
+            .plan_classification_enabled
+    );
+    let manifest = manifest.with_prepared_minimum(&base, task.task_id).unwrap();
+    assert!(
+        !manifest
+            .workflow_options()
+            .unwrap()
+            .plan_classification_enabled
+    );
+
+    // A project without the setting freezes enabled by default.
+    let (_plain_workspace, plain_base) = temp_git_repo();
+    let (_plain_repo, plain_target) = temp_git_repo();
+    let (task, manifest) = crate::launch_manifest::prepare_triggered_workflow_launch(
+        &plain_base,
+        "plan_implement_review",
+        workflow_input(&plain_target, "classification default"),
+        1,
+        TaskOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        manifest
+            .workflow_options()
+            .unwrap()
+            .plan_classification_enabled
+    );
+    let store = ArtifactStore::open(&plain_base, task.task_id).unwrap();
+    assert!(
+        store
+            .read_metadata()
+            .unwrap()
+            .runtime_options
+            .unwrap()
+            .plan_classification_enabled
+    );
+}
+
+#[test]
 fn review_minimum_matrix_and_legacy_options() {
     use ReviewImpact::*;
     for (minimum, expected) in [

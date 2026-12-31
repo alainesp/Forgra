@@ -812,4 +812,52 @@ mod tests {
         assert_eq!(options.subtasks_minimum, RefactorMinimum::Medium);
         assert_eq!(options.automation(), TaskAutomationMode::Automatic);
     }
+
+    #[test]
+    fn plan_classification_round_trips_through_start_and_resume_manifests() {
+        let mut options = TaskOptions::default();
+        options.plan_classification_enabled = false;
+        for manifest in [
+            TuiLaunchManifest::start_workflow(
+                "ask".to_owned(),
+                sample_workflow_input("Question"),
+                1,
+                options.clone(),
+            ),
+            TuiLaunchManifest::resume_workflow(options.clone()),
+        ] {
+            let value = serde_json::to_value(&manifest).unwrap();
+            assert_eq!(value["options"]["plan_classification_enabled"], false);
+            let restored: TuiLaunchManifest = serde_json::from_value(value.clone()).unwrap();
+            assert!(
+                !restored
+                    .workflow_options()
+                    .unwrap()
+                    .plan_classification_enabled
+            );
+            // Older manifests without the field resolve to enabled.
+            let mut legacy = value.clone();
+            legacy["options"]
+                .as_object_mut()
+                .unwrap()
+                .remove("plan_classification_enabled");
+            let restored: TuiLaunchManifest = serde_json::from_value(legacy).unwrap();
+            assert!(
+                restored
+                    .workflow_options()
+                    .unwrap()
+                    .plan_classification_enabled
+            );
+            // Explicit invalid values remain errors.
+            for invalid in [
+                serde_json::json!("bogus"),
+                serde_json::json!(1),
+                serde_json::Value::Null,
+            ] {
+                let mut bogus = value.clone();
+                bogus["options"]["plan_classification_enabled"] = invalid;
+                assert!(serde_json::from_value::<TuiLaunchManifest>(bogus).is_err());
+            }
+        }
+    }
 }

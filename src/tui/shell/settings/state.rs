@@ -18,6 +18,7 @@ pub(in crate::tui) enum SettingsAction {
     MaxActiveTasks,
     DashboardTaskAge,
     ModelImages,
+    PlanClassification,
     MinimumReplanDifficulty,
     MinimumAutoSubtaskDifficulty,
     MinimumRefactorDifficulty,
@@ -41,6 +42,10 @@ pub(in crate::tui) enum SettingsAction {
 impl SettingsAction {
     pub(super) fn requires_review(self) -> bool {
         matches!(self, Self::ReviewEffort | Self::AutoReviewReworks)
+    }
+
+    pub(super) fn requires_classification(self) -> bool {
+        matches!(self, Self::MinimumAutoSubtaskDifficulty)
     }
 }
 
@@ -371,6 +376,9 @@ pub(in crate::tui) enum SettingsPopover {
         selected: usize,
     },
     ReviewImpact {
+        selected: usize,
+    },
+    PlanClassification {
         selected: usize,
     },
     MinimumDifficulty {

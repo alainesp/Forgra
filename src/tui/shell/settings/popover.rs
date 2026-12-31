@@ -121,7 +121,25 @@ impl TuiApp {
                     },
                 );
             }
+            SettingsPopover::PlanClassification { selected } => {
+                let entries = PLAN_CLASSIFICATION_LABELS.map(str::to_owned);
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Plan classification",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::PlanClassificationOption,
+                        hint: None,
+                    },
+                );
+            }
             SettingsPopover::MinimumDifficulty { action, selected } => {
+                if action.requires_classification() && !self.settings_classification_enabled() {
+                    self.settings.popover = None;
+                    return;
+                }
                 let title = match *action {
                     SettingsAction::MinimumReplanDifficulty => "Minimum replan difficulty",
                     SettingsAction::MinimumAutoSubtaskDifficulty => {
@@ -421,6 +439,9 @@ impl TuiApp {
             }
             Some(SettingsPopover::ReviewEffort { .. }) => {
                 self.preference_action_anchor(SettingsAction::ReviewEffort)
+            }
+            Some(SettingsPopover::PlanClassification { .. }) => {
+                self.preference_action_anchor(SettingsAction::PlanClassification)
             }
             Some(SettingsPopover::MinimumDifficulty { action, .. }) => {
                 self.preference_action_anchor(action)

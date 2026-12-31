@@ -472,6 +472,328 @@ async fn fresh_plan_auto_only_launch_manifest_contains_replan_manual() -> Result
     Ok(())
 }
 
+#[test]
+fn classification_disabled_profiles_and_forecast_narrow_to_fallback() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let settings = load_graph_execution_settings(&target, &target)?;
+    let graph = crate::workflows::built_in_registry()?
+        .require("plan_implement_review")?
+        .graph(&workflow_input(&target, "request"))?;
+    let mut options = TaskOptions::default();
+    options.plan_classification_enabled = false;
+    let implement = graph.step("implement").unwrap();
+    let review = graph.step("review").unwrap();
+    let profiles = |step: &Step| {
+        possible_step_profiles(
+            None,
+            step,
+            &options,
+            &settings.harness_config,
+            &settings.model_catalog,
+        )
+    };
+    let implement_profiles = profiles(implement);
+    assert_eq!(implement_profiles.len(), 1);
+    assert_eq!(implement_profiles[0].0, Some(HarnessRole::ImplementXHigh));
+    let review_profiles = profiles(review);
+    assert_eq!(review_profiles.len(), 1);
+    assert_eq!(review_profiles[0].0, Some(HarnessRole::ReviewXHigh));
+
+    // Explicit Manual overrides remain reachable.
+    let manual = options.clone().with_step_harness_override(
+        "implement".into(),
+        StepHarnessOverride {
+            role_selection: Some(crate::task_options::RoleSelection::Manual),
+            ..Default::default()
+        },
+    );
+    let manual_profiles = possible_step_profiles(
+        None,
+        implement,
+        &manual,
+        &settings.harness_config,
+        &settings.model_catalog,
+    );
+    assert_eq!(manual_profiles.len(), 1);
+    assert_eq!(
+        manual_profiles[0].0,
+        Some(HarnessRole::WorkflowImplement.manual_profile())
+    );
+    Ok(())
+}
+
+#[test]
+fn classification_disabled_image_preflight_ignores_unreachable_tiers() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let graph = crate::workflows::built_in_registry()?
+        .require("plan_implement_review")?
+        .graph(&workflow_input(&target, "request"))?;
+    let config = crate::harness_config::parse_forgra_config(
+        r#"{"harness_profiles":{"text":{"harness":"codex","model":"p/text"}},
+            "roles":{"implement_low":"text"}}"#,
+    )?;
+    let catalog = HarnessCatalog {
+        harnesses: BTreeMap::from([(
+            HarnessKind::Codex,
+            crate::harness_catalog::parse_codex_debug_models(
+                r#"{"id":"p/text","modalities":{"input":["text"]}}"#,
+            )?,
+        )]),
+    };
+    let enabled = validate_image_profiles(None, &graph, &TaskOptions::default(), &config, &catalog)
+        .expect_err("the reachable 1–3 profile rejects images");
+    assert!(enabled.to_string().contains("implement_low"), "{enabled:#}");
+    let mut disabled = TaskOptions::default();
+    disabled.plan_classification_enabled = false;
+    validate_image_profiles(None, &graph, &disabled, &config, &catalog)?;
+    Ok(())
+}
+
+async fn run_disabled_classification_workflow(
+    replan: crate::harness_config::RefactorMinimum,
+    refactor: crate::harness_config::RefactorMinimum,
+) -> Result<(TaskMetadata, Arc<FakeHarnessAdapter>)> {
+    use crate::harness_config::{
+        RefactorMinimum, update_classification_enabled, update_refactor_minimum,
+        update_replan_minimum, update_subtasks_minimum,
+    };
+    let (_temp, target) = temp_git_repo();
+    update_classification_enabled(&target, false)?;
+    update_replan_minimum(&target, replan)?;
+    update_refactor_minimum(&target, refactor)?;
+    update_subtasks_minimum(&target, RefactorMinimum::Low)?;
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text("Original plan".into())],
+        ),
+        (
+            "replan".into(),
+            vec![FakeAction::text("Revised plan".into())],
+        ),
+        (
+            "implement".into(),
+            vec![implementation_edit("new.txt", "added")],
+        ),
+        (
+            "refactor".into(),
+            vec![implementation_edit("refined.txt", "improved")],
+        ),
+        (
+            "review".into(),
+            vec![FakeAction::json(json!({"blockers": []}))],
+        ),
+        (
+            "git".into(),
+            vec![FakeAction::json(commit_message_value("Add feature"))],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let outcome = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "request"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default().with_automation(TaskAutomationMode::Automatic),
+        )
+        .await?;
+    let store = ArtifactStore::open(&target, outcome.task_id)?;
+    Ok((store.read_metadata()?, fake))
+}
+
+#[tokio::test]
+async fn classification_disabled_imported_plan_skips_classifier_and_finalizes() -> Result<()> {
+    use crate::harness_config::{
+        RefactorMinimum, update_classification_enabled, update_refactor_minimum,
+    };
+    let (_temp, target) = temp_git_repo();
+    update_classification_enabled(&target, false)?;
+    update_refactor_minimum(&target, RefactorMinimum::Disabled)?;
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "implement".into(),
+            vec![implementation_edit("new.txt", "added")],
+        ),
+        (
+            "review".into(),
+            vec![FakeAction::json(json!({"blockers": []}))],
+        ),
+        (
+            "git".into(),
+            vec![FakeAction::json(commit_message_value("Add feature"))],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let transcript = crate::artifacts::encode_transcript_event(
+        &crate::artifacts::TranscriptEvent::agent("Imported plan"),
+    )?;
+    let import = InteractivePlan {
+        plan: "## Imported plan\n- implement it".into(),
+        transcript,
+        source: json!({}),
+        attachments: Vec::new(),
+    };
+    let id = runner.prepare_interactive_plan(
+        &target,
+        workflow_input(&target, "implement imported plan"),
+        TaskOptions::default().with_automation(TaskAutomationMode::Automatic),
+        import,
+    )?;
+    let store = ArtifactStore::open(&target, id)?;
+    let metadata = store.read_metadata()?;
+    assert!(
+        !metadata
+            .runtime_options
+            .as_ref()
+            .unwrap()
+            .plan_classification_enabled
+    );
+    let execution = metadata.latest_step_execution("plan").unwrap();
+    assert!(execution.interactive_import);
+    assert!(
+        execution.difficulty.is_none(),
+        "imported Plan must not schedule classification when disabled"
+    );
+    let outcome = runner
+        .start_prepared(&target, id, TaskControl::default())
+        .await?;
+    assert_eq!(
+        outcome.status,
+        TaskStatus::Completed,
+        "calls={:?} metadata={:?}",
+        fake.calls(),
+        store.read_metadata()?
+    );
+    let requests = fake.requests();
+    assert!(
+        requests.iter().all(
+            |request| request.harness_role != Some(HarnessRole::Classification)
+                && request.step_id != "plan"
+        ),
+        "imported Plan and classifier must not run: {requests:?}"
+    );
+    let implement = requests
+        .iter()
+        .find(|request| request.step_id == "implement")
+        .expect("implement request");
+    assert_eq!(implement.harness_role, Some(HarnessRole::ImplementXHigh));
+    let review = requests
+        .iter()
+        .find(|request| request.step_id == "review")
+        .expect("review request");
+    assert_eq!(review.harness_role, Some(HarnessRole::ReviewXHigh));
+    let metadata = store.read_metadata()?;
+    assert_eq!(metadata.step("plan").unwrap().status, StepStatus::Completed);
+    assert!(
+        metadata
+            .latest_step_execution("plan")
+            .unwrap()
+            .difficulty
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn classification_disabled_runs_fallback_roles_and_replan_refactor() -> Result<()> {
+    let (metadata, fake) = run_disabled_classification_workflow(
+        crate::harness_config::RefactorMinimum::High,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .await?;
+    let requests = fake.requests();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.harness_role != Some(HarnessRole::Classification)),
+        "classifier must not be requested: {requests:?}"
+    );
+    assert!(!fake.calls().iter().any(|call| call == "plan_difficulty"));
+    let implement = requests
+        .iter()
+        .find(|request| request.step_id == "implement")
+        .expect("implement request");
+    assert_eq!(implement.harness_role, Some(HarnessRole::ImplementXHigh));
+    let review = requests
+        .iter()
+        .find(|request| request.step_id == "review")
+        .expect("review request");
+    assert_eq!(review.harness_role, Some(HarnessRole::ReviewXHigh));
+    assert!(
+        requests.iter().any(|request| request.step_id == "replan"
+            && request.harness_role == Some(HarnessRole::Replan)),
+        "Replan runs via the 9–10 fallback"
+    );
+    assert!(
+        requests.iter().any(|request| request.step_id == "refactor"
+            && request.harness_role == Some(HarnessRole::Refactor)),
+        "Refactor runs via the 9–10 fallback"
+    );
+
+    let plan = metadata
+        .latest_step_execution("plan")
+        .expect("plan execution");
+    assert!(plan.difficulty.is_none());
+    assert!(plan.transcripts.is_empty(), "no classification transcript");
+    assert!(metadata.step("plan").unwrap().warnings.is_empty());
+    let forecast = &plan.forecast;
+    let implement_row = forecast
+        .iter()
+        .find(|row| row.step == "implement")
+        .expect("implement forecast");
+    assert_eq!(implement_row.role, Some(HarnessRole::ImplementXHigh));
+    assert_eq!(implement_row.difficulty, None);
+    assert!(!implement_row.manual);
+    let review_row = forecast
+        .iter()
+        .find(|row| row.step == "review")
+        .expect("review forecast");
+    assert_eq!(review_row.role, Some(HarnessRole::ReviewXHigh));
+    assert_eq!(review_row.difficulty, None);
+    assert!(metadata.step("replan").is_some());
+    assert_eq!(
+        metadata.step("replan").unwrap().status,
+        StepStatus::Completed
+    );
+    assert!(metadata.step("refactor").is_some());
+    assert_eq!(
+        metadata.step("refactor").unwrap().status,
+        StepStatus::Completed
+    );
+    assert!(
+        metadata.automatic_split_recovery().is_none()
+            && metadata.plan_group().is_none()
+            && metadata.subtasks.is_none(),
+        "auto-subtasks must not trigger without a Scored assessment"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn classification_disabled_skips_disabled_replan_and_refactor() -> Result<()> {
+    use crate::harness_config::RefactorMinimum;
+    let (metadata, fake) =
+        run_disabled_classification_workflow(RefactorMinimum::Disabled, RefactorMinimum::Disabled)
+            .await?;
+    assert!(!fake.calls().iter().any(|call| call == "replan"));
+    assert!(!fake.calls().iter().any(|call| call == "refactor"));
+    assert!(metadata.step("replan").is_none());
+    assert!(metadata.step("refactor").is_none());
+    let requests = fake.requests();
+    let implement = requests
+        .iter()
+        .find(|request| request.step_id == "implement")
+        .expect("implement request");
+    assert_eq!(implement.harness_role, Some(HarnessRole::ImplementXHigh));
+    let review = requests
+        .iter()
+        .find(|request| request.step_id == "review")
+        .expect("review request");
+    assert_eq!(review.harness_role, Some(HarnessRole::ReviewXHigh));
+    Ok(())
+}
+
 fn planning_fake(tier: &str, replan_actions: Vec<FakeAction>) -> Arc<FakeHarnessAdapter> {
     Arc::new(FakeHarnessAdapter::with_actions([
         (

@@ -730,7 +730,7 @@ impl TuiApp {
                         .add_modifier(Modifier::BOLD),
                 ),
                 PreferenceRow::Control(label, action) => {
-                    let disabled = action.requires_review() && !self.settings_review_enabled();
+                    let disabled = self.settings_action_disabled(action);
                     let line = self.settings_action_line(
                         label,
                         action,
@@ -768,8 +768,8 @@ impl TuiApp {
         column: usize,
         width: usize,
     ) -> Line<'static> {
-        let review_disabled = action.requires_review() && !self.settings_review_enabled();
-        let style = if review_disabled {
+        let disabled = self.settings_action_disabled(action);
+        let style = if disabled {
             self.palette.muted_style()
         } else {
             preference_row_style(selected, self.palette)
@@ -805,12 +805,22 @@ impl TuiApp {
                     .is_none()
                     .then_some("default".to_owned()),
             ),
+            SettingsAction::PlanClassification => {
+                let enabled = self.settings_classification_enabled();
+                (
+                    PreferenceValue::Plain(
+                        PLAN_CLASSIFICATION_LABELS[usize::from(!enabled)].to_owned(),
+                    ),
+                    true,
+                    Some(plan_classification_hint(enabled).to_owned()),
+                )
+            }
             SettingsAction::AutoReviewReworks => (
                 PreferenceValue::Plain(
                     AUTO_REWORK_LABELS[self.forgra_config.review.max_auto_reworks.count()]
                         .to_owned(),
                 ),
-                !review_disabled,
+                !disabled,
                 None,
             ),
             SettingsAction::ReviewEffort => (
@@ -822,7 +832,7 @@ impl TuiApp {
                         .label()
                         .to_owned(),
                 ),
-                !review_disabled,
+                !disabled,
                 None,
             ),
             SettingsAction::MinimumReplanDifficulty
@@ -843,8 +853,12 @@ impl TuiApp {
                 let step = difficulty_minimum_step(action).expect("difficulty step");
                 (
                     PreferenceValue::Plain(minimum.threshold().to_owned()),
-                    true,
-                    Some(difficulty_minimum_hint(step, minimum)),
+                    !disabled,
+                    Some(difficulty_minimum_hint(
+                        step,
+                        minimum,
+                        self.settings_classification_enabled(),
+                    )),
                 )
             }
             SettingsAction::MinimumReviewImpact => (

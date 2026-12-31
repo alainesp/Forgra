@@ -2160,14 +2160,19 @@ impl TuiApp {
             .any(|&area| point_in_rect(column, row, area))
         {
             if self.settings.popover.is_none() {
-                let enabled = self.settings_review_enabled();
+                let review_enabled = self.settings_review_enabled();
+                let classification_enabled = self.settings_classification_enabled();
                 let action = match self.settings.selection {
                     SettingsSelection::Role(_) => settings_first_action(),
                     SettingsSelection::Action(action) if delta > 0 => {
-                        settings_next_action(action, enabled)
+                        settings_next_action(action, review_enabled, classification_enabled)
                     }
                     SettingsSelection::Action(action) => {
-                        match settings_previous_action(action, enabled) {
+                        match settings_previous_action(
+                            action,
+                            review_enabled,
+                            classification_enabled,
+                        ) {
                             SettingsSelection::Action(previous) => previous,
                             SettingsSelection::Role(_) => action,
                         }
@@ -2450,6 +2455,11 @@ impl TuiApp {
             }
             PopoverHitKind::ReviewImpactOption(index) => {
                 self.settings.popover = Some(SettingsPopover::ReviewImpact { selected: index });
+                self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            PopoverHitKind::PlanClassificationOption(index) => {
+                self.settings.popover =
+                    Some(SettingsPopover::PlanClassification { selected: index });
                 self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
             PopoverHitKind::MinimumDifficultyOption(index) => {

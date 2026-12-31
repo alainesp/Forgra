@@ -97,10 +97,11 @@ impl WorkflowPreviewProfiles<'_> {
             .cloned()
             .unwrap_or_default();
         local.role_selection = Some(crate::task_options::RoleSelection::ByDifficulty);
-        let options = self
+        let mut options = self
             .options
             .clone()
             .with_step_harness_override(step.id.clone(), local);
+        options.plan_classification_enabled = true;
         crate::task_runner::possible_step_profiles(
             None,
             step,
@@ -455,10 +456,12 @@ impl TuiApp {
                 Cow::Borrowed(&self.model_catalog),
             ),
         };
+        let mut options = self.workflow_options(workflow_id);
+        options.plan_classification_enabled = config.classification.enabled;
         WorkflowPreviewProfiles {
             config,
             catalog,
-            options: self.workflow_options(workflow_id),
+            options,
         }
     }
 

@@ -37,7 +37,11 @@ fn opencode_default_only(catalog: &HarnessCatalog, selection: &ModelSelection) -
 
 pub(crate) fn preview(base: &Utf8Path, meta: &TaskMetadata) -> Option<Choices> {
     let plan = meta.latest_step_execution("plan")?;
-    if (plan.forecast.is_empty() || plan.difficulty.is_none())
+    let classification_disabled = meta
+        .runtime_options
+        .as_ref()
+        .is_some_and(|options| !options.plan_classification_enabled);
+    if (plan.forecast.is_empty() || (plan.difficulty.is_none() && !classification_disabled))
         && meta.graph.as_ref()?.step("refactor").is_none()
     {
         return None;

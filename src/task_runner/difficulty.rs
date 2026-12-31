@@ -319,6 +319,9 @@ pub(crate) fn needs_rating(
     options: &TaskOptions,
 ) -> bool {
     use crate::harness_config::RefactorMinimum::*;
+    if !options.plan_classification_enabled {
+        return false;
+    }
     let stored = meta.and_then(|m| m.graph.as_ref()).unwrap_or(graph);
     if stored.step("replan").is_some() && !matches!(options.replan_minimum, Low | Disabled)
         || stored.step("refactor").is_some() && !matches!(options.refactor_minimum, Low | Disabled)

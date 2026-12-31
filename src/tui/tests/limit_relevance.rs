@@ -333,6 +333,47 @@ fn pending_finish_suppresses_a_stale_running_snapshot() {
 }
 
 #[test]
+fn disabled_plan_classification_narrows_composer_quota_models() {
+    let (_temp, root) = temp_root();
+    write_role_config(
+        &root,
+        &[
+            ("classification", "cl"),
+            ("implement_xhigh", "cx"),
+            ("implement_high", "cl"),
+            ("implement_medium", "cl"),
+            ("implement_low", "cl"),
+            ("review_xhigh", "cx"),
+            ("review_high", "cl"),
+            ("review_medium", "cl"),
+            ("review_low", "cl"),
+        ],
+        &[],
+        r#","classification":{"enabled":false}"#,
+    );
+    let mut app = test_app(root);
+    app.composer.mode = ComposerMode::Workflow;
+    app.composer.workflow_id = "plan_implement_review".into();
+    app.sync_limit_relevance();
+    assert!(
+        app.limit_relevance.provider_relevant(HarnessKind::Codex),
+        "the 9–10 fallback remains relevant"
+    );
+    assert!(
+        !app.limit_relevance.provider_relevant(HarnessKind::Claude),
+        "unreachable tiers and Classification must be excluded"
+    );
+    assert!(!app.limit_relevance.claude);
+
+    app.forgra_config.classification.enabled = true;
+    app.sync_limit_relevance();
+    assert!(
+        app.limit_relevance.provider_relevant(HarnessKind::Claude),
+        "all four tiers and Classification count when enabled"
+    );
+}
+
+#[test]
 fn skipped_task_steps_do_not_count() {
     let (_temp, root) = temp_root();
     let mut app = role_app(

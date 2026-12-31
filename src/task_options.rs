@@ -75,7 +75,11 @@ fn step_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     Ok(map)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_plan_classification_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskOptions {
     #[serde(
@@ -113,6 +117,8 @@ pub struct TaskOptions {
     pub(crate) refactor_minimum: crate::harness_config::RefactorMinimum,
     #[serde(default)]
     pub(crate) subtasks_minimum: crate::harness_config::RefactorMinimum,
+    #[serde(default = "default_plan_classification_enabled")]
+    pub(crate) plan_classification_enabled: bool,
     #[serde(default)]
     pub(crate) refactor_override: Option<bool>,
     #[serde(deserialize_with = "step_map")]
@@ -138,6 +144,40 @@ pub struct TaskOptions {
     automation_source: Option<AutomationTaskSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_delivery: Option<TaskDeliveryOptions>,
+}
+
+impl Default for TaskOptions {
+    fn default() -> Self {
+        Self {
+            launch_origin: LaunchOrigin::default(),
+            approved_models: BTreeMap::new(),
+            unpinned_implement_effort: false,
+            repair_models: BTreeMap::new(),
+            diagnostic: None,
+            explain_diagnostic: false,
+            max_auto_reworks: crate::harness_config::AutoReviewReworks::default(),
+            review_rework_effort: crate::harness_config::ReviewReworkEffort::default(),
+            review_minimum: ReviewMinimum::default(),
+            replan_minimum: crate::harness_config::RefactorMinimum::default(),
+            refactor_minimum: crate::harness_config::RefactorMinimum::default(),
+            subtasks_minimum: crate::harness_config::RefactorMinimum::default(),
+            plan_classification_enabled: default_plan_classification_enabled(),
+            refactor_override: None,
+            step_harness_overrides: BTreeMap::new(),
+            step_automation_overrides: BTreeMap::new(),
+            run_test_commands: BTreeMap::new(),
+            role_overrides: BTreeMap::new(),
+            profile_approvals: BTreeMap::new(),
+            automation: TaskAutomationMode::default(),
+            serial: false,
+            depends_on: Vec::new(),
+            labels: Vec::new(),
+            tracker_source: None,
+            github_source: None,
+            automation_source: None,
+            git_delivery: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +348,7 @@ impl TaskOptions {
             self.replan_minimum = saved.replan_minimum;
             self.refactor_minimum = saved.refactor_minimum;
             self.subtasks_minimum = saved.subtasks_minimum;
+            self.plan_classification_enabled = saved.plan_classification_enabled;
             self.refactor_override = saved.refactor_override;
         }
         self.review_rework_effort = saved.map(|o| o.review_rework_effort).unwrap_or_default();
@@ -1520,6 +1561,82 @@ mod tests {
         assert_eq!(
             metadata.runtime_options.unwrap().subtasks_minimum,
             RefactorMinimum::XHigh
+        );
+    }
+
+    #[test]
+    fn plan_classification_round_trips_defaults_when_missing_and_rejects_invalid() {
+        assert!(TaskOptions::default().plan_classification_enabled);
+        let options = TaskOptions {
+            plan_classification_enabled: false,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&options).unwrap();
+        assert_eq!(value["plan_classification_enabled"], false);
+        assert_eq!(
+            serde_json::from_value::<TaskOptions>(value.clone()).unwrap(),
+            options
+        );
+        // Legacy records without the field resolve to enabled.
+        let mut legacy_options = value.clone();
+        legacy_options
+            .as_object_mut()
+            .unwrap()
+            .remove("plan_classification_enabled");
+        let legacy: TaskOptions = serde_json::from_value(legacy_options).unwrap();
+        assert!(legacy.plan_classification_enabled);
+        // Explicit invalid values remain errors.
+        for invalid in [
+            serde_json::json!("bogus"),
+            serde_json::json!(1),
+            serde_json::Value::Null,
+        ] {
+            let mut bogus = value.clone();
+            bogus["plan_classification_enabled"] = invalid;
+            assert!(serde_json::from_value::<TaskOptions>(bogus).is_err());
+        }
+
+        let saved = round_tripped(&planning_metadata(options.clone()));
+        let mut caller = TaskOptions::default();
+        caller.restore_review_settings(&saved);
+        assert!(!caller.plan_classification_enabled);
+        assert!(!restore_task_options(&saved).plan_classification_enabled);
+        assert!(
+            !normalized_saved_options(&saved)
+                .unwrap()
+                .plan_classification_enabled
+        );
+        assert!(!options.clone().plan_child(None).plan_classification_enabled);
+
+        let mut legacy = serde_json::to_value(saved).unwrap();
+        legacy["runtime_options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("plan_classification_enabled");
+        let legacy: TaskMetadata = serde_json::from_value(legacy).unwrap();
+        assert!(
+            legacy
+                .runtime_options
+                .as_ref()
+                .unwrap()
+                .plan_classification_enabled
+        );
+        caller.restore_review_settings(&legacy);
+        assert!(caller.plan_classification_enabled);
+
+        let mut metadata = TaskMetadata::new(
+            "workflow",
+            camino::Utf8PathBuf::from("."),
+            None,
+            TaskKind::Workflow,
+            1,
+        );
+        options.apply_to_fresh_metadata(&mut metadata).unwrap();
+        assert!(
+            !metadata
+                .runtime_options
+                .unwrap()
+                .plan_classification_enabled
         );
     }
 }

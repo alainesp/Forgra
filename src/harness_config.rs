@@ -126,6 +126,7 @@ pub struct ForgraConfig {
     pub replan: ReplanConfig,
     pub refactor: RefactorConfig,
     pub subtasks: SubtasksConfig,
+    pub classification: ClassificationConfig,
     pub review: ReviewConfig,
     // Runtime-only: populated from the project's validated TUI preference.
     pub(crate) model_preset: ModelPreset,
@@ -366,6 +367,8 @@ struct RawForgraConfig {
     refactor: RefactorConfig,
     #[serde(default, deserialize_with = "crate::json_object::deserialize_object")]
     subtasks: SubtasksConfig,
+    #[serde(default, deserialize_with = "crate::json_object::deserialize_object")]
+    classification: ClassificationConfig,
     #[serde(default)]
     review: ReviewConfig,
 }
@@ -508,6 +511,7 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
         replan: raw.replan,
         refactor: raw.refactor,
         subtasks: raw.subtasks,
+        classification: raw.classification,
         model_preset: ModelPreset::default(),
     })
 }
@@ -799,6 +803,33 @@ impl Default for SubtasksConfig {
             minimum_difficulty: default_subtasks_minimum(),
         }
     }
+}
+
+pub(crate) fn default_classification_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassificationConfig {
+    #[serde(default = "default_classification_enabled")]
+    pub enabled: bool,
+}
+
+impl Default for ClassificationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_classification_enabled(),
+        }
+    }
+}
+
+pub(crate) fn update_classification_enabled(base: &Utf8Path, enabled: bool) -> Result<()> {
+    let path = config_path(base);
+    let (mut root, _) = read_mutable_config_root(&path)?;
+    required_config_object(&mut root, "classification")?
+        .insert("enabled".into(), serde_json::json!(enabled));
+    write_config_root(&path, &root)
 }
 
 pub(crate) fn update_replan_minimum(base: &Utf8Path, minimum: RefactorMinimum) -> Result<()> {
@@ -2905,6 +2936,123 @@ mod tests {
         );
         assert_eq!(config.replan.minimum_difficulty, RefactorMinimum::Low);
         assert_eq!(config.queue.tests, vec![vec!["cargo", "test"]]);
+    }
+
+    #[test]
+    fn classification_defaults_to_enabled_and_rejects_invalid_without_rewriting() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        assert!(!path.exists());
+        assert!(
+            load_validated_forgra_config(&root)
+                .unwrap()
+                .classification
+                .enabled
+        );
+        assert!(!path.exists(), "reads must not create configuration");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for raw in [
+            "{}",
+            r#"{"classification":{}}"#,
+            r#"{"classification":{"enabled":true}}"#,
+        ] {
+            fs::write(&path, raw).unwrap();
+            assert!(
+                load_validated_forgra_config(&root)
+                    .unwrap()
+                    .classification
+                    .enabled
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+        fs::write(&path, r#"{"classification":{"enabled":false}}"#).unwrap();
+        assert!(
+            !load_validated_forgra_config(&root)
+                .unwrap()
+                .classification
+                .enabled
+        );
+        for invalid in [
+            "{",
+            r#"{"classification":null}"#,
+            r#"{"classification":[]}"#,
+            r#"{"classification":"true"}"#,
+            r#"{"classification":1}"#,
+            r#"{"classification":{"enabled":"true"}}"#,
+            r#"{"classification":{"enabled":1}}"#,
+            r#"{"classification":{"enabled":null}}"#,
+            r#"{"classification":{"unknown":true}}"#,
+            r#"{"classification":{"enabled":true,"extra":1}}"#,
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(load_validated_forgra_config(&root).is_err(), "{invalid}");
+            assert!(
+                update_classification_enabled(&root, false).is_err(),
+                "{invalid}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+    }
+
+    #[test]
+    fn classification_update_round_trips_independently_and_is_atomic() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = r#"{"replan":{"minimum_difficulty":"low"},"refactor":{"minimum_difficulty":"high"},"subtasks":{"minimum_difficulty":"medium"},"classification":{"enabled":true},"queue":{"tests":[["cargo","test"]]}}"#;
+        fs::write(&path, raw).unwrap();
+        {
+            let _fault = crate::artifacts::set_before_persist_fault_hook(|_| {
+                bail!("injected write failure")
+            });
+            assert!(update_classification_enabled(&root, false).is_err());
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        update_classification_enabled(&root, false).unwrap();
+        let config = load_validated_forgra_config(&root).unwrap();
+        assert!(!config.classification.enabled);
+        assert_eq!(config.replan.minimum_difficulty, RefactorMinimum::Low);
+        assert_eq!(config.refactor.minimum_difficulty, RefactorMinimum::High);
+        assert_eq!(config.subtasks.minimum_difficulty, RefactorMinimum::Medium);
+        assert_eq!(config.queue.tests, vec![vec!["cargo", "test"]]);
+        update_classification_enabled(&root, true).unwrap();
+        assert!(
+            load_validated_forgra_config(&root)
+                .unwrap()
+                .classification
+                .enabled
+        );
+    }
+
+    #[test]
+    fn onboarding_preserves_saved_classification_setting() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"classification":{"enabled":false}}"#).unwrap();
+        apply_onboarding_config(
+            &root,
+            &[HarnessKind::Codex],
+            HarnessKind::Codex,
+            ModelPreset::Balance,
+            ApprovalPolicy::Auto,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["classification"],
+            serde_json::json!({"enabled": false})
+        );
+        assert!(
+            !load_validated_forgra_config(&root)
+                .unwrap()
+                .classification
+                .enabled
+        );
     }
 
     #[test]

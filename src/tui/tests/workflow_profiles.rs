@@ -251,6 +251,72 @@ fn disabled_review_omits_profile_glyph_and_hit() {
 }
 
 #[test]
+fn disabled_plan_classification_narrows_preview_but_keeps_manual_and_four_tier_dialog() {
+    let (_temp, root) = temp_git_root();
+    let mut app = profile_workflow_app(root, IconMode::Unicode);
+    app.forgra_config.classification.enabled = false;
+    app.workflow_target_git_root = None;
+    app.workflow_target_settings_cache = None;
+    let graph = app.workflow_graph_for_id(PROFILE_WORKFLOW).unwrap();
+
+    let profiles = app.workflow_preview_profiles(PROFILE_WORKFLOW);
+    for step_id in ["implement", "review"] {
+        let step = graph.step(step_id).unwrap();
+        assert_eq!(
+            profiles.candidates(step).len(),
+            1,
+            "{step_id} should preview only the 9–10 fallback"
+        );
+        assert_eq!(
+            profiles.comparison_profiles(step).len(),
+            4,
+            "{step_id} keeps all four comparison profiles"
+        );
+    }
+    assert!(profiles.classification(PROFILE_WORKFLOW, &graph).is_none());
+    drop(profiles);
+
+    let _buffer = render_to_buffer(&mut app, 220, 44);
+    let implement = graph.step("implement").unwrap();
+    let layout = app.composer_workflow_graph_layout_for_preview(PROFILE_WORKFLOW, &graph, 220);
+    let node = layout
+        .nodes
+        .iter()
+        .find(|node| node.step_id == "implement")
+        .unwrap();
+    assert!(node.profile_control);
+    for step_id in ["implement", "review"] {
+        let hit = profile_hit(&app, step_id);
+        assert_eq!(hit.action, ComposerWorkflowProfileAction::OpenProfiles);
+        assert_eq!(hit.area.width, 3);
+    }
+
+    // View profiles still shows all four difficulty tiers.
+    let hit = profile_hit(&app, "implement");
+    app.handle_composer_mouse_down(hit.area.x + 1, hit.area.y);
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowProfiles { .. })
+    ));
+    let buffer = render_to_buffer(&mut app, 220, 44);
+    let text = buffer_to_text(&buffer);
+    for range in ["9–10", "7–8", "4–6", "1–3"] {
+        assert!(text.contains(range), "missing {range}:\n{text}");
+    }
+    app.dismiss_composer_workflow_profiles_dialog();
+
+    // Manual override and the profile toggle remain usable.
+    set_step_manual(&mut app, "implement");
+    let _buffer = render_to_buffer(&mut app, 220, 44);
+    let hit = profile_hit(&app, "implement");
+    assert_eq!(hit.action, ComposerWorkflowProfileAction::RestoreProfiles);
+    app.handle_composer_mouse_down(hit.area.x + 1, hit.area.y);
+    assert!(!app.composer_workflow_step_is_manual(PROFILE_WORKFLOW, "implement"));
+    let profiles = app.workflow_preview_profiles(PROFILE_WORKFLOW);
+    assert_eq!(profiles.candidates(implement).len(), 1);
+}
+
+#[test]
 fn workflow_header_omits_profile_controls_and_ellipsizes_when_narrow() {
     let (_temp, root) = temp_git_root();
     let mut app = profile_workflow_app(root, IconMode::Unicode);

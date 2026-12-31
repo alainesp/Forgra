@@ -104,6 +104,15 @@ impl TuiApp {
         self.forgra_config.review.minimum_impact != ReviewMinimum::Disabled
     }
 
+    pub(in crate::tui) fn settings_classification_enabled(&self) -> bool {
+        self.forgra_config.classification.enabled
+    }
+
+    pub(in crate::tui) fn settings_action_disabled(&self, action: SettingsAction) -> bool {
+        (action.requires_review() && !self.settings_review_enabled())
+            || (action.requires_classification() && !self.settings_classification_enabled())
+    }
+
     fn settings_move_selection(&mut self, forward: bool) {
         self.settings_sync_selected_side();
         let mode = self.settings.layout_mode;
@@ -152,12 +161,16 @@ impl TuiApp {
                 }
             }
             SettingsSelection::Action(action) => {
-                let enabled = self.settings_review_enabled();
+                let review_enabled = self.settings_review_enabled();
+                let classification_enabled = self.settings_classification_enabled();
                 if forward {
-                    self.settings.selection =
-                        SettingsSelection::Action(settings_next_action(action, enabled));
+                    self.settings.selection = SettingsSelection::Action(settings_next_action(
+                        action,
+                        review_enabled,
+                        classification_enabled,
+                    ));
                 } else {
-                    match settings_previous_action(action, enabled) {
+                    match settings_previous_action(action, review_enabled, classification_enabled) {
                         SettingsSelection::Action(previous) => {
                             self.settings.selection = SettingsSelection::Action(previous);
                         }
@@ -360,7 +373,7 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         trigger: SettingsActionTrigger,
     ) {
-        if action.requires_review() && !self.settings_review_enabled() {
+        if self.settings_action_disabled(action) {
             return;
         }
         self.settings_sync_selected_side();
@@ -392,6 +405,10 @@ impl TuiApp {
                 if trigger == SettingsActionTrigger::Keyboard {
                     self.reset_dashboard_max_age_hours();
                 }
+            }
+            SettingsAction::PlanClassification => {
+                let selected = usize::from(!self.forgra_config.classification.enabled);
+                self.settings.popover = Some(SettingsPopover::PlanClassification { selected });
             }
             SettingsAction::AutoReviewReworks => {
                 let selected = self.forgra_config.review.max_auto_reworks.count();
@@ -615,6 +632,28 @@ impl TuiApp {
         }
     }
 
+    fn apply_plan_classification(&mut self, enabled: bool) {
+        if !self.ensure_workspace_owner("update TUI settings") {
+            return;
+        }
+        match crate::harness_config::update_classification_enabled(&self.state_dir, enabled) {
+            Ok(()) => {
+                self.forgra_config.classification.enabled = enabled;
+                self.invalidate_config_inputs();
+                self.harness_limits_refresh_due = true;
+                self.error_message = None;
+                self.status_message = Some(if enabled {
+                    "Plan classification enabled".to_owned()
+                } else {
+                    "Plan classification disabled".to_owned()
+                });
+            }
+            Err(error) => {
+                self.error_message = Some(format!("Saving Plan classification failed: {error:#}"));
+            }
+        }
+    }
+
     pub(in crate::tui) fn handle_settings_popover_key(&mut self, key: KeyEvent) {
         // Only editing or navigating can resolve a vanished highlight.
         if composer_text_char(key).is_some()
@@ -722,10 +761,27 @@ impl TuiApp {
                 }
                 self.settings.popover = Some(SettingsPopover::ReviewImpact { selected });
             }
+            SettingsPopover::PlanClassification { mut selected } => {
+                let count = PLAN_CLASSIFICATION_LABELS.len();
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Up | KeyCode::BackTab => selected = (selected + count - 1) % count,
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % count,
+                    KeyCode::Enter => {
+                        self.apply_plan_classification(selected == 0);
+                        return;
+                    }
+                    _ => {}
+                }
+                self.settings.popover = Some(SettingsPopover::PlanClassification { selected });
+            }
             SettingsPopover::MinimumDifficulty {
                 action,
                 mut selected,
             } => {
+                if action.requires_classification() && !self.settings_classification_enabled() {
+                    return;
+                }
                 let count = MINIMUM_DIFFICULTIES.len();
                 match key.code {
                     KeyCode::Esc => return,
@@ -1116,7 +1172,8 @@ fn settings_owner_action(
 ) -> Option<&'static str> {
     match action {
         SettingsAction::DefaultModeApproval => Some("update TUI settings"),
-        SettingsAction::AutoReviewReworks
+        SettingsAction::PlanClassification
+        | SettingsAction::AutoReviewReworks
         | SettingsAction::ReviewEffort
         | SettingsAction::MinimumReplanDifficulty
         | SettingsAction::MinimumAutoSubtaskDifficulty

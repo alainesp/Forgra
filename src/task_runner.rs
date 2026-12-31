@@ -468,13 +468,24 @@ fn role_for_rating(
 fn candidate_roles(
     family: [HarnessRole; 4],
     task: Option<&TaskMetadata>,
+    classification_enabled: bool,
 ) -> impl Iterator<Item = HarnessRole> + use<> {
     let numeric = task.is_none_or(TaskMetadata::numeric_difficulty);
+    let fallback = if numeric {
+        crate::artifacts::Difficulty::XHigh
+    } else {
+        crate::artifacts::Difficulty::High
+    };
     family
         .into_iter()
         .zip(crate::artifacts::Difficulty::DESCENDING)
         .filter_map(move |(role, tier)| {
-            (numeric || tier != crate::artifacts::Difficulty::XHigh).then_some(role)
+            let reachable = if classification_enabled {
+                numeric || tier != crate::artifacts::Difficulty::XHigh
+            } else {
+                tier == fallback
+            };
+            reachable.then_some(role)
         })
 }
 
@@ -495,7 +506,7 @@ pub(crate) fn possible_step_profiles(
         return vec![resolve(Some(HarnessRole::Explain))];
     }
     match automatic_roles(step, options) {
-        Some(roles) => candidate_roles(roles, task)
+        Some(roles) => candidate_roles(roles, task, options.plan_classification_enabled)
             .map(|role| resolve(Some(role)))
             .collect(),
         None => vec![resolve(step.harness_role.map(HarnessRole::manual_profile))],
@@ -1310,6 +1321,7 @@ impl GraphExecutionSettings {
         options.replan_minimum = self.harness_config.replan.minimum_difficulty;
         options.refactor_minimum = self.harness_config.refactor.minimum_difficulty;
         options.subtasks_minimum = self.harness_config.subtasks.minimum_difficulty;
+        options.plan_classification_enabled = self.harness_config.classification.enabled;
         options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
         for step in graph.steps() {
             if options.uses_explain() {
@@ -1326,7 +1338,9 @@ impl GraphExecutionSettings {
                 && options.role_override(role).is_none();
             let roles = automatic_roles(step, &TaskOptions::default())
                 .into_iter()
-                .flat_map(|family| candidate_roles(family, Some(metadata)))
+                .flat_map(|family| {
+                    candidate_roles(family, Some(metadata), options.plan_classification_enabled)
+                })
                 .chain([role.manual_profile()])
                 .filter(|_| inherited)
                 .chain(conflict);
@@ -1399,6 +1413,7 @@ pub(crate) fn validate_workflow_image_input(
     if settings.harness_config.review.minimum_impact.is_disabled() {
         options.review_minimum = ReviewMinimum::Disabled;
     }
+    options.plan_classification_enabled = settings.harness_config.classification.enabled;
     validate_image_profiles(
         None,
         graph,

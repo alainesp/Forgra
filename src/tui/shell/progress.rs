@@ -181,16 +181,25 @@ impl Progress {
                 let agent_id = a.id().to_owned();
                 let task_text = a.task.as_deref().filter(|task| !task.is_empty());
                 let status = displayed_agent_status(&a.status);
-                let original_header = || {
-                    Line::from(header_spans(
-                        &format!("#{}", index + 1),
-                        &a.name,
-                        &a.role,
-                        status,
-                        true,
-                        palette,
-                    ))
+                let batch_text = match (a.batch_position, a.batch_total) {
+                    (Some(position), Some(total)) => Some(format!("{position}/{total}")),
+                    _ => None,
                 };
+                let model_text = a
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty());
+                let number = format!("#{}", index + 1);
+                let header = AgentHeader {
+                    number: &number,
+                    name: &a.name,
+                    role: &a.role,
+                    batch: batch_text.as_deref(),
+                    model: model_text,
+                    status,
+                };
+                let original_header = || Line::from(header_spans(header, true, palette));
                 let mut toggle: Option<(usize, usize)> = None;
                 let mut pushed_header = false;
                 if let Some((expanded, text_width)) = visible
@@ -204,6 +213,8 @@ impl Progress {
                             index + 1,
                             &a.name,
                             &a.role,
+                            batch_text.as_deref(),
+                            model_text,
                             status,
                             is_expanded,
                             text_width,
@@ -226,12 +237,6 @@ impl Progress {
                         width,
                     });
                 }
-                if let (Some(position), Some(total)) = (a.batch_position, a.batch_total) {
-                    lines.push(Line::from(vec![
-                        Span::styled("    Batch: ", label_style),
-                        Span::styled(format!("{position}/{total}"), value_style),
-                    ]));
-                }
                 if let Some(task) = task_text {
                     let preview = visible.and_then(|(expanded, text_width)| {
                         if expanded.contains(&agent_id) {
@@ -252,12 +257,6 @@ impl Progress {
                     lines.push(Line::from(vec![
                         Span::styled("    Task: ", label_style),
                         Span::styled(preview.unwrap_or_else(|| task.to_owned()), value_style),
-                    ]));
-                }
-                if let Some(model) = &a.model {
-                    lines.push(Line::from(vec![
-                        Span::styled("    Model: ", label_style),
-                        Span::styled(model.clone(), value_style),
                     ]));
                 }
             }
@@ -402,25 +401,49 @@ fn agent_name_style(palette: ThemePalette) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+#[derive(Clone, Copy)]
+struct AgentHeader<'a> {
+    number: &'a str,
+    name: &'a str,
+    role: &'a str,
+    batch: Option<&'a str>,
+    model: Option<&'a str>,
+    status: &'a str,
+}
+
 fn header_spans(
-    number: &str,
-    name: &str,
-    role: &str,
-    status: &str,
+    header: AgentHeader<'_>,
     wide_status_gap: bool,
     palette: ThemePalette,
 ) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(format!("  {number}"), palette.muted_style())];
-    if !name.is_empty() {
+    let mut spans = vec![Span::styled(
+        format!("  {}", header.number),
+        palette.muted_style(),
+    )];
+    if !header.name.is_empty() {
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(name.to_owned(), agent_name_style(palette)));
+        spans.push(Span::styled(
+            header.name.to_owned(),
+            agent_name_style(palette),
+        ));
     }
-    if !role.is_empty() {
-        spans.push(Span::styled(format!(" {role}"), palette.muted_style()));
+    if !header.role.is_empty() {
+        spans.push(Span::styled(
+            format!(" {}", header.role),
+            palette.muted_style(),
+        ));
     }
-    if !status.is_empty() {
+    if let Some(batch) = header.batch.filter(|batch| !batch.is_empty()) {
+        spans.push(Span::styled(" · Batch: ", palette.muted_style()));
+        spans.push(Span::styled(batch.to_owned(), palette.text_style()));
+    }
+    if let Some(model) = header.model.filter(|model| !model.is_empty()) {
+        spans.push(Span::styled(" · Model: ", palette.muted_style()));
+        spans.push(Span::styled(model.to_owned(), palette.text_style()));
+    }
+    if !header.status.is_empty() {
         spans.push(Span::raw(if wide_status_gap { "  " } else { " " }));
-        spans.push(Span::styled(status.to_owned(), palette.text_style()));
+        spans.push(Span::styled(header.status.to_owned(), palette.text_style()));
     }
     spans
 }
@@ -438,6 +461,26 @@ fn header_reduced(number: &str, name: &str, role: &str, status: &str) -> String 
         }
     }
     header
+}
+
+fn fit_truncated_model(model: &str, max_width: usize, icons: IconMode) -> Option<String> {
+    if display_width(model) <= max_width {
+        return Some(model.to_owned());
+    }
+    let ellipsis = if icons == IconMode::Ascii {
+        "..."
+    } else {
+        "…"
+    };
+    if max_width <= display_width(ellipsis) {
+        return None;
+    }
+    let truncated = ellipsis_truncate(model, max_width, icons);
+    if truncated == ellipsis {
+        None
+    } else {
+        Some(truncated)
+    }
 }
 
 fn try_header_with_button(
@@ -462,124 +505,226 @@ fn try_header_with_button(
     Some((line, Some((avail - button_width, button_width))))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn header_role_truncated(
-    number: &str,
-    name: &str,
-    role: &str,
-    status: &str,
+    header: AgentHeader<'_>,
     button: &str,
     avail: usize,
     icons: IconMode,
     palette: ThemePalette,
 ) -> Option<(Line<'static>, Option<(usize, usize)>)> {
-    let without_role = header_reduced(number, name, "", status);
+    let without_role = header_reduced(header.number, header.name, "", header.status);
     let overhead = display_width(&without_role) + 1 + display_width(button);
     let role_budget = avail.saturating_sub(overhead);
     // The separator before a non-empty role, when present.
-    let role_budget = if role.is_empty() {
+    let role_budget = if header.role.is_empty() {
         0
     } else {
         role_budget.saturating_sub(1)
     };
-    let role_text = ellipsis_truncate(role, role_budget, icons);
+    let role_text = ellipsis_truncate(header.role, role_budget, icons);
     try_header_with_button(
-        header_spans(number, name, &role_text, status, false, palette),
+        header_spans(
+            AgentHeader {
+                role: &role_text,
+                batch: None,
+                model: None,
+                ..header
+            },
+            false,
+            palette,
+        ),
         button,
         avail,
         palette,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn header_name_role_truncated(
-    number: &str,
-    name: &str,
-    role: &str,
-    status: &str,
+    header: AgentHeader<'_>,
     button: &str,
     avail: usize,
     icons: IconMode,
     palette: ThemePalette,
 ) -> Option<(Line<'static>, Option<(usize, usize)>)> {
-    let mandatory = header_reduced(number, "", "", status);
+    let mandatory = header_reduced(header.number, "", "", header.status);
     let overhead = display_width(&mandatory) + 1 + display_width(button);
-    let name_budget = if name.is_empty() {
+    let name_budget = if header.name.is_empty() {
         0
     } else {
         avail.saturating_sub(overhead).saturating_sub(1)
     };
-    let name_text = ellipsis_truncate(name, name_budget, icons);
-    let with_name = header_reduced(number, &name_text, "", status);
+    let name_text = ellipsis_truncate(header.name, name_budget, icons);
+    let with_name = header_reduced(header.number, &name_text, "", header.status);
     let remaining = avail
         .saturating_sub(display_width(&with_name) + 1 + display_width(button))
         .saturating_sub(1);
-    let role_text = if role.is_empty() {
+    let role_text = if header.role.is_empty() {
         String::new()
     } else {
-        ellipsis_truncate(role, remaining, icons)
+        ellipsis_truncate(header.role, remaining, icons)
     };
     try_header_with_button(
-        header_spans(number, &name_text, &role_text, status, false, palette),
+        header_spans(
+            AgentHeader {
+                name: &name_text,
+                role: &role_text,
+                batch: None,
+                model: None,
+                ..header
+            },
+            false,
+            palette,
+        ),
         button,
         avail,
         palette,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn header_status_truncated(
-    number: &str,
-    name: &str,
-    role: &str,
-    status: &str,
+    header: AgentHeader<'_>,
     button: &str,
     avail: usize,
     icons: IconMode,
     palette: ThemePalette,
 ) -> Option<(Line<'static>, Option<(usize, usize)>)> {
-    if status.is_empty() {
+    if header.status.is_empty() {
         return None;
     }
-    let core = format!("  {number}");
+    let core = format!("  {}", header.number);
     let status_budget = avail.saturating_sub(display_width(&core) + display_width(button) + 2);
-    let status_text = ellipsis_truncate(status, status_budget, icons);
-    let mandatory = header_reduced(number, "", "", &status_text);
+    let status_text = ellipsis_truncate(header.status, status_budget, icons);
+    let mandatory = header_reduced(header.number, "", "", &status_text);
     let name_budget = avail
         .saturating_sub(display_width(&mandatory) + display_width(button) + 1)
         .saturating_sub(1);
-    let name_text = if name.is_empty() {
+    let name_text = if header.name.is_empty() {
         String::new()
     } else {
-        ellipsis_truncate(name, name_budget, icons)
+        ellipsis_truncate(header.name, name_budget, icons)
     };
-    let with_name = header_reduced(number, &name_text, "", &status_text);
+    let with_name = header_reduced(header.number, &name_text, "", &status_text);
     let remaining = avail
         .saturating_sub(display_width(&with_name) + display_width(button) + 1)
         .saturating_sub(1);
-    let role_text = if role.is_empty() {
+    let role_text = if header.role.is_empty() {
         String::new()
     } else {
-        ellipsis_truncate(role, remaining, icons)
+        ellipsis_truncate(header.role, remaining, icons)
     };
     try_header_with_button(
-        header_spans(number, &name_text, &role_text, &status_text, false, palette),
+        header_spans(
+            AgentHeader {
+                name: &name_text,
+                role: &role_text,
+                batch: None,
+                model: None,
+                status: &status_text,
+                ..header
+            },
+            false,
+            palette,
+        ),
         button,
         avail,
         palette,
     )
 }
 
+fn header_model_truncated(
+    header: AgentHeader<'_>,
+    button: &str,
+    avail: usize,
+    icons: IconMode,
+    palette: ThemePalette,
+) -> Option<(Line<'static>, Option<(usize, usize)>)> {
+    let without_model = header_spans(
+        AgentHeader {
+            model: None,
+            ..header
+        },
+        false,
+        palette,
+    );
+    let overhead = header_width(&without_model) + 1 + display_width(button);
+    if overhead > avail {
+        return None;
+    }
+    let remaining = avail - overhead;
+    let prefix_width = display_width(" · Model: ");
+    let fitted_model = header.model.and_then(|model| {
+        remaining
+            .checked_sub(prefix_width)
+            .and_then(|budget| fit_truncated_model(model, budget, icons))
+    });
+    try_header_with_button(
+        header_spans(
+            AgentHeader {
+                model: fitted_model.as_deref(),
+                ..header
+            },
+            false,
+            palette,
+        ),
+        button,
+        avail,
+        palette,
+    )
+}
+
+fn header_batch_omitted(
+    header: AgentHeader<'_>,
+    button: &str,
+    avail: usize,
+    palette: ThemePalette,
+) -> Option<(Line<'static>, Option<(usize, usize)>)> {
+    try_header_with_button(
+        header_spans(
+            AgentHeader {
+                batch: None,
+                model: None,
+                ..header
+            },
+            false,
+            palette,
+        ),
+        button,
+        avail,
+        palette,
+    )
+}
+
+fn fit_header_for_button(
+    header: AgentHeader<'_>,
+    button: &str,
+    avail: usize,
+    icons: IconMode,
+    palette: ThemePalette,
+) -> Option<(Line<'static>, Option<(usize, usize)>)> {
+    try_header_with_button(header_spans(header, false, palette), button, avail, palette)
+        .or_else(|| header_model_truncated(header, button, avail, icons, palette))
+        .or_else(|| {
+            header
+                .batch
+                .and_then(|_| header_batch_omitted(header, button, avail, palette))
+        })
+        .or_else(|| header_role_truncated(header, button, avail, icons, palette))
+        .or_else(|| header_name_role_truncated(header, button, avail, icons, palette))
+}
+
 /// Build a subagent header with a right-aligned task toggle. Fitting
-/// degrades in order: reduced spacing, ellipsized role then name (agent
-/// number and status preserved), compact button label, shortened status,
-/// and finally no button when even the compact label cannot fit with the
-/// mandatory header core. The button is never clipped or wrapped.
+/// degrades right-to-left: wide then reduced status spacing, ellipsized
+/// then omitted model, omitted batch, ellipsized role, ellipsized name
+/// and role, compact button with the same monotonic ladder, shortened
+/// status, and finally no button when even the compact label cannot fit
+/// with the mandatory header core. The button is never clipped or wrapped.
 #[allow(clippy::too_many_arguments)]
 fn build_agent_header(
     index: usize,
     name: &str,
     role: &str,
+    batch: Option<&str>,
+    model: Option<&str>,
     status: &str,
     expanded: bool,
     avail: usize,
@@ -587,83 +732,36 @@ fn build_agent_header(
     palette: ThemePalette,
 ) -> (Line<'static>, Option<(usize, usize)>) {
     let status = displayed_agent_status(status);
+    let batch = batch.map(str::trim).filter(|batch| !batch.is_empty());
+    let model = model.map(str::trim).filter(|model| !model.is_empty());
     let number = format!("#{index}");
+    let header = AgentHeader {
+        number: &number,
+        name,
+        role,
+        batch,
+        model,
+        status,
+    };
     let full_button = if expanded {
         "[ Show less ]"
     } else {
         "[ Show more ]"
     };
     let compact_button = if expanded { "[ Less ]" } else { "[ More ]" };
-    let original_spans = header_spans(&number, name, role, status, true, palette);
+    let original_spans = header_spans(header, true, palette);
     if let Some(built) = try_header_with_button(original_spans.clone(), full_button, avail, palette)
     {
         return built;
     }
-    if !status.is_empty() {
-        let reduced_spans = header_spans(&number, name, role, status, false, palette);
-        if let Some(built) = try_header_with_button(reduced_spans, full_button, avail, palette) {
-            return built;
-        }
-    }
-    if let Some(built) = header_role_truncated(
-        &number,
-        name,
-        role,
-        status,
-        full_button,
-        avail,
-        icons,
-        palette,
-    ) {
+    if let Some(built) = fit_header_for_button(header, full_button, avail, icons, palette) {
         return built;
     }
-    if let Some(built) = header_name_role_truncated(
-        &number,
-        name,
-        role,
-        status,
-        full_button,
-        avail,
-        icons,
-        palette,
-    ) {
-        return built;
-    }
-    if let Some(built) = header_role_truncated(
-        &number,
-        name,
-        role,
-        status,
-        compact_button,
-        avail,
-        icons,
-        palette,
-    ) {
-        return built;
-    }
-    if let Some(built) = header_name_role_truncated(
-        &number,
-        name,
-        role,
-        status,
-        compact_button,
-        avail,
-        icons,
-        palette,
-    ) {
+    if let Some(built) = fit_header_for_button(header, compact_button, avail, icons, palette) {
         return built;
     }
     if !status.is_empty()
-        && let Some(built) = header_status_truncated(
-            &number,
-            name,
-            role,
-            status,
-            compact_button,
-            avail,
-            icons,
-            palette,
-        )
+        && let Some(built) = header_status_truncated(header, compact_button, avail, icons, palette)
     {
         return built;
     }
@@ -1350,13 +1448,16 @@ mod tests {
             .map(|line| line.to_string())
             .collect();
         assert_eq!(lines[0], "Subagents");
-        assert_eq!(lines[1], "  #1 Alpha explore");
-        assert_eq!(lines[2], "    Batch: 1/2");
-        assert_eq!(lines[3], "    Task: inspect the parser");
-        assert_eq!(lines[4], "    Model: model-a");
-        assert_eq!(lines[5], "  #2 Beta review");
-        assert_eq!(lines[6], "    Batch: 2/2");
-        assert_eq!(lines.len(), 7, "{lines:?}");
+        assert_eq!(lines[1], "  #1 Alpha explore · Batch: 1/2 · Model: model-a");
+        assert_eq!(lines[2], "    Task: inspect the parser");
+        assert_eq!(lines[3], "  #2 Beta review · Batch: 2/2");
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.starts_with("    Batch:") && !line.starts_with("    Model:")),
+            "{lines:?}"
+        );
         assert!(
             lines.iter().all(|line| !line.contains("Activity")
                 && !line.contains("Message")
@@ -2578,7 +2679,7 @@ mod tests {
         let progress = single_agent_progress("call", "Alpha", "explore", Some(&"x".repeat(30)));
         let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
         let texts = line_texts(&lines);
-        assert_eq!(texts[1], "  #1 Alpha explore", "{texts:?}");
+        assert_eq!(texts[1], "  #1 Alpha explore · Model: model-x", "{texts:?}");
         assert_eq!(
             texts[2],
             format!("    Task: {}", "x".repeat(30)),
@@ -2606,7 +2707,7 @@ mod tests {
             expanded.insert(progress.agents[0].id().to_owned());
             let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
             let texts = line_texts(&lines);
-            assert_eq!(texts[1], "  #1 Alpha explore", "{texts:?}");
+            assert_eq!(texts[1], "  #1 Alpha explore · Model: model-x", "{texts:?}");
             assert!(
                 texts.iter().all(|line| !line.contains("Task:")),
                 "{texts:?}"
@@ -2617,38 +2718,71 @@ mod tests {
 
     #[test]
     fn visible_metadata_order_and_styles_unchanged_around_task_disclosure() {
+        let palette = ThemePalette::default();
+        let long_task = "inspect the parser thoroughly and then report every hidden detail found";
         let mut progress = Progress::default();
         let batch = serde_json::json!({
             "title":"Run invoke_subagent","status":"in_progress",
             "rawInput":{"Subagents":[
-                {"Role":"Alpha","TypeName":"explore","Prompt":"inspect the parser thoroughly and then report every hidden detail found","Model":"model-a"},
+                {"Role":"Alpha","TypeName":"explore","Prompt":long_task,"Model":"model-a"},
                 {"Role":"Beta","TypeName":"review","Prompt":"short task"}
             ]}
         });
         progress.apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
-        let (lines, toggles) = visible(&progress, IconMode::Unicode, &BTreeSet::new(), 44);
+        let (lines, toggles) = visible(&progress, IconMode::Unicode, &BTreeSet::new(), 64);
         let texts = line_texts(&lines);
-        assert_eq!(texts.len(), 8, "{texts:?}");
+        assert_eq!(texts.len(), 5, "{texts:?}");
         assert_eq!(texts[0], "Subagents");
+        assert!(
+            texts[1].starts_with("  #1 Alpha explore · Batch: 1/2 · Model: model-a"),
+            "{texts:?}"
+        );
         assert!(texts[1].ends_with("[ Show more ]"), "{texts:?}");
-        assert_eq!(texts[2], "    Batch: 1/2");
-        assert!(texts[3].starts_with("    Task: inspect"), "{texts:?}");
-        assert!(texts[3].ends_with('…'), "{texts:?}");
-        assert_eq!(texts[4], "    Model: model-a");
-        assert_eq!(texts[5], "  #2 Beta review");
-        assert_eq!(texts[6], "    Batch: 2/2");
-        assert_eq!(texts[7], "    Task: short task");
+        assert_eq!(display_width(&texts[1]), 64, "{texts:?}");
+        assert!(texts[2].starts_with("    Task: inspect"), "{texts:?}");
+        assert!(texts[2].ends_with('…'), "{texts:?}");
+        assert_eq!(texts[3], "  #2 Beta review · Batch: 2/2");
+        assert_eq!(texts[4], "    Task: short task");
         assert_eq!(toggles.len(), 1, "{texts:?}");
         assert_eq!(toggles[0].agent_id, "call/0");
+        for (line, value) in [(&lines[1], "1/2"), (&lines[3], "2/2")] {
+            assert_eq!(span_with(line, " · Batch: ").style, palette.muted_style());
+            assert_eq!(span_with(line, value).style, palette.text_style());
+        }
+        assert_eq!(
+            span_with(&lines[1], " · Model: ").style,
+            palette.muted_style()
+        );
+        assert_eq!(span_with(&lines[1], "model-a").style, palette.text_style());
         // Task label/value styling matches the full-detail rows.
-        assert_eq!(
-            lines[3].spans[0].style.fg,
-            Some(ThemePalette::default().muted)
+        assert_eq!(lines[2].spans[0].style.fg, Some(palette.muted));
+        assert_eq!(lines[2].spans[1].style.fg, Some(palette.text));
+
+        let mut expanded = BTreeSet::new();
+        expanded.insert("call/0".to_owned());
+        let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 64);
+        let texts = line_texts(&lines);
+        assert_eq!(texts.len(), 5, "{texts:?}");
+        assert_eq!(texts[0], "Subagents");
+        assert!(
+            texts[1].starts_with("  #1 Alpha explore · Batch: 1/2 · Model: model-a"),
+            "{texts:?}"
         );
+        assert!(texts[1].ends_with("[ Show less ]"), "{texts:?}");
+        assert_eq!(display_width(&texts[1]), 64, "{texts:?}");
+        assert_eq!(texts[2], format!("    Task: {long_task}"));
+        assert_eq!(texts[3], "  #2 Beta review · Batch: 2/2");
+        assert_eq!(texts[4], "    Task: short task");
+        assert_eq!(toggles.len(), 1, "{texts:?}");
+        for (line, value) in [(&lines[1], "1/2"), (&lines[3], "2/2")] {
+            assert_eq!(span_with(line, " · Batch: ").style, palette.muted_style());
+            assert_eq!(span_with(line, value).style, palette.text_style());
+        }
         assert_eq!(
-            lines[3].spans[1].style.fg,
-            Some(ThemePalette::default().text)
+            span_with(&lines[1], " · Model: ").style,
+            palette.muted_style()
         );
+        assert_eq!(span_with(&lines[1], "model-a").style, palette.text_style());
     }
 
     #[test]
@@ -2659,6 +2793,8 @@ mod tests {
             1,
             "Alpha",
             "explore",
+            None,
+            None,
             "running",
             false,
             40,
@@ -2676,6 +2812,8 @@ mod tests {
             1,
             "a-very-long-subagent-name",
             "a-very-long-role-value",
+            None,
+            None,
             "running",
             false,
             48,
@@ -2700,6 +2838,8 @@ mod tests {
             1,
             "a-very-long-subagent-name",
             "a-very-long-role-value",
+            None,
+            None,
             "a-very-long-status-value",
             false,
             40,
@@ -2719,6 +2859,8 @@ mod tests {
             12,
             "a-very-long-subagent-name",
             "a-very-long-role-value",
+            None,
+            None,
             "a-very-long-status-value",
             false,
             30,
@@ -2737,6 +2879,8 @@ mod tests {
             12,
             "a-very-long-subagent-name",
             "a-very-long-role-value",
+            None,
+            None,
             "a-very-long-status-value",
             true,
             30,
@@ -2752,6 +2896,8 @@ mod tests {
             12,
             "Alpha",
             "explore",
+            None,
+            None,
             "running",
             false,
             10,
@@ -2771,6 +2917,8 @@ mod tests {
             1,
             &"界".repeat(20),
             &"界".repeat(10),
+            None,
+            None,
             "running",
             false,
             32,
@@ -2788,6 +2936,8 @@ mod tests {
             1,
             "Alpha",
             "verylongrolevalue",
+            None,
+            None,
             "running",
             false,
             40,
@@ -2811,6 +2961,8 @@ mod tests {
                     1,
                     "a-very-long-subagent-name",
                     "a-very-long-role-value",
+                    None,
+                    None,
                     "a-very-long-status-value",
                     false,
                     avail,
@@ -3181,8 +3333,7 @@ mod tests {
                 "Provider notice",
                 "",
                 "Subagents",
-                "  #1 Alpha explore",
-                "    Model: model-x"
+                "  #1 Alpha explore · Model: model-x"
             ]
         );
         let (rect, buffer) = anchored_render(
@@ -3200,10 +3351,7 @@ mod tests {
 
         let agents_only = single_agent_progress("call", "Alpha", "explore", None);
         let lines = line_texts(&agents_only.details(IconMode::Unicode, palette));
-        assert_eq!(
-            lines,
-            ["Subagents", "  #1 Alpha explore", "    Model: model-x"]
-        );
+        assert_eq!(lines, ["Subagents", "  #1 Alpha explore · Model: model-x"]);
         let (rect, buffer) = anchored_render(
             &agents_only,
             Rect::new(0, 0, 80, 24),
@@ -3248,7 +3396,10 @@ mod tests {
             progress.agents[0].status = omitted.to_owned();
             let lines = progress.details(IconMode::Unicode, palette);
             let texts = line_texts(&lines);
-            assert_eq!(texts[1], "  #1 Alpha explore", "{omitted} {texts:?}");
+            assert_eq!(
+                texts[1], "  #1 Alpha explore · Model: model-x",
+                "{omitted} {texts:?}"
+            );
             assert!(!texts[1].ends_with(' '), "{omitted} {texts:?}");
         }
         for visible in ["running", "completed", "failed", "launch failed", "pending"] {
@@ -3258,7 +3409,7 @@ mod tests {
             let texts = line_texts(&lines);
             assert_eq!(
                 texts[1],
-                format!("  #1 Alpha explore  {visible}"),
+                format!("  #1 Alpha explore · Model: model-x  {visible}"),
                 "{visible} {texts:?}"
             );
             let status_span = lines[1]
@@ -3274,6 +3425,8 @@ mod tests {
             1,
             "Alpha",
             "explore",
+            None,
+            None,
             "launching",
             false,
             80,
@@ -3304,6 +3457,8 @@ mod tests {
                 1,
                 "Alpha",
                 "explore",
+                None,
+                None,
                 "running",
                 false,
                 80,
@@ -3328,6 +3483,8 @@ mod tests {
                 1,
                 "a-very-long-subagent-name",
                 "a-very-long-role-value",
+                None,
+                None,
                 "running",
                 false,
                 48,
@@ -3351,6 +3508,8 @@ mod tests {
                 1,
                 "Alpha",
                 "a-very-long-role-value",
+                None,
+                None,
                 "running",
                 false,
                 40,
@@ -3376,6 +3535,8 @@ mod tests {
                 12,
                 "a-very-long-subagent-name",
                 "a-very-long-role-value",
+                None,
+                None,
                 "a-very-long-status-value",
                 false,
                 30,
@@ -3398,6 +3559,8 @@ mod tests {
             1,
             "Alpha",
             "",
+            None,
+            None,
             "running",
             false,
             80,
@@ -3414,6 +3577,8 @@ mod tests {
             1,
             "",
             "explore",
+            None,
+            None,
             "running",
             false,
             80,
@@ -3433,6 +3598,8 @@ mod tests {
             12,
             "Alpha",
             "explore",
+            None,
+            None,
             "running",
             false,
             10,
@@ -3458,13 +3625,12 @@ mod tests {
             texts,
             [
                 "Subagents",
-                "  #1 Alpha explore",
-                "    Task: do it",
-                "    Model: model-x"
+                "  #1 Alpha explore · Model: model-x",
+                "    Task: do it"
             ]
         );
         assert!(texts.iter().all(|line| !line.contains("Launch:")));
-        // Batch: Batch row only, no Launch suffix.
+        // Batch: inline Batch only, no Launch suffix.
         let mut batch_progress = Progress::default();
         let batch2 = serde_json::json!({
             "title":"Run invoke_subagent","status":"in_progress",
@@ -3475,10 +3641,15 @@ mod tests {
         });
         batch_progress.apply(crate::agent_progress::acp_tool("call", &batch2, false).unwrap());
         let texts = line_texts(&batch_progress.details(IconMode::Unicode, palette));
-        assert!(texts.contains(&"    Batch: 1/2".to_owned()), "{texts:?}");
-        assert!(texts.contains(&"    Batch: 2/2".to_owned()), "{texts:?}");
+        assert_eq!(texts[0], "Subagents");
+        assert_eq!(texts[1], "  #1 Alpha explore · Batch: 1/2", "{texts:?}");
+        assert_eq!(texts[2], "    Task: inspect", "{texts:?}");
+        assert_eq!(texts[3], "  #2 Beta review · Batch: 2/2", "{texts:?}");
+        assert_eq!(texts.len(), 4, "{texts:?}");
         assert!(
-            texts.iter().all(|line| !line.contains("Launch:")),
+            texts.iter().all(|line| !line.starts_with("    Batch:")
+                && !line.starts_with("    Model:")
+                && !line.contains("Launch:")),
             "{texts:?}"
         );
         assert_eq!(
@@ -3539,5 +3710,417 @@ mod tests {
         assert!(texts[0].contains("[ Show more ]"), "{}", texts[0]);
         assert!(texts[1].contains("[ Show less ]"), "{}", texts[1]);
         assert!(texts[1].contains("hidden-tail"), "{}", texts[1]);
+    }
+
+    #[test]
+    fn inline_batch_and_model_styling_across_themes() {
+        for palette in [
+            ThemePalette::default_theme(),
+            ThemePalette::dark(),
+            ThemePalette::light(),
+            ThemePalette::high_contrast(),
+        ] {
+            let mut progress = Progress::default();
+            let batch = serde_json::json!({
+                "title":"Run invoke_subagent","status":"in_progress",
+                "rawInput":{"Subagents":[
+                    {"Role":"Alpha","TypeName":"explore","Prompt":"task","Model":"model-a"},
+                    {"Role":"Beta","TypeName":"review","Prompt":"short"}
+                ]}
+            });
+            progress.apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
+            progress.agents[0].status = "running".into();
+            let lines = progress.details(IconMode::Unicode, palette);
+            let header = &lines[1];
+            assert_eq!(
+                header.to_string(),
+                "  #1 Alpha explore · Batch: 1/2 · Model: model-a  running",
+                "{palette:?}"
+            );
+            assert_eq!(span_with(header, "  #1").style, palette.muted_style());
+            let name = span_with(header, "Alpha");
+            assert_eq!(name.style, agent_name_style(palette), "{palette:?}");
+            assert!(name.style.add_modifier.contains(Modifier::BOLD));
+            assert_eq!(span_with(header, " explore").style, palette.muted_style());
+            assert_eq!(span_with(header, " · Batch: ").style, palette.muted_style());
+            assert_eq!(span_with(header, "1/2").style, palette.text_style());
+            assert_eq!(span_with(header, " · Model: ").style, palette.muted_style());
+            assert_eq!(span_with(header, "model-a").style, palette.text_style());
+            assert_eq!(span_with(header, "running").style, palette.text_style());
+            assert_eq!(
+                lines[3].to_string(),
+                "  #2 Beta review · Batch: 2/2",
+                "{palette:?}"
+            );
+            assert!(
+                lines.iter().all(|line| {
+                    let text = line.to_string();
+                    !text.starts_with("    Batch:") && !text.starts_with("    Model:")
+                }),
+                "{palette:?} {lines:?}"
+            );
+
+            // Missing name/role and trimmed or whitespace-only models render
+            // cleanly without dangling separators or double spaces.
+            let mut clean = single_agent_progress("call", "Alpha", "explore", None);
+            clean.agents[0].name.clear();
+            clean.agents[0].role.clear();
+            clean.agents[0].batch_position = Some(1);
+            clean.agents[0].batch_total = Some(2);
+            clean.agents[0].model = Some("  model-trimmed  ".into());
+            clean.agents[0].status = String::new();
+            let lines = clean.details(IconMode::Unicode, palette);
+            let text = lines[1].to_string();
+            assert_eq!(
+                text, "  #1 · Batch: 1/2 · Model: model-trimmed",
+                "{palette:?}"
+            );
+            assert!(!text.trim_start().contains("  "), "{palette:?} {text:?}");
+            clean.agents[0].batch_position = None;
+            clean.agents[0].batch_total = None;
+            clean.agents[0].model = Some(" \t ".into());
+            let lines = clean.details(IconMode::Unicode, palette);
+            assert_eq!(lines[1].to_string(), "  #1", "{palette:?}");
+            assert!(!lines[1].to_string().contains('·'), "{palette:?}");
+        }
+    }
+
+    #[test]
+    fn header_degradation_peels_model_then_batch_then_role_then_name() {
+        let palette = ThemePalette::default();
+        let build = |avail: usize| {
+            build_agent_header(
+                1,
+                "Alpha",
+                "explore",
+                Some("1/2"),
+                Some("model-long-name"),
+                "running",
+                false,
+                avail,
+                IconMode::Unicode,
+                palette,
+            )
+        };
+        let check_button = |line: &Line<'static>,
+                            button: Option<(usize, usize)>,
+                            avail: usize,
+                            suffix: &str,
+                            label: &str| {
+            let (col, width) =
+                button.unwrap_or_else(|| panic!("{label}: missing button: {line:?}"));
+            let text = line.to_string();
+            assert_eq!(width, display_width(suffix), "{label}: {text:?}");
+            assert_eq!(col + width, avail, "{label}: {text:?}");
+            assert_eq!(display_width(&text), avail, "{label}: {text:?}");
+            assert!(text.ends_with(suffix), "{label}: {text:?}");
+        };
+
+        // 1. Wide status gap with the full button.
+        let (line, button) = build(79);
+        let text = line.to_string();
+        assert!(
+            text.starts_with("  #1 Alpha explore · Batch: 1/2 · Model: model-long-name  running"),
+            "{text:?}"
+        );
+        check_button(&line, button, 79, "[ Show more ]", "wide gap");
+
+        // 2. Reduced status gap with the full button.
+        let (line, button) = build(78);
+        let text = line.to_string();
+        assert!(
+            text.starts_with("  #1 Alpha explore · Batch: 1/2 · Model: model-long-name running"),
+            "{text:?}"
+        );
+        assert!(!text.contains("model-long-name  running"), "{text:?}");
+        check_button(&line, button, 78, "[ Show more ]", "reduced gap");
+
+        // 3. Ellipsized model with Batch, role, name and status intact.
+        let (line, button) = build(70);
+        let text = line.to_string();
+        assert!(
+            text.contains("  #1 Alpha explore · Batch: 1/2 · Model: model-… running"),
+            "{text:?}"
+        );
+        assert_eq!(span_with(&line, "model-…").style, palette.text_style());
+        assert_eq!(span_with(&line, " · Model: ").style, palette.muted_style());
+        check_button(&line, button, 70, "[ Show more ]", "ellipsized model");
+
+        // 4. Model cleanly omitted while Batch and the rest stay intact.
+        let (line, button) = build(64);
+        let text = line.to_string();
+        assert!(
+            text.contains("  #1 Alpha explore · Batch: 1/2 running"),
+            "{text:?}"
+        );
+        assert!(!text.contains("Model"), "{text:?}");
+        check_button(&line, button, 64, "[ Show more ]", "omitted model");
+
+        // 5. Batch cleanly omitted with Model still omitted.
+        let (line, button) = build(53);
+        let text = line.to_string();
+        assert!(text.contains(" · Batch: 1/2"), "{text:?}");
+        assert!(!text.contains("Model"), "{text:?}");
+        check_button(&line, button, 53, "[ Show more ]", "batch kept");
+        let (line, button) = build(52);
+        let text = line.to_string();
+        assert!(text.contains("  #1 Alpha explore running"), "{text:?}");
+        assert!(
+            !text.contains("Batch") && !text.contains("Model"),
+            "{text:?}"
+        );
+        check_button(&line, button, 52, "[ Show more ]", "omitted batch");
+
+        // 6. Ellipsized role, then name, then compact button, then status.
+        let (line, button) = build(39);
+        let text = line.to_string();
+        assert!(text.contains("  #1 Alpha explo… running"), "{text:?}");
+        assert_eq!(span_with(&line, " explo…").style, palette.muted_style());
+        check_button(&line, button, 39, "[ Show more ]", "ellipsized role");
+        let (line, button) = build(31);
+        let text = line.to_string();
+        assert!(text.contains("  #1 Alp… running"), "{text:?}");
+        assert_eq!(span_with(&line, "Alp…").style, agent_name_style(palette));
+        assert!(!text.contains("explore"), "{text:?}");
+        check_button(&line, button, 31, "[ Show more ]", "ellipsized name");
+        let (line, button) = build(25);
+        let text = line.to_string();
+        assert!(text.starts_with("  #1 Al… running"), "{text:?}");
+        assert!(!text.contains("[ Show more ]"), "{text:?}");
+        check_button(&line, button, 25, "[ More ]", "compact button");
+        let (line, button) = build(20);
+        let text = line.to_string();
+        assert!(text.contains("  #1 runni…"), "{text:?}");
+        assert_eq!(span_with(&line, "runni…").style, palette.text_style());
+        assert!(!text.contains("Alpha"), "{text:?}");
+        check_button(&line, button, 20, "[ More ]", "ellipsized status");
+
+        // Final fallback keeps the full styled original header without a button.
+        let (line, button) = build(12);
+        assert_eq!(button, None);
+        assert_eq!(
+            line.to_string(),
+            "  #1 Alpha explore · Batch: 1/2 · Model: model-long-name  running"
+        );
+        assert_eq!(span_with(&line, "  #1").style, palette.muted_style());
+        assert_eq!(span_with(&line, "Alpha").style, agent_name_style(palette));
+        assert_eq!(span_with(&line, " · Batch: ").style, palette.muted_style());
+        assert_eq!(span_with(&line, "1/2").style, palette.text_style());
+        assert_eq!(span_with(&line, " · Model: ").style, palette.muted_style());
+        assert_eq!(
+            span_with(&line, "model-long-name").style,
+            palette.text_style()
+        );
+        assert_eq!(span_with(&line, "running").style, palette.text_style());
+    }
+
+    #[test]
+    fn header_model_truncation_handles_wide_characters_and_ascii_ellipsis() {
+        assert_eq!(fit_truncated_model("界界界", 0, IconMode::Unicode), None);
+        assert_eq!(fit_truncated_model("界界界", 1, IconMode::Unicode), None);
+        assert_eq!(fit_truncated_model("界界界", 2, IconMode::Unicode), None);
+        assert_eq!(
+            fit_truncated_model("界界界", 3, IconMode::Unicode).as_deref(),
+            Some("界…")
+        );
+        assert_eq!(fit_truncated_model("abcdef", 2, IconMode::Ascii), None);
+        assert_eq!(fit_truncated_model("abcdef", 3, IconMode::Ascii), None);
+        assert_eq!(
+            fit_truncated_model("abcdef", 4, IconMode::Ascii).as_deref(),
+            Some("a...")
+        );
+
+        let palette = ThemePalette::default();
+        // Two columns remaining cannot fit a wide character before the
+        // ellipsis, so the whole Model segment is omitted cleanly.
+        let (line, button) = build_agent_header(
+            1,
+            "Alpha",
+            "",
+            None,
+            Some("界界界"),
+            "",
+            false,
+            36,
+            IconMode::Unicode,
+            palette,
+        );
+        let text = line.to_string();
+        assert!(button.is_some(), "{text:?}");
+        assert!(!text.contains("Model"), "{text:?}");
+        assert!(!text.contains('…'), "{text:?}");
+        assert_eq!(display_width(&text), 36, "{text:?}");
+        // Three columns fit one wide character plus the ellipsis.
+        let (line, button) = build_agent_header(
+            1,
+            "Alpha",
+            "",
+            None,
+            Some("界界界"),
+            "",
+            false,
+            37,
+            IconMode::Unicode,
+            palette,
+        );
+        let text = line.to_string();
+        assert!(button.is_some(), "{text:?}");
+        assert!(text.contains(" · Model: 界…"), "{text:?}");
+        assert_eq!(display_width(&text), 37, "{text:?}");
+
+        // ASCII mode needs three dots plus at least one model character.
+        for (avail, expect_model) in [(36, false), (37, false), (38, true)] {
+            let (line, button) = build_agent_header(
+                1,
+                "Alpha",
+                "",
+                None,
+                Some("abcdef"),
+                "",
+                false,
+                avail,
+                IconMode::Ascii,
+                palette,
+            );
+            let text = line.to_string();
+            assert!(button.is_some(), "{text:?}");
+            assert_eq!(display_width(&text), avail, "{text:?}");
+            assert_eq!(text.contains(" · Model: "), expect_model, "{text:?}");
+            if expect_model {
+                assert!(text.contains(" · Model: a..."), "{text:?}");
+            } else {
+                assert!(!text.contains("Model"), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn header_with_batch_and_model_never_dangles_across_widths() {
+        let palette = ThemePalette::default();
+        let full_header = "  #1 Alpha explore · Batch: 1/2 · Model: model-long-name  running";
+        for icons in [IconMode::Unicode, IconMode::Ascii] {
+            for avail in 1..=90 {
+                let (line, button) = build_agent_header(
+                    1,
+                    "Alpha",
+                    "explore",
+                    Some("1/2"),
+                    Some("model-long-name"),
+                    "running",
+                    false,
+                    avail,
+                    icons,
+                    palette,
+                );
+                let text = line.to_string();
+                match button {
+                    Some((col, width)) => {
+                        assert_eq!(display_width(&text), avail, "{icons:?} {avail} {text:?}");
+                        assert_eq!(col + width, avail, "{icons:?} {avail} {text:?}");
+                        assert!(
+                            width >= display_width("[ More ]"),
+                            "{icons:?} {avail} {text:?}"
+                        );
+                        assert!(
+                            text.ends_with("[ Show more ]") || text.ends_with("[ More ]"),
+                            "{icons:?} {avail} {text:?}"
+                        );
+                        assert!(text.starts_with("  #1"), "{icons:?} {avail} {text:?}");
+                        let before_button = &line.spans[..line.spans.len() - 1];
+                        assert!(
+                            before_button.iter().any(|span| span.content.ends_with(' ')),
+                            "button needs a separating space: {icons:?} {avail} {text:?}"
+                        );
+                    }
+                    None => {
+                        assert_eq!(text, full_header, "{icons:?} {avail}");
+                        assert!(!text.contains("[ Show more ]"), "{icons:?} {avail}");
+                        assert!(!text.contains("[ More ]"), "{icons:?} {avail}");
+                    }
+                }
+                assert!(!text.ends_with(" · Model: "), "{icons:?} {avail} {text:?}");
+                assert!(!text.ends_with(" · Batch: "), "{icons:?} {avail} {text:?}");
+                for label in [" · Batch: ", " · Model: "] {
+                    if let Some(index) = line.spans.iter().position(|span| span.content == label) {
+                        let value = line.spans.get(index + 1).unwrap_or_else(|| {
+                            panic!("{label:?} dangling at {icons:?} {avail}: {text:?}")
+                        });
+                        assert!(
+                            !value.content.is_empty() && !value.content.trim().is_empty(),
+                            "{label:?} empty at {icons:?} {avail}: {text:?}"
+                        );
+                        assert!(
+                            value.content != "…" && value.content != "...",
+                            "{label:?} ellipsis-only at {icons:?} {avail}: {text:?}"
+                        );
+                        assert_eq!(
+                            value.style,
+                            palette.text_style(),
+                            "{label:?} style at {icons:?} {avail}: {text:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_toggle_header_widens_and_wraps_batch_and_model_without_io() {
+        let mut progress = single_agent_progress("call", "Alpha", "explore", None);
+        progress.agents[0].batch_position = Some(1);
+        progress.agents[0].batch_total = Some(2);
+        progress.agents[0].model = Some("model-a".to_owned());
+        let _guard = crate::tui::guarded_fs::forbid_io();
+
+        let mut scroll = ProgressViewState::default();
+        let (rect, buffer) = anchored_render(
+            &progress,
+            Rect::new(0, 0, 80, 24),
+            Rect::new(30, 2, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        let rect = rect.expect("wide dialog");
+        assert_eq!(rect.width, 52, "{}", buffer_text(&buffer));
+        assert!(scroll.toggles.is_empty());
+        let wide_text = buffer_text(&buffer);
+        let header_row = wide_text
+            .lines()
+            .find(|line| line.contains("#1 Alpha"))
+            .expect("wide header row");
+        assert!(header_row.contains("Batch: 1/2"), "{header_row}");
+        assert!(header_row.contains("Model: model-a"), "{header_row}");
+        assert_eq!(
+            wide_text
+                .lines()
+                .filter(|line| line.contains("Batch:"))
+                .count(),
+            1,
+            "{wide_text}"
+        );
+        assert_eq!(
+            wide_text
+                .lines()
+                .filter(|line| line.contains("Model:"))
+                .count(),
+            1,
+            "{wide_text}"
+        );
+
+        let mut scroll = ProgressViewState::default();
+        let (rect, buffer) = anchored_render(
+            &progress,
+            Rect::new(0, 0, 40, 20),
+            Rect::new(15, 2, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        let rect = rect.expect("narrow dialog");
+        assert_eq!(rect.width, 40);
+        assert!(scroll.toggles.is_empty());
+        let narrow_text = buffer_text(&buffer);
+        assert!(narrow_text.contains("Batch: 1/2"), "{narrow_text}");
+        assert!(narrow_text.contains("Model: model-a"), "{narrow_text}");
+        assert!(!narrow_text.contains("[ Show"), "{narrow_text}");
     }
 }

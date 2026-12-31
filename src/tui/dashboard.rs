@@ -9189,6 +9189,13 @@ mod tests {
         assert_eq!(dialog.view.toggles.len(), 1, "{text}");
         assert_eq!(dialog.view.toggles[0].0, "call/0");
         let toggle = dialog.view.toggles[0].1;
+        let rendered = dialog.view.rendered.expect("rendered dialog");
+        let header_row: String = (rendered.x..rendered.x.saturating_add(rendered.width))
+            .map(|x| buffer[(x, toggle.y)].symbol())
+            .collect();
+        assert!(header_row.contains("#1 Alpha"), "{header_row}");
+        assert!(header_row.contains("Batch: 1/2"), "{header_row}");
+        assert!(header_row.contains("Model: model-a"), "{header_row}");
 
         // Exact button click toggles only this agent and keeps the dialog.
         app.dashboard_progress_mouse(click(toggle.x, toggle.y));
@@ -9212,8 +9219,10 @@ mod tests {
         let toggle = dialog.view.toggles[0].1;
         let rendered = dialog.view.rendered.expect("rendered dialog");
 
-        // Header text and task text clicks are inert inside clicks.
+        // Header text, the task row directly beneath it, and the wrapped
+        // continuation are inert inside clicks.
         app.dashboard_progress_mouse(click(rendered.x + 3, toggle.y));
+        app.dashboard_progress_mouse(click(rendered.x + 6, toggle.y + 1));
         app.dashboard_progress_mouse(click(rendered.x + 6, toggle.y + 2));
         assert!(app.dashboard_progress_dialog.is_some());
         assert!(

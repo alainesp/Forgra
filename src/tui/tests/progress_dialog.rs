@@ -186,14 +186,20 @@ fn centered_progress_dialog_scroll_preserved_clamped_and_resize_keeps_expansion(
     // Scroll so the agent header sits in the visible viewport while the
     // checklist passage at the top stays put across the toggle.
     if let Some((_, view)) = app.progress_dialog.as_mut() {
-        view.offset = 15;
+        view.offset = 14;
     }
     let buffer = render_to_buffer(&mut app, 80, 24);
     let text = buffer_to_text(&buffer);
-    assert!(text.contains("Item 15"), "{text}");
+    assert!(text.contains("Item 14"), "{text}");
     assert!(!text.contains("Item 00"), "{text}");
+    let header_row = (0..buffer.area.height)
+        .map(|y| buffer_row_text(&buffer, y, 0, buffer.area.width))
+        .find(|row| row.contains("#1 Alpha"))
+        .expect("agent header row");
+    assert!(header_row.contains("Model: model-x"), "{header_row}");
+    assert!(!text.contains("    Model: model-x"), "{text}");
     let view = dialog_view(&app);
-    assert_eq!(view.offset, 15, "{text}");
+    assert_eq!(view.offset, 14, "{text}");
     assert_eq!(view.toggles.len(), 1, "{text}");
     let toggle = view.toggles[0].1;
     let rendered = view.rendered.expect("rendered dialog");
@@ -206,13 +212,13 @@ fn centered_progress_dialog_scroll_preserved_clamped_and_resize_keeps_expansion(
     assert!(dialog_view(&app).expanded.contains("call/0"));
     assert_eq!(
         dialog_view(&app).offset,
-        15,
+        14,
         "toggling preserves scroll position"
     );
     let text = dialog_text(&mut app, 80, 24);
-    assert_eq!(dialog_view(&app).offset, 15, "{text}");
+    assert_eq!(dialog_view(&app).offset, 14, "{text}");
     assert!(text.contains("Checklist 0/30"), "{text}");
-    assert!(text.contains("Item 15"), "{text}");
+    assert!(text.contains("Item 14"), "{text}");
     assert!(text.contains("[ Show less ]"), "{text}");
 
     // Resizing recomputes rows and rectangles but keeps the expansion.
@@ -373,6 +379,12 @@ fn centered_progress_dialog_title_name_highlight_and_no_launch_rows() {
         "{text}"
     );
     assert!(text.contains("Alpha"), "{text}");
+    let header_row = text
+        .lines()
+        .find(|line| line.contains("#1 Alpha"))
+        .expect("subagent header row");
+    assert!(header_row.contains("Model: model-x"), "{header_row}");
+    assert!(!text.contains("    Model: model-x"), "{text}");
     let rendered = dialog_view(&app).rendered.expect("rendered dialog");
     // Title cells use normal text color (non-bold); border cells stay muted.
     let title_cells: Vec<String> = (rendered.x..rendered.x.saturating_add(rendered.width))

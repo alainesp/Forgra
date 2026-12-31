@@ -6250,7 +6250,8 @@ impl QueueExecutor {
             permission: PermissionPosture::WorkspaceWrite,
             options: profile.harness_options(),
             execution: HarnessExecution::new(
-                HarnessExecutionControl::default(),
+                HarnessExecutionControl::default()
+                    .with_question_auto_answer(config.questions.auto_answer),
                 acp_logs,
                 HarnessExecutionWorkspace::new(
                     codex_process_owner,

@@ -125,6 +125,7 @@ fn portable(config: &Value, tui: &Value) -> Result<Snapshot> {
             "replan",
             "refactor",
             "subtasks",
+            "questions",
         ],
     );
     if let Some(roles) = config.get_mut("roles").and_then(Value::as_object_mut) {
@@ -772,6 +773,59 @@ mod tests {
             assert!(initialize(&fresh, &path).is_err(), "{invalid}");
             assert!(!harness::config_path(&fresh).exists());
             assert!(!tui_document::tui_config_path(&fresh).exists());
+        }
+    }
+
+    #[test]
+    fn global_defaults_round_trip_model_question_auto_answer() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join("defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(
+            harness::config_path(&base),
+            r#"{"questions":{"auto_answer":"recommended"}}"#,
+        )
+        .unwrap();
+        write_atomic_text(tui_document::tui_config_path(&base), "{}").unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["config"]["questions"]["auto_answer"], "recommended");
+
+        let (_fresh, fresh) = temp_utf8_dir();
+        assert!(initialize(&fresh, &path).unwrap());
+        assert_eq!(
+            harness::load_validated_forgra_config(&fresh)
+                .unwrap()
+                .questions
+                .auto_answer,
+            harness::ModelQuestionMode::Recommended
+        );
+
+        let (_legacy, legacy) = temp_utf8_dir();
+        fs::write(
+            &path,
+            json!({"version": 1, "config": {}, "tui": {}}).to_string(),
+        )
+        .unwrap();
+        assert!(initialize(&legacy, &path).unwrap());
+        assert_eq!(
+            harness::load_validated_forgra_config(&legacy)
+                .unwrap()
+                .questions
+                .auto_answer,
+            harness::ModelQuestionMode::WaitForUser
+        );
+
+        let (_invalid, invalid) = temp_utf8_dir();
+        for bad in [
+            json!({"version": 1, "config": {"questions": {"auto_answer": "bogus"}}, "tui": {}}),
+            json!({"version": 1, "config": {"questions": null}, "tui": {}}),
+            json!({"version": 1, "config": {"questions": {"unknown": true}}, "tui": {}}),
+        ] {
+            fs::write(&path, bad.to_string()).unwrap();
+            assert!(initialize(&invalid, &path).is_err());
+            assert!(!harness::config_path(&invalid).exists());
+            assert!(!tui_document::tui_config_path(&invalid).exists());
         }
     }
 }

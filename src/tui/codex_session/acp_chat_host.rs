@@ -11,7 +11,7 @@ use crate::acp::chat_host::{
 use crate::acp::{self, AcpDialog, Host, PendingAnswer, Session, Steer};
 use crate::artifacts::TranscriptEvent;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 static NEXT_HOST_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -42,6 +42,7 @@ pub(in crate::tui) struct OpenCodeChatHost {
     handle: ChatHostHandle<OpenCodePromptRequest>,
     generation: u64,
     shared: Arc<Mutex<BgShared>>,
+    question_auto_answer: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for OpenCodeChatHost {
@@ -63,7 +64,16 @@ impl OpenCodeChatHost {
                 seq: 0,
                 token: CancellationToken::new(),
             })),
+            question_auto_answer: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(in crate::tui) fn set_question_auto_answer(
+        &self,
+        mode: crate::harness_config::ModelQuestionMode,
+    ) {
+        self.question_auto_answer
+            .store(mode.auto_answers_recommended(), Ordering::Relaxed);
     }
 
     pub(in crate::tui) fn generation(&self) -> u64 {
@@ -568,6 +578,7 @@ pub(super) struct OpenCodeBackgroundSink {
     app_tx: mpsc::UnboundedSender<TuiMessage>,
     state_dir: Utf8PathBuf,
     shared: Arc<Mutex<BgShared>>,
+    question_auto_answer: Arc<AtomicBool>,
 }
 
 impl ChatHostSink for OpenCodeBackgroundSink {
@@ -602,21 +613,58 @@ impl ChatHostSink for OpenCodeBackgroundSink {
             .token
             .clone();
         let tx = self.app_tx.clone();
+        let auto_tx = tx.clone();
+        let shared = self.shared.clone();
+        let question_auto_answer = self.question_auto_answer.load(Ordering::Relaxed);
         Ok(Box::pin(async move {
             dialog
-                .interact(|mut q| {
-                    acp::tag_question_request(&mut q.question);
-                    ask_background_question(
-                        q,
-                        tab_id,
-                        session_id,
-                        generation,
-                        dialog_key,
-                        provider_turn.clone(),
-                        token.clone(),
-                        tx.clone(),
-                    )
-                })
+                .interact_with_policy(
+                    question_auto_answer,
+                    |mut q| {
+                        acp::tag_question_request(&mut q.question);
+                        ask_background_question(
+                            q,
+                            tab_id,
+                            session_id,
+                            generation,
+                            dialog_key,
+                            provider_turn.clone(),
+                            token.clone(),
+                            tx.clone(),
+                        )
+                    },
+                    move |q, answer| {
+                        let (event, text) =
+                            crate::user_questions::auto_answer_exchange(&q, &answer);
+                        let mut record = crate::acp::chat_host::background_record(
+                            generation,
+                            0,
+                            String::new(),
+                            format!("opencode-auto:{dialog_key}:{}", Uuid::new_v4()),
+                            BackgroundKind::Notice,
+                            BackgroundStatus::Completed,
+                        );
+                        record.body = event.body().to_owned();
+                        {
+                            let mut shared = shared.lock().expect("background shared state");
+                            shared.seq += 1;
+                            record.seq = shared.seq;
+                            append_journal_line(&shared.journal_path, &record)?;
+                        }
+                        let _ = auto_tx.send(codex_session_event_message(
+                            bg_identity(tab_id, session_id),
+                            CodexSessionEvent::OpenCodeBackground {
+                                generation,
+                                record: Box::new(record),
+                            },
+                        ));
+                        let _ = auto_tx.send(codex_session_event_message(
+                            bg_identity(tab_id, session_id),
+                            CodexSessionEvent::AutoAnsweredQuestion { answer: text },
+                        ));
+                        Ok(())
+                    },
+                )
                 .await
         }))
     }
@@ -935,12 +983,32 @@ impl Host for OwnedChatHost {
         let identity = self.identity;
         let tx = self.app_tx.clone();
         let token = self.cancellation_token.clone();
+        let auto_answer = self.options.question_auto_answer.auto_answers_recommended();
         Ok(Box::pin(async move {
+            let auto_tx = tx.clone();
             dialog
-                .interact(|mut q| {
-                    acp::tag_question_request(&mut q.question);
-                    ask_codex_session_question(q, identity, token.clone(), tx.clone())
-                })
+                .interact_with_policy(
+                    auto_answer,
+                    |mut q| {
+                        acp::tag_question_request(&mut q.question);
+                        ask_codex_session_question(q, identity, token.clone(), tx.clone())
+                    },
+                    move |q, answer| {
+                        let (event, text) =
+                            crate::user_questions::auto_answer_exchange(&q, &answer);
+                        let _ = auto_tx.send(codex_session_event_message(
+                            identity,
+                            CodexSessionEvent::AutoAnsweredTranscript {
+                                event: Box::new(event),
+                            },
+                        ));
+                        let _ = auto_tx.send(codex_session_event_message(
+                            identity,
+                            CodexSessionEvent::AutoAnsweredQuestion { answer: text },
+                        ));
+                        Ok(())
+                    },
+                )
                 .await
         }))
     }
@@ -950,6 +1018,7 @@ fn persistent_pair(
     request: &OpenCodePromptRequest,
     generation: u64,
     shared: Arc<Mutex<BgShared>>,
+    question_auto_answer: Arc<AtomicBool>,
 ) -> (OwnedChatHost, OpenCodeBackgroundSink) {
     let writer = CodexSessionLogWriter::open(&request.log_paths).expect("OpenCode chat log");
     let host = OwnedChatHost {
@@ -975,6 +1044,7 @@ fn persistent_pair(
         app_tx: request.app_tx.clone(),
         state_dir: request.state_dir.to_owned(),
         shared,
+        question_auto_answer,
     };
     (host, sink)
 }
@@ -1189,16 +1259,19 @@ pub(super) async fn run_acp_chat_persistent(
         attempt += 1;
         let request = params.build();
         let (mut ack_rx, mut outcome_rx) = match &handle {
-            Some(existing) => match existing.prompt(request) {
-                Ok(pair) => pair,
-                Err(error) => {
-                    if attempt >= 2 {
-                        return Err(error);
+            Some(existing) => {
+                existing.set_question_auto_answer(options.question_auto_answer);
+                match existing.prompt(request) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        if attempt >= 2 {
+                            return Err(error);
+                        }
+                        handle = None;
+                        continue;
                     }
-                    handle = None;
-                    continue;
                 }
-            },
+            }
             None => {
                 let generation = next_host_generation();
                 let records = read_background_journal(&journal_path);
@@ -1209,8 +1282,17 @@ pub(super) async fn run_acp_chat_persistent(
                     token: CancellationToken::new(),
                 }));
                 let factory_shared = shared.clone();
+                let question_auto_answer = Arc::new(AtomicBool::new(
+                    options.question_auto_answer.auto_answers_recommended(),
+                ));
+                let factory_auto_answer = question_auto_answer.clone();
                 let factory = move |req: &OpenCodePromptRequest| {
-                    persistent_pair(req, generation, factory_shared.clone())
+                    persistent_pair(
+                        req,
+                        generation,
+                        factory_shared.clone(),
+                        factory_auto_answer.clone(),
+                    )
                 };
                 let (raw, ack, outcome) = acp::chat_host::spawn_chat_host(
                     factory,
@@ -1223,6 +1305,7 @@ pub(super) async fn run_acp_chat_persistent(
                     handle: raw,
                     generation,
                     shared,
+                    question_auto_answer,
                 };
                 app_tx
                     .send(codex_session_event_message(
@@ -1874,6 +1957,7 @@ mod tests {
         OpenCodeBgSteer {
             id: Uuid::new_v4(),
             options: InteractiveLaunchOptions {
+                question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
                 skill_source: None,
                 permissions: None,
                 agent_selection: None,
@@ -1892,6 +1976,7 @@ mod tests {
                 submitted: None,
             },
             replay: InteractiveLaunchOptions {
+                question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
                 skill_source: None,
                 permissions: None,
                 agent_selection: None,

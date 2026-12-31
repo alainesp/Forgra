@@ -985,6 +985,23 @@ impl Host for WorkflowHost<'_> {
                 if let Some(e) = &mut question.explain {
                     e.origin = Some(self.explain_origin());
                 }
+                if self
+                    .request
+                    .execution
+                    .control
+                    .question_auto_answer
+                    .auto_answers_recommended()
+                    && let Some(selection) = crate::user_questions::resolve_recommended_auto_answer(
+                        &question, false, None,
+                    )
+                {
+                    AutoAnswerRecorder::new(self.request)
+                        .record(question, selection.to_live_answer(None))?;
+                    return Ok(PromptAction::Continue(
+                        plan_continuation(self.request, &selection.payload),
+                        crate::agent_progress::Update::AnswerContinuation,
+                    ));
+                }
                 let mut pause = self.pause()?;
                 pause.text_options = Some(question.options.clone());
                 if let Some(live) = LiveQuestions::new(self.request) {
@@ -1014,9 +1031,27 @@ impl Host for WorkflowHost<'_> {
             pause.form_identity = Some(form_identity(dialog));
         }
         self.prior = None;
+        let origin = self.explain_origin();
+        let auto_answer = !permission
+            && self
+                .request
+                .execution
+                .control
+                .question_auto_answer
+                .auto_answers_recommended();
+        // Accepted auto-answers carry the same explain origin as asked fields.
+        let recorder = AutoAnswerRecorder::new(self.request);
+        let record_auto = {
+            let origin = origin.clone();
+            move |mut q: HarnessUserQuestion, answer| {
+                if let Some(e) = &mut q.explain {
+                    e.origin = Some(origin.clone());
+                }
+                recorder.record(q, answer)
+            }
+        };
         if let Some(live) = LiveQuestions::new(self.request) {
             let dialog = dialog.clone();
-            let origin = self.explain_origin();
             pause.live_form_field = !permission;
             if !permission {
                 // The prompt cannot finish until the live form is answered.
@@ -1029,17 +1064,40 @@ impl Host for WorkflowHost<'_> {
             }
             return Ok(Box::pin(async move {
                 dialog
-                    .interact(|mut q| {
-                        if let Some(e) = &mut q.explain {
-                            e.origin = Some(origin.clone());
-                        }
-                        live.ask_native(pause.clone(), q)
-                    })
+                    .interact_with_policy(
+                        auto_answer,
+                        |mut q| {
+                            if let Some(e) = &mut q.explain {
+                                e.origin = Some(origin.clone());
+                            }
+                            live.ask_native(pause.clone(), q)
+                        },
+                        record_auto,
+                    )
                     .await
             }));
         }
         if permission && pause.fingerprint.is_none() {
             return Err(LiveAcpPermissionRequired.into());
+        }
+        if auto_answer {
+            // Headless runs reply only when every field auto-answers and the
+            // whole form validates; otherwise the form pauses as usual.
+            self.clarification_sent = false;
+            let dialog = dialog.clone();
+            let mut question = dialog.question.clone();
+            question.explain = Some(dialog.queued_form_identity()?);
+            let recovery = recovery_path(self.request).map(ToOwned::to_owned);
+            if !pause.pending_permissions.is_empty() {
+                self.prior = Some(Arc::new(Mutex::new(pause.clone())));
+            }
+            return Ok(Box::pin(async move {
+                if let Some(answer) = dialog.auto_answer_only(record_auto).await? {
+                    return Ok(answer);
+                }
+                pause.save_question(recovery.as_deref(), &mut question)?;
+                Ok(DialogAnswer::Pause(question))
+            }));
         }
         let mut question = dialog.question.clone();
         if !permission {

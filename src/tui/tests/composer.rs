@@ -178,6 +178,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (plan, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
             skill_source: None,
             permissions: None,
             agent_selection: None,
@@ -207,6 +208,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (review, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
             skill_source: None,
             permissions: None,
             agent_selection: None,

@@ -119,6 +119,11 @@ pub struct TaskOptions {
     pub(crate) subtasks_minimum: crate::harness_config::RefactorMinimum,
     #[serde(default = "default_plan_classification_enabled")]
     pub(crate) plan_classification_enabled: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::harness_config::ModelQuestionMode::is_wait_for_user"
+    )]
+    pub(crate) question_auto_answer: crate::harness_config::ModelQuestionMode,
     #[serde(default)]
     pub(crate) refactor_override: Option<bool>,
     #[serde(deserialize_with = "step_map")]
@@ -162,6 +167,7 @@ impl Default for TaskOptions {
             refactor_minimum: crate::harness_config::RefactorMinimum::default(),
             subtasks_minimum: crate::harness_config::RefactorMinimum::default(),
             plan_classification_enabled: default_plan_classification_enabled(),
+            question_auto_answer: crate::harness_config::ModelQuestionMode::default(),
             refactor_override: None,
             step_harness_overrides: BTreeMap::new(),
             step_automation_overrides: BTreeMap::new(),
@@ -353,6 +359,7 @@ impl TaskOptions {
         }
         self.review_rework_effort = saved.map(|o| o.review_rework_effort).unwrap_or_default();
         self.max_auto_reworks = saved.map(|o| o.max_auto_reworks).unwrap_or_default();
+        self.question_auto_answer = saved.map(|o| o.question_auto_answer).unwrap_or_default();
     }
 
     pub(crate) fn for_diagnostic(origin: crate::diagnostic::Origin) -> Self {
@@ -1638,5 +1645,44 @@ mod tests {
                 .unwrap()
                 .plan_classification_enabled
         );
+    }
+
+    #[test]
+    fn question_auto_answer_round_trips_restores_and_inherits_in_plan_children() {
+        use crate::harness_config::ModelQuestionMode;
+        let mut options = TaskOptions::default();
+        assert_eq!(options.question_auto_answer, ModelQuestionMode::WaitForUser);
+        let value = serde_json::to_value(&options).unwrap();
+        assert!(value.get("question_auto_answer").is_none());
+
+        options.question_auto_answer = ModelQuestionMode::Recommended;
+        assert_eq!(
+            options.plan_child(None).question_auto_answer,
+            ModelQuestionMode::Recommended
+        );
+        let value = serde_json::to_value(&options).unwrap();
+        assert_eq!(value["question_auto_answer"], "recommended");
+        let decoded: TaskOptions = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.question_auto_answer, ModelQuestionMode::Recommended);
+
+        let mut legacy = serde_json::to_value(&options).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("question_auto_answer");
+        let legacy: TaskOptions = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.question_auto_answer, ModelQuestionMode::WaitForUser);
+
+        let mut metadata = TaskMetadata::new(
+            "workflow",
+            camino::Utf8PathBuf::from("."),
+            None,
+            TaskKind::Workflow,
+            1,
+        );
+        options.apply_to_fresh_metadata(&mut metadata).unwrap();
+        let mut caller = TaskOptions::default();
+        caller.restore_review_settings(&metadata);
+        assert_eq!(caller.question_auto_answer, ModelQuestionMode::Recommended);
     }
 }

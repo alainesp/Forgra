@@ -514,6 +514,12 @@ pub(super) enum CodexSessionEvent {
         kind: HarnessQuestionKind,
         answer_sender: mpsc::UnboundedSender<HarnessLiveAnswer>,
     },
+    AutoAnsweredQuestion {
+        answer: String,
+    },
+    AutoAnsweredTranscript {
+        event: Box<crate::artifacts::TranscriptEvent>,
+    },
     Finished {
         proposal: Option<String>,
         terminal: Box<InteractiveSessionTerminalResult>,
@@ -1704,8 +1710,12 @@ impl TuiApp {
                 event,
                 CodexSessionEvent::UserQuestion { .. }
                     | CodexSessionEvent::MuseWorkerRegistered { .. }
+                    | CodexSessionEvent::AutoAnsweredQuestion { .. }
             ));
-        if tab.active_turn_generation != Some(turn_generation) && !muse_background_event {
+        if tab.active_turn_generation != Some(turn_generation)
+            && !muse_background_event
+            && !matches!(event, CodexSessionEvent::AutoAnsweredQuestion { .. })
+        {
             return;
         }
         let event = if tab.cancellation_token.is_cancelled() {
@@ -2054,6 +2064,26 @@ impl TuiApp {
                 append_codex_session_chunk(tab, &chunk);
                 clear_transcript_selection =
                     tab.history.is_none() && codex_session_retention_marker(tab) != before;
+            }
+            CodexSessionEvent::AutoAnsweredQuestion { answer } => {
+                self.status_message = Some(format!("{harness} auto-answered question: {answer}"));
+            }
+            CodexSessionEvent::AutoAnsweredTranscript { event } => {
+                let event = *event;
+                let result = CodexSessionLogWriter::open(&CodexSessionLogPaths {
+                    markdown: tab.active_markdown_path(),
+                    jsonl: tab.jsonl_log_path.clone(),
+                })
+                .and_then(|mut writer| {
+                    writer.write_semantic_event(&event)?;
+                    Ok(writer.flush()?)
+                });
+                if let Err(err) = result {
+                    self.status_message = Some(format!("Saving question failed: {err}"));
+                    return;
+                }
+                tab.turn_body_bytes += event.body().len().max(1);
+                append_codex_session_semantic_event(tab, event);
             }
             CodexSessionEvent::UserQuestion {
                 restored_indices,
@@ -6320,6 +6350,25 @@ async fn record_codex_input(
         Ok(())
     };
     let question = input.explain.clone().context("missing input identity")?;
+    if context
+        .options
+        .question_auto_answer
+        .auto_answers_recommended()
+        && let Some(selection) =
+            crate::user_questions::resolve_recommended_auto_answer(&input, question.secret, None)
+    {
+        let answer = selection.to_live_answer(None);
+        let answer_text = codex_live_answer_text(&answer, &input.options);
+        let display = crate::user_questions::auto_answer_text(&input, &answer);
+        emit(crate::user_questions::exchange_auto(
+            &question, body, &display,
+        ))?;
+        let _ = context.app_tx.send(codex_session_event_message(
+            identity,
+            CodexSessionEvent::AutoAnsweredQuestion { answer: display },
+        ));
+        return Ok(answer_text);
+    }
     emit(crate::user_questions::exchange(
         &question, body, None, false,
     ))?;
@@ -7503,6 +7552,7 @@ mod tests {
 
     fn test_codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
             skill_source: None,
             permissions: None,
             agent_selection: None,

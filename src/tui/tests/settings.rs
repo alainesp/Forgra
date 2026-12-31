@@ -56,6 +56,78 @@ fn settings_mouse_opens_github_text_rows() {
 }
 
 #[test]
+fn settings_model_questions_picker_persists_choice() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    let text = render_to_text(&mut app, 180, 40);
+    assert!(text.contains("Questions"), "{text}");
+    assert!(text.contains("Model questions"), "{text}");
+    assert!(text.contains("Wait for user"), "{text}");
+
+    app.settings.selection = SettingsSelection::Action(SettingsAction::ModelQuestions);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        matches!(
+            app.settings.popover,
+            Some(SettingsPopover::ModelQuestions { selected: 0 })
+        ),
+        "{:?}",
+        app.settings.popover
+    );
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.forgra_config.questions.auto_answer,
+        crate::harness_config::ModelQuestionMode::Recommended
+    );
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("model questions set to Use recommended")
+    );
+    assert!(app.settings.popover.is_none());
+    let saved: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(crate::harness_config::config_path(&root)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["questions"]["auto_answer"], "recommended");
+
+    // Mouse click selects the other option.
+    let hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::ModelQuestions)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::ModelQuestions { selected: 1 })
+    ));
+    render_to_text(&mut app, 180, 40);
+    let option = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ModelQuestionsOption(0))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        option.area.x,
+        option.area.y,
+    ));
+    assert_eq!(
+        app.forgra_config.questions.auto_answer,
+        crate::harness_config::ModelQuestionMode::WaitForUser
+    );
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("model questions set to Wait for user")
+    );
+}
+
+#[test]
 fn settings_default_mode_approval_picker_persists_choice() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());

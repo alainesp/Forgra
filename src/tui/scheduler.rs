@@ -1260,6 +1260,7 @@ impl TuiApp {
                         event,
                         TaskEvent::Harness(
                             crate::harness_adapters::HarnessStreamEvent::UserQuestion { .. }
+                                | crate::harness_adapters::HarnessStreamEvent::AutoAnsweredQuestion { .. }
                         )
                     ) {
                         let _ =

@@ -91,7 +91,7 @@ pub(super) struct Field {
     key: String,
     header: Option<String>,
     description: Option<String>,
-    choices: Vec<(String, Value)>,
+    choices: Vec<(String, Value, bool)>,
     multi: bool,
     custom: bool,
     required: bool,
@@ -168,7 +168,7 @@ pub(super) fn fields(schema: &Value, form: &FormSchema) -> Option<Vec<Field>> {
         let options = if multi { &field["items"] } else { field };
         let choices = form_choices(options, form);
         if choices.is_empty()
-            || choices.iter().any(|(_, v)| !v.is_string())
+            || choices.iter().any(|(_, v, _)| !v.is_string())
             || options
                 .get("enum")
                 .or_else(|| options.get("oneOf"))?
@@ -209,15 +209,18 @@ pub(super) fn sensitive(params: &Value) -> bool {
     .any(|key| text.contains(key))
 }
 
-pub(super) async fn interact<F, Fut>(
+pub(super) async fn interact<F, Fut, A>(
     dialog: &AcpDialog,
     form: &FormSchema,
     fields: Vec<Field>,
+    auto_answer: bool,
     mut ask: F,
+    mut on_auto: A,
 ) -> Result<DialogAnswer>
 where
     F: FnMut(HarnessUserQuestion) -> Fut,
     Fut: Future<Output = Result<HarnessLiveAnswer>>,
+    A: FnMut(HarnessUserQuestion, HarnessLiveAnswer) -> Result<()>,
 {
     let mut values = if let Some(path) = &dialog.draft
         && path.try_exists()?
@@ -232,6 +235,7 @@ where
     let mut navigation = super::FormNavigation::default();
     let message = dialog.params["message"].as_str().unwrap_or_default();
     let sensitive = sensitive(&dialog.params);
+    let mut auto = AutoAnswers::new(auto_answer);
     loop {
         if index == fields.len() {
             match navigation.validate(
@@ -240,7 +244,7 @@ where
                 fields.iter().map(|f| f.key.as_str()),
                 sensitive,
             ) {
-                Ok(answer) => return Ok(answer),
+                Ok(answer) => return auto.finish(&mut on_auto, answer),
                 Err((field, message)) => {
                     index = field;
                     error = message;
@@ -255,12 +259,12 @@ where
                 .choices
                 .iter()
                 .enumerate()
-                .filter_map(|(index, (_, value))| selected.contains(value).then_some(index))
+                .filter_map(|(index, (_, value, _))| selected.contains(value).then_some(index))
                 .collect(),
             Some(value) if !f.multi => f
                 .choices
                 .iter()
-                .position(|(_, choice)| value == choice)
+                .position(|(_, choice, _)| value == choice)
                 .into_iter()
                 .collect(),
             _ => Vec::new(),
@@ -276,7 +280,7 @@ where
             let mut options = f
                 .choices
                 .iter()
-                .map(|(name, _)| option(name, ""))
+                .map(|(name, _, recommended)| option_with_recommended(name, "", *recommended))
                 .collect::<Vec<_>>();
             let other_index = if f.custom {
                 let index = options.len();
@@ -296,7 +300,7 @@ where
             if !error.is_empty() {
                 extra.push(error.clone());
             }
-            let answer = ask(HarnessUserQuestion {
+            let question = HarnessUserQuestion {
                 question: compose_question(
                     f.header.as_deref(),
                     f.description.as_deref(),
@@ -325,8 +329,8 @@ where
                     multi: f.multi,
                 },
                 restored_indices: restored_indices.clone(),
-            })
-            .await?;
+            };
+            let answer = auto.answer(&f.key, question, sensitive, &mut ask).await?;
             retry = true;
             if navigation.keep(keep, &answer) {
                 next_values = values.clone();
@@ -342,16 +346,18 @@ where
                     .to_owned();
                 let mut indices = answer.selected_indices.clone();
                 if indices.is_empty() && notes.is_empty() {
+                    auto.forget(&f.key);
                     error = "Choose a value allowed by this field.".into();
                     continue;
                 }
                 if !notes.is_empty() && !f.custom {
+                    auto.forget(&f.key);
                     error = "Choose a value allowed by this field.".into();
                     continue;
                 }
                 let mut selected = Vec::with_capacity(indices.len());
                 for index in indices.drain(..) {
-                    let Some((_, value)) = f.choices.get(index) else {
+                    let Some((_, value, _)) = f.choices.get(index) else {
                         bail!("Invalid OpenCode choice");
                     };
                     selected.push(value.clone());
@@ -363,7 +369,7 @@ where
                 }
             } else {
                 let n = answer.selected_index;
-                if let Some((_, value)) = f.choices.get(n) {
+                if let Some((_, value, _)) = f.choices.get(n) {
                     next[&f.key] = value.clone();
                 } else if f.custom && Some(n) == other_index {
                     typed = answer
@@ -373,6 +379,7 @@ where
                         .trim()
                         .to_owned();
                     if typed.is_empty() {
+                        auto.forget(&f.key);
                         continue;
                     }
                     if f.required {
@@ -388,6 +395,7 @@ where
                 .iter_errors(&next)
                 .any(|e| e.schema_path.as_str().starts_with("/properties/"))
             {
+                auto.forget(&f.key);
                 error = "Choose a value allowed by this field.".into();
                 continue;
             }

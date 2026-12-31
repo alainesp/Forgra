@@ -88,6 +88,83 @@ pub(super) async fn workflow_question(
 fn question(p: &Value, approval: bool) -> Result<Pending> {
     question_at(p, approval, 0)
 }
+
+fn muse_question_is_sensitive(q: &Value) -> bool {
+    let flagged = [
+        "isSecret",
+        "is_secret",
+        "secret",
+        "sensitive",
+        "isSensitive",
+    ]
+    .iter()
+    .any(|key| {
+        q.get(*key)
+            .is_some_and(|flag| flag.as_bool() != Some(false))
+    });
+    if flagged {
+        return true;
+    }
+    let text = format!(
+        "{} {}",
+        q["question"].as_str().unwrap_or_default(),
+        q["id"].as_str().unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    [
+        "password",
+        "secret",
+        "token",
+        "credential",
+        "api key",
+        "private key",
+    ]
+    .iter()
+    .any(|keyword| text.contains(keyword))
+}
+
+fn muse_selection_bounds(q: &Value) -> Option<(usize, usize)> {
+    if q["selection"]["mode"] != "multiple" {
+        return None;
+    }
+    let options = q["options"].as_array().map(Vec::len).unwrap_or_default();
+    let min = q["selection"]["minSelections"]
+        .as_u64()
+        .map_or(1, |v| v as usize);
+    let max = q["selection"]["maxSelections"]
+        .as_u64()
+        .map_or(options, |v| v as usize);
+    Some((min, max))
+}
+
+/// Recommended selection for one `userInput/request` question, or `None`
+/// when it is sensitive, ambiguous or would fail Muse answer validation.
+/// The question's transcript identity stays secret for manual answers;
+/// sensitivity is judged from the raw request instead.
+pub(super) fn muse_auto_selection(
+    pending: &Pending,
+    raw: &Value,
+) -> Option<crate::user_questions::AutoAnswerSelection> {
+    crate::user_questions::resolve_recommended_auto_answer(
+        &pending.question,
+        muse_question_is_sensitive(raw),
+        muse_selection_bounds(raw),
+    )
+    .filter(|selection| input_answer(raw, &selection.payload).is_ok())
+}
+
+fn record_muse_auto_answer(
+    req: &HarnessRequest,
+    chat: &mut Option<&mut dyn Chat>,
+    question: HarnessUserQuestion,
+    answer: HarnessLiveAnswer,
+) -> Result<()> {
+    match chat.as_mut() {
+        Some(host) => host.auto_answered(&question, &answer),
+        None => crate::harness_adapters::AutoAnswerRecorder::new(req).record(question, answer),
+    }
+}
+
 pub(crate) fn question_at(p: &Value, approval: bool, position: usize) -> Result<Pending> {
     let mut options = vec![];
     let mut choices = vec![];
@@ -142,10 +219,13 @@ pub(crate) fn question_at(p: &Value, approval: bool, position: usize) -> Result<
             for o in list {
                 let label = string(o, "label")?;
                 choices.push(sha256_hex(label.as_bytes()));
+                let recommended = ["recommended", "isRecommended", "is_recommended"]
+                    .iter()
+                    .any(|key| o.get(*key).and_then(Value::as_bool) == Some(true));
                 options.push(UserQuestionOption {
                     label: redact_secrets(label),
                     description: redact_secrets(o["description"].as_str().unwrap_or_default()),
-                    recommended: false,
+                    recommended,
                 });
             }
         }
@@ -255,9 +335,27 @@ pub(super) async fn dialog(
             .context("Missing Muse questions")?
             .len()
     };
+    let auto_allowed = !approval
+        && state.pending.is_none()
+        && req
+            .execution
+            .control
+            .question_auto_answer
+            .auto_answers_recommended();
+    // Headless multi-question requests proceed only when every question
+    // auto-answers.
+    let can_auto_all = auto_allowed
+        && (0..count).all(|position| {
+            question_at(p, false, position).is_ok_and(|pending| {
+                muse_auto_selection(&pending, &p["questions"][position]).is_some()
+            })
+        });
     ensure!(
         count > 0
-            && (count == 1 || chat.is_some() || req.execution.live_question_channels().is_some()),
+            && (count == 1
+                || chat.is_some()
+                || req.execution.live_question_channels().is_some()
+                || can_auto_all),
         "Muse interview needs a live question owner. Retry in the TUI."
     );
     if let Some(id) = event.get("id") {
@@ -300,6 +398,19 @@ pub(super) async fn dialog(
             crate::acp::tag_question_request(&mut pending.question.question);
             state.pending = Some(pending);
             json!({"index":i+1})
+        } else if auto_allowed
+            && let Some(selection) = muse_auto_selection(&pending, &p["questions"][position])
+        {
+            record_muse_auto_answer(
+                req,
+                chat,
+                pending.question.clone(),
+                selection.to_live_answer(None),
+            )?;
+            let mut pending = pending;
+            crate::acp::tag_question_request(&mut pending.question.question);
+            state.pending = Some(pending);
+            selection.payload
         } else {
             let Some(answer) = ask(req, chat, state, pending).await? else {
                 return Ok(state.pending.as_ref().map(|p| p.question.clone()));
@@ -650,6 +761,65 @@ pub(super) async fn resume_pending(rpc: &mut Rpc<'_>, state: &State, start: &Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muse_question_recommended_sensitivity_and_selection_bounds() {
+        let req = json!({"questions":[
+            {
+                "id":"pick",
+                "question":"Which?",
+                "selection":{"mode":"single"},
+                "options":[
+                    {"label":"Alpha","recommended":true},
+                    {"label":"Beta","isRecommended":false}
+                ]
+            },
+            {
+                "id":"token-choice",
+                "question":"Enter API token",
+                "selection":{"mode":"multiple","minSelections":2,"maxSelections":3},
+                "options":[{"label":"One"},{"label":"Two"},{"label":"Three"}]
+            }
+        ]});
+        let pending = question_at(&req, false, 0).unwrap();
+        assert!(pending.question.options[0].recommended);
+        assert!(!pending.question.options[1].recommended);
+        let selection = muse_auto_selection(&pending, &req["questions"][0]).unwrap();
+        assert_eq!(selection.selected_index, 0);
+        // The dialog submits the raw selection payload through `input_answer`.
+        assert_eq!(
+            input_answer(&req["questions"][0], &selection.payload).unwrap(),
+            json!({"questionId":"pick","selectedLabel":"Alpha"})
+        );
+        assert!(muse_question_is_sensitive(&req["questions"][1]));
+        assert_eq!(muse_selection_bounds(&req["questions"][1]), Some((2, 3)));
+        assert_eq!(muse_selection_bounds(&req["questions"][0]), None);
+
+        let multi = json!({"questions":[{
+            "id":"pick-many",
+            "question":"Which tools?",
+            "selection":{"mode":"multiple","minSelections":1,"maxSelections":2},
+            "options":[
+                {"label":"One","recommended":true},
+                {"label":"Two","is_recommended":true},
+                {"label":"Three","recommended":true}
+            ]
+        }]});
+        let raw = &multi["questions"][0];
+        let pending = question_at(&multi, false, 0).unwrap();
+        // Three recommended choices exceed maxSelections, so the user decides.
+        assert!(muse_auto_selection(&pending, raw).is_none());
+        let mut within = multi.clone();
+        within["questions"][0]["selection"]["maxSelections"] = json!(3);
+        let raw = &within["questions"][0];
+        let pending = question_at(&within, false, 0).unwrap();
+        let selection = muse_auto_selection(&pending, raw).unwrap();
+        assert_eq!(selection.selected_indices, vec![0, 1, 2]);
+        assert_eq!(
+            input_answer(raw, &selection.payload).unwrap()["selectedLabels"],
+            json!(["One", "Two", "Three"])
+        );
+    }
 
     #[test]
     fn muse_input_preserves_notes_selections_and_native_labels() {

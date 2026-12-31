@@ -365,6 +365,7 @@ fn task_event_message_effects(event: &TaskEvent) -> TuiMessageEffects {
         | TaskEvent::TranscriptAdvanced { .. } => TuiMessageEffects::deferred_redraw(),
         TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion { .. }
+            | crate::harness_adapters::HarnessStreamEvent::AutoAnsweredQuestion { .. }
             | crate::harness_adapters::HarnessStreamEvent::RateLimit { .. },
         )
         | TaskEvent::Started { .. }
@@ -998,6 +999,8 @@ impl TuiApp {
                         | CodexSessionEvent::OpenCodeBackgroundQuestion { .. }
                         | CodexSessionEvent::OpenCodeSteerDelivery { .. }
                         | CodexSessionEvent::OpenCodePostureSwitch { .. }
+                        | CodexSessionEvent::AutoAnsweredQuestion { .. }
+                        | CodexSessionEvent::AutoAnsweredTranscript { .. }
                 );
                 // A replacement session can reuse a tab and generation. Never
                 // attribute a late provider confirmation to its successor.
@@ -1010,6 +1013,7 @@ impl TuiApp {
                         | CodexSessionEvent::MuseBackgroundQuestion { .. }
                         | CodexSessionEvent::MuseBackgroundQuestionUnavailable { .. }
                         | CodexSessionEvent::MuseWorkerRegistered { .. }
+                        | CodexSessionEvent::AutoAnsweredQuestion { .. }
                 );
                 if (background
                     && self

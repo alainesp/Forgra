@@ -214,6 +214,24 @@ pub(crate) fn exchange(
     answer: Option<&str>,
     ended: bool,
 ) -> crate::artifacts::TranscriptEvent {
+    exchange_with_auto(identity, prompt, answer, ended, false)
+}
+
+pub(crate) fn exchange_auto(
+    identity: &ExplainIdentity,
+    prompt: &str,
+    answer: &str,
+) -> crate::artifacts::TranscriptEvent {
+    exchange_with_auto(identity, prompt, Some(answer), false, true)
+}
+
+fn exchange_with_auto(
+    identity: &ExplainIdentity,
+    prompt: &str,
+    answer: Option<&str>,
+    ended: bool,
+    auto: bool,
+) -> crate::artifacts::TranscriptEvent {
     use crate::log_redaction::redact_transcript_text;
     let question = redact_transcript_text(identity.decision.as_deref().unwrap_or_else(|| {
         crate::acp::strip_question_request_token(prompt)
@@ -253,8 +271,9 @@ pub(crate) fn exchange(
         Some(a) => (
             "answered",
             format!(
-                "> **Model** {}\n>\n> **You** {}\n",
+                "> **Model** {}\n>\n> **{}** {}\n",
                 quote(&question),
+                if auto { "Auto (recommended)" } else { "You" },
                 quote(a)
             ),
         ),
@@ -268,14 +287,52 @@ pub(crate) fn exchange(
         None if identity.retry => ("pending", "*Validation failed*\n".into()),
         None => ("pending", String::new()),
     };
-    crate::artifacts::TranscriptEvent::tool_call(
-        EXCHANGE,
-        None,
-        json!({"question":question,"answer":answer,"retry":identity.retry}),
-        body,
+    let args = if auto {
+        json!({"question":question,"answer":answer,"retry":identity.retry,"auto":true})
+    } else {
+        json!({"question":question,"answer":answer,"retry":identity.retry})
+    };
+    crate::artifacts::TranscriptEvent::tool_call(EXCHANGE, None, args, body)
+        .with_item_id(Some(identity.id.to_string()))
+        .with_status(Some(state.into()))
+}
+
+pub(crate) fn auto_answer_text(
+    question: &HarnessUserQuestion,
+    answer: &crate::harness_adapters::HarnessLiveAnswer,
+) -> String {
+    let indices = if answer.selected_indices.is_empty() {
+        vec![answer.selected_index]
+    } else {
+        answer.selected_indices.clone()
+    };
+    display_answer(
+        question.kind,
+        &question.options,
+        &indices,
+        answer.notes.as_deref(),
+        answer.answer["answer"].as_str().unwrap_or_default(),
     )
-    .with_item_id(Some(identity.id.to_string()))
-    .with_status(Some(state.into()))
+}
+
+/// Completed `Auto (recommended)` exchange plus its display text. Muse
+/// identities are always marked secret for manual answers, but only
+/// non-sensitive Muse questions are auto-answered, so their redacted labels
+/// stay readable.
+pub(crate) fn auto_answer_exchange(
+    question: &HarnessUserQuestion,
+    answer: &crate::harness_adapters::HarnessLiveAnswer,
+) -> (crate::artifacts::TranscriptEvent, String) {
+    let text = auto_answer_text(question, answer);
+    let mut identity = question
+        .explain
+        .as_deref()
+        .cloned()
+        .unwrap_or_else(|| *ExplainIdentity::new(false));
+    if question.kind.is_muse() {
+        identity.secret = false;
+    }
+    (exchange_auto(&identity, &question.question, &text), text)
 }
 
 pub(crate) fn display_answer(
@@ -473,20 +530,20 @@ fn presentation_allows_completed_step_recovery(presentation: &UserQuestionPresen
 
 pub(crate) fn sanitized_user_question_option_label(label: &str) -> String {
     let label = strip_user_question_footer_text(label, true);
-    strip_user_question_recommended_suffix(&label).0
+    strip_user_question_recommended_marker(&label).0
 }
 
 pub(crate) fn sanitized_user_question_option_description(description: &str) -> String {
     strip_user_question_footer_text(description, false)
 }
 
-pub(crate) fn user_question_label_has_recommended_suffix(label: &str) -> bool {
+pub(crate) fn user_question_label_has_recommended_marker(label: &str) -> bool {
     let label = strip_user_question_footer_text(label, true);
-    strip_user_question_recommended_suffix(&label).1
+    strip_user_question_recommended_marker(&label).1
 }
 
 pub(crate) fn user_question_option_is_recommended(option: &UserQuestionOption) -> bool {
-    option.recommended || user_question_label_has_recommended_suffix(&option.label)
+    option.recommended || user_question_label_has_recommended_marker(&option.label)
 }
 
 pub(crate) fn is_none_of_the_above_option(option: &UserQuestionOption) -> bool {
@@ -516,15 +573,153 @@ pub(crate) fn user_question_answer_payload(
     Value::Object(value)
 }
 
-fn strip_user_question_recommended_suffix(text: &str) -> (String, bool) {
-    const RECOMMENDED_SUFFIX: &str = "(recommended)";
+fn strip_user_question_recommended_marker(text: &str) -> (String, bool) {
+    const MARKER: &str = "(recommended)";
 
     let trimmed = text.trim();
-    if trimmed.to_ascii_lowercase().ends_with(RECOMMENDED_SUFFIX) {
-        let suffix_start = trimmed.len().saturating_sub(RECOMMENDED_SUFFIX.len());
-        return (trimmed[..suffix_start].trim_end().to_owned(), true);
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(MARKER) {
+        let suffix_start = trimmed.len().saturating_sub(MARKER.len());
+        let before = &trimmed[..suffix_start];
+        if before.is_empty() || before.chars().next_back().is_some_and(char::is_whitespace) {
+            return (before.trim_end().to_owned(), true);
+        }
+    }
+    if lower.starts_with(MARKER) {
+        let rest = &trimmed[MARKER.len()..];
+        if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
+            return (rest.trim_start().to_owned(), true);
+        }
     }
     (trimmed.to_owned(), false)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AutoAnswerSelection {
+    pub selected_index: usize,
+    pub selected_indices: Vec<usize>,
+    pub payload: Value,
+}
+
+impl AutoAnswerSelection {
+    pub(crate) fn to_live_answer(
+        &self,
+        acp_token: Option<&str>,
+    ) -> crate::harness_adapters::HarnessLiveAnswer {
+        let mut answer = self.payload.clone();
+        if let Some(token) = acp_token
+            && let Some(object) = answer.as_object_mut()
+        {
+            object.insert("acpRequest".to_owned(), json!(token));
+        }
+        crate::harness_adapters::HarnessLiveAnswer {
+            selected_index: self.selected_index,
+            selected_indices: self.selected_indices.clone(),
+            answer,
+            notes: None,
+        }
+    }
+}
+
+pub(crate) fn resolve_recommended_auto_answer(
+    question: &HarnessUserQuestion,
+    sensitive: bool,
+    selection_bounds: Option<(usize, usize)>,
+) -> Option<AutoAnswerSelection> {
+    if !matches!(
+        question.kind,
+        HarnessQuestionKind::Clarification
+            | HarnessQuestionKind::CodexAppServerUserInput
+            | HarnessQuestionKind::AcpQuestion { .. }
+            | HarnessQuestionKind::AcpOpenCodeQuestion { .. }
+            | HarnessQuestionKind::AcpFormQuestion { .. }
+            | HarnessQuestionKind::MuseInput { .. }
+    ) {
+        return None;
+    }
+    if sensitive {
+        return None;
+    }
+    if question
+        .explain
+        .as_ref()
+        .is_some_and(|explain| explain.retry || explain.keep_index.is_some())
+    {
+        return None;
+    }
+    let other_index = question.kind.other_option_index();
+    let keep_index = question.explain.as_ref().and_then(|e| e.keep_index);
+    let selectable = question
+        .options
+        .iter()
+        .enumerate()
+        .filter(|(index, option)| {
+            Some(*index) != other_index
+                && Some(*index) != keep_index
+                && !is_none_of_the_above_option(option)
+                && !is_non_selectable_option(option)
+        });
+    let recommended = selectable
+        .filter(|(_, option)| user_question_option_is_recommended(option))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if question.kind.is_multi_select() {
+        if recommended.is_empty() {
+            return None;
+        }
+        let count = recommended.len();
+        if let Some((min, max)) = selection_bounds
+            && !(min..=max).contains(&count)
+        {
+            return None;
+        }
+        let first = recommended[0];
+        let mut payload = user_question_answer_payload(first, &question.options[first], None);
+        let object = payload.as_object_mut()?;
+        object.insert(
+            "indices".to_owned(),
+            json!(
+                recommended
+                    .iter()
+                    .map(|index| index + 1)
+                    .collect::<Vec<_>>()
+            ),
+        );
+        object.insert(
+            "answers".to_owned(),
+            json!(
+                recommended
+                    .iter()
+                    .map(|index| {
+                        sanitized_user_question_option_label(&question.options[*index].label)
+                    })
+                    .collect::<Vec<_>>()
+            ),
+        );
+        Some(AutoAnswerSelection {
+            selected_index: first,
+            selected_indices: recommended,
+            payload,
+        })
+    } else {
+        if recommended.len() != 1 {
+            return None;
+        }
+        let index = recommended[0];
+        Some(AutoAnswerSelection {
+            selected_index: index,
+            selected_indices: Vec::new(),
+            payload: user_question_answer_payload(index, &question.options[index], None),
+        })
+    }
+}
+
+/// Free-text rows (synthetic Codex `Answer`, notes rows) and `Other` never
+/// count as a recommended choice, even when a provider flags them.
+fn is_non_selectable_option(option: &UserQuestionOption) -> bool {
+    sanitized_user_question_option_description(&option.description)
+        == USER_QUESTION_NOTES_DESCRIPTION
+        || sanitized_user_question_option_label(&option.label).eq_ignore_ascii_case("other")
 }
 
 fn strip_user_question_footer_text(text: &str, trim_sentence_punctuation: bool) -> String {
@@ -602,9 +797,148 @@ mod tests {
             "allow",
             false
         )));
+        assert!(user_question_option_is_recommended(&option(
+            "(RECOMMENDED) Approve",
+            "allow",
+            false
+        )));
         assert!(!user_question_option_is_recommended(&option(
             "Deny", "reject", false
         )));
+        assert_eq!(
+            sanitized_user_question_option_label("(Recommended) Approve"),
+            "Approve"
+        );
+        assert_eq!(
+            sanitized_user_question_option_label("Approve (Recommended)"),
+            "Approve"
+        );
+        assert!(!user_question_label_has_recommended_marker(
+            "Approve(Recommended)"
+        ));
+    }
+
+    fn question(
+        kind: HarnessQuestionKind,
+        options: Vec<UserQuestionOption>,
+    ) -> HarnessUserQuestion {
+        HarnessUserQuestion {
+            explain: Some(ExplainIdentity::new(false)),
+            question: "Choose".into(),
+            options,
+            kind,
+            restored_indices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn auto_answer_resolver_enforces_recommended_single_and_multi_selection() {
+        let single = question(
+            HarnessQuestionKind::Clarification,
+            vec![option("Alpha", "", false), option("Beta", "", false)],
+        );
+        assert!(resolve_recommended_auto_answer(&single, false, None).is_none());
+
+        let ok = question(
+            HarnessQuestionKind::CodexAppServerUserInput,
+            vec![option("Alpha", "", true), option("Beta", "", false)],
+        );
+        let selection = resolve_recommended_auto_answer(&ok, false, None).unwrap();
+        assert_eq!(selection.selected_index, 0);
+        assert_eq!(selection.payload["index"], json!(1));
+        assert_eq!(selection.payload["answer"], json!("Alpha"));
+        let live = selection.to_live_answer(Some("token"));
+        assert_eq!(live.answer["acpRequest"], json!("token"));
+        assert_eq!(live.selected_index, 0);
+
+        let ambiguous = question(
+            HarnessQuestionKind::CodexAppServerUserInput,
+            vec![option("Alpha", "", true), option("Beta", "", true)],
+        );
+        assert!(resolve_recommended_auto_answer(&ambiguous, false, None).is_none());
+
+        let multi = question(
+            HarnessQuestionKind::MuseInput {
+                other_index: Some(2),
+                multi: true,
+            },
+            vec![
+                option("One", "", true),
+                option("Two", "", true),
+                option("Other", "", false),
+                option("Three", "", false),
+            ],
+        );
+        let selection = resolve_recommended_auto_answer(&multi, false, Some((1, 2))).unwrap();
+        assert_eq!(selection.selected_indices, vec![0, 1]);
+        assert_eq!(selection.payload["indices"], json!([1, 2]));
+        assert_eq!(selection.payload["answers"], json!(["One", "Two"]));
+        assert!(resolve_recommended_auto_answer(&multi, false, Some((1, 1))).is_none());
+        assert!(resolve_recommended_auto_answer(&multi, true, Some((1, 2))).is_none());
+
+        for kind in [
+            HarnessQuestionKind::CodexAppServerApproval,
+            HarnessQuestionKind::AcpPermission,
+            HarnessQuestionKind::MusePermission,
+            HarnessQuestionKind::CodexUpdate,
+            HarnessQuestionKind::AcpForm,
+        ] {
+            let q = question(kind, vec![option("Yes", "", true), option("No", "", false)]);
+            assert!(
+                resolve_recommended_auto_answer(&q, false, None).is_none(),
+                "{kind:?}"
+            );
+        }
+
+        let free_text = question(
+            HarnessQuestionKind::CodexAppServerUserInput,
+            vec![UserQuestionOption {
+                label: "Answer".into(),
+                description: USER_QUESTION_NOTES_DESCRIPTION.into(),
+                recommended: true,
+            }],
+        );
+        assert!(resolve_recommended_auto_answer(&free_text, false, None).is_none());
+
+        let mut retry = ok.clone();
+        retry.explain.as_mut().unwrap().retry = true;
+        assert!(resolve_recommended_auto_answer(&retry, false, None).is_none());
+
+        let mut keep = ok.clone();
+        keep.explain.as_mut().unwrap().keep_index = Some(1);
+        assert!(resolve_recommended_auto_answer(&keep, false, None).is_none());
+    }
+
+    #[test]
+    fn exchange_auto_labels_answer_and_sets_auto_payload() {
+        let identity = ExplainIdentity::new(false);
+        let manual = exchange(&identity, "Question?", Some("Answer"), false);
+        assert!(manual.body().contains("> **You** Answer"));
+        let crate::artifacts::TranscriptEvent::ToolCall { params, .. } = manual else {
+            panic!("expected tool call");
+        };
+        assert!(params.get("auto").is_none());
+
+        let auto = exchange_auto(&identity, "Question?", "Answer");
+        assert_eq!(
+            auto.body(),
+            "> **Model** Question?\n>\n> **Auto (recommended)** Answer\n"
+        );
+        let crate::artifacts::TranscriptEvent::ToolCall { params, .. } = auto else {
+            panic!("expected tool call");
+        };
+        assert_eq!(params["auto"], json!(true));
+        assert_eq!(params["answer"], json!("Answer"));
+
+        let mut secret = ExplainIdentity::new(false);
+        secret.secret = true;
+        let redacted = exchange_auto(&secret, "Question?", "private");
+        assert!(redacted.body().contains("[REDACTED]"));
+        assert!(
+            !crate::artifacts::encode_transcript_event(&redacted)
+                .unwrap()
+                .contains("private")
+        );
     }
 
     #[test]

@@ -5068,6 +5068,16 @@ impl TuiApp {
                 self.request_workflow_refresh(false);
                 return;
             }
+            TaskEvent::Harness(
+                crate::harness_adapters::HarnessStreamEvent::AutoAnsweredQuestion { .. },
+            ) => {
+                if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                    active.last_activity_at = Some(OffsetDateTime::now_utc());
+                }
+                self.status_message =
+                    Some("Auto-answered question with recommended choice".to_owned());
+                return;
+            }
             TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Selection {
                 ..
             }) => {
@@ -5733,6 +5743,7 @@ fn task_event_batch_bytes(event: &TaskEvent) -> usize {
             .saturating_add(std::mem::size_of::<StepUsageMetrics>()),
         TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion { .. }
+            | crate::harness_adapters::HarnessStreamEvent::AutoAnsweredQuestion { .. }
             | crate::harness_adapters::HarnessStreamEvent::RateLimit { .. },
         )
         | TaskEvent::TranscriptAdvanced { .. }

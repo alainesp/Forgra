@@ -1322,6 +1322,7 @@ impl GraphExecutionSettings {
         options.refactor_minimum = self.harness_config.refactor.minimum_difficulty;
         options.subtasks_minimum = self.harness_config.subtasks.minimum_difficulty;
         options.plan_classification_enabled = self.harness_config.classification.enabled;
+        options.question_auto_answer = self.harness_config.questions.auto_answer;
         options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
         for step in graph.steps() {
             if options.uses_explain() {
@@ -2520,12 +2521,51 @@ fn record_harness_invocation_event(
         return Ok(());
     }
     if invocation_step_id == difficulty::INVOCATION
-        && matches!(event, HarnessStreamEvent::UserQuestion { .. })
+        && matches!(
+            event,
+            HarnessStreamEvent::UserQuestion { .. }
+                | HarnessStreamEvent::AutoAnsweredQuestion { .. }
+        )
     {
         return Err(difficulty::ProviderError(anyhow!(
             "unexpected question during classification"
         ))
         .into());
+    }
+    if let HarnessStreamEvent::AutoAnsweredQuestion {
+        question, answer, ..
+    } = &event
+    {
+        // Keep earlier provider output ahead of the exchange in the transcript.
+        flush_harness_event_formatter(
+            store,
+            control,
+            transcript_step_id,
+            transcript_attempt,
+            stream_capture,
+            stream_formatter,
+            event_batcher,
+        )?;
+        flush_harness_event_batcher(
+            store,
+            control,
+            transcript_step_id,
+            transcript_attempt,
+            stream_capture,
+            event_batcher,
+        )?;
+        record_auto_answered_question(
+            store,
+            parent_step_id,
+            invocation_step_id != parent_step_id,
+            Some(control),
+            transcript_step_id,
+            transcript_attempt,
+            question,
+            answer,
+        )?;
+        forward_harness_event(control, event);
+        return Ok(());
     }
     // Auxiliary invocations (e.g. conflict resolution) belong to the live workflow step.
     if let HarnessStreamEvent::RateLimit { step_id, .. }
@@ -4799,6 +4839,7 @@ impl TaskRunner {
                         cancellation_token: control.cancellation_token.clone(),
                         attempt,
                         live_answer_receiver,
+                        question_auto_answer: options.run_options.question_auto_answer,
                     },
                     HarnessExecutionOutput::new(
                         Some(event_sender),
@@ -7377,7 +7418,8 @@ impl TaskRunner {
                 permission: PermissionPosture::WorkspaceWrite,
                 options: profile.harness_options(),
                 execution: HarnessExecution::new(
-                    HarnessExecutionControl::new(control.cancellation_token.clone(), attempt),
+                    HarnessExecutionControl::new(control.cancellation_token.clone(), attempt)
+                        .with_question_auto_answer(options.run_options.question_auto_answer),
                     HarnessExecutionOutput::default(),
                     HarnessExecutionWorkspace::new(
                         options.codex_process_owner.clone(),
@@ -7555,7 +7597,8 @@ impl TaskRunner {
                 permission: PermissionPosture::ReadOnly,
                 options: harness_options.clone(),
                 execution: HarnessExecution::new(
-                    HarnessExecutionControl::new(control.cancellation_token.clone(), attempt),
+                    HarnessExecutionControl::new(control.cancellation_token.clone(), attempt)
+                        .with_question_auto_answer(options.run_options.question_auto_answer),
                     HarnessExecutionOutput::new(
                         None,
                         Some(store.stdout_path(&step.id)),
@@ -8338,6 +8381,91 @@ fn append_question_event(
     Ok(())
 }
 
+fn queue_auto_answer_selection(
+    question: &crate::harness_adapters::HarnessUserQuestion,
+) -> Option<crate::user_questions::AutoAnswerSelection> {
+    if question.kind.is_muse() {
+        return None;
+    }
+    let sensitive = question.explain.as_ref().is_some_and(|e| e.secret);
+    crate::user_questions::resolve_recommended_auto_answer(question, sensitive, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_auto_answered_question(
+    store: &ArtifactStore,
+    step_id: &str,
+    resolver: bool,
+    control: Option<&TaskControl>,
+    transcript_step: &str,
+    attempt: u32,
+    question: &crate::harness_adapters::HarnessUserQuestion,
+    answer: &HarnessLiveAnswer,
+) -> Result<()> {
+    let mut question = question.clone();
+    ensure_question_identity(&mut question);
+    let (event, _) = crate::user_questions::auto_answer_exchange(&question, answer);
+    append_question_event(store, control, transcript_step, attempt, event)?;
+    let kind = answer_kind_for_harness_question(question.kind);
+    let kind = if resolver && kind == StepUserAnswerKind::Clarification {
+        StepUserAnswerKind::ResolverClarification
+    } else {
+        kind
+    };
+    let value = if question.kind.is_muse() {
+        Value::String("Muse decision recorded".into())
+    } else {
+        answer.answer.clone()
+    };
+    store.append_step_user_answer_with_kind(step_id, &question.question, value, kind)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_auto_answered_batch(
+    store: &ArtifactStore,
+    metadata: &TaskMetadata,
+    step_id: &str,
+    resolver_invocation: Option<&str>,
+    attempt: u32,
+    control: Option<&TaskControl>,
+    transcript_step: &str,
+    batch: HarnessQuestionBatch,
+) -> Result<Option<HarnessQuestionBatch>> {
+    let auto = metadata
+        .runtime_options
+        .as_ref()
+        .is_some_and(|options| options.question_auto_answer.auto_answers_recommended());
+    if !auto {
+        return Ok(Some(batch));
+    }
+    let mut questions = std::iter::once(batch.first)
+        .chain(batch.remaining)
+        .collect::<std::collections::VecDeque<_>>();
+    while let Some(front) = questions.front() {
+        let Some(selection) = queue_auto_answer_selection(front) else {
+            break;
+        };
+        let question = questions.pop_front().expect("front question");
+        let answer = selection.to_live_answer(None);
+        record_auto_answered_question(
+            store,
+            step_id,
+            resolver_invocation.is_some(),
+            control,
+            transcript_step,
+            attempt,
+            &question,
+            &answer,
+        )?;
+    }
+    let first = questions.pop_front();
+    Ok(first.map(|first| HarnessQuestionBatch {
+        first,
+        remaining: questions,
+    }))
+}
+
 fn queue_harness_user_question(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -8349,6 +8477,32 @@ fn queue_harness_user_question(
     let mut batch = batch;
     for q in std::iter::once(&mut batch.first).chain(&mut batch.remaining) {
         ensure_question_identity(q);
+    }
+    if !live {
+        let attempt = metadata
+            .step(&step.id)
+            .map(|step| step.attempts)
+            .unwrap_or_default();
+        let Some(drained) = drain_auto_answered_batch(
+            store,
+            metadata,
+            &step.id,
+            (invocation != step.id).then_some(invocation),
+            attempt,
+            None,
+            &step.id,
+            batch,
+        )?
+        else {
+            store.remove_question(&step.id)?;
+            metadata.update_step(&step.id, |step_meta| {
+                step_meta.status = StepStatus::Running;
+                step_meta.error = None;
+                step_meta.pending_question = None;
+            })?;
+            return Ok(StepDisposition::ReworkFrom(step.id.clone()));
+        };
+        batch = drained;
     }
     let queued = QueuedUserQuestion {
         explain: batch.first.explain,
@@ -11778,6 +11932,7 @@ fn record_and_forward_batched_harness_events(
             }
             HarnessStreamEvent::Progress { .. }
             | HarnessStreamEvent::UserQuestion { .. }
+            | HarnessStreamEvent::AutoAnsweredQuestion { .. }
             | HarnessStreamEvent::RateLimit { .. }
             | HarnessStreamEvent::Selection { .. }
             | HarnessStreamEvent::Usage { .. } => {}
@@ -11877,6 +12032,7 @@ fn record_and_forward_harness_event(
         }
         progress @ HarnessStreamEvent::Progress { .. } => forward_harness_event(control, progress),
         immediate @ (HarnessStreamEvent::UserQuestion { .. }
+        | HarnessStreamEvent::AutoAnsweredQuestion { .. }
         | HarnessStreamEvent::RateLimit { .. }) => {
             flush_harness_event_formatter(
                 store,
@@ -12329,7 +12485,27 @@ pub(crate) fn answer_user_step_if_current(
                     )?;
                 }
             }
-            if let Some(next) = queued.remaining.pop_front() {
+            let auto_enabled = metadata
+                .runtime_options
+                .as_ref()
+                .is_some_and(|options| options.question_auto_answer.auto_answers_recommended());
+            let mut pending_next = queued.remaining.pop_front();
+            while let Some(next) = pending_next.take() {
+                if auto_enabled && let Some(selection) = queue_auto_answer_selection(&next) {
+                    let answer = selection.to_live_answer(None);
+                    record_auto_answered_question(
+                        &store,
+                        &step.id,
+                        queued.resolver_invocation.is_some(),
+                        None,
+                        &step.id,
+                        attempt,
+                        &next,
+                        &answer,
+                    )?;
+                    pending_next = queued.remaining.pop_front();
+                    continue;
+                }
                 if let Some(id) = next.explain.as_deref() {
                     append_question_event(
                         &store,

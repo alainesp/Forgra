@@ -22,10 +22,81 @@ pub(crate) struct AcpDialog {
 }
 
 fn option(label: &str, description: &str) -> UserQuestionOption {
+    option_with_recommended(label, description, false)
+}
+
+fn option_with_recommended(
+    label: &str,
+    description: &str,
+    recommended: bool,
+) -> UserQuestionOption {
     UserQuestionOption {
         label: label.into(),
         description: description.into(),
-        recommended: false,
+        recommended,
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("This question needs user input")]
+pub(crate) struct AutoAnswerNeedsUserInput;
+
+/// Recommended answers given while a form is filled in. They are reported
+/// only after the whole form is accepted, so a validation retry (which then
+/// asks the user) never leaves a phantom `Auto (recommended)` exchange.
+struct AutoAnswers {
+    enabled: bool,
+    accepted: Vec<(String, HarnessUserQuestion, HarnessLiveAnswer)>,
+}
+
+impl AutoAnswers {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            accepted: Vec::new(),
+        }
+    }
+
+    /// Uses the recommended choice for an eligible field, otherwise asks.
+    async fn answer<F, Fut>(
+        &mut self,
+        key: &str,
+        question: HarnessUserQuestion,
+        sensitive: bool,
+        ask: &mut F,
+    ) -> Result<HarnessLiveAnswer>
+    where
+        F: FnMut(HarnessUserQuestion) -> Fut,
+        Fut: Future<Output = Result<HarnessLiveAnswer>>,
+    {
+        self.forget(key);
+        if self.enabled
+            && let Some(selection) =
+                crate::user_questions::resolve_recommended_auto_answer(&question, sensitive, None)
+        {
+            let answer = selection.to_live_answer(None);
+            self.accepted
+                .push((key.to_owned(), question, answer.clone()));
+            return Ok(answer);
+        }
+        ask(question).await
+    }
+
+    /// Drops a field's auto-answer after its value was rejected.
+    fn forget(&mut self, key: &str) {
+        self.accepted.retain(|(existing, _, _)| existing != key);
+    }
+
+    fn finish<A>(self, on_auto: &mut A, reply: DialogAnswer) -> Result<DialogAnswer>
+    where
+        A: FnMut(HarnessUserQuestion, HarnessLiveAnswer) -> Result<()>,
+    {
+        if matches!(reply, DialogAnswer::Reply(_)) {
+            for (_, question, answer) in self.accepted {
+                on_auto(question, answer)?;
+            }
+        }
+        Ok(reply)
     }
 }
 
@@ -125,7 +196,11 @@ impl AcpDialog {
                     key: field.id,
                     companion: Some(field.other_id),
                     prompt: field.prompt.to_owned(),
-                    choices: field.choices,
+                    choices: field
+                        .choices
+                        .into_iter()
+                        .map(|(label, value, _)| (label, value))
+                        .collect(),
                 });
             }
         } else if let Some(properties) = schema["properties"].as_object() {
@@ -149,7 +224,11 @@ impl AcpDialog {
                     key: key.clone(),
                     prompt: prompt.to_owned(),
                     companion: companion(key).cloned(),
-                    choices: form_field_presentation(field, definition, &form).choices,
+                    choices: form_field_presentation(field, definition, &form)
+                        .choices
+                        .into_iter()
+                        .map(|(label, value, _)| (label, value))
+                        .collect(),
                 });
             }
         }
@@ -286,10 +365,25 @@ impl AcpDialog {
         }))
     }
 
-    pub async fn interact<F, Fut>(&self, mut ask: F) -> Result<DialogAnswer>
+    #[cfg(test)]
+    pub async fn interact<F, Fut>(&self, ask: F) -> Result<DialogAnswer>
     where
         F: FnMut(HarnessUserQuestion) -> Fut,
         Fut: Future<Output = Result<HarnessLiveAnswer>>,
+    {
+        self.interact_with_policy(false, ask, |_, _| Ok(())).await
+    }
+
+    pub(crate) async fn interact_with_policy<F, Fut, A>(
+        &self,
+        auto_answer: bool,
+        mut ask: F,
+        mut on_auto: A,
+    ) -> Result<DialogAnswer>
+    where
+        F: FnMut(HarnessUserQuestion) -> Fut,
+        Fut: Future<Output = Result<HarnessLiveAnswer>>,
+        A: FnMut(HarnessUserQuestion, HarnessLiveAnswer) -> Result<()>,
     {
         if self.question.kind == HarnessQuestionKind::AcpPermission {
             if self.question.options.is_empty() {
@@ -300,18 +394,19 @@ impl AcpDialog {
                 self.reply_permission(answer.selected_index)?,
             ));
         }
+        let auto_answer = auto_answer && self.question.kind != HarnessQuestionKind::AcpForm;
         let schema = &self.params["requestedSchema"];
         let form = FormSchema::compile(schema)?;
         let validator = &form.validator;
         if self.opencode
             && let Some(fields) = opencode::fields(schema, &form)
         {
-            return opencode::interact(self, &form, fields, ask).await;
+            return opencode::interact(self, &form, fields, auto_answer, ask, on_auto).await;
         }
         if !self.opencode
             && let Some(questions) = ask_question_fields(schema, &form)
         {
-            return answer_ask_questions(validator, questions, ask).await;
+            return answer_ask_questions(validator, questions, auto_answer, ask, on_auto).await;
         }
         // Generic forms also carry the sensitivity signal used by chat transcripts.
         // Check the entire schema, including custom answer fields and references.
@@ -362,6 +457,7 @@ impl AcpDialog {
         let mut index = 0;
         let mut error = String::new();
         let mut navigation = FormNavigation::default();
+        let mut auto = AutoAnswers::new(auto_answer);
         loop {
             if index == field_count {
                 match navigation.validate(
@@ -370,7 +466,7 @@ impl AcpDialog {
                     entries.iter().map(|(id, _)| id.as_str()),
                     sensitive,
                 ) {
-                    Ok(answer) => return Ok(answer),
+                    Ok(answer) => return auto.finish(&mut on_auto, answer),
                     Err((field, message)) => {
                         index = field;
                         error = message;
@@ -395,7 +491,7 @@ impl AcpDialog {
             let choices = presentation.choices;
             let mut options = choices
                 .iter()
-                .map(|(label, _)| option(label, ""))
+                .map(|(label, _, recommended)| option_with_recommended(label, "", *recommended))
                 .collect::<Vec<_>>();
             let other_index = presentation.custom.then(|| {
                 let index = options.len();
@@ -447,7 +543,7 @@ impl AcpDialog {
             let mut retry = field_error.is_some() && navigation.targeted;
             let mut current_prompt = prompt(field_error);
             loop {
-                let answer = ask(HarnessUserQuestion {
+                let question = HarnessUserQuestion {
                     explain: Some({
                         let mut identity = identity(field_count > 1);
                         identity.keep_index = keep;
@@ -468,8 +564,8 @@ impl AcpDialog {
                     },
                     question: current_prompt.clone(),
                     options: options.clone(),
-                })
-                .await?;
+                };
+                let answer = auto.answer(id, question, sensitive, &mut ask).await?;
                 if navigation.keep(keep, &answer) {
                     error.clear();
                     break;
@@ -490,7 +586,7 @@ impl AcpDialog {
                     let mut selected = Vec::with_capacity(indices.len());
                     let mut valid = true;
                     for index in indices {
-                        let Some((_, value)) = choices.get(index) else {
+                        let Some((_, value, _)) = choices.get(index) else {
                             valid = false;
                             break;
                         };
@@ -547,7 +643,7 @@ impl AcpDialog {
                             });
                             let object = candidate.as_object_mut().unwrap();
                             object.remove(id);
-                            if required && let Some((_, first)) = choices.first() {
+                            if required && let Some((_, first, _)) = choices.first() {
                                 object.insert(id.clone(), first.clone());
                             }
                             object.insert(companion.to_owned(), json!(notes));
@@ -566,6 +662,7 @@ impl AcpDialog {
                     }
                 };
                 if !accepted {
+                    auto.forget(id);
                     retry = true;
                     current_prompt = prompt(Some(&format!("Enter a value matching {field}.")));
                     continue;
@@ -576,6 +673,7 @@ impl AcpDialog {
                     .iter_errors(&candidate)
                     .any(|error| error.schema_path.as_str().starts_with("/properties/"))
                 {
+                    auto.forget(id);
                     retry = true;
                     current_prompt = prompt(Some(&format!("Enter a value matching {field}.")));
                     continue;
@@ -585,6 +683,24 @@ impl AcpDialog {
                 break;
             }
             index = navigation.next(index, field_count);
+        }
+    }
+
+    pub(crate) async fn auto_answer_only<A>(&self, on_auto: A) -> Result<Option<DialogAnswer>>
+    where
+        A: FnMut(HarnessUserQuestion, HarnessLiveAnswer) -> Result<()>,
+    {
+        match self
+            .interact_with_policy(
+                true,
+                |_| async { Err(AutoAnswerNeedsUserInput.into()) },
+                on_auto,
+            )
+            .await
+        {
+            Ok(answer) => Ok(Some(answer)),
+            Err(error) if error.is::<AutoAnswerNeedsUserInput>() => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
@@ -626,7 +742,7 @@ struct AskQuestionField<'a> {
     id: String,
     other_id: String,
     prompt: &'a str,
-    choices: Vec<(String, Value)>,
+    choices: Vec<(String, Value, bool)>,
 }
 
 fn sensitive_schema<'a>(field: &'a Value, form: &'a FormSchema) -> bool {
@@ -732,7 +848,7 @@ fn ask_question_fields<'a>(
                         names.len() != choices.len() || names.iter().any(|name| !name.is_string())
                     })
                 })
-                || choices.iter().any(|(label, value)| {
+                || choices.iter().any(|(label, value, _)| {
                     label.trim().is_empty() || value.is_array() || value.is_object()
                 })
             {
@@ -740,7 +856,7 @@ fn ask_question_fields<'a>(
             }
             // Without Skip, each pair needs a known valid answer. A single
             // suggestion may fall short of the batch minimum checked above.
-            if !choices.iter().any(|(_, value)| {
+            if !choices.iter().any(|(_, value, _)| {
                 form.validator
                     .iter_errors(&json!({(id.as_str()): value}))
                     .all(|error| {
@@ -763,25 +879,28 @@ fn ask_question_fields<'a>(
         .collect()
 }
 
-async fn answer_ask_questions<F, Fut>(
+async fn answer_ask_questions<F, Fut, A>(
     validator: &jsonschema::Validator,
     fields: Vec<AskQuestionField<'_>>,
+    auto_answer: bool,
     mut ask: F,
+    mut on_auto: A,
 ) -> Result<DialogAnswer>
 where
     F: FnMut(HarnessUserQuestion) -> Fut,
     Fut: Future<Output = Result<HarnessLiveAnswer>>,
+    A: FnMut(HarnessUserQuestion, HarnessLiveAnswer) -> Result<()>,
 {
     let mut content = json!({});
     let mut remaining = fields.iter();
+    let mut auto = AutoAnswers::new(auto_answer);
     loop {
         let (field, validation_error) = if let Some(field) = remaining.next() {
             (field, None)
         } else {
             let Err(error) = validator.validate(&content) else {
-                return Ok(DialogAnswer::Reply(
-                    json!({"action":"accept","content":content}),
-                ));
+                let reply = DialogAnswer::Reply(json!({"action":"accept","content":content}));
+                return auto.finish(&mut on_auto, reply);
             };
             let property = error.instance_path.as_str().strip_prefix('/');
             let field = fields
@@ -796,7 +915,7 @@ where
         let mut options: Vec<_> = field
             .choices
             .iter()
-            .map(|(label, _)| option(label, ""))
+            .map(|(label, _, recommended)| option_with_recommended(label, "", *recommended))
             .collect();
         let other_index = options.len();
         options.push(option("Other", "Write your own answer"));
@@ -824,8 +943,10 @@ where
                 .push_str(&format!("\nForm validation failed: {error}"));
         }
         loop {
-            let answer = ask(question.clone()).await?;
-            if let Some((_, value)) = field.choices.get(answer.selected_index) {
+            let answer = auto
+                .answer(&field.id, question.clone(), field.sensitive, &mut ask)
+                .await?;
+            if let Some((_, value, _)) = field.choices.get(answer.selected_index) {
                 values.insert(field.id.clone(), value.clone());
                 break;
             }
@@ -834,6 +955,7 @@ where
             }
             let notes = answer.notes.as_deref().unwrap_or_default().trim();
             if notes.is_empty() {
+                auto.forget(&field.id);
                 if let Some(id) = &mut question.explain {
                     id.id = uuid::Uuid::new_v4();
                     id.retry = true;
@@ -1124,7 +1246,7 @@ fn auto_permission_decision(tool: &Value, cwd: &Utf8Path) -> Option<bool> {
 }
 
 struct FormFieldPresentation {
-    choices: Vec<(String, Value)>,
+    choices: Vec<(String, Value, bool)>,
     custom: bool,
     string_custom: bool,
     multi: bool,
@@ -1343,7 +1465,16 @@ impl FormNavigation {
     }
 }
 
-fn form_choices(field: &Value, form: &FormSchema) -> Vec<(String, Value)> {
+fn form_choice_recommended(alternative: &Value, form: &FormSchema) -> bool {
+    ["recommended", "isRecommended", "is_recommended"]
+        .iter()
+        .any(|key| {
+            form.definitions(alternative)
+                .any(|definition| definition.get(*key).and_then(Value::as_bool) == Some(true))
+        })
+}
+
+fn form_choices(field: &Value, form: &FormSchema) -> Vec<(String, Value, bool)> {
     if let Some(options) = field["oneOf"]
         .as_array()
         .or_else(|| field["anyOf"].as_array())
@@ -1352,7 +1483,11 @@ fn form_choices(field: &Value, form: &FormSchema) -> Vec<(String, Value)> {
             .iter()
             .filter_map(|alternative| {
                 let hint = |key: &str| form.definitions(alternative).find_map(|v| v.get(key));
-                Some((hint("title")?.as_str()?.into(), hint("const")?.clone()))
+                Some((
+                    hint("title")?.as_str()?.into(),
+                    hint("const")?.clone(),
+                    form_choice_recommended(alternative, form),
+                ))
             })
             .collect();
     }
@@ -1369,14 +1504,15 @@ fn form_choices(field: &Value, form: &FormSchema) -> Vec<(String, Value)> {
                         .map(str::to_owned)
                         .unwrap_or_else(|| v.to_string()),
                     v.clone(),
+                    false,
                 )
             })
             .collect();
     }
     if field["type"] == "boolean" {
         return vec![
-            ("Yes".into(), Value::Bool(true)),
-            ("No".into(), Value::Bool(false)),
+            ("Yes".into(), Value::Bool(true), false),
+            ("No".into(), Value::Bool(false), false),
         ];
     }
     Vec::new()

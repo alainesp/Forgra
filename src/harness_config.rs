@@ -127,6 +127,7 @@ pub struct ForgraConfig {
     pub refactor: RefactorConfig,
     pub subtasks: SubtasksConfig,
     pub classification: ClassificationConfig,
+    pub questions: QuestionsConfig,
     pub review: ReviewConfig,
     // Runtime-only: populated from the project's validated TUI preference.
     pub(crate) model_preset: ModelPreset,
@@ -369,6 +370,8 @@ struct RawForgraConfig {
     subtasks: SubtasksConfig,
     #[serde(default, deserialize_with = "crate::json_object::deserialize_object")]
     classification: ClassificationConfig,
+    #[serde(default, deserialize_with = "crate::json_object::deserialize_object")]
+    questions: QuestionsConfig,
     #[serde(default)]
     review: ReviewConfig,
 }
@@ -512,6 +515,7 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
         refactor: raw.refactor,
         subtasks: raw.subtasks,
         classification: raw.classification,
+        questions: raw.questions,
         model_preset: ModelPreset::default(),
     })
 }
@@ -829,6 +833,49 @@ pub(crate) fn update_classification_enabled(base: &Utf8Path, enabled: bool) -> R
     let (mut root, _) = read_mutable_config_root(&path)?;
     required_config_object(&mut root, "classification")?
         .insert("enabled".into(), serde_json::json!(enabled));
+    write_config_root(&path, &root)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelQuestionMode {
+    #[default]
+    WaitForUser,
+    Recommended,
+}
+
+impl ModelQuestionMode {
+    pub const ALL: [Self; 2] = [Self::WaitForUser, Self::Recommended];
+
+    /// Takes a reference so serde's `skip_serializing_if` can call it.
+    pub fn is_wait_for_user(&self) -> bool {
+        *self == Self::WaitForUser
+    }
+
+    pub fn auto_answers_recommended(self) -> bool {
+        self == Self::Recommended
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::WaitForUser => "Wait for user",
+            Self::Recommended => "Use recommended",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionsConfig {
+    #[serde(default)]
+    pub auto_answer: ModelQuestionMode,
+}
+
+pub(crate) fn update_question_auto_answer(base: &Utf8Path, mode: ModelQuestionMode) -> Result<()> {
+    let path = config_path(base);
+    let (mut root, _) = read_mutable_config_root(&path)?;
+    required_config_object(&mut root, "questions")?
+        .insert("auto_answer".into(), serde_json::json!(mode));
     write_config_root(&path, &root)
 }
 
@@ -5341,5 +5388,67 @@ mod tests {
         assert_eq!(codex.harness, HarnessKind::Antigravity);
         assert_eq!(codex.model, None);
         assert_eq!(codex.effort, None);
+    }
+
+    #[test]
+    fn model_question_mode_defaults_parses_strictly_and_updates_atomically() {
+        assert_eq!(
+            ForgraConfig::default().questions.auto_answer,
+            ModelQuestionMode::WaitForUser
+        );
+        for (text, expected) in [
+            (
+                r#"{"questions":{"auto_answer":"wait_for_user"}}"#,
+                ModelQuestionMode::WaitForUser,
+            ),
+            (
+                r#"{"questions":{"auto_answer":"recommended"}}"#,
+                ModelQuestionMode::Recommended,
+            ),
+            (r#"{}"#, ModelQuestionMode::WaitForUser),
+            (r#"{"questions":{}}"#, ModelQuestionMode::WaitForUser),
+        ] {
+            assert_eq!(
+                parse_forgra_config(text).unwrap().questions.auto_answer,
+                expected
+            );
+        }
+        for invalid in [
+            r#"{"questions":null}"#,
+            r#"{"questions":[]}"#,
+            r#"{"questions":{"auto_answer":"bogus"}}"#,
+            r#"{"questions":{"auto_answer":true}}"#,
+            r#"{"questions":{"unknown":1}}"#,
+        ] {
+            assert!(parse_forgra_config(invalid).is_err(), "{invalid}");
+        }
+
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        crate::artifacts::write_atomic_text(
+            &path,
+            r#"{"replan":{"minimum_difficulty":"xhigh"},"queue":{"tests":[["cargo","test"]]}}"#,
+        )
+        .unwrap();
+        update_question_auto_answer(&root, ModelQuestionMode::Recommended).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["questions"]["auto_answer"], "recommended");
+        assert_eq!(saved["replan"]["minimum_difficulty"], "xhigh");
+        assert_eq!(
+            saved["queue"]["tests"],
+            serde_json::json!([["cargo", "test"]])
+        );
+        assert_eq!(
+            load_forgra_config(&root).0.questions.auto_answer,
+            ModelQuestionMode::Recommended
+        );
+
+        let before = fs::read_to_string(&path).unwrap();
+        fs::write(&path, r#"{"questions":{"auto_answer":"bogus"}}"#).unwrap();
+        let invalid_before = fs::read_to_string(&path).unwrap();
+        assert!(update_question_auto_answer(&root, ModelQuestionMode::WaitForUser).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid_before);
+        fs::write(&path, before).unwrap();
     }
 }

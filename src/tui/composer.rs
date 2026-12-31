@@ -1425,6 +1425,11 @@ pub(super) struct InteractiveLaunchOptions {
     pub(super) preset: InteractivePreset,
     pub(super) harness_options: HarnessOptions,
     pub(super) image_attachments: Vec<HarnessImageAttachment>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::harness_config::ModelQuestionMode::is_wait_for_user"
+    )]
+    pub(super) question_auto_answer: crate::harness_config::ModelQuestionMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9438,6 +9443,7 @@ impl TuiApp {
                 config,
             ),
             image_attachments: vec![],
+            question_auto_answer: self.forgra_config.questions.auto_answer,
         };
         if !compact && harness.is_acp() {
             let effective = self.effective_composer_target_config(harness, preset);
@@ -9787,6 +9793,7 @@ impl TuiApp {
             preset,
             harness_options,
             image_attachments: Vec::new(),
+            question_auto_answer: self.forgra_config.questions.auto_answer,
         };
         if let SubmissionIntent::Review(target) = &intent {
             self.resolve_review_target_config(selected_harness, &mut options, &config);
@@ -10077,6 +10084,7 @@ impl TuiApp {
             preset,
             harness_options,
             image_attachments: Vec::new(),
+            question_auto_answer: self.forgra_config.questions.auto_answer,
         };
         let checked = options
             .capture_permissions(cwd, harness, composer)

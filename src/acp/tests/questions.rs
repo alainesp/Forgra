@@ -1,6 +1,64 @@
 use super::*;
 
 #[tokio::test]
+async fn auto_answer_uses_recommended_choice_and_falls_back_on_schema_failure() {
+    let schema = json!({
+        "type":"object",
+        "properties":{
+            "mode":{
+                "title":"Mode",
+                "oneOf":[
+                    {"title":"Alpha","const":"a","recommended":true},
+                    {"title":"Beta","const":"b"}
+                ]
+            }
+        }
+    });
+    let dialog = form_dialog(&schema);
+    let mut auto = Vec::new();
+    let result = dialog
+        .auto_answer_only(|q, a| {
+            auto.push((q.question.clone(), a.answer.clone()));
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(result, DialogAnswer::Reply(v) if v == json!({"action":"accept","content":{"mode":"a"}}))
+    );
+    assert_eq!(auto.len(), 1);
+    assert!(auto[0].0.contains("Mode"));
+
+    let invalid_schema = json!({
+        "type":"object",
+        "properties":{
+            "tags":{
+                "title":"Tags",
+                "type":"array",
+                "maxItems":1,
+                "items":{
+                    "oneOf":[
+                        {"title":"One","const":"one","recommended":true},
+                        {"title":"Two","const":"two","isRecommended":true}
+                    ]
+                }
+            }
+        }
+    });
+    let mut auto = Vec::new();
+    let paused = form_dialog(&invalid_schema)
+        .auto_answer_only(|q, a| {
+            auto.push((q.question.clone(), a.answer.clone()));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(paused.is_none());
+    assert!(auto.is_empty());
+}
+
+#[tokio::test]
 async fn mixed_choices_keep_typed_values_and_root_definitions() {
     let schema = json!({
         "type":"object",

@@ -29,6 +29,28 @@ impl TuiApp {
         choices
     }
 
+    pub(in crate::tui) fn set_question_auto_answer(
+        &mut self,
+        mode: crate::harness_config::ModelQuestionMode,
+    ) {
+        if !self.ensure_workspace_owner("update settings") {
+            return;
+        }
+        match crate::harness_config::update_question_auto_answer(&self.state_dir, mode) {
+            Ok(()) => {
+                self.invalidate_config_inputs();
+                let (config, _warning) = load_forgra_config(&self.state_dir);
+                self.forgra_config = config;
+                self.status_message =
+                    Some(format!("model questions set to {}", mode.display_label()));
+                self.error_message = None;
+            }
+            Err(error) => {
+                self.error_message = Some(format!("Forgra config save failed: {error:#}"));
+            }
+        }
+    }
+
     pub(super) fn enable_harness_in_settings(
         &mut self,
         role: HarnessRole,

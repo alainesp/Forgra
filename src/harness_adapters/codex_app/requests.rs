@@ -8,30 +8,109 @@ use crate::codex_process_pool::CodexPooledClient;
 use crate::harness_output::BoundedTextTail;
 use serde_json::json;
 
+/// Selection for an eligible question when `Use recommended` is enabled.
+/// Codex questions always carry an identity; secret ones never auto-answer.
+fn codex_auto_selection(
+    request: &HarnessRequest,
+    question: &HarnessUserQuestion,
+) -> Option<crate::user_questions::AutoAnswerSelection> {
+    if !request
+        .execution
+        .control
+        .question_auto_answer
+        .auto_answers_recommended()
+        || question
+            .explain
+            .as_ref()
+            .is_none_or(|explain| explain.secret)
+    {
+        return None;
+    }
+    crate::user_questions::resolve_recommended_auto_answer(question, false, None)
+}
+
+/// Records the auto-answer and returns the Codex reply text.
+fn codex_auto_answer(
+    request: &HarnessRequest,
+    question: HarnessUserQuestion,
+    selection: &crate::user_questions::AutoAnswerSelection,
+) -> Result<String> {
+    let live = selection.to_live_answer(None);
+    let text = codex_live_answer_text(&live, &question.options);
+    AutoAnswerRecorder::new(request).record(question, live)?;
+    Ok(text)
+}
+
+pub(super) fn codex_batch_all_auto_answerable(
+    request: &HarnessRequest,
+    batch: &HarnessQuestionBatch,
+) -> bool {
+    std::iter::once(&batch.first)
+        .chain(&batch.remaining)
+        .all(|question| codex_auto_selection(request, question).is_some())
+}
+
+fn codex_request_question(
+    request: &HarnessRequest,
+    question: &Value,
+    batch: bool,
+) -> HarnessUserQuestion {
+    HarnessUserQuestion {
+        explain: Some(
+            crate::user_questions::ExplainIdentity::codex(question, batch).workflow(request),
+        ),
+        question: codex_user_question_text(question),
+        options: codex_user_question_options(question),
+        kind: HarnessQuestionKind::CodexAppServerUserInput,
+        restored_indices: Vec::new(),
+    }
+}
+
 pub(super) async fn answer_async_questions(
     request: &HarnessRequest,
     original_prompt: &str,
     batch: HarnessQuestionBatch,
 ) -> Result<String> {
-    if let Some((sender, _)) = request.execution.live_question_channels() {
-        // The task runner persists the entire batch, then presents one dialog
-        // per answer. No later question depends on another event arriving.
+    let questions = std::iter::once(batch.first)
+        .chain(batch.remaining)
+        .map(|question| {
+            let selection = codex_auto_selection(request, &question);
+            (question, selection)
+        })
+        .collect::<Vec<_>>();
+    let mut pending = questions
+        .iter()
+        .filter(|(_, selection)| selection.is_none())
+        .map(|(question, _)| question.clone());
+    if let Some((sender, _)) = request.execution.live_question_channels()
+        && let Some(first) = pending.next()
+    {
+        // The task runner persists every question that still needs the user,
+        // then presents one dialog per answer.
         sender
             .send(HarnessStreamEvent::UserQuestion {
                 step_id: request.step_id.clone(),
-                batch: batch.clone(),
+                batch: HarnessQuestionBatch {
+                    first,
+                    remaining: pending.collect(),
+                },
             })
             .map_err(|_| {
                 anyhow!("live harness event channel closed while sending Codex questions")
             })?;
     }
     let mut answers = Vec::new();
-    for question in std::iter::once(batch.first).chain(batch.remaining) {
-        let live = wait_for_adapter_live_answer(request)
-            .await?
-            .context("missing live answer channel for Codex async questions")?;
-        let answer = codex_live_answer_text(&live, &question.options);
-        answers.push(json!({"question": question.question, "answer": answer}));
+    for (question, selection) in questions {
+        let prompt = question.question.clone();
+        let answer = if let Some(selection) = selection {
+            codex_auto_answer(request, question, &selection)?
+        } else {
+            let live = wait_for_adapter_live_answer(request)
+                .await?
+                .context("missing live answer channel for Codex async questions")?;
+            codex_live_answer_text(&live, &question.options)
+        };
+        answers.push(json!({"question": prompt, "answer": answer}));
     }
     crate::prompt_catalog::PromptCatalog::load_for_target(&request.cwd)?.render(
         "callsite.task.question_answers",
@@ -61,9 +140,29 @@ pub(super) async fn handle_codex_server_request(
     match method {
         "item/tool/requestUserInput" => {
             if request.execution.control.live_answer_receiver.is_none() {
-                return Ok(CodexServerRequestOutcome::UserQuestion(
-                    codex_harness_user_questions(params, request)?,
-                ));
+                let batch = codex_harness_user_questions(params, request)?;
+                if !codex_batch_all_auto_answerable(request, &batch) {
+                    return Ok(CodexServerRequestOutcome::UserQuestion(batch));
+                }
+                // Headless runs reply only when every question auto-answers.
+                let mut answers = serde_json::Map::new();
+                let raw_questions = codex_user_input_questions(params)?;
+                for (raw, question) in raw_questions
+                    .iter()
+                    .zip(std::iter::once(batch.first).chain(batch.remaining))
+                {
+                    let selection = codex_auto_selection(request, &question)
+                        .context("Codex question is no longer auto-answerable")?;
+                    let text = codex_auto_answer(request, question, &selection)?;
+                    answers.insert(
+                        codex_user_question_id(raw)?.to_owned(),
+                        json!({ "answers": [text] }),
+                    );
+                }
+                client
+                    .respond_result(id, json!({ "answers": answers }))
+                    .await?;
+                return Ok(CodexServerRequestOutcome::Responded);
             }
             let answers = answer_codex_user_input_questions(request, params).await?;
             client
@@ -114,17 +213,19 @@ async fn answer_codex_user_input_questions(
     let mut answers = serde_json::Map::new();
     for question in questions {
         let question_id = codex_user_question_id(question)?;
-        let prompt = codex_user_question_text(question);
-        let options = codex_user_question_options(question);
-        let answer = ask_codex_question(
-            crate::user_questions::ExplainIdentity::codex(question, questions.len() > 1)
-                .workflow(request),
-            request,
-            prompt,
-            options,
-            HarnessQuestionKind::CodexAppServerUserInput,
-        )
-        .await?;
+        let input = codex_request_question(request, question, questions.len() > 1);
+        let answer = if let Some(selection) = codex_auto_selection(request, &input) {
+            codex_auto_answer(request, input, &selection)?
+        } else {
+            ask_codex_question(
+                input.explain,
+                request,
+                input.question,
+                input.options,
+                input.kind,
+            )
+            .await?
+        };
         answers.insert(question_id.to_owned(), json!({ "answers": [answer] }));
     }
     Ok(Value::Object(answers))
@@ -223,7 +324,7 @@ async fn resolve_codex_approval(
 }
 
 async fn ask_codex_question(
-    explain: Box<crate::user_questions::ExplainIdentity>,
+    explain: Option<Box<crate::user_questions::ExplainIdentity>>,
     request: &HarnessRequest,
     question: String,
     options: Vec<UserQuestionOption>,
@@ -234,7 +335,7 @@ async fn ask_codex_question(
             .send(HarnessStreamEvent::UserQuestion {
                 step_id: request.step_id.clone(),
                 batch: HarnessUserQuestion {
-                    explain: Some(explain),
+                    explain,
                     question: question.clone(),
                     options: options.clone(),
                     kind,

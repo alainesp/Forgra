@@ -161,6 +161,94 @@ fn harness_stream_batcher_flushes_before_user_question() {
 }
 
 #[test]
+fn auto_answered_question_follows_pending_output_and_records_step_answer() {
+    let (_temp, root) = temp_utf8_dir();
+    let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
+    let control = TaskControl {
+        event_sender: Some(event_sender),
+        ..TaskControl::default()
+    };
+    let mut formatter = CodexJsonlDisplayFormatter::for_harness(HarnessKind::Antigravity);
+    let mut batcher = HarnessStreamBatcher::default();
+    let mut stream_capture = TranscriptStreamCapture::default();
+    let question = HarnessUserQuestion {
+        explain: Some(crate::user_questions::ExplainIdentity::new(false)),
+        question: "Pick a mode".to_owned(),
+        options: vec![
+            UserQuestionOption {
+                label: "Alpha".into(),
+                recommended: true,
+                ..Default::default()
+            },
+            UserQuestionOption {
+                label: "Beta".into(),
+                ..Default::default()
+            },
+        ],
+        kind: HarnessQuestionKind::Clarification,
+        restored_indices: Vec::new(),
+    };
+    let answer = crate::user_questions::resolve_recommended_auto_answer(&question, false, None)
+        .unwrap()
+        .to_live_answer(None);
+
+    for event in [
+        HarnessStreamEvent::Stdout {
+            step_id: "plan".to_owned(),
+            chunk: "pending output\n".to_owned(),
+        },
+        HarnessStreamEvent::AutoAnsweredQuestion {
+            step_id: "plan".to_owned(),
+            question: Box::new(question),
+            answer,
+        },
+    ] {
+        record_harness_invocation_event(
+            &store,
+            &mut metadata,
+            "plan",
+            "plan",
+            0,
+            "plan",
+            1,
+            &control,
+            None,
+            event,
+            &mut stream_capture,
+            &mut formatter,
+            &mut batcher,
+        )
+        .unwrap();
+    }
+
+    let mut forwarded = Vec::new();
+    while let Ok(TaskEvent::Harness(event)) = event_receiver.try_recv() {
+        forwarded.push(event);
+    }
+    let stdout = forwarded
+        .iter()
+        .position(|event| matches!(event, HarnessStreamEvent::Stdout { .. }))
+        .unwrap();
+    let auto = forwarded
+        .iter()
+        .position(|event| matches!(event, HarnessStreamEvent::AutoAnsweredQuestion { .. }))
+        .unwrap();
+    assert!(stdout < auto, "{forwarded:?}");
+    let transcript = fs::read_to_string(store.transcript_path()).unwrap();
+    let output = transcript.find("pending output").unwrap();
+    let exchange = transcript.find("**Auto (recommended)** Alpha").unwrap();
+    assert!(output < exchange, "{transcript}");
+    assert!(!transcript.contains("**You**"), "{transcript}");
+    let answers = store.step_user_answers("plan").unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].kind, StepUserAnswerKind::Clarification);
+    assert_eq!(answers[0].answer["answer"], "Alpha");
+    assert_ne!(metadata.status, TaskStatus::WaitingForUser);
+}
+
+#[test]
 fn live_answer_channel_closed_blocked_task_is_actionable_and_preserves_answers() {
     let (_temp, target) = temp_git_repo();
     let store = create_live_answer_channel_closed_blocked_task(&target);

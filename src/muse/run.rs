@@ -45,6 +45,14 @@ pub(crate) trait Chat: Send {
         Ok(())
     }
     async fn question(&mut self, question: HarnessUserQuestion) -> Result<HarnessLiveAnswer>;
+    /// Records a question answered by `Use recommended` without a dialog.
+    fn auto_answered(
+        &mut self,
+        _question: &HarnessUserQuestion,
+        _answer: &HarnessLiveAnswer,
+    ) -> Result<()> {
+        Ok(())
+    }
     async fn delivery(&mut self, id: Uuid, status: crate::acp::Delivery) -> Result<()>;
     fn steer(&mut self) -> Option<&mut mpsc::UnboundedReceiver<crate::acp::Steer>>;
 }

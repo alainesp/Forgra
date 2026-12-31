@@ -64,7 +64,7 @@ impl CodexAsyncQuestions {
                 options.push(UserQuestionOption {
                     label: label.to_owned(),
                     description: String::new(),
-                    recommended: options.is_empty(),
+                    recommended: false,
                 });
             }
             options.push(UserQuestionOption {
@@ -171,7 +171,7 @@ pub(crate) fn codex_user_question_options(question: &Value) -> Vec<UserQuestionO
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
-                recommended: false,
+                recommended: codex_option_recommended(option),
             })
         })
         .collect::<Vec<_>>();
@@ -194,6 +194,12 @@ pub(crate) fn codex_user_question_options(question: &Value) -> Vec<UserQuestionO
         });
     }
     options
+}
+
+fn codex_option_recommended(option: &Value) -> bool {
+    ["recommended", "isRecommended", "is_recommended"]
+        .iter()
+        .any(|key| option.get(*key).and_then(Value::as_bool) == Some(true))
 }
 
 pub(crate) fn codex_approval_options(method: &str, params: &Value) -> Vec<UserQuestionOption> {

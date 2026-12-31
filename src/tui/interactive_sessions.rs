@@ -2193,6 +2193,7 @@ mod tests {
         let (options, snapshot) = super::super::composer::catalog_interactive_launch_options(
             &root,
             InteractiveLaunchOptions {
+                question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
                 skill_source: None,
                 permissions: None,
                 agent_selection: None,
@@ -2257,6 +2258,7 @@ mod tests {
         );
         record.push_pending_turn(None, None);
         record.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
             skill_source: None,
             permissions: None,
             agent_selection: None,
@@ -2791,6 +2793,7 @@ mod tests {
         );
         let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         matching.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
             skill_source: None,
             permissions: None,
             agent_selection: None,
@@ -3036,6 +3039,7 @@ mod tests {
             },
         ));
         let launch = InteractiveLaunchOptions {
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
             skill_source: None,
             permissions: None,
             agent_selection: None,
@@ -3093,6 +3097,7 @@ mod tests {
                 None,
                 None,
                 Some(InteractiveLaunchOptions {
+                    question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
                     permissions: None,
                     agent_selection: None,
                     provider_command: false,

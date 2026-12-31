@@ -59,6 +59,11 @@ pub enum HarnessStreamEvent {
         step_id: String,
         batch: super::HarnessQuestionBatch,
     },
+    AutoAnsweredQuestion {
+        step_id: String,
+        question: Box<super::HarnessUserQuestion>,
+        answer: HarnessLiveAnswer,
+    },
     Usage {
         step_id: String,
         usage: crate::artifacts::StepUsageMetrics,
@@ -159,7 +164,7 @@ impl HarnessQuestionKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessLiveAnswer {
     pub selected_index: usize,
     /// Ordered checked option indices for multi-select questions.
@@ -210,6 +215,7 @@ pub struct HarnessExecutionControl {
     pub cancellation_token: CancellationToken,
     pub attempt: u32,
     pub live_answer_receiver: Option<HarnessLiveAnswerReceiver>,
+    pub(crate) question_auto_answer: crate::harness_config::ModelQuestionMode,
 }
 
 impl HarnessExecutionControl {
@@ -219,6 +225,7 @@ impl HarnessExecutionControl {
             attempt,
             steering: None,
             live_answer_receiver: None,
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
         }
     }
 
@@ -232,7 +239,16 @@ impl HarnessExecutionControl {
             attempt,
             steering: None,
             live_answer_receiver: Some(live_answer_receiver),
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
         }
+    }
+
+    pub(crate) fn with_question_auto_answer(
+        mut self,
+        mode: crate::harness_config::ModelQuestionMode,
+    ) -> Self {
+        self.question_auto_answer = mode;
+        self
     }
 
     pub fn live_answer_receiver(
@@ -249,6 +265,7 @@ impl Default for HarnessExecutionControl {
             attempt: 0,
             steering: None,
             live_answer_receiver: None,
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
         }
     }
 }

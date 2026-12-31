@@ -38,6 +38,48 @@ impl std::fmt::Display for EffortUnavailableError {
 
 impl std::error::Error for EffortUnavailableError {}
 
+/// Owned reporter for questions answered by `questions.auto_answer`. With a
+/// live event channel the task runner records the transcript exchange and
+/// step answer; otherwise the exchange is appended to the transcript log.
+#[derive(Clone)]
+pub(crate) struct AutoAnswerRecorder {
+    sender: Option<tokio::sync::mpsc::UnboundedSender<HarnessStreamEvent>>,
+    step_id: String,
+    transcript_path: Option<Utf8PathBuf>,
+}
+
+impl AutoAnswerRecorder {
+    pub(crate) fn new(request: &HarnessRequest) -> Self {
+        Self {
+            sender: request.execution.output.event_sender.clone(),
+            step_id: request.step_id.clone(),
+            transcript_path: request.execution.output.transcript_log_path.clone(),
+        }
+    }
+
+    pub(crate) fn record(
+        &self,
+        question: HarnessUserQuestion,
+        answer: HarnessLiveAnswer,
+    ) -> Result<()> {
+        if let Some(sender) = &self.sender {
+            // A closed receiver means the run is already ending.
+            let _ = sender.send(HarnessStreamEvent::AutoAnsweredQuestion {
+                step_id: self.step_id.clone(),
+                question: Box::new(question),
+                answer,
+            });
+        } else if let Some(path) = &self.transcript_path {
+            let (event, _) = crate::user_questions::auto_answer_exchange(&question, &answer);
+            crate::harness_output::append_bytes_lossless_blocking(
+                path,
+                crate::artifacts::encode_transcript_event(&event)?.as_bytes(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn harness_idle_recovery_prompt(
     request: &HarnessRequest,
     original_prompt: &str,

@@ -283,6 +283,23 @@ impl TuiApp {
                     },
                 );
             }
+            SettingsPopover::ModelQuestions { selected } => {
+                let entries = crate::harness_config::ModelQuestionMode::ALL
+                    .iter()
+                    .map(|mode| mode.display_label().to_owned())
+                    .collect::<Vec<_>>();
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Model questions",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ModelQuestionsOption,
+                        hint: None,
+                    },
+                );
+            }
             SettingsPopover::Approval { selected } => {
                 let entries = settings_approval_entries()
                     .iter()
@@ -430,6 +447,9 @@ impl TuiApp {
         let anchor = match self.settings.popover {
             Some(SettingsPopover::ChatDefaultApproval { .. }) => {
                 self.preference_action_anchor(SettingsAction::DefaultModeApproval)
+            }
+            Some(SettingsPopover::ModelQuestions { .. }) => {
+                self.preference_action_anchor(SettingsAction::ModelQuestions)
             }
             Some(SettingsPopover::AutoReviewReworks { .. }) => {
                 self.preference_action_anchor(SettingsAction::AutoReviewReworks)

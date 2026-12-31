@@ -49,7 +49,7 @@ pub(crate) use self::codex_questions::{
     codex_harness_user_questions, codex_user_input_questions, codex_user_question_id,
     codex_user_question_options, codex_user_question_text,
 };
-pub(crate) use self::common::EffortUnavailableError;
+pub(crate) use self::common::{AutoAnswerRecorder, EffortUnavailableError};
 pub use self::fake::{FakeAction, FakeEffect, FakeHarnessAdapter, FakeHarnessCall};
 pub use self::routing::{
     AntigravityAdapter, ClaudeAdapter, CodexAdapter, CopilotAdapter, MuseAdapter, OpenCodeAdapter,
@@ -1769,10 +1769,21 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn codex_app_server_queues_user_question_without_live_answer_channel() {
+        // Without a recommended option, Use recommended still waits for the user.
+        for mode in crate::harness_config::ModelQuestionMode::ALL {
+            codex_app_server_queues_unrecommended_question(mode).await;
+        }
+    }
+
+    async fn codex_app_server_queues_unrecommended_question(
+        mode: crate::harness_config::ModelQuestionMode,
+    ) {
         let shim = HarnessCliShim::new(ShimMode::RequestUserInput);
         let cwd = workdir(&shim);
         let codex = CodexAdapter;
         let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
+        let mut execution = execution_with_event_sender(event_sender);
+        execution.control.question_auto_answer = mode;
 
         let response = codex
             .execute(HarnessRequest {
@@ -1790,7 +1801,7 @@ mod tests {
                 mode: StepMode::ReadOnly,
                 permission: PermissionPosture::ReadOnly,
                 options: HarnessOptions::default(),
-                execution: execution_with_event_sender(event_sender),
+                execution,
             })
             .await
             .unwrap();
@@ -1805,9 +1816,13 @@ mod tests {
         assert_eq!(user_question.options[1].label, "Second");
         let mut emitted_user_question = false;
         while let Ok(event) = event_receiver.try_recv() {
-            emitted_user_question |= matches!(event, HarnessStreamEvent::UserQuestion { .. });
+            emitted_user_question |= matches!(
+                event,
+                HarnessStreamEvent::UserQuestion { .. }
+                    | HarnessStreamEvent::AutoAnsweredQuestion { .. }
+            );
         }
-        assert!(!emitted_user_question);
+        assert!(!emitted_user_question, "{mode:?}");
     }
 
     fn codex_question_request(
@@ -1896,7 +1911,7 @@ mod tests {
                         assert_eq!(q.kind, HarnessQuestionKind::CodexAppServerUserInput);
                         let (index, notes) = match seen.len() {
                             0 => {
-                                assert!(q.options[0].recommended);
+                                assert!(!q.options[0].recommended);
                                 assert!(!q.options[1].recommended);
                                 assert_eq!(q.options[1].label, "Welcome");
                                 assert_eq!(q.options[2].label, "None of the above");

@@ -227,12 +227,36 @@ impl Host for ChatHost<'_> {
         let identity = self.context.identity;
         let tx = self.context.app_tx.clone();
         let token = self.context.cancellation_token.clone();
+        let auto_answer = self
+            .context
+            .options
+            .question_auto_answer
+            .auto_answers_recommended();
         Ok(Box::pin(async move {
+            let auto_tx = tx.clone();
             dialog
-                .interact(|mut q| {
-                    acp::tag_question_request(&mut q.question);
-                    ask_codex_session_question(q, identity, token.clone(), tx.clone())
-                })
+                .interact_with_policy(
+                    auto_answer,
+                    |mut q| {
+                        acp::tag_question_request(&mut q.question);
+                        ask_codex_session_question(q, identity, token.clone(), tx.clone())
+                    },
+                    move |q, answer| {
+                        let (event, text) =
+                            crate::user_questions::auto_answer_exchange(&q, &answer);
+                        let _ = auto_tx.send(codex_session_event_message(
+                            identity,
+                            CodexSessionEvent::AutoAnsweredTranscript {
+                                event: Box::new(event),
+                            },
+                        ));
+                        let _ = auto_tx.send(codex_session_event_message(
+                            identity,
+                            CodexSessionEvent::AutoAnsweredQuestion { answer: text },
+                        ));
+                        Ok(())
+                    },
+                )
                 .await
         }))
     }
@@ -1238,6 +1262,7 @@ mod permission_tests {
 
     fn launch_options(policy: ApprovalPolicy) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
             skill_source: None,
             permissions: None,
             agent_selection: None,

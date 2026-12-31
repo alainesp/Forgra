@@ -14,7 +14,14 @@ pub(super) fn preference_column(width: u16) -> u16 {
         .map(|effort| display_width(effort.label()) as u16 + 4)
         .max()
         .unwrap_or(4)
-        .max(display_width(AUTO_REWORK_LABELS[0]) as u16 + 4);
+        .max(display_width(AUTO_REWORK_LABELS[0]) as u16 + 4)
+        .max(
+            crate::harness_config::ModelQuestionMode::ALL
+                .iter()
+                .map(|mode| display_width(mode.display_label()) as u16 + 4)
+                .max()
+                .unwrap_or(4),
+        );
     width
         .saturating_sub(reserved)
         .clamp(6, 34)
@@ -777,6 +784,17 @@ impl TuiApp {
         let (value, picker, hint) = match action {
             SettingsAction::DefaultModeApproval => (
                 PreferenceValue::Plain(self.chat_default_mode_approval.display_label().to_owned()),
+                true,
+                None,
+            ),
+            SettingsAction::ModelQuestions => (
+                PreferenceValue::Plain(
+                    self.forgra_config
+                        .questions
+                        .auto_answer
+                        .display_label()
+                        .to_owned(),
+                ),
                 true,
                 None,
             ),

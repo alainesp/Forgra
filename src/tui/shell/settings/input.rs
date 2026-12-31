@@ -395,6 +395,13 @@ impl TuiApp {
                     .unwrap_or(0);
                 self.settings.popover = Some(SettingsPopover::ChatDefaultApproval { selected });
             }
+            SettingsAction::ModelQuestions => {
+                let selected = crate::harness_config::ModelQuestionMode::ALL
+                    .iter()
+                    .position(|&mode| mode == self.forgra_config.questions.auto_answer)
+                    .unwrap_or(0);
+                self.settings.popover = Some(SettingsPopover::ModelQuestions { selected });
+            }
             SettingsAction::MaxActiveTasks => {
                 if trigger == SettingsActionTrigger::Keyboard {
                     self.reset_max_active_tasks();
@@ -510,6 +517,14 @@ impl TuiApp {
             SettingsAction::MaxActiveTasks => self.adjust_max_active_tasks(delta),
             SettingsAction::ModelImages => self.cycle_model_images(delta),
             SettingsAction::DashboardTaskAge => self.adjust_dashboard_max_age_hours(delta),
+            SettingsAction::ModelQuestions => {
+                let values = crate::harness_config::ModelQuestionMode::ALL;
+                let current = self.forgra_config.questions.auto_answer;
+                let index = values.iter().position(|&mode| mode == current).unwrap_or(0);
+                let next =
+                    values[(index as isize + delta).rem_euclid(values.len() as isize) as usize];
+                self.set_question_auto_answer(next);
+            }
             _ => {}
         }
     }
@@ -809,6 +824,23 @@ impl TuiApp {
                     _ => {}
                 }
                 self.settings.popover = Some(SettingsPopover::ChatDefaultApproval { selected });
+            }
+            SettingsPopover::ModelQuestions { mut selected } => {
+                let values = crate::harness_config::ModelQuestionMode::ALL;
+                let count = values.len();
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Up | KeyCode::BackTab => selected = (selected + count - 1) % count,
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % count,
+                    KeyCode::Enter => {
+                        if let Some(&mode) = values.get(selected) {
+                            self.set_question_auto_answer(mode);
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                self.settings.popover = Some(SettingsPopover::ModelQuestions { selected });
             }
             SettingsPopover::GitHubPicker { action, selected } => {
                 self.github_picker_key(action, selected, key.code)
@@ -1172,6 +1204,7 @@ fn settings_owner_action(
 ) -> Option<&'static str> {
     match action {
         SettingsAction::DefaultModeApproval => Some("update TUI settings"),
+        SettingsAction::ModelQuestions => Some("update settings"),
         SettingsAction::PlanClassification
         | SettingsAction::AutoReviewReworks
         | SettingsAction::ReviewEffort
@@ -1198,6 +1231,7 @@ fn settings_adjust_owner_action(action: SettingsAction) -> Option<&'static str> 
         SettingsAction::MaxActiveTasks | SettingsAction::DashboardTaskAge => {
             Some("update TUI settings")
         }
+        SettingsAction::ModelQuestions => Some("update settings"),
         _ => None,
     }
 }

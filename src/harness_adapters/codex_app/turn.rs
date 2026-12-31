@@ -14,7 +14,8 @@ use super::messages::{
 };
 use super::params::prompt_for_codex_app_server_log;
 use super::requests::{
-    CodexServerRequestOutcome, answer_async_questions, handle_codex_server_request, record_denial,
+    CodexServerRequestOutcome, answer_async_questions, codex_batch_all_auto_answerable,
+    handle_codex_server_request, record_denial,
 };
 use super::usage::{CodexUsageTracker, emit_usage_snapshot};
 use super::{codex_thread_start_params, codex_turn_input, codex_turn_start_params};
@@ -692,6 +693,7 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                         .control
                         .live_answer_receiver
                         .is_none()
+                        && !codex_batch_all_auto_answerable(runtime.request, &batch)
                     {
                         return Ok(CodexTurnOutcome::UserQuestion(batch));
                     }

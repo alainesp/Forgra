@@ -290,6 +290,22 @@ impl crate::muse::Chat for Host<'_> {
         })?;
         rx.recv().await.context("Muse question closed")
     }
+    fn auto_answered(
+        &mut self,
+        question: &HarnessUserQuestion,
+        answer: &HarnessLiveAnswer,
+    ) -> Result<()> {
+        let (event, text) = crate::user_questions::auto_answer_exchange(question, answer);
+        self.writer.write_semantic_event(&event)?;
+        self.writer.flush()?;
+        push_persisted_event(
+            &self.writer.markdown,
+            self.context.output_buffer,
+            self.context.identity.turn_generation,
+            event,
+        );
+        self.send(CodexSessionEvent::AutoAnsweredQuestion { answer: text })
+    }
     async fn delivery(&mut self, id: Uuid, status: Delivery) -> Result<()> {
         self.context.delivery(id, status).await
     }
@@ -318,6 +334,7 @@ impl InteractiveLaunchOptions {
                 .as_ref()
                 .map_or_else(|| cwd.to_owned(), |s| s.root.clone()),
         );
+        execution.control.question_auto_answer = self.question_auto_answer;
         HarnessRequest {
             harness: HarnessKind::Muse,
             harness_role: Some(role),
@@ -417,6 +434,12 @@ impl crate::muse::ChatSink for WorkerSink {
             );
         }
         Ok(())
+    }
+
+    fn auto_answered(&mut self, answer: &str) -> Result<()> {
+        self.send(CodexSessionEvent::AutoAnsweredQuestion {
+            answer: answer.to_owned(),
+        })
     }
 
     async fn present_question(
@@ -871,6 +894,7 @@ mod tests {
             )
         };
         let mut default_opts = InteractiveLaunchOptions {
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
             skill_source: None,
             permissions: None,
             agent_selection: None,
@@ -920,6 +944,7 @@ mod tests {
             )
         };
         let writable_opts = InteractiveLaunchOptions {
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
             skill_source: None,
             permissions: None,
             agent_selection: None,

@@ -48,6 +48,10 @@ pub(crate) trait ChatSink: Send {
         question: HarnessUserQuestion,
         identity: &str,
     ) -> Result<HarnessLiveAnswer>;
+    /// Status notice for a background question answered by `Use recommended`.
+    fn auto_answered(&mut self, _answer: &str) -> Result<()> {
+        Ok(())
+    }
     fn activity(&mut self, active: bool);
     fn steered_note(&mut self, turn: &str, text: &str) -> Result<()>;
     /// Optional identity-aware variant; callers default to `steered_note`.
@@ -151,6 +155,7 @@ pub(crate) struct ChatWorker {
     turn_uncertain: bool,
     force_fresh: bool,
     cancelled_turns: Vec<String>,
+    question_auto_answer: crate::harness_config::ModelQuestionMode,
     self_arc: Option<Weak<TokioMutex<ChatWorker>>>,
 }
 
@@ -170,6 +175,7 @@ impl ChatWorker {
             turn_uncertain: false,
             force_fresh: false,
             cancelled_turns: Vec::new(),
+            question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
             self_arc: None,
         }
     }
@@ -253,6 +259,7 @@ impl ChatWorker {
     ) -> Result<WorkerOutcome> {
         validate_workspace(req)?;
         ensure!(!self.shutdown, "Muse chat worker is shut down");
+        self.question_auto_answer = req.execution.control.question_auto_answer;
         let fresh_submission = self.force_fresh || Self::fresh_flag(req);
         if !fresh_submission
             && self.record.is_none()
@@ -1255,8 +1262,25 @@ impl ChatWorker {
             stored
         } else {
             let mut collected = Vec::new();
+            let auto_allowed = !approval
+                && existing.is_none()
+                && self.question_auto_answer.auto_answers_recommended();
             for position in 0..count {
                 let mut pending = question_at(&full, approval, position)?;
+                if auto_allowed
+                    && let Some(selection) =
+                        super::dialog::muse_auto_selection(&pending, &full["questions"][position])
+                {
+                    let token = crate::acp::tag_question_request(&mut pending.question.question);
+                    let answer = selection.to_live_answer(Some(&token));
+                    pending.validate(&answer.answer)?;
+                    let (event, text) =
+                        crate::user_questions::auto_answer_exchange(&pending.question, &answer);
+                    self.sink.import(vec![event]).await?;
+                    self.sink.auto_answered(&text)?;
+                    collected.push(answer.answer);
+                    continue;
+                }
                 crate::acp::tag_question_request(&mut pending.question.question);
                 let presented = {
                     let host = self.host.as_ref();

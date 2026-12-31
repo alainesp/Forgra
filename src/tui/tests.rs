@@ -535,6 +535,7 @@ pub(super) fn codex_session_stub(title: &str) -> CodexSessionTab {
 
 fn codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
     InteractiveLaunchOptions {
+        question_auto_answer: crate::harness_config::ModelQuestionMode::WaitForUser,
         skill_source: None,
         permissions: None,
         agent_selection: None,

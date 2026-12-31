@@ -480,6 +480,963 @@ fn codex_session_notification_output_includes_command_output() {
     );
 }
 
+fn transcript_header_test_request(
+    owner: u32,
+    step_id: &str,
+    model: &str,
+    effort: &str,
+) -> crate::artifacts::ModelRequest {
+    use crate::artifacts::{
+        HarnessInvocationStatus, ModelRequest, ModelSelection, SelectionEvidence,
+        SelectionOrigin::Profile,
+    };
+    ModelRequest {
+        owner,
+        index: 1,
+        status: HarnessInvocationStatus::Completed,
+        selection: ModelSelection {
+            disabled: false,
+            step: step_id.into(),
+            role: (step_id == "plan").then_some(HarnessRole::WorkflowPlan),
+            plan: None,
+            difficulty: None,
+            manual: false,
+            harness: HarnessKind::Codex,
+            model: Some(model.into()),
+            effort: Some(effort.into()),
+            provider_origin: Profile,
+            model_origin: Profile,
+            effort_origin: Profile,
+            fallback: None,
+            rework: None,
+        },
+        evidence: Some(SelectionEvidence {
+            provider: Some(HarnessKind::Codex),
+            model: Some(model.into()),
+            model_id: Some(model.into()),
+            effort: Some(effort.into()),
+            ..Default::default()
+        }),
+    }
+}
+
+fn transcript_header_task(
+    root: &Utf8Path,
+    workflow_id: &str,
+    step_id: &str,
+    running: bool,
+    attempts: u32,
+    models: &[(&str, &str)],
+) -> RecentTask {
+    let now = OffsetDateTime::now_utc();
+    let mut metadata = TaskMetadata::new(
+        workflow_id,
+        root.to_path_buf(),
+        Some(WorkflowInput {
+            user_prompt: "header task".to_owned(),
+            target: root.to_path_buf(),
+            input: None,
+            image_attachments: Vec::new(),
+        }),
+        TaskKind::Workflow,
+        1,
+    );
+    metadata.status = if running {
+        TaskStatus::Running
+    } else {
+        TaskStatus::Completed
+    };
+    metadata.steps = vec![StepTaskMetadata {
+        id: step_id.to_owned(),
+        harness: Some(HarnessKind::Codex),
+        mode: StepMode::ReadOnly,
+        status: if running {
+            StepStatus::Running
+        } else {
+            StepStatus::Completed
+        },
+        pending_question: None,
+        attempts,
+        worktree: None,
+        artifact: (step_id == "ask" && !running).then(|| format!("{step_id}.md")),
+        patch: None,
+        auxiliary_artifacts: Vec::new(),
+        warnings: Vec::new(),
+        latest_harness_invocation: None,
+        usage: StepUsageMetrics::default(),
+        request_usage: Vec::new(),
+        eta_threshold_reached: false,
+        explanation_usage: Vec::new(),
+        retry_state: Default::default(),
+        error: None,
+        accumulated_elapsed_ms: 0,
+        started_at: Some(now),
+        completed_at: if running { None } else { Some(now) },
+    }];
+    record_test_step_executions(&mut metadata);
+    for (index, execution) in metadata.step_executions.iter_mut().enumerate() {
+        let (model, effort) = models
+            .get(index)
+            .copied()
+            .unwrap_or(("gpt-6.3-astra", "high"));
+        execution.requests.push(transcript_header_test_request(
+            execution.sequence,
+            step_id,
+            model,
+            effort,
+        ));
+        if step_id == "plan" && !running {
+            execution
+                .transcripts
+                .push(crate::artifacts::AuxiliaryTranscript {
+                    request: crate::artifacts::TranscriptRequest::Classification {
+                        invocation: 1,
+                        filename: crate::artifacts::ClassificationFilename::LegacyTranscript,
+                    },
+                    status: crate::artifacts::TranscriptStatus::Completed,
+                });
+            execution
+                .transcripts
+                .push(crate::artifacts::AuxiliaryTranscript {
+                    request: crate::artifacts::TranscriptRequest::Explain {
+                        number: 1,
+                        request_id: uuid::Uuid::new_v4(),
+                    },
+                    status: crate::artifacts::TranscriptStatus::Completed,
+                });
+        }
+    }
+    let store = ArtifactStore::create(root, &metadata).unwrap();
+    let metadata = store.read_metadata().unwrap();
+    for execution in &metadata.step_executions {
+        let dir = store.root().join(&execution.execution_dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("prompt.md"), "# Prompt\n\nprompt body\n").unwrap();
+        fs::write(
+            dir.join("transcript.md"),
+            format!("# Transcript\n\nTRANSCRIPT BODY {}\n", execution.sequence),
+        )
+        .unwrap();
+        fs::write(dir.join("plan.md"), "# Plan\n\nplan body\n").unwrap();
+        if step_id == "plan" {
+            fs::write(
+                dir.join("classification-transcript.md"),
+                "# Classification\n\nCLASSIFICATION BODY\n",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("explain-01-transcript.md"),
+                "# Explain\n\nEXPLAIN BODY\n",
+            )
+            .unwrap();
+        }
+        if step_id == "ask" {
+            fs::write(
+                dir.join("output.md"),
+                format!("ASK OUTPUT {}", execution.sequence),
+            )
+            .unwrap();
+        }
+    }
+    RecentTask {
+        metadata,
+        task_dir: store.root().to_path_buf(),
+    }
+}
+
+fn transcript_header_tokens() -> StepUsageMetrics {
+    StepUsageMetrics {
+        tokens_read: 1_200_000,
+        tokens_written: 25_120,
+        tokens_cached: 60_000,
+        ..Default::default()
+    }
+}
+
+fn seed_transcript_usage(
+    app: &mut TuiApp,
+    task_id: uuid::Uuid,
+    path: &str,
+    tokens: StepUsageMetrics,
+) {
+    let projection = app.dashboard_task_projections.entry(task_id).or_default();
+    projection.transcripts.insert(
+        path.to_owned(),
+        crate::tui::projections::TranscriptUsage {
+            tokens,
+            cost: crate::tui::task_cost::UsageCostResult::default(),
+        },
+    );
+}
+
+fn select_task_output_entry(
+    app: &mut TuiApp,
+    tab_id: u64,
+    predicate: impl Fn(&TaskOutputEntry) -> bool,
+) {
+    app.task_output_entries_cache.remove(&tab_id);
+    if let Some(tab) = app.tab_mut_by_id(tab_id)
+        && let MainTabKind::Task(run) = &mut tab.kind
+    {
+        for sequence in 1..=8 {
+            run.output
+                .expanded_folders
+                .insert(format!("exec:{sequence}"));
+        }
+        run.output.focus = TaskOutputFocus::Content;
+    }
+    let state = app
+        .task_output_state_for_tab(tab_id)
+        .expect("task output state");
+    let index = state
+        .entries
+        .iter()
+        .position(predicate)
+        .unwrap_or_else(|| panic!("missing task output entry in {:?}", state.entries));
+    let key = state.entries[index].selection_key();
+    if let Some(tab) = app.tab_mut_by_id(tab_id)
+        && let MainTabKind::Task(run) = &mut tab.kind
+    {
+        run.output.selected = index;
+        run.output.selected_key = Some(key);
+    }
+}
+
+fn task_output_panel_rect(app: &TuiApp, tab_id: u64) -> Rect {
+    let hit = app
+        .layout
+        .main_content_hits
+        .iter()
+        .find(|hit| {
+            hit.tab_id == tab_id && matches!(hit.kind, MainContentHitKind::TaskOutputContent)
+        })
+        .expect("task output content hit");
+    Rect {
+        x: hit.area.x.saturating_sub(1),
+        y: hit.area.y.saturating_sub(1),
+        width: hit.area.width.saturating_add(2),
+        height: hit.area.height.saturating_add(2),
+    }
+}
+
+fn row_fragment_column(row: &str, fragment: &str) -> Option<u16> {
+    let byte = row.find(fragment)?;
+    Some(UnicodeWidthStr::width(&row[..byte]) as u16)
+}
+
+fn task_output_action_hit(
+    app: &TuiApp,
+    tab_id: u64,
+    action: TaskOutputAction,
+) -> Option<TaskOutputActionHit> {
+    app.layout
+        .task_output_action_hits
+        .iter()
+        .find_map(|hit| (hit.tab_id == tab_id && hit.action == action).then_some(*hit))
+}
+
+fn assert_centered_model_header(
+    app: &TuiApp,
+    buffer: &Buffer,
+    panel: Rect,
+    tab_id: u64,
+    title: &str,
+    padded_model: &str,
+    usage: Option<&str>,
+) -> u16 {
+    let row = buffer_row_text(buffer, panel.y, panel.x, panel.width);
+    assert!(row.contains(title), "{row:?}");
+    let model_col = row_fragment_column(&row, padded_model)
+        .unwrap_or_else(|| panic!("{padded_model:?} missing from {row:?}"));
+    let copy = task_output_action_hit(app, tab_id, TaskOutputAction::CopySelectedArtifactFile)
+        .expect("copy action hit");
+    let mut right_start = copy.area.x.saturating_sub(panel.x);
+    if let Some(usage) = usage {
+        let usage_col = row_fragment_column(&row, usage)
+            .unwrap_or_else(|| panic!("{usage:?} missing from {row:?}"));
+        right_start = right_start.min(usage_col);
+    }
+    if let Some(continue_hit) = task_output_action_hit(app, tab_id, TaskOutputAction::Continue) {
+        right_start = right_start.min(continue_hit.area.x.saturating_sub(panel.x));
+    }
+    let left_end = 1 + UnicodeWidthStr::width(title) as u16;
+    let gap = right_start.saturating_sub(left_end);
+    let padded_width = UnicodeWidthStr::width(padded_model) as u16;
+    let expected = left_end + (gap - padded_width) / 2;
+    assert_eq!(
+        model_col, expected,
+        "model header not centered: row={row:?} panel={panel:?} left_end={left_end} right_start={right_start} gap={gap}"
+    );
+    assert!(
+        gap >= padded_width + 2,
+        "model header lacks border padding: {row:?}"
+    );
+    assert_eq!(
+        buffer[(panel.x + left_end, panel.y)].symbol(),
+        "─",
+        "border cell after title was overwritten: {row:?}"
+    );
+    assert_eq!(
+        buffer[(panel.x + model_col - 1, panel.y)].symbol(),
+        "─",
+        "model header lacks a left border cell: {row:?}"
+    );
+    assert_eq!(
+        buffer[(panel.x + model_col + padded_width, panel.y)].symbol(),
+        "─",
+        "model header lacks a right border cell: {row:?}"
+    );
+    let cell = &buffer[(panel.x + model_col, panel.y)];
+    assert_eq!(cell.fg, app.palette.muted, "model header style: {cell:?}");
+    model_col
+}
+
+#[test]
+fn artifacts_top_border_centers_live_transcript_model_header() {
+    let (_temp, root) = temp_root();
+    let run = transcript_header_task(&root, "test", "plan", true, 1, &[("gpt-6.3-astra", "high")]);
+    let task_id = run.metadata.id;
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    seed_transcript_usage(
+        &mut app,
+        task_id,
+        "01-plan/transcript.md",
+        transcript_header_tokens(),
+    );
+    app.open_task_tab(task_id);
+    let tab_id = active_tab_id(&app);
+    select_task_output_entry(&mut app, tab_id, |entry| {
+        matches!(
+            entry,
+            TaskOutputEntry::LiveTranscript {
+                path: Some(path),
+                ..
+            } if path == "01-plan/transcript.md"
+        )
+    });
+    let buffer = render_to_buffer(&mut app, 200, 40);
+    let panel = task_output_panel_rect(&app, tab_id);
+    let usage = "1.2M in · 25.1k out · 60.0k cached";
+    let model_col = assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "Transcript",
+        " Codex / Astra 6.3 / High ",
+        Some(usage),
+    );
+    let top_row = buffer_row_text(&buffer, panel.y, panel.x, panel.width);
+    assert_eq!(
+        top_row.matches("Codex / Astra 6.3 / High").count(),
+        1,
+        "{top_row:?}"
+    );
+    let body_y = panel.y + 1;
+    let body = buffer_row_text(&buffer, body_y, panel.x + 1, panel.width.saturating_sub(2));
+    assert!(
+        !body.contains("Codex / Astra 6.3 / High"),
+        "model summary leaked into body: {body:?}"
+    );
+    assert!(
+        body.contains("Transcript") || body.contains("TRANSCRIPT BODY 1"),
+        "body does not start with transcript content: {body:?} at {model_col}"
+    );
+}
+
+#[test]
+fn artifacts_top_border_uses_each_saved_transcript_attempt_summary() {
+    let (_temp, root) = temp_root();
+    let run = transcript_header_task(
+        &root,
+        "test",
+        "plan",
+        false,
+        2,
+        &[("gpt-6.3-astra", "high"), ("gpt-5.4-sol", "medium")],
+    );
+    let task_id = run.metadata.id;
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_task_tab(task_id);
+    let tab_id = active_tab_id(&app);
+
+    select_task_output_entry(&mut app, tab_id, |entry| {
+        matches!(
+            entry,
+            TaskOutputEntry::File { label, path, .. }
+                if label == "transcript.md" && path == "02-plan/transcript.md"
+        )
+    });
+    let buffer = render_to_buffer(&mut app, 120, 40);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "plan/transcript.md",
+        " Codex / Sol 5.4 / Medium ",
+        None,
+    );
+
+    select_task_output_entry(&mut app, tab_id, |entry| {
+        matches!(
+            entry,
+            TaskOutputEntry::File { label, path, .. }
+                if label == "transcript.md" && path == "01-plan/transcript.md"
+        )
+    });
+    let buffer = render_to_buffer(&mut app, 120, 40);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "plan/transcript.md",
+        " Codex / Astra 6.3 / High ",
+        None,
+    );
+}
+
+#[test]
+fn artifacts_top_border_omits_model_header_for_non_transcript_entries() {
+    let (_temp, root) = temp_root();
+    let run = transcript_header_task(
+        &root,
+        "test",
+        "plan",
+        false,
+        1,
+        &[("gpt-6.3-astra", "high")],
+    );
+    let task_id = run.metadata.id;
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_task_tab(task_id);
+    let tab_id = active_tab_id(&app);
+    for predicate in [
+        Box::new(|entry: &TaskOutputEntry| {
+            matches!(
+                entry,
+                TaskOutputEntry::File { label, path, .. }
+                    if label == "plan.md" && path == "01-plan/plan.md"
+            )
+        }) as Box<dyn Fn(&TaskOutputEntry) -> bool>,
+        Box::new(|entry| {
+            matches!(
+                entry,
+                TaskOutputEntry::File { label, path, .. }
+                    if label == "prompt.md" && path == "01-plan/prompt.md"
+            )
+        }),
+        Box::new(|entry| {
+            matches!(
+                entry,
+                TaskOutputEntry::File { label, path, .. }
+                    if label == "classification-transcript.md"
+                        && path == "01-plan/classification-transcript.md"
+            )
+        }),
+        Box::new(|entry| {
+            matches!(
+                entry,
+                TaskOutputEntry::File { label, path, .. }
+                    if label == "Explain 01" && path == "01-plan/explain-01-transcript.md"
+            )
+        }),
+    ] {
+        select_task_output_entry(&mut app, tab_id, |entry| predicate(entry));
+        let buffer = render_to_buffer(&mut app, 120, 40);
+        let panel = task_output_panel_rect(&app, tab_id);
+        let row = buffer_row_text(&buffer, panel.y, panel.x, panel.width);
+        assert!(!row.contains("Codex"), "{row:?}");
+        assert!(!row.contains("Astra 6.3"), "{row:?}");
+        assert!(!row.contains("/ High"), "{row:?}");
+    }
+}
+
+#[test]
+fn artifacts_top_border_centers_before_copy_and_continue() {
+    let (_temp, root) = temp_root();
+    let run = transcript_header_task(
+        &root,
+        "test",
+        "plan",
+        false,
+        1,
+        &[("gpt-6.3-astra", "high")],
+    );
+    let task_id = run.metadata.id;
+    let mut app = test_app(root.clone());
+    app.recent_tasks = vec![run];
+    app.open_task_tab(task_id);
+    let tab_id = active_tab_id(&app);
+    select_task_output_entry(&mut app, tab_id, |entry| {
+        matches!(
+            entry,
+            TaskOutputEntry::File { label, path, .. }
+                if label == "transcript.md" && path == "01-plan/transcript.md"
+        )
+    });
+    let buffer = render_to_buffer(&mut app, 120, 40);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "plan/transcript.md",
+        " Codex / Astra 6.3 / High ",
+        None,
+    );
+
+    let ask = transcript_header_task(
+        &root,
+        crate::workflows::ASK_WORKFLOW_ID,
+        "ask",
+        false,
+        1,
+        &[("gpt-6.3-astra", "high")],
+    );
+    let ask_id = ask.metadata.id;
+    app.recent_tasks = vec![ask];
+    seed_transcript_usage(
+        &mut app,
+        ask_id,
+        "01-ask/transcript.md",
+        transcript_header_tokens(),
+    );
+    app.open_task_tab(ask_id);
+    let ask_tab = active_tab_id(&app);
+    select_task_output_entry(&mut app, ask_tab, |entry| {
+        matches!(
+            entry,
+            TaskOutputEntry::File { label, path, .. }
+                if label == "transcript.md" && path == "01-ask/transcript.md"
+        )
+    });
+    let buffer = render_to_buffer(&mut app, 200, 40);
+    let panel = task_output_panel_rect(&app, ask_tab);
+    let continue_hit = task_output_action_hit(&app, ask_tab, TaskOutputAction::Continue)
+        .expect("Ask artifact renders Continue");
+    let model_col = assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        ask_tab,
+        "ask/transcript.md",
+        " Codex / Astra 6.3 / High ",
+        Some("1.2M in · 25.1k out · 60.0k cached"),
+    );
+    let model_end =
+        panel.x + model_col + UnicodeWidthStr::width(" Codex / Astra 6.3 / High ") as u16;
+    assert!(model_end < continue_hit.area.x, "model overlaps Continue");
+    assert!(
+        continue_hit.area.x >= panel.x
+            && continue_hit.area.right() <= panel.right().saturating_sub(1)
+    );
+
+    if let Some(tab) = app.tab_mut_by_id(ask_tab)
+        && let MainTabKind::Task(run) = &mut tab.kind
+    {
+        run.output.selected_key = None;
+    }
+    app.dashboard_task_projections
+        .entry(ask_id)
+        .or_default()
+        .transcripts
+        .clear();
+    app.task_output_entries_cache.remove(&ask_tab);
+    let buffer = render_to_buffer(&mut app, 200, 40);
+    let panel = task_output_panel_rect(&app, ask_tab);
+    assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        ask_tab,
+        "ask/transcript.md",
+        " Codex / Astra 6.3 / High ",
+        None,
+    );
+}
+
+#[test]
+fn artifacts_top_border_balances_usage_and_degrades_cleanly_at_narrow_widths() {
+    let (_temp, root) = temp_root();
+    let run = transcript_header_task(
+        &root,
+        "test",
+        "plan",
+        false,
+        1,
+        &[("gpt-6.3-astra", "high")],
+    );
+    let task_id = run.metadata.id;
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    seed_transcript_usage(
+        &mut app,
+        task_id,
+        "01-plan/transcript.md",
+        transcript_header_tokens(),
+    );
+    app.open_task_tab(task_id);
+    let tab_id = active_tab_id(&app);
+    select_task_output_entry(&mut app, tab_id, |entry| {
+        matches!(
+            entry,
+            TaskOutputEntry::File { label, path, .. }
+                if label == "transcript.md" && path == "01-plan/transcript.md"
+        )
+    });
+
+    let buffer = render_to_buffer(&mut app, 140, 30);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "plan/transcript.md",
+        " Codex / Astra 6.3 / High ",
+        Some("1.2M in · 25.1k out"),
+    );
+    let row = buffer_row_text(&buffer, panel.y, panel.x, panel.width);
+    assert!(row.contains("1.2M in · 25.1k out"), "{row:?}");
+    assert!(!row.contains("cached"), "{row:?}");
+    assert!(!row.contains("tokens"), "{row:?}");
+
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "plan/transcript.md",
+        " Astra 6.3 / High ",
+        Some("1.2M tokens"),
+    );
+    let row = buffer_row_text(&buffer, panel.y, panel.x, panel.width);
+    assert!(!row.contains("Codex"), "{row:?}");
+
+    let buffer = render_to_buffer(&mut app, 80, 30);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "plan/transcript.md",
+        " Astra 6.3 ",
+        Some("1.2M tokens"),
+    );
+    let row = buffer_row_text(&buffer, panel.y, panel.x, panel.width);
+    assert!(!row.contains("Codex"), "{row:?}");
+    assert!(!row.contains("/ High"), "{row:?}");
+
+    let buffer = render_to_buffer(&mut app, 51, 30);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_eq!(panel.width, 46);
+    let model_col = assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "plan/transcript.md",
+        " Astra… ",
+        Some("1.2M tokens"),
+    );
+    let row = buffer_row_text(&buffer, panel.y, panel.x, panel.width);
+    assert!(!row.contains("Astra 6.3"), "{row:?}");
+    let body = (panel.y + 1..panel.y + panel.height - 1)
+        .map(|y| buffer_row_text(&buffer, y, panel.x + 1, panel.width.saturating_sub(2)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!body.contains("Astra…"), "{body}");
+    assert!(!body.contains("Codex"), "{body}");
+    assert!(model_col > 0);
+
+    let buffer = render_to_buffer(&mut app, 50, 30);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_eq!(panel.width, 45);
+    let row = buffer_row_text(&buffer, panel.y, panel.x, panel.width);
+    assert!(row.contains("1.2M tokens"), "{row:?}");
+    assert!(!row.contains("Astra"), "{row:?}");
+    assert!(!row.contains('…'), "{row:?}");
+    let body = (panel.y + 1..panel.y + panel.height - 1)
+        .map(|y| buffer_row_text(&buffer, y, panel.x + 1, panel.width.saturating_sub(2)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!body.contains("Astra"), "{body}");
+
+    app.icon_mode = IconMode::Ascii;
+    let buffer = render_to_buffer(&mut app, 51, 30);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "plan/transcript.md",
+        " Ast... ",
+        Some("1.2M tokens"),
+    );
+}
+
+fn prepare_background_transcript_tab(
+    root: &Utf8Path,
+    run: RecentTask,
+    transcript_path: &str,
+) -> (TuiApp, mpsc::UnboundedReceiver<TuiMessage>, u64) {
+    let task_id = run.metadata.id;
+    let mut app = test_app(root.to_path_buf());
+    app.recent_tasks = vec![run];
+    seed_transcript_usage(
+        &mut app,
+        task_id,
+        transcript_path,
+        transcript_header_tokens(),
+    );
+    app.open_task_tab(task_id);
+    let tab_id = active_tab_id(&app);
+    let (app_tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(app_tx);
+    if let Some(tab) = app.tab_mut_by_id(tab_id)
+        && let MainTabKind::Task(run) = &mut tab.kind
+    {
+        run.output.expanded_folders.insert("exec:1".to_owned());
+        run.output.focus = TaskOutputFocus::Content;
+        run.output.selected_key = Some(TaskOutputSelectionKey::File {
+            path: transcript_path.to_owned(),
+        });
+    }
+    app.task_output_entries_cache.remove(&tab_id);
+    let _ = app.task_output_state_for_tab(tab_id);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "artifact entries did not load");
+        match rx.try_recv() {
+            Ok(TuiMessage::ArtifactEntries(tab, cache)) if tab == tab_id => {
+                app.publish_entries(tab, *cache);
+                break;
+            }
+            Ok(_) | Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                panic!("artifact entries channel closed");
+            }
+        }
+    }
+    let state = app
+        .task_output_state_for_tab(tab_id)
+        .expect("task output state");
+    assert!(
+        matches!(
+            state.entries.get(state.selected_output),
+            Some(TaskOutputEntry::File { label, path, .. })
+                if label == "transcript.md" && path == transcript_path
+        ) || matches!(
+            state.entries.get(state.selected_output),
+            Some(TaskOutputEntry::LiveTranscript { path: Some(path), .. })
+                if path == transcript_path
+        ),
+        "selected entry: {:?}",
+        state.entries.get(state.selected_output)
+    );
+    (app, rx, tab_id)
+}
+
+#[test]
+fn artifacts_transcript_header_repaint_does_no_io() {
+    let (_temp, root) = temp_root();
+    let completed = transcript_header_task(
+        &root,
+        "test",
+        "plan",
+        false,
+        1,
+        &[("gpt-6.3-astra", "high")],
+    );
+    let (mut app, _rx, tab_id) =
+        prepare_background_transcript_tab(&root, completed, "01-plan/transcript.md");
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 160, 30);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "plan/transcript.md",
+        " Codex / Astra 6.3 / High ",
+        Some("1.2M in · 25.1k out · 60.0k cached"),
+    );
+    let buffer = render_to_buffer(&mut app, 160, 30);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "plan/transcript.md",
+        " Codex / Astra 6.3 / High ",
+        Some("1.2M in · 25.1k out · 60.0k cached"),
+    );
+    drop(_guard);
+
+    let live_run =
+        transcript_header_task(&root, "test", "plan", true, 1, &[("gpt-6.3-astra", "high")]);
+    let (mut app, _rx, tab_id) =
+        prepare_background_transcript_tab(&root, live_run, "01-plan/transcript.md");
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 160, 30);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "Transcript",
+        " Codex / Astra 6.3 / High ",
+        Some("1.2M in · 25.1k out · 60.0k cached"),
+    );
+    let buffer = render_to_buffer(&mut app, 160, 30);
+    let panel = task_output_panel_rect(&app, tab_id);
+    assert_centered_model_header(
+        &app,
+        &buffer,
+        panel,
+        tab_id,
+        "Transcript",
+        " Codex / Astra 6.3 / High ",
+        Some("1.2M in · 25.1k out · 60.0k cached"),
+    );
+}
+
+#[test]
+fn transcript_header_usage_and_model_balancing_steps_down_semantically() {
+    use crate::tui::projections::TranscriptUsage;
+    use crate::tui::task_cost::UsageCostResult;
+    let usage = TranscriptUsage {
+        tokens: transcript_header_tokens(),
+        cost: UsageCostResult::default(),
+    };
+    let candidates = vec![
+        "Codex / Astra 6.3 / High".to_owned(),
+        "Astra 6.3 / High".to_owned(),
+        "Astra 6.3".to_owned(),
+    ];
+    let title_width = UnicodeWidthStr::width("plan/transcript.md");
+    let (usage_text, model) = select_task_output_header_usage_and_model(
+        90,
+        title_width,
+        false,
+        Some(&usage),
+        &candidates,
+    );
+    assert_eq!(
+        usage_text.as_deref(),
+        Some("1.2M in · 25.1k out · 60.0k cached")
+    );
+    assert_eq!(model.as_deref(), Some("Codex / Astra 6.3 / High"));
+
+    let (usage_text, model) = select_task_output_header_usage_and_model(
+        80,
+        title_width,
+        false,
+        Some(&usage),
+        &candidates,
+    );
+    assert_eq!(usage_text.as_deref(), Some("1.2M in · 25.1k out"));
+    assert_eq!(model.as_deref(), Some("Codex / Astra 6.3 / High"));
+
+    let (usage_text, model) = select_task_output_header_usage_and_model(
+        70,
+        title_width,
+        false,
+        Some(&usage),
+        &candidates,
+    );
+    assert_eq!(usage_text.as_deref(), Some("1.2M tokens"));
+    assert_eq!(model.as_deref(), Some("Codex / Astra 6.3 / High"));
+
+    let (usage_text, model) = select_task_output_header_usage_and_model(
+        62,
+        title_width,
+        false,
+        Some(&usage),
+        &candidates,
+    );
+    assert_eq!(usage_text.as_deref(), Some("1.2M tokens"));
+    assert_eq!(model.as_deref(), Some("Astra 6.3 / High"));
+
+    let (usage_text, model) = select_task_output_header_usage_and_model(
+        55,
+        title_width,
+        false,
+        Some(&usage),
+        &candidates,
+    );
+    assert_eq!(usage_text.as_deref(), Some("1.2M tokens"));
+    assert_eq!(model.as_deref(), Some("Astra 6.3"));
+
+    let (usage_text, model) = select_task_output_header_usage_and_model(
+        47,
+        title_width,
+        false,
+        Some(&usage),
+        &candidates,
+    );
+    assert_eq!(usage_text.as_deref(), Some("1.2M in · 25.1k out"));
+    assert_eq!(model, None);
+}
+
+#[test]
+fn transcript_header_fit_truncates_to_minimum_width_and_hides_cleanly() {
+    let candidates = vec![
+        "Codex / Astra 6.3 / High".to_owned(),
+        "Astra 6.3 / High".to_owned(),
+        "Astra 6.3".to_owned(),
+    ];
+    assert_eq!(
+        fit_centered_model_header(&candidates, 24, IconMode::Unicode).as_deref(),
+        Some("Codex / Astra 6.3 / High")
+    );
+    assert_eq!(
+        fit_centered_model_header(&candidates, 23, IconMode::Unicode).as_deref(),
+        Some("Astra 6.3 / High")
+    );
+    assert_eq!(
+        fit_centered_model_header(&candidates, 15, IconMode::Unicode).as_deref(),
+        Some("Astra 6.3")
+    );
+    assert_eq!(
+        fit_centered_model_header(&candidates, 8, IconMode::Unicode).as_deref(),
+        Some("Astra 6…")
+    );
+    assert_eq!(
+        fit_centered_model_header(&candidates, 6, IconMode::Unicode).as_deref(),
+        Some("Astra…")
+    );
+    assert_eq!(
+        fit_centered_model_header(&candidates, 8, IconMode::Ascii).as_deref(),
+        Some("Astra...")
+    );
+    assert_eq!(
+        fit_centered_model_header(&candidates, 6, IconMode::Ascii).as_deref(),
+        Some("Ast...")
+    );
+    assert_eq!(
+        fit_centered_model_header(&candidates, 5, IconMode::Unicode),
+        None
+    );
+}
+
 #[test]
 fn workflow_transcript_selection_survives_live_to_file_and_added_rows() {
     let live = TaskOutputEntry::LiveTranscript {

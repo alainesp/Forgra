@@ -101,6 +101,145 @@ fn history_attempt_settings_evidence_and_markdown() {
     assert!(!md.contains("thread-model") && !md.contains("openai"));
 }
 
+fn transcript_header_request(effort: &str) -> crate::artifacts::ModelRequest {
+    let mut request = recorded_request();
+    request.evidence = Some(crate::artifacts::SelectionEvidence {
+        provider: Some(HarnessKind::Codex),
+        model: Some("GPT 6.3 Astra".into()),
+        model_id: Some("gpt-6.3-astra".into()),
+        effort: Some(effort.into()),
+        ..Default::default()
+    });
+    request
+}
+
+#[test]
+fn transcript_header_candidates_step_down_from_full_label() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    run.metadata.step_executions[0]
+        .requests
+        .push(transcript_header_request("high"));
+    let exec = &run.metadata.step_executions[0];
+    assert_eq!(
+        model_execution::transcript_header_candidates(&run.metadata, exec, IconMode::Unicode),
+        vec!["Codex / Astra 6.3 / High", "Astra 6.3 / High", "Astra 6.3"]
+    );
+    assert_eq!(
+        model_execution::transcript_header_candidates(&run.metadata, exec, IconMode::Ascii),
+        vec!["Codex / Astra 6.3 / High", "Astra 6.3 / High", "Astra 6.3"]
+    );
+}
+
+#[test]
+fn transcript_header_candidates_omit_requested_and_unconfirmed_suffixes() {
+    for running in [true, false] {
+        let (_temp, root) = temp_root();
+        let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+        run.metadata.status = if running {
+            TaskStatus::Running
+        } else {
+            TaskStatus::Completed
+        };
+        let mut request = transcript_header_request("high");
+        request.status = if running {
+            crate::artifacts::HarnessInvocationStatus::Running
+        } else {
+            crate::artifacts::HarnessInvocationStatus::Completed
+        };
+        request.evidence = Some(crate::artifacts::SelectionEvidence {
+            provider: Some(HarnessKind::Codex),
+            ..Default::default()
+        });
+        if running {
+            run.metadata.step_executions[0].completed_at = None;
+        }
+        let label = model_execution::request_label(&request, Some(running), IconMode::Unicode);
+        assert!(
+            label.contains(if running {
+                "· Requested"
+            } else {
+                "· Unconfirmed"
+            }),
+            "{label}"
+        );
+        run.metadata.step_executions[0].requests.push(request);
+        let candidates = model_execution::transcript_header_candidates(
+            &run.metadata,
+            &run.metadata.step_executions[0],
+            IconMode::Unicode,
+        );
+        assert_eq!(
+            candidates,
+            vec!["Codex / Astra 6.3 / High", "Astra 6.3 / High", "Astra 6.3"]
+        );
+        for candidate in candidates {
+            assert!(!candidate.contains("Requested"), "{candidate}");
+            assert!(!candidate.contains("Unconfirmed"), "{candidate}");
+        }
+    }
+}
+
+#[test]
+fn transcript_header_candidates_preserve_provider_managed_effort() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let mut request = transcript_header_request("high");
+    request.evidence = Some(crate::artifacts::SelectionEvidence {
+        provider: Some(HarnessKind::Codex),
+        model: Some("GPT 6.3 Astra".into()),
+        model_id: Some("gpt-6.3-astra".into()),
+        effort: None,
+        managed: true,
+        ..Default::default()
+    });
+    run.metadata.step_executions[0].requests.push(request);
+    let exec = &run.metadata.step_executions[0];
+    let candidates =
+        model_execution::transcript_header_candidates(&run.metadata, exec, IconMode::Unicode);
+    assert_eq!(
+        candidates,
+        vec![
+            "Codex / Astra 6.3 / Provider managed",
+            "Astra 6.3 / Provider managed",
+            "Astra 6.3"
+        ]
+    );
+}
+
+#[test]
+fn transcript_header_candidates_keep_mismatched_provider_and_effort() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let mut provider_mismatch = transcript_header_request("high");
+    provider_mismatch.evidence.as_mut().unwrap().provider = Some(HarnessKind::Antigravity);
+    run.metadata.step_executions[0].requests = vec![provider_mismatch];
+    let exec = &run.metadata.step_executions[0];
+    let candidates =
+        model_execution::transcript_header_candidates(&run.metadata, exec, IconMode::Unicode);
+    assert_eq!(candidates, vec!["AGY ⚠ / Astra 6.3 / High"]);
+    let candidates =
+        model_execution::transcript_header_candidates(&run.metadata, exec, IconMode::Ascii);
+    assert_eq!(candidates, vec!["AGY ! / Astra 6.3 / High"]);
+
+    let mut effort_mismatch = transcript_header_request("high");
+    effort_mismatch.evidence.as_mut().unwrap().effort = Some("medium".into());
+    run.metadata.step_executions[0].requests = vec![effort_mismatch];
+    let exec = &run.metadata.step_executions[0];
+    let candidates =
+        model_execution::transcript_header_candidates(&run.metadata, exec, IconMode::Unicode);
+    assert_eq!(
+        candidates,
+        vec!["Codex / Astra 6.3 / Medium ⚠", "Astra 6.3 / Medium ⚠"]
+    );
+    let candidates =
+        model_execution::transcript_header_candidates(&run.metadata, exec, IconMode::Ascii);
+    assert_eq!(
+        candidates,
+        vec!["Codex / Astra 6.3 / Medium !", "Astra 6.3 / Medium !"]
+    );
+}
+
 #[test]
 fn opencode_go_models_shorten_in_summaries_and_history_while_markdown_keeps_full_ids() {
     let (_temp, root) = temp_root();

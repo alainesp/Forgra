@@ -109,11 +109,16 @@ fn mismatch(want: &str, got: &str) -> bool {
 fn warning(icons: IconMode) -> &'static str {
     if icons == IconMode::Ascii { "!" } else { "⚠" }
 }
+#[cfg(test)]
 pub(super) fn compact(r: &ModelRequest, running: bool, icons: IconMode) -> String {
     request_label(r, Some(running), icons)
 }
 
-pub(super) fn request_label(r: &ModelRequest, running: Option<bool>, icons: IconMode) -> String {
+fn resolved_request_fields(
+    r: &ModelRequest,
+    running: Option<bool>,
+    icons: IconMode,
+) -> ([String; 3], [bool; 3], bool) {
     let mut fields = requested(&r.selection);
     let (_, confirmed_model, model_mismatch) = model_pair_display(
         r.selection.harness,
@@ -121,6 +126,7 @@ pub(super) fn request_label(r: &ModelRequest, running: Option<bool>, icons: Icon
         actual_model(r),
     );
     let mut missing = false;
+    let mut mismatches = [false; 3];
     for (i, actual) in confirmed(r).into_iter().enumerate() {
         if let Some(value) = actual {
             let value = if i == 1 {
@@ -133,6 +139,7 @@ pub(super) fn request_label(r: &ModelRequest, running: Option<bool>, icons: Icon
             } else {
                 mismatch(&fields[i], &value)
             };
+            mismatches[i] = mismatch;
             fields[i] = if mismatch {
                 format!("{value} {}", warning(icons))
             } else {
@@ -152,6 +159,11 @@ pub(super) fn request_label(r: &ModelRequest, running: Option<bool>, icons: Icon
             });
         }
     }
+    (fields, mismatches, missing)
+}
+
+pub(super) fn request_label(r: &ModelRequest, running: Option<bool>, icons: IconMode) -> String {
+    let (fields, _, missing) = resolved_request_fields(r, running, icons);
     let mut text = fields.join(" / ");
     if missing {
         text.push_str(if running == Some(true) {
@@ -161,6 +173,32 @@ pub(super) fn request_label(r: &ModelRequest, running: Option<bool>, icons: Icon
         });
     }
     text
+}
+
+pub(super) fn transcript_header_candidates(
+    meta: &TaskMetadata,
+    e: &Execution,
+    icons: IconMode,
+) -> Vec<String> {
+    let Some(r) = main(meta, e) else {
+        return Vec::new();
+    };
+    let (fields, mismatches, _) = resolved_request_fields(r, None, icons);
+    let mut candidates = Vec::new();
+    let mut push = |text: String| {
+        let text = ascii(&super::sanitize_plain_text(&text), icons);
+        if !candidates.contains(&text) {
+            candidates.push(text);
+        }
+    };
+    push(format!("{} / {} / {}", fields[0], fields[1], fields[2]));
+    if !mismatches[0] {
+        push(format!("{} / {}", fields[1], fields[2]));
+    }
+    if !mismatches[0] && !mismatches[2] {
+        push(fields[1].clone());
+    }
+    candidates
 }
 fn profile_label(s: &ModelSelection) -> String {
     use crate::artifacts::Difficulty;
@@ -391,10 +429,6 @@ fn auxiliary(e: &Execution, r: &ModelRequest) -> bool {
 }
 pub(super) fn main<'a>(meta: &'a TaskMetadata, e: &Execution) -> Option<&'a ModelRequest> {
     requests(meta, e).rev().find(|r| !auxiliary(e, r))
-}
-pub(super) fn summary(meta: &TaskMetadata, e: &Execution, icons: IconMode) -> Option<String> {
-    let r = main(meta, e)?;
-    Some(compact(r, is_running(meta, e, r), icons))
 }
 fn is_running(meta: &TaskMetadata, e: &Execution, r: &ModelRequest) -> bool {
     r.status == Status::Running

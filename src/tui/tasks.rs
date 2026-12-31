@@ -19,6 +19,8 @@ const TASK_OUTPUT_LIST_MAX_WIDTH: u16 = 34;
 const TASK_OUTPUT_CONTENT_MIN_WIDTH: u16 = 44;
 const TASK_OUTPUT_HEADER_ACTION_RIGHT_GUTTER: u16 = 1;
 const TASK_OUTPUT_CONTENT_COPY_ACTION_RIGHT_GUTTER: u16 = 2;
+const TASK_OUTPUT_MODEL_HEADER_BORDER_OVERHEAD: usize = 4;
+const TASK_OUTPUT_MODEL_HEADER_MIN_TRUNCATED_WIDTH: usize = 6;
 const TASK_ARTIFACT_PREVIEW_OVERSCAN_ROWS: usize = 2;
 pub(super) const SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT: u64 = 4 * 1024;
 pub(super) const SAVED_TASK_REPLAY_SIZE_LIMIT: u64 = FILE_SIZE_LIMIT;
@@ -143,6 +145,86 @@ pub(super) fn review_effort_details(
         decision.mode.label(),
         decision.reason
     ))
+}
+
+pub(super) fn execution_for_relative_path<'a>(
+    meta: &'a TaskMetadata,
+    relative: &str,
+) -> Option<&'a crate::artifacts::StepExecutionRecord> {
+    let (dir, _) = relative.split_once('/')?;
+    meta.step_executions.iter().find(|e| e.execution_dir == dir)
+}
+
+pub(super) fn transcript_header_execution<'a>(
+    run: &'a RecentTask,
+    entry: &TaskOutputEntry,
+) -> Option<&'a crate::artifacts::StepExecutionRecord> {
+    match entry {
+        TaskOutputEntry::LiveTranscript { step_id, path } => match path.as_deref() {
+            Some(path) => execution_for_relative_path(&run.metadata, path),
+            None => run.metadata.latest_step_execution(step_id),
+        },
+        TaskOutputEntry::File { label, path, .. } if label == "transcript.md" => {
+            execution_for_relative_path(&run.metadata, path)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn select_task_output_header_usage_and_model(
+    area_width: u16,
+    title_width: usize,
+    can_continue: bool,
+    usage: Option<&TranscriptUsage>,
+    candidates: &[String],
+) -> (Option<String>, Option<String>) {
+    let gutter = TASK_OUTPUT_CONTENT_COPY_ACTION_RIGHT_GUTTER + 4;
+    let reserved = title_width + 4 + if can_continue { 10 } else { 0 };
+    let usage_available = usize::from(area_width.saturating_sub(gutter)).saturating_sub(reserved);
+    let Some(usage) = usage else {
+        return (None, None);
+    };
+    let Some(fallback_usage) = transcript_usage_text(usage.tokens, &usage.cost, usage_available)
+    else {
+        return (None, None);
+    };
+    if candidates.is_empty() {
+        return (Some(fallback_usage), None);
+    }
+    let left_cols = 1 + title_width;
+    let base_right = usize::from(gutter) + if can_continue { 10 } else { 0 };
+    for candidate in candidates {
+        let needed = display_width(candidate) + TASK_OUTPUT_MODEL_HEADER_BORDER_OVERHEAD;
+        let budget = usize::from(area_width)
+            .saturating_sub(left_cols + base_right + needed)
+            .min(usage_available);
+        if let Some(usage_text) = transcript_usage_text(usage.tokens, &usage.cost, budget) {
+            return (Some(usage_text), Some(candidate.clone()));
+        }
+    }
+    (Some(fallback_usage), None)
+}
+
+pub(super) fn fit_centered_model_header(
+    candidates: &[String],
+    max_text_width: usize,
+    icon_mode: IconMode,
+) -> Option<String> {
+    if let Some(candidate) = candidates
+        .iter()
+        .find(|candidate| display_width(candidate) <= max_text_width)
+    {
+        return Some(candidate.clone());
+    }
+    if max_text_width < TASK_OUTPUT_MODEL_HEADER_MIN_TRUNCATED_WIDTH {
+        return None;
+    }
+    let shortest = candidates.last()?;
+    Some(if icon_mode == IconMode::Ascii {
+        truncate_display_width_ascii(shortest, max_text_width)
+    } else {
+        truncate_display_width(shortest, max_text_width)
+    })
 }
 
 struct HistoryAttempt {
@@ -1535,6 +1617,16 @@ impl TuiApp {
         } else {
             None
         };
+        let file = if session.is_some() {
+            FileSignature::Session(if background { revision } else { generation })
+        } else if background {
+            FileSignature::Metadata {
+                len: snapshot.as_ref().map_or(0, |source| source.total_size),
+                modified: None,
+            }
+        } else {
+            file_signature(path)
+        };
         let key = TaskArtifactPreviewCacheKey {
             workflow_fix_report,
             workflow_output: matches!(scope, Some(Scope::Artifact(_))),
@@ -1543,11 +1635,7 @@ impl TuiApp {
                 .map(|s| self.images.direct_offsets(s))
                 .unwrap_or_default(),
             path: path.to_path_buf(),
-            file: if session.is_some() {
-                FileSignature::Session(if background { revision } else { generation })
-            } else {
-                file_signature(path)
-            },
+            file,
             palette: self.palette,
             icon_mode: self.icon_mode,
             markdown_options,
@@ -2197,7 +2285,7 @@ impl TuiApp {
             &mut state,
         );
         self.push_task_output_entry_hits(area, pane_id, tab_id, state.offset()..entries.len());
-        self.push_task_output_header_action_hit(
+        let _ = self.push_task_output_header_action_hit(
             frame,
             area,
             tab_id,
@@ -2233,7 +2321,7 @@ impl TuiApp {
         let inner = inner_panel_rect(area);
         frame.render_widget(block, area);
         let copy_enabled = self.task_artifact_file_copy_available(tab_id);
-        self.push_task_output_header_action_hit(
+        let copy_hit = self.push_task_output_header_action_hit(
             frame,
             area,
             tab_id,
@@ -2257,7 +2345,6 @@ impl TuiApp {
                 )
             })
             .is_some();
-        let mut gutter = TASK_OUTPUT_CONTENT_COPY_ACTION_RIGHT_GUTTER + 4;
         let path = match entry {
             Some(
                 TaskOutputEntry::File { path, .. }
@@ -2267,26 +2354,44 @@ impl TuiApp {
             ) => Some(path),
             _ => None,
         };
-        if let (Some(run), Some(path)) = (run, path)
-            && let Some(usage) = self
-                .dashboard_task_projections
+        let transcript_usage = run.zip(path).and_then(|(run, path)| {
+            self.dashboard_task_projections
                 .get(&run.metadata.id)
                 .and_then(|p| p.transcripts.get(path))
-        {
-            let reserved = title_width + 4 + if can_continue { 10 } else { 0 };
-            let available = usize::from(area.width.saturating_sub(gutter)).saturating_sub(reserved);
-            if let Some(text) = transcript_usage_text(usage.tokens, &usage.cost, available) {
-                let width = display_width(&text) as u16;
-                let rect = Rect::new(area.right() - gutter - width, area.y, width, 1);
-                frame.render_widget(
-                    Paragraph::new(Span::styled(text, self.palette.muted_style())),
-                    rect,
-                );
-                gutter += width + 2;
-            }
+                .cloned()
+        });
+        let candidates = run
+            .zip(entry)
+            .and_then(|(run, entry)| {
+                let execution = transcript_header_execution(run, entry)?;
+                Some(model_execution::transcript_header_candidates(
+                    &run.metadata,
+                    execution,
+                    self.icon_mode,
+                ))
+            })
+            .unwrap_or_default();
+        let (usage_text, preselected_model) = select_task_output_header_usage_and_model(
+            area.width,
+            title_width,
+            can_continue,
+            transcript_usage.as_ref(),
+            &candidates,
+        );
+        let mut gutter = TASK_OUTPUT_CONTENT_COPY_ACTION_RIGHT_GUTTER + 4;
+        let mut right_start = copy_hit.map_or_else(|| area.right().saturating_sub(1), |hit| hit.x);
+        if let Some(text) = usage_text {
+            let width = display_width(&text) as u16;
+            let rect = Rect::new(area.right() - gutter - width, area.y, width, 1);
+            frame.render_widget(
+                Paragraph::new(Span::styled(text, self.palette.muted_style())),
+                rect,
+            );
+            right_start = right_start.min(rect.x);
+            gutter += width + 2;
         }
-        if can_continue {
-            self.push_task_output_header_action_hit(
+        if can_continue
+            && let Some(hit) = self.push_task_output_header_action_hit(
                 frame,
                 area,
                 tab_id,
@@ -2296,27 +2401,32 @@ impl TuiApp {
                     right_gutter: gutter,
                     enabled: true,
                 },
-            );
-        }
-        let mut inner = inner;
-        if let (Some(run), Some(TaskOutputEntry::LiveTranscript { step_id, .. })) = (run, entry)
-            && let Some(exec) = run.metadata.latest_step_execution(step_id)
-            && let Some(label) = model_execution::summary(&run.metadata, exec, self.icon_mode)
-            && inner.height > 1
+            )
         {
-            let label = model_execution::ascii(&label, self.icon_mode);
-            let lines =
-                SelectableTextBody::from_exact_text(Text::from(label), inner.width as usize);
-            let height = (lines.row_count() as u16).min(inner.height - 1);
-            for (i, line) in lines.rows.iter().take(height as usize).enumerate() {
+            right_start = right_start.min(hit.x);
+        }
+        let left_end = area
+            .x
+            .saturating_add(1)
+            .saturating_add(title_width.min(usize::from(u16::MAX)) as u16)
+            .min(area.right().saturating_sub(1));
+        let gap = usize::from(right_start.saturating_sub(left_end));
+        let max_text_width = gap.saturating_sub(TASK_OUTPUT_MODEL_HEADER_BORDER_OVERHEAD);
+        let selected_model = preselected_model
+            .filter(|text| display_width(text) <= max_text_width)
+            .or_else(|| fit_centered_model_header(&candidates, max_text_width, self.icon_mode));
+        if let Some(text) = selected_model {
+            let padded = format!(" {text} ");
+            let padded_width = display_width(&padded);
+            if gap >= padded_width {
+                let x = left_end.saturating_add(((gap - padded_width) / 2) as u16);
                 frame.render_widget(
-                    Paragraph::new(line.text.clone()).style(self.palette.muted_style()),
-                    Rect::new(inner.x, inner.y + i as u16, inner.width, 1),
+                    Paragraph::new(Span::styled(padded, self.palette.muted_style())),
+                    Rect::new(x, area.y, padded_width as u16, 1),
                 );
             }
-            inner.y += height;
-            inner.height -= height;
         }
+        let mut inner = inner;
         self.render_workflow_steering(
             frame,
             tab_id,
@@ -3068,11 +3178,7 @@ impl TuiApp {
                 .metadata
                 .execution(key.strip_prefix("exec:")?.parse().ok()?)?,
             Some(TaskOutputEntry::File { path, .. }) => {
-                let (dir, _) = path.split_once('/')?;
-                run.metadata
-                    .step_executions
-                    .iter()
-                    .find(|e| e.execution_dir == dir)?
+                execution_for_relative_path(&run.metadata, path)?
             }
             _ => return Some(latest),
         };
@@ -5307,14 +5413,14 @@ impl TuiApp {
         area: Rect,
         tab_id: u64,
         render: TaskOutputHeaderActionRender,
-    ) {
+    ) -> Option<Rect> {
         let icon = render.icon;
         let right_gutter = render.right_gutter;
         let icon_width = display_width(icon).min(usize::from(u16::MAX)) as u16;
         if icon_width == 0
             || area.width <= icon_width.saturating_add(right_gutter).saturating_add(1)
         {
-            return;
+            return None;
         }
         let hit_area = Rect {
             x: area
@@ -5340,6 +5446,7 @@ impl TuiApp {
                 area: hit_area,
                 enabled: render.enabled,
             });
+        Some(hit_area)
     }
 
     fn task_output_content_area_for_tab(&self, tab_id: u64) -> Option<Rect> {

@@ -33,6 +33,7 @@ pub(in crate::tui) enum PaletteEntryKind {
     SplitDown,
     FocusPane(PaneFocusDirection),
     ClosePane,
+    Theme(ThemeId),
 }
 
 impl PaletteEntry {
@@ -82,7 +83,7 @@ impl TuiApp {
         let height = (entries.len() as u16).saturating_add(4).clamp(6, 16);
         let width = area.width.saturating_sub(4).clamp(32, 76);
         let popup = centered_rect(width, height, area);
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(3), Constraint::Min(1)])
@@ -205,6 +206,18 @@ impl TuiApp {
             ),
             PaletteEntry::new("Close pane", PaletteEntryKind::ClosePane),
         ];
+        entries.extend(ThemeId::ALL.into_iter().map(|theme| {
+            let label = if theme == self.committed_theme_id {
+                format!("Theme: {} (active)", theme.display_label())
+            } else {
+                format!("Theme: {}", theme.display_label())
+            };
+            PaletteEntry::with_search_terms(
+                label,
+                PaletteEntryKind::Theme(theme),
+                [theme.id(), theme.display_label(), "theme", "color"],
+            )
+        }));
         entries.extend(
             git_panel_rows(&self.git_status)
                 .into_iter()
@@ -371,6 +384,7 @@ impl TuiApp {
             PaletteEntryKind::SplitDown => self.split_active_pane_down(),
             PaletteEntryKind::FocusPane(direction) => self.focus_neighbor_pane(direction),
             PaletteEntryKind::ClosePane => self.close_active_pane(),
+            PaletteEntryKind::Theme(theme) => self.set_theme(theme),
         }
         self.command_palette = None;
     }

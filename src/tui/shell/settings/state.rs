@@ -19,6 +19,7 @@ pub(in crate::tui) enum SettingsAction {
     MaxActiveTasks,
     DashboardTaskAge,
     DashboardTasks,
+    Theme,
     ModelImages,
     PlanClassification,
     MinimumReplanDifficulty,
@@ -380,6 +381,9 @@ pub(in crate::tui) enum SettingsPopover {
         selected: usize,
     },
     DashboardTasks {
+        selected: usize,
+    },
+    Theme {
         selected: usize,
     },
     LabelDefinitions {

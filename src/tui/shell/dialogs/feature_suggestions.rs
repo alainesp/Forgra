@@ -1075,7 +1075,7 @@ pub(in crate::tui) fn render_feature_suggestions_dialog(
 
     let popup = stable_popup_rect(area, anchor);
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor);
-    frame.render_widget(Clear, popup);
+    clear_surface(frame, popup, palette);
     frame.render_widget(
         Block::default()
             .borders(Borders::ALL)
@@ -2345,7 +2345,7 @@ mod tests {
                 cell.modifier.contains(Modifier::BOLD),
                 "selected title bold"
             );
-            assert_eq!(cell.bg, Color::Reset, "no selection background fill");
+            assert_eq!(cell.bg, palette.background, "no selection background fill");
             assert_eq!(cell.fg, palette.text);
             let (ux, uy) = find_fragment(&buffer, "Faster task search");
             assert!(!buffer[(ux, uy)].modifier.contains(Modifier::BOLD));

@@ -1232,6 +1232,7 @@ impl TuiApp {
 
     pub(super) fn start_onboarding_from_settings(&mut self) {
         self.settings.popover = None;
+        self.restore_committed_theme();
         self.command_palette = None;
         if let Some(onboarding) = &mut self.onboarding {
             onboarding.cancel_pending_tokens();

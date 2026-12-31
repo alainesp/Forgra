@@ -3784,7 +3784,7 @@ impl TuiApp {
         {
             self.composer.displayed_permissions = Some(displayed);
         }
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         let items = if matches.is_empty() {
             vec![ListItem::new("No slash commands")]
         } else {
@@ -3842,7 +3842,7 @@ impl TuiApp {
             .clamp(3, 8);
         let width = area.width.saturating_sub(4).clamp(36, 72);
         let popup = self.composer_slash_rect(width, height, area);
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         let items = if completion.matches.is_empty() {
             vec![ListItem::new("No matching files")]
         } else {
@@ -3910,7 +3910,7 @@ impl TuiApp {
         let width =
             self.composer_popover_width(chip, render.entries.iter().map(String::as_str), 18, 52);
         let popup = self.composer_dropdown_rect(chip, width, height, area);
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         let items = render
             .entries
             .iter()
@@ -3993,7 +3993,7 @@ impl TuiApp {
         } else {
             self.composer_workflow_dropdown_rect(step_id, field, width, base_height, area)
         };
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         let items = render
             .entries
             .iter()
@@ -4104,7 +4104,7 @@ impl TuiApp {
             78,
         );
         let popup = self.composer_workflow_title_dropdown_rect(step_id, width, height, area);
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         let inner = inner_panel_rect(popup);
         let selected = selected.min(entries.len() - 1);
         let visible_start = composer_workflow_title_menu_visible_start(
@@ -4216,7 +4216,7 @@ impl TuiApp {
             52,
         );
         let popup = self.composer_workflow_title_dropdown_rect(step_id, width, height, area);
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         let items = render
             .entries
             .iter()
@@ -4254,7 +4254,7 @@ impl TuiApp {
         let width =
             self.composer_workflow_title_popover_width(step_id, std::iter::once(value), 36, 90);
         let popup = self.composer_workflow_title_dropdown_rect(step_id, width, 4, area);
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 value.to_owned(),

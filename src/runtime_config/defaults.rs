@@ -937,4 +937,78 @@ mod tests {
             assert!(!tui_document::tui_config_path(&invalid).exists());
         }
     }
+
+    #[test]
+    fn global_defaults_round_trip_theme_and_background_color() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join(".forgra/defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(harness::config_path(&base), "{}").unwrap();
+        write_atomic_text(
+            tui_document::tui_config_path(&base),
+            r##"{"theme":"light","colors":{"background":"#f8f8f8","accent":"reset"}}"##,
+        )
+        .unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["tui"]["theme"], "light");
+        assert_eq!(saved["tui"]["colors"]["background"], "#f8f8f8");
+        assert_eq!(saved["tui"]["colors"]["accent"], "reset");
+
+        let (_fresh, fresh) = temp_utf8_dir();
+        assert!(initialize(&fresh, &path).unwrap());
+        let seeded: Value = serde_json::from_str(
+            &fs::read_to_string(tui_document::tui_config_path(&fresh)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(seeded["theme"], "light");
+        assert_eq!(seeded["colors"]["background"], "#f8f8f8");
+        assert_eq!(seeded["colors"]["accent"], "reset");
+        let document = tui_document::read_strict(&fresh).unwrap().unwrap();
+        assert_eq!(
+            document.theme,
+            Some(crate::runtime_config::tui_document::ThemeId::Light)
+        );
+        assert_eq!(
+            document
+                .colors
+                .get(&crate::runtime_config::tui_document::ColorToken::Background),
+            Some(&crate::runtime_config::tui_document::ColorValue::Rgb(
+                248, 248, 248
+            ))
+        );
+
+        // Reset background round-trips too.
+        write_atomic_text(
+            tui_document::tui_config_path(&base),
+            r#"{"theme":"dark","colors":{"background":"reset"}}"#,
+        )
+        .unwrap();
+        assert!(save(&base, &path, true).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["tui"]["colors"]["background"], "reset");
+
+        // Invalid background values are rejected before writing defaults or seeding.
+        let original = fs::read_to_string(&path).unwrap();
+        for invalid in [
+            r##"{"colors":{"background":"#12345"}}"##,
+            r#"{"colors":{"background":"bogus"}}"#,
+            r#"{"colors":{"background":1}}"#,
+        ] {
+            write_atomic_text(tui_document::tui_config_path(&base), invalid).unwrap();
+            assert!(save(&base, &path, true).is_err(), "{invalid}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        let (_invalid, invalid_base) = temp_utf8_dir();
+        for invalid in [
+            json!({"version": 1, "config": {}, "tui": {"colors": {"background": "bogus"}}})
+                .to_string(),
+            json!({"version": 1, "config": {}, "tui": {"colors": {"background": 7}}}).to_string(),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(initialize(&invalid_base, &path).is_err());
+            assert!(!harness::config_path(&invalid_base).exists());
+            assert!(!tui_document::tui_config_path(&invalid_base).exists());
+        }
+    }
 }

@@ -1850,7 +1850,7 @@ impl TuiApp {
         w.clamp_body_scroll(max_scroll);
         let scroll = w.body_scroll;
         render_dialog_backdrop(frame, area, popup, p, self.icon_mode, None);
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, p);
         frame.render_widget(
             panel_block(" Onboarding ", p).title_style(primary_dialog_button_style(p)),
             popup,

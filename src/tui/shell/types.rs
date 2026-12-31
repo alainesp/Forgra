@@ -380,6 +380,7 @@ pub(in crate::tui) enum PopoverHitKind {
     SettingsEffortEntry(usize),
     SettingsSpeedEntry(usize),
     SettingsApprovalEntry(usize),
+    ThemeOption(usize),
     ChatDefaultApprovalOption(usize),
     ModelQuestionsOption(usize),
     DashboardTasksOption(usize),

@@ -407,6 +407,14 @@ impl TuiApp {
                     self.reset_max_active_tasks();
                 }
             }
+            SettingsAction::Theme => {
+                let selected = ThemeId::ALL
+                    .iter()
+                    .position(|&theme| theme == self.committed_theme_id)
+                    .unwrap_or(0);
+                self.settings.popover = Some(SettingsPopover::Theme { selected });
+                self.theme_preview_active = true;
+            }
             SettingsAction::ModelImages => self.cycle_model_images(1),
             SettingsAction::DashboardTaskAge => {
                 if trigger == SettingsActionTrigger::Keyboard {
@@ -522,6 +530,16 @@ impl TuiApp {
         }
         match action {
             SettingsAction::MaxActiveTasks => self.adjust_max_active_tasks(delta),
+            SettingsAction::Theme => {
+                let values = ThemeId::ALL;
+                let index = values
+                    .iter()
+                    .position(|&theme| theme == self.committed_theme_id)
+                    .unwrap_or(0);
+                let next =
+                    values[((index as isize + delta).rem_euclid(values.len() as isize)) as usize];
+                self.set_theme(next);
+            }
             SettingsAction::ModelImages => self.cycle_model_images(delta),
             SettingsAction::DashboardTaskAge => self.adjust_dashboard_max_age_hours(delta),
             SettingsAction::DashboardTasks => {
@@ -858,6 +876,30 @@ impl TuiApp {
                     _ => {}
                 }
                 self.settings.popover = Some(SettingsPopover::ModelQuestions { selected });
+            }
+            SettingsPopover::Theme { selected } => {
+                let count = ThemeId::ALL.len();
+                let mut selected = selected.min(count - 1);
+                match key.code {
+                    KeyCode::Esc => {
+                        self.restore_committed_theme();
+                        return;
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected = (selected + count - 1) % count;
+                        self.preview_theme(ThemeId::ALL[selected]);
+                    }
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected = (selected + 1) % count;
+                        self.preview_theme(ThemeId::ALL[selected]);
+                    }
+                    KeyCode::Enter => {
+                        self.set_theme(ThemeId::ALL[selected]);
+                        return;
+                    }
+                    _ => {}
+                }
+                self.settings.popover = Some(SettingsPopover::Theme { selected });
             }
             SettingsPopover::DashboardTasks { mut selected } => {
                 let values = DashboardTasksMode::ALL;
@@ -1239,7 +1281,7 @@ fn settings_owner_action(
     match action {
         SettingsAction::DefaultModeApproval => Some("update TUI settings"),
         SettingsAction::ModelQuestions => Some("update settings"),
-        SettingsAction::DashboardTasks => Some("update TUI settings"),
+        SettingsAction::DashboardTasks | SettingsAction::Theme => Some("update TUI settings"),
         SettingsAction::PlanClassification
         | SettingsAction::AutoReviewReworks
         | SettingsAction::ReviewEffort
@@ -1265,7 +1307,8 @@ fn settings_adjust_owner_action(action: SettingsAction) -> Option<&'static str> 
     match action {
         SettingsAction::MaxActiveTasks
         | SettingsAction::DashboardTaskAge
-        | SettingsAction::DashboardTasks => Some("update TUI settings"),
+        | SettingsAction::DashboardTasks
+        | SettingsAction::Theme => Some("update TUI settings"),
         SettingsAction::ModelQuestions => Some("update settings"),
         _ => None,
     }

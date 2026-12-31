@@ -347,7 +347,7 @@ impl TuiApp {
             })
             .collect::<Vec<_>>();
 
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         frame.render_widget(panel_block("Switch Branch", self.palette), popup);
         if inner.height == 0 || inner.width == 0 {
             return;

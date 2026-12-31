@@ -567,7 +567,7 @@ impl Editor {
                 });
             }
         }
-        frame.render_widget(Clear, menu);
+        clear_surface(frame, menu, palette);
         frame.render_widget(block, menu);
         let mut hits = vec![];
         if entries.is_empty() {

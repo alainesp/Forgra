@@ -626,8 +626,32 @@ impl TuiApp {
         }
         self.icon_mode = config.icon_mode;
         self.images.mode = config.model_images;
-        self.theme_id = config.theme_id;
-        self.palette = config.theme;
+        self.committed_theme_id = config.theme_id_enum;
+        self.theme_color_overrides = config.color_overrides;
+        let preview_selected = if self.theme_preview_active {
+            match self.settings.popover {
+                Some(SettingsPopover::Theme { selected }) => Some(selected),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let effective_theme = match preview_selected {
+            Some(selected) => ThemeId::ALL
+                .get(selected)
+                .copied()
+                .unwrap_or(self.committed_theme_id),
+            None => {
+                self.theme_preview_active = false;
+                self.committed_theme_id
+            }
+        };
+        let palette = resolve_theme_palette(effective_theme, &self.theme_color_overrides);
+        self.theme_id = effective_theme.id().to_owned();
+        if self.palette != palette {
+            self.palette = palette;
+            self.dashboard_frame_cache.clear();
+        }
         self.max_auto_open_panes = config.panes.max_auto_open;
         self.remote_push_after_task_delivery = config.git.remote_push_after_task_delivery;
         self.apply_chat_default_mode_approval(config.chat_default_mode_approval);

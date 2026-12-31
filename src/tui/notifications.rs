@@ -875,7 +875,7 @@ impl TuiApp {
                 .right_aligned(),
             );
         }
-        frame.render_widget(Clear, rect);
+        clear_surface(frame, rect, self.palette);
         frame.render_widget(block, rect);
         let body_area = Rect::new(rect.x + 1 + padding, rect.y + 1, content_width, body_height);
         if !body_area.is_empty() {

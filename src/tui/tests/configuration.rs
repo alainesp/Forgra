@@ -982,13 +982,85 @@ fn unrelated_config_saves_reject_removed_input_guard_keys() {
 fn theme_config_accepts_built_in_themes() {
     let default_config = parse_tui_config("{}").unwrap();
     assert_eq!(default_config.theme_id, default_theme_id());
+    assert_eq!(default_config.theme_id_enum, ThemeId::Default);
+    assert!(default_config.color_overrides.is_empty());
     assert_eq!(default_config.theme, default_theme_palette());
 
     for info in THEME_INFOS {
         let config = parse_tui_config(&format!(r#"{{"theme":"{}"}}"#, info.id)).unwrap();
         assert_eq!(config.theme_id, info.id);
+        assert_eq!(
+            config.theme_id_enum,
+            ThemeId::from_id(info.id).expect("theme id")
+        );
         assert_eq!(config.theme, (info.palette)());
     }
+}
+
+#[test]
+fn built_in_theme_palettes_paint_expected_backgrounds_and_reset_overrides() {
+    assert_eq!(
+        ThemePalette::from_theme_id(ThemeId::Default).background,
+        Color::Reset
+    );
+    assert_eq!(
+        ThemePalette::from_theme_id(ThemeId::Dark).background,
+        Color::Rgb(14, 14, 14)
+    );
+    assert_eq!(
+        ThemePalette::from_theme_id(ThemeId::Light).background,
+        Color::Rgb(248, 248, 248)
+    );
+    assert_eq!(
+        ThemePalette::from_theme_id(ThemeId::HighContrast).background,
+        Color::Black
+    );
+    for (id, expected) in [
+        ("default", Color::Reset),
+        ("dark", Color::Rgb(14, 14, 14)),
+        ("light", Color::Rgb(248, 248, 248)),
+        ("high-contrast", Color::Black),
+    ] {
+        let config = parse_tui_config(&format!(r#"{{"theme":"{id}"}}"#)).unwrap();
+        assert_eq!(config.theme.background, expected, "{id}");
+    }
+
+    let reset = parse_tui_config(r#"{"theme":"light","colors":{"background":"reset"}}"#).unwrap();
+    assert_eq!(reset.theme.background, Color::Reset);
+    assert_eq!(
+        reset.color_overrides.get(&ColorToken::Background),
+        Some(&ColorValue::Reset)
+    );
+    let custom =
+        parse_tui_config(r##"{"theme":"dark","colors":{"background":"#010203"}}"##).unwrap();
+    assert_eq!(custom.theme.background, Color::Rgb(1, 2, 3));
+}
+
+#[test]
+fn resolve_theme_palette_reapplies_color_overrides_after_theme_switch() {
+    let overrides = BTreeMap::from([
+        (ColorToken::Background, ColorValue::Rgb(1, 2, 3)),
+        (ColorToken::Accent, ColorValue::Red),
+    ]);
+    for theme in ThemeId::ALL {
+        let palette = resolve_theme_palette(theme, &overrides);
+        assert_eq!(palette.background, Color::Rgb(1, 2, 3), "{theme:?}");
+        assert_eq!(palette.accent, Color::Red, "{theme:?}");
+        assert_eq!(palette.markdown_accent, Color::Red, "{theme:?}");
+    }
+    let without_overrides = BTreeMap::new();
+    assert_eq!(
+        resolve_theme_palette(ThemeId::Light, &without_overrides).background,
+        Color::Rgb(248, 248, 248)
+    );
+    assert_eq!(
+        resolve_theme_palette(ThemeId::Dark, &without_overrides).accent,
+        Color::LightCyan
+    );
+    assert_eq!(
+        resolve_theme_palette(ThemeId::HighContrast, &without_overrides).background,
+        Color::Black
+    );
 }
 
 #[test]

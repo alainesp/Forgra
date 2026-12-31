@@ -573,6 +573,7 @@ impl TuiApp {
                     )))
         {
             self.settings.popover = None;
+            self.restore_committed_theme();
             self.composer.popover = None;
         }
         handled
@@ -1983,6 +1984,7 @@ impl TuiApp {
 
     fn activate_activity_rail_item(&mut self, item: ActivityRailItem) {
         self.settings.popover = None;
+        self.restore_committed_theme();
         self.composer.popover = None;
         if let Some(panel) = item.side_panel() {
             if self.side_panel_visible && self.active_side_panel == panel {
@@ -2588,6 +2590,15 @@ impl TuiApp {
                 self.settings.popover = Some(SettingsPopover::DashboardTasks { selected: index });
                 self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
+            PopoverHitKind::ThemeOption(index) => {
+                if index < ThemeId::ALL.len() {
+                    self.settings.popover = Some(SettingsPopover::Theme { selected: index });
+                    self.handle_settings_popover_key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    ));
+                }
+            }
             PopoverHitKind::ChartPickerAction(action) => self.chart_picker_action(action),
             PopoverHitKind::ChartsPickerEntry(index) => {
                 self.toggle_chart_picker_row(index);
@@ -2664,6 +2675,7 @@ impl TuiApp {
             || self.composer.file_completion.is_some();
         self.command_palette = None;
         self.settings.popover = None;
+        self.restore_committed_theme();
         self.charts.picker = None;
         self.composer.popover = None;
         self.composer.slash_completion = None;

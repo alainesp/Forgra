@@ -3118,7 +3118,7 @@ impl TuiApp {
             && let Some(&(_, id)) = header_lines.iter().find(|(line, _)| *line == row)
         {
             let pinned = Rect { height: 1, ..inner };
-            frame.render_widget(Clear, pinned);
+            clear_surface(frame, pinned, palette);
             render_selectable_text_body(frame, pinned, &body, row, None, palette);
             self.push_transcript_fold_hits(pinned, tab_id, scroll, &[(scroll, id)]);
         }

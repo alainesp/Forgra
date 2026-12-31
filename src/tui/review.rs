@@ -480,7 +480,7 @@ impl TuiApp {
             },
             area,
         );
-        frame.render_widget(Clear, outer);
+        clear_surface(frame, outer, self.palette);
         let title = match p.page {
             Page::Main => "Review",
             Page::Branch => "Base branch",

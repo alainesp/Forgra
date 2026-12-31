@@ -957,7 +957,7 @@ impl TuiApp {
             area.height.min((labels.len().clamp(1, 15) + 5) as u16),
             area,
         );
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         let title = if p.range {
             "Time range"
         } else if popup.width >= 48 {

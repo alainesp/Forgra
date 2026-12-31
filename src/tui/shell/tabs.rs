@@ -9,6 +9,7 @@ impl TuiApp {
     fn clear_transient_tab_pickers(&mut self) {
         self.command_palette = None;
         self.settings.popover = None;
+        self.restore_committed_theme();
         self.composer.popover = None;
     }
 

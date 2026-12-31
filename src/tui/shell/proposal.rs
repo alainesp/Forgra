@@ -276,7 +276,7 @@ impl TuiApp {
             .into_iter()
             .find(|h| title.len() + 2 + display_width(h) <= usize::from(header.width))
             .unwrap_or("");
-        frame.render_widget(Clear, root);
+        clear_surface(frame, root, palette);
         frame.render_widget(
             Paragraph::new(title).style(palette.composer_accent_style()),
             header,

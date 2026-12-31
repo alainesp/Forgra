@@ -202,6 +202,7 @@ struct DashboardFrameCacheKey {
     width: u16,
     icon_mode: IconMode,
     dashboard_tasks_mode: DashboardTasksMode,
+    palette: ThemePalette,
 }
 
 impl DashboardFrameCache {
@@ -1092,6 +1093,7 @@ impl TuiApp {
             width: area.width,
             icon_mode: self.icon_mode,
             dashboard_tasks_mode: self.dashboard_tasks_mode,
+            palette: self.palette,
         });
         let cards = self.task_cards_for_scope_in_frame(scope);
         self.ensure_task_card_selection(scope, &cards);
@@ -13863,5 +13865,33 @@ mod tests {
                 .any(|hit| matches!(hit.kind, MainContentHitKind::Difficulty(..))),
             "no difficulty badge should render without a rating"
         );
+    }
+
+    #[test]
+    fn dashboard_cache_and_cards_refresh_on_theme_preview() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        let run = dashboard_test_task(&root, "failed theme card", TaskStatus::Failed);
+        app.recent_tasks = vec![run];
+        app.open_core_tab(MainView::Dashboard);
+        let _buffer = render_dashboard_test_buffer(&mut app, 140, 36);
+        let cards = app
+            .dashboard_frame_cache
+            .dashboard_cards
+            .as_ref()
+            .expect("cached dashboard cards");
+        assert_eq!(cards[0].status_color, Some(Color::Red));
+
+        app.apply_display_theme(ThemeId::Dark);
+        assert!(app.dashboard_frame_cache.dashboard_cards.is_none());
+        let _buffer = render_dashboard_test_buffer(&mut app, 140, 36);
+        let cards = app
+            .dashboard_frame_cache
+            .dashboard_cards
+            .as_ref()
+            .expect("refreshed dashboard cards");
+        assert_eq!(cards[0].status_color, Some(Color::LightRed));
     }
 }

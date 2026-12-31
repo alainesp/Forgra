@@ -870,6 +870,520 @@ fn settings_subtasks_without_saved_threshold_displays_disabled_and_saves_choice(
     );
 }
 
+#[test]
+fn settings_theme_renders_and_live_previews_without_disk_writes() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::Theme);
+    let text = render_to_text(&mut app, 180, 44);
+    assert!(text.contains("Workspace"), "{text}");
+    assert!(text.contains("Theme"), "{text}");
+    assert!(text.contains("[Default ▾]"), "{text}");
+    assert!(text.contains("Follows terminal background."), "{text}");
+
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::Theme { selected: 0 })
+    ));
+    assert!(app.theme_preview_active);
+    assert!(!tui_config_path(&root).exists());
+
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::Theme { selected: 1 })
+    ));
+    assert_eq!(app.theme_id, "dark");
+    assert_eq!(app.committed_theme_id, ThemeId::Default);
+    assert_eq!(app.palette, ThemePalette::dark());
+    assert_eq!(app.active_theme_id(), ThemeId::Dark);
+    assert!(!tui_config_path(&root).exists());
+
+    let buffer = render_to_buffer(&mut app, 180, 44);
+    let option = popover_hit(&app, |kind| matches!(kind, PopoverHitKind::ThemeOption(0)));
+    assert_eq!(
+        buffer[(option.area.x, option.area.y)].bg,
+        app.palette.background
+    );
+    let tab_position = text_position(&buffer, "Theme").expect("theme row");
+    let main = app.layout.main_content.expect("main content");
+    assert_eq!(buffer[(main.x + 1, main.y + 1)].bg, app.palette.background);
+    assert_eq!(
+        buffer[(buffer.area.width - 1, main.y)].bg,
+        app.palette.background
+    );
+    assert!(tab_position.0 < buffer.area.width);
+
+    // Tab/BackTab navigation wraps and previews.
+    app.handle_settings_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.active_theme_id(), ThemeId::Light);
+    assert_eq!(app.theme_id, "light");
+    assert_eq!(app.palette.background, Color::Rgb(248, 248, 248));
+    app.handle_settings_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+    assert_eq!(app.active_theme_id(), ThemeId::Dark);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.active_theme_id(), ThemeId::Default);
+    assert_eq!(app.palette.background, Color::Reset);
+
+    app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert!(!app.theme_preview_active);
+    assert_eq!(app.theme_id, "default");
+    assert_eq!(app.palette, ThemePalette::default_theme());
+    assert!(!tui_config_path(&root).exists());
+}
+
+#[test]
+fn settings_theme_preview_reverts_on_outside_click_and_transient_overlays() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::Theme);
+
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.theme_id, "dark");
+    let _ = render_to_buffer(&mut app, 180, 44);
+    let popover = popover_hit(&app, |kind| matches!(kind, PopoverHitKind::ThemeOption(0)));
+    assert!(popover.area.width > 0);
+    // Click outside the popover to dismiss it and restore the committed theme.
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        app.layout.main_content.expect("main content").x + 1,
+        app.layout.main_content.expect("main content").y + 1,
+    ));
+    assert!(app.settings.popover.is_none());
+    assert!(!app.theme_preview_active);
+    assert_eq!(app.theme_id, "default");
+    assert_eq!(app.palette, ThemePalette::default_theme());
+    assert!(!tui_config_path(&root).exists());
+
+    // Modal/transient overlay clearing reverts a live preview.
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.theme_id, "light");
+    app.clear_transient_overlays();
+    assert!(app.settings.popover.is_none());
+    assert!(!app.theme_preview_active);
+    assert_eq!(app.theme_id, "default");
+    assert_eq!(app.palette, ThemePalette::default_theme());
+    assert!(!tui_config_path(&root).exists());
+}
+
+#[test]
+fn settings_theme_click_and_inline_cycling_persist_and_preserve_colors() {
+    let (_temp, root) = temp_root();
+    write_tui_config(
+        &root,
+        r##"{"colors":{"accent":"cyan","background":"#010203"}}"##,
+    );
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    assert_eq!(app.committed_theme_id, ThemeId::Default);
+    assert_eq!(app.palette.accent, Color::Cyan);
+    assert_eq!(app.palette.background, Color::Rgb(1, 2, 3));
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::Theme);
+    let text = render_to_text(&mut app, 180, 44);
+    assert!(text.contains("[Default ▾]"), "{text}");
+    assert!(
+        text.contains("Follows terminal background. Custom colors active."),
+        "{text}"
+    );
+
+    app.handle_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.committed_theme_id, ThemeId::Dark);
+    assert_eq!(app.theme_id, "dark");
+    assert_eq!(app.status_message.as_deref(), Some("theme set to Dark"));
+    assert_eq!(app.palette.background, Color::Rgb(1, 2, 3));
+    assert_eq!(app.palette.accent, Color::Cyan);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["theme"], "dark");
+    assert_eq!(saved["colors"]["accent"], "cyan");
+    assert_eq!(saved["colors"]["background"], "#010203");
+
+    for (key, expected) in [
+        (KeyCode::Left, ThemeId::Default),
+        (KeyCode::Char('-'), ThemeId::HighContrast),
+        (KeyCode::Char('+'), ThemeId::Default),
+        (KeyCode::Char('='), ThemeId::Dark),
+    ] {
+        app.handle_settings_key(KeyEvent::new(key, KeyModifiers::NONE));
+        assert_eq!(app.committed_theme_id, expected, "{key:?}");
+        assert_eq!(app.palette.background, Color::Rgb(1, 2, 3), "{key:?}");
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+        assert_eq!(saved["theme"], expected.id(), "{key:?}");
+        assert_eq!(saved["colors"]["background"], "#010203", "{key:?}");
+    }
+
+    // Picker Enter commits and applies overrides on top of the new theme.
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.active_theme_id(), ThemeId::Light);
+    assert_eq!(app.palette.background, Color::Rgb(1, 2, 3));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert!(!app.theme_preview_active);
+    assert_eq!(app.committed_theme_id, ThemeId::Light);
+    assert_eq!(app.theme_id, "light");
+    assert_eq!(app.status_message.as_deref(), Some("theme set to Light"));
+    assert_eq!(app.palette.background, Color::Rgb(1, 2, 3));
+    assert_eq!(app.palette.accent, Color::Cyan);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["theme"], "light");
+    assert_eq!(saved["colors"]["accent"], "cyan");
+    assert_eq!(saved["colors"]["background"], "#010203");
+
+    // Clicking the row opens the picker; clicking an option commits it.
+    let hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::Theme)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::Theme { selected: 2 })
+    ));
+    let _ = render_to_buffer(&mut app, 180, 44);
+    let option = popover_hit(&app, |kind| matches!(kind, PopoverHitKind::ThemeOption(3)));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        option.area.x,
+        option.area.y,
+    ));
+    assert_eq!(app.committed_theme_id, ThemeId::HighContrast);
+    assert_eq!(app.theme_id, "high-contrast");
+    assert_eq!(app.palette.background, Color::Rgb(1, 2, 3));
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["theme"], "high-contrast");
+    assert_eq!(saved["colors"]["background"], "#010203");
+}
+
+#[test]
+fn settings_theme_failure_and_passive_guard_preserve_committed_theme() {
+    let (_temp, root) = temp_root();
+    write_tui_config(&root, r#"{"theme":"light"}"#);
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+    assert_eq!(app.committed_theme_id, ThemeId::Light);
+    assert_eq!(app.theme_id, "light");
+    let path = tui_config_path(&root);
+    let original = fs::read(&path).unwrap();
+    let fault_path = path.clone();
+    {
+        let _fault = set_before_persist_fault_hook(move |persist_path| {
+            if persist_path == fault_path.as_std_path() {
+                anyhow::bail!("injected TUI config failure");
+            }
+            Ok(())
+        });
+        app.settings.selection = SettingsSelection::Action(SettingsAction::Theme);
+        app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.active_theme_id(), ThemeId::HighContrast);
+        assert_eq!(app.palette, ThemePalette::high_contrast());
+        app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.settings.popover.is_none());
+        assert!(!app.theme_preview_active);
+        assert_eq!(app.committed_theme_id, ThemeId::Light);
+        assert_eq!(app.theme_id, "light");
+        assert_eq!(app.palette, ThemePalette::light());
+        assert!(
+            app.error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("injected TUI config failure")),
+            "{:?}",
+            app.error_message
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        // Inline cycling failure keeps the committed theme too.
+        app.error_message = None;
+        app.handle_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.committed_theme_id, ThemeId::Light);
+        assert_eq!(app.theme_id, "light");
+        assert_eq!(app.palette, ThemePalette::light());
+        assert!(
+            app.error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("injected TUI config failure"))
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    // Passive windows cannot open the picker, cycle, or change the file.
+    app.error_message = None;
+    app.workspace_owner = None;
+    app.settings.popover = None;
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert!(!app.theme_preview_active);
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Passive TUI cannot update TUI settings"))
+    );
+    app.error_message = None;
+    app.handle_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.committed_theme_id, ThemeId::Light);
+    assert_eq!(app.palette, ThemePalette::light());
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Passive TUI cannot update TUI settings"))
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn settings_theme_render_preview_and_cancel_are_disk_free() {
+    let (_temp, root) = temp_root();
+    write_tui_config(&root, r##"{"colors":{"background":"#010203"}}"##);
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::Theme);
+
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let _cold = render_to_buffer(&mut app, 180, 44);
+            let _warm = render_to_buffer(&mut app, 180, 44);
+            app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            for key in [
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Up,
+                KeyCode::Tab,
+                KeyCode::BackTab,
+            ] {
+                app.handle_settings_key(KeyEvent::new(key, KeyModifiers::NONE));
+                let _buffer = render_to_buffer(&mut app, 180, 44);
+            }
+            app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            let _buffer = render_to_buffer(&mut app, 180, 44);
+        }
+    }
+    assert!(app.settings.popover.is_none());
+    assert_eq!(app.committed_theme_id, ThemeId::Default);
+    assert_eq!(app.theme_id, "default");
+    assert_eq!(app.palette.background, Color::Rgb(1, 2, 3));
+}
+
+#[test]
+fn command_palette_lists_themes_scrolls_without_previewing_and_applies() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (tx, _log_tx) = test_channels();
+    let entries = app.palette_entries("");
+    for (theme, label) in [
+        (ThemeId::Default, "Theme: Default (active)"),
+        (ThemeId::Dark, "Theme: Dark"),
+        (ThemeId::Light, "Theme: Light"),
+        (ThemeId::HighContrast, "Theme: High Contrast"),
+    ] {
+        assert!(
+            entries.iter().any(|entry| {
+                entry.label == label
+                    && matches!(entry.kind, PaletteEntryKind::Theme(selected) if selected == theme)
+            }),
+            "missing {label}: {entries:?}"
+        );
+    }
+    for query in [
+        "theme",
+        "light",
+        "dark",
+        "high-contrast",
+        "contrast",
+        "color",
+    ] {
+        let matches = app.palette_entries(query);
+        assert!(
+            matches
+                .iter()
+                .any(|entry| matches!(entry.kind, PaletteEntryKind::Theme(_))),
+            "query {query:?}: {matches:?}"
+        );
+    }
+    assert!(matches!(
+        app.palette_entries("high-contrast")
+            .iter()
+            .find(|entry| matches!(entry.kind, PaletteEntryKind::Theme(_)))
+            .map(|entry| &entry.kind),
+        Some(PaletteEntryKind::Theme(ThemeId::HighContrast))
+    ));
+
+    // Scrolling general commands neither previews nor writes the config.
+    app.command_palette = Some(CommandPalette {
+        query: String::new(),
+        selected: 0,
+    });
+    app.open_core_tab(MainView::Dashboard);
+    app.command_palette = Some(CommandPalette {
+        query: "theme".to_owned(),
+        selected: 0,
+    });
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let _ = render_to_buffer(&mut app, 140, 36);
+        for _ in 0..6 {
+            app.handle_command_palette_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+            assert_eq!(app.theme_id, "default");
+            assert_eq!(app.palette, ThemePalette::default_theme());
+            assert!(!app.theme_preview_active);
+            let _ = render_to_buffer(&mut app, 140, 36);
+        }
+    }
+    assert!(!tui_config_path(&root).exists());
+
+    // Enter applies and persists the highlighted theme.
+    let light_index = app
+        .palette_entries("light")
+        .iter()
+        .position(|entry| matches!(entry.kind, PaletteEntryKind::Theme(ThemeId::Light)))
+        .expect("theme light entry");
+    app.command_palette = Some(CommandPalette {
+        query: "light".to_owned(),
+        selected: light_index,
+    });
+    app.handle_command_palette_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(app.command_palette.is_none());
+    assert_eq!(app.committed_theme_id, ThemeId::Light);
+    assert_eq!(app.theme_id, "light");
+    assert_eq!(app.palette, ThemePalette::light());
+    assert!(!app.theme_preview_active);
+    assert_eq!(app.status_message.as_deref(), Some("theme set to Light"));
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["theme"], "light");
+
+    // Clicking a palette theme entry applies and persists it.
+    let dark_index = app
+        .palette_entries("dark")
+        .iter()
+        .position(|entry| matches!(entry.kind, PaletteEntryKind::Theme(ThemeId::Dark)))
+        .expect("theme dark entry");
+    app.command_palette = Some(CommandPalette {
+        query: "dark".to_owned(),
+        selected: dark_index,
+    });
+    let _ = render_to_buffer(&mut app, 140, 36);
+    let hit = popover_hit(
+        &app,
+        |kind| matches!(kind, PopoverHitKind::CommandPaletteEntry(index) if *index == dark_index),
+    );
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert!(app.command_palette.is_none());
+    assert_eq!(app.committed_theme_id, ThemeId::Dark);
+    assert_eq!(app.theme_id, "dark");
+    assert_eq!(app.palette, ThemePalette::dark());
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["theme"], "dark");
+
+    // Passive windows cannot apply a palette theme.
+    let path = tui_config_path(&root);
+    let original = fs::read(&path).unwrap();
+    app.workspace_owner = None;
+    app.error_message = None;
+    let entry = app
+        .palette_entries("light")
+        .into_iter()
+        .find(|entry| matches!(entry.kind, PaletteEntryKind::Theme(ThemeId::Light)))
+        .expect("theme light entry");
+    app.execute_palette_entry(entry, &tx);
+    assert_eq!(app.committed_theme_id, ThemeId::Dark);
+    assert_eq!(app.theme_id, "dark");
+    assert_eq!(app.palette, ThemePalette::dark());
+    assert!(!app.theme_preview_active);
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Passive TUI cannot update TUI settings"))
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn settings_theme_preview_updates_explorer_icon_colors() {
+    let (_temp, root) = temp_root();
+    fs::write(root.join("aaa.txt"), "fixture\n").unwrap();
+    fs::write(root.join("probe.unknownext"), "fixture\n").unwrap();
+    let mut app = test_app(root.clone());
+    app.icon_mode = IconMode::Unicode;
+    app.explorer.expanded.insert(root.clone());
+    app.explorer.refresh().unwrap();
+    let probe_index = app
+        .explorer
+        .rows
+        .iter()
+        .position(|row| row.name == "probe.unknownext")
+        .expect("probe explorer row");
+    app.explorer.selected = if probe_index == 0 { 1 } else { 0 };
+    app.set_side_panel_visible(true);
+    app.active_side_panel = SidePanel::Explorer;
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::Theme);
+
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.active_theme_id(), ThemeId::Light);
+    let buffer = render_to_buffer(&mut app, 180, 44);
+    let row = row_containing(&buffer, "probe.unknownext").expect("explorer row");
+    let icon_x = (0..buffer.area.width)
+        .find(|&column| {
+            let symbol = buffer[(column, row)].symbol();
+            symbol == "□" || symbol == ""
+        })
+        .expect("unknown file icon");
+    assert_eq!(
+        buffer[(icon_x, row)].fg,
+        Color::Rgb(0x56, 0x5E, 0x69),
+        "light Explorer icon color"
+    );
+
+    app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.active_theme_id(), ThemeId::Dark);
+    let buffer = render_to_buffer(&mut app, 180, 44);
+    let row = row_containing(&buffer, "probe.unknownext").expect("explorer row");
+    let icon_x = (0..buffer.area.width)
+        .find(|&column| {
+            let symbol = buffer[(column, row)].symbol();
+            symbol == "□" || symbol == ""
+        })
+        .expect("unknown file icon");
+    assert_eq!(
+        buffer[(icon_x, row)].fg,
+        Color::Rgb(0xA0, 0xA7, 0xB4),
+        "dark Explorer icon color"
+    );
+    app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+}
+
 #[tokio::test]
 async fn removed_settings_shortcuts_do_not_trigger_actions() {
     let (_temp, root) = temp_git_root();

@@ -158,14 +158,20 @@ pub(crate) enum ThemeId {
 }
 
 impl ThemeId {
-    fn parse(value: &str) -> Result<Self> {
+    pub(crate) const ALL: [Self; 4] = [Self::Default, Self::Dark, Self::Light, Self::HighContrast];
+
+    pub(crate) fn from_id(value: &str) -> Option<Self> {
         match value {
-            "default" => Ok(Self::Default),
-            "dark" => Ok(Self::Dark),
-            "light" => Ok(Self::Light),
-            "high-contrast" => Ok(Self::HighContrast),
-            _ => bail!("unknown theme '{value}'"),
+            "default" => Some(Self::Default),
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            "high-contrast" => Some(Self::HighContrast),
+            _ => None,
         }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        Self::from_id(value).ok_or_else(|| anyhow!("unknown theme '{value}'"))
     }
 
     pub(crate) fn id(self) -> &'static str {
@@ -176,10 +182,29 @@ impl ThemeId {
             Self::HighContrast => "high-contrast",
         }
     }
+
+    pub(crate) fn display_label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::HighContrast => "High Contrast",
+        }
+    }
+
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            Self::Default => "Follows terminal background.",
+            Self::Dark => "Dark canvas and subdued surfaces.",
+            Self::Light => "Light canvas and syntax palette.",
+            Self::HighContrast => "High-contrast colors on black.",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ColorToken {
+    Background,
     Text,
     Muted,
     Border,
@@ -203,6 +228,7 @@ pub(crate) enum ColorToken {
 impl ColorToken {
     fn parse(value: &str) -> Result<Self> {
         match value {
+            "background" => Ok(Self::Background),
             "text" => Ok(Self::Text),
             "muted" => Ok(Self::Muted),
             "border" => Ok(Self::Border),
@@ -1336,6 +1362,12 @@ pub(crate) fn update_model_images(base: &Utf8Path, mode: ModelImages) -> Result<
     })
 }
 
+pub(crate) fn update_theme(base: &Utf8Path, theme: ThemeId) -> Result<()> {
+    update_document(base, UpdateContext::Tui, |root| {
+        root.insert("theme".to_owned(), json!(theme.id()));
+    })
+}
+
 pub(crate) fn update_git(base: &Utf8Path, git: Value) -> Result<()> {
     update_document(base, UpdateContext::Tui, |root| {
         root.insert("git".to_owned(), git);
@@ -2040,5 +2072,58 @@ mod tests {
             "{error}"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    #[test]
+    fn background_color_token_parses_named_hex_and_reset() {
+        for (raw, expected) in [
+            ("black", ColorValue::Black),
+            ("#123456", ColorValue::Rgb(0x12, 0x34, 0x56)),
+            ("reset", ColorValue::Reset),
+        ] {
+            let parsed = parse_and_validate_strict(
+                &json!({
+                    "colors": {"background": raw}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(parsed.colors.get(&ColorToken::Background), Some(&expected));
+        }
+        for invalid in ["#12345", "#zzzzzz", "not-a-color"] {
+            assert!(
+                parse_and_validate_strict(
+                    &json!({
+                        "colors": {"background": invalid}
+                    })
+                    .to_string()
+                )
+                .is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_theme_writes_theme_atomically_and_preserves_siblings() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = tui_config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r##"{"icons":"ascii","colors":{"background":"#101010","accent":"cyan"}}"##,
+        )
+        .unwrap();
+        update_theme(&root, ThemeId::Light).unwrap();
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "light");
+        assert_eq!(value["icons"], "ascii");
+        assert_eq!(value["colors"]["background"], "#101010");
+        assert_eq!(value["colors"]["accent"], "cyan");
+
+        let invalid = r#"{"theme":"solarized"}"#;
+        fs::write(&path, invalid).unwrap();
+        assert!(update_theme(&root, ThemeId::Dark).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
     }
 }

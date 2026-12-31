@@ -28,6 +28,13 @@ pub(super) fn preference_column(width: u16) -> u16 {
                 .map(|mode| display_width(mode.display_label()) as u16 + 4)
                 .max()
                 .unwrap_or(4),
+        )
+        .max(
+            ThemeId::ALL
+                .iter()
+                .map(|theme| display_width(theme.display_label()) as u16 + 4)
+                .max()
+                .unwrap_or(4),
         );
     width
         .saturating_sub(reserved)
@@ -816,6 +823,19 @@ impl TuiApp {
                     .is_none()
                     .then_some("default".to_owned()),
             ),
+            SettingsAction::Theme => {
+                let theme = self.active_theme_id();
+                let hint = if self.theme_color_overrides.is_empty() {
+                    theme.hint().to_owned()
+                } else {
+                    format!("{} Custom colors active.", theme.hint())
+                };
+                (
+                    PreferenceValue::Plain(theme.display_label().to_owned()),
+                    true,
+                    Some(hint),
+                )
+            }
             SettingsAction::ModelImages => (
                 PreferenceValue::Plain(format!("{:?}", self.images.mode)),
                 false,

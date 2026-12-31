@@ -338,7 +338,7 @@ impl TuiApp {
                 clamp_selection_scroll(selected, menu.scroll, inner.height as usize, lines.len());
             menu.reveal = false;
         }
-        frame.render_widget(Clear, area);
+        clear_surface(frame, area, self.palette);
         frame.render_widget(block, area);
         for (i, (line, command)) in lines
             .into_iter()

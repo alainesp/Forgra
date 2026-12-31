@@ -766,7 +766,7 @@ impl TuiApp {
                 )
             })
             .collect::<Vec<_>>();
-        frame.render_widget(ratatui::widgets::Clear, rect);
+        clear_surface(frame, rect, self.palette);
         frame.render_widget(
             Paragraph::new(lines).block(
                 ratatui::widgets::Block::bordered()

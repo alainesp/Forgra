@@ -8,6 +8,60 @@ pub(in crate::tui) enum HarnessChoice {
 }
 
 impl TuiApp {
+    pub(in crate::tui) fn active_theme_id(&self) -> ThemeId {
+        if self.theme_preview_active
+            && let Some(SettingsPopover::Theme { selected }) = self.settings.popover
+        {
+            return ThemeId::ALL
+                .get(selected)
+                .copied()
+                .unwrap_or(self.committed_theme_id);
+        }
+        self.committed_theme_id
+    }
+
+    pub(in crate::tui) fn apply_display_theme(&mut self, theme: ThemeId) {
+        let palette = resolve_theme_palette(theme, &self.theme_color_overrides);
+        if self.palette != palette {
+            self.palette = palette;
+            self.dashboard_frame_cache.clear();
+        }
+        self.theme_id = theme.id().to_owned();
+    }
+
+    pub(in crate::tui) fn preview_theme(&mut self, theme: ThemeId) {
+        self.theme_preview_active = true;
+        self.apply_display_theme(theme);
+    }
+
+    pub(in crate::tui) fn restore_committed_theme(&mut self) {
+        if self.theme_preview_active {
+            self.theme_preview_active = false;
+            self.apply_display_theme(self.committed_theme_id);
+        }
+    }
+
+    pub(in crate::tui) fn set_theme(&mut self, theme: ThemeId) {
+        if !self.ensure_workspace_owner("update TUI settings") {
+            self.restore_committed_theme();
+            return;
+        }
+        match save_tui_theme_config(&self.state_dir, theme) {
+            Ok(()) => {
+                self.committed_theme_id = theme;
+                self.theme_preview_active = false;
+                self.apply_display_theme(theme);
+                self.config_warning = None;
+                self.error_message = None;
+                self.status_message = Some(format!("theme set to {}", theme.display_label()));
+            }
+            Err(error) => {
+                self.error_message = Some(format!("TUI config save failed: {error:#}"));
+                self.restore_committed_theme();
+            }
+        }
+    }
+
     pub(in crate::tui) fn settings_harness_choices(&self, role: HarnessRole) -> Vec<HarnessChoice> {
         let current = self.effective_role_profile(role).harness;
         let mut choices: Vec<_> = self

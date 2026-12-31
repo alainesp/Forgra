@@ -298,7 +298,7 @@ impl TuiApp {
         let content_width = usize::from(popup.width.saturating_sub(4)).max(1);
         let body = composer_workflow_profiles_body_lines(&model, content_width, palette);
         let inner = inner_panel_rect(popup);
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, palette);
         frame.render_widget(panel_block(model.title.clone(), palette), popup);
         self.layout.popover_hits.push(PopoverHit {
             area: popup,

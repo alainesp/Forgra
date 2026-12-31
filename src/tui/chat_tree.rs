@@ -1692,7 +1692,7 @@ impl Switcher {
         }
     }
     pub fn render(&self, frame: &mut Frame<'_>, palette: ThemePalette) {
-        use ratatui::widgets::{Block, Clear, Paragraph};
+        use ratatui::widgets::{Block, Paragraph};
         let area = frame.area();
         if area.width == 0 || area.height == 0 {
             return;
@@ -1808,7 +1808,7 @@ impl Switcher {
             );
         }
         let rect = tree_dialog_rect(area, placement_anchor, width, height);
-        frame.render_widget(Clear, rect);
+        clear_surface(frame, rect, palette);
         frame.render_widget(
             Paragraph::new(lines)
                 .block(Block::bordered().title(TREE_DIALOG_TITLE))

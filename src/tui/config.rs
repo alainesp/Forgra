@@ -3,10 +3,11 @@ use crate::artifacts::write_json;
 use crate::connectors::ConnectorConfig;
 use crate::github::github_settings_from_connector_config;
 use crate::runtime_config::tui_document::{
-    self, ColorToken, ColorValue, ComposerModeId, FooterFieldId, IconModeId, InteractiveHarnessId,
-    InteractivePresetId, ThemeId, ValidatedTuiDocument,
+    self, ComposerModeId, FooterFieldId, IconModeId, InteractiveHarnessId, InteractivePresetId,
+    ValidatedTuiDocument,
 };
 
+pub(super) use crate::runtime_config::tui_document::{ColorToken, ColorValue, ThemeId};
 pub(super) use crate::runtime_config::{default_max_active_tasks, effective_max_active_tasks};
 pub(super) use tui_document::{DashboardTasksMode, GitConfig, ModelImages};
 
@@ -216,6 +217,8 @@ pub(super) struct TuiConfig {
     pub(super) model_images: ModelImages,
     pub(super) icon_mode: IconMode,
     pub(super) theme_id: String,
+    pub(super) theme_id_enum: ThemeId,
+    pub(super) color_overrides: BTreeMap<ColorToken, ColorValue>,
     pub(super) theme: ThemePalette,
     pub(super) composer: ComposerConfig,
     pub(super) panes: PaneConfig,
@@ -236,6 +239,8 @@ impl Default for TuiConfig {
             model_images: ModelImages::default(),
             icon_mode: IconMode::default(),
             theme_id: default_theme_id().to_owned(),
+            theme_id_enum: ThemeId::Default,
+            color_overrides: BTreeMap::new(),
             theme: default_theme_palette(),
             composer: ComposerConfig::default(),
             panes: PaneConfig::default(),
@@ -364,6 +369,7 @@ pub(super) enum DiffTint {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ThemePalette {
+    pub(super) background: Color,
     pub(super) markdown_accent: Color,
     pub(super) markdown_renamed: Color,
     pub(super) markdown_warning: Color,
@@ -408,14 +414,29 @@ pub(super) struct ThemeInfo {
 }
 
 impl ThemePalette {
+    #[cfg(test)]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         THEME_INFOS
             .iter()
             .find_map(|info| (info.id == id).then_some((info.palette)()))
     }
 
+    pub(super) fn from_theme_id(theme: ThemeId) -> Self {
+        match theme {
+            ThemeId::Default => Self::default_theme(),
+            ThemeId::Dark => Self::dark(),
+            ThemeId::Light => Self::light(),
+            ThemeId::HighContrast => Self::high_contrast(),
+        }
+    }
+
+    pub(super) fn surface_style(self) -> Style {
+        Style::default().fg(self.text).bg(self.background)
+    }
+
     pub(super) fn default_theme() -> Self {
         Self {
+            background: Color::Reset,
             markdown_accent: Color::Rgb(71, 210, 193),
             markdown_renamed: Color::Rgb(192, 166, 255),
             markdown_warning: Color::Rgb(245, 199, 95),
@@ -455,6 +476,7 @@ impl ThemePalette {
 
     pub(super) fn dark() -> Self {
         Self {
+            background: Color::Rgb(14, 14, 14),
             text: Color::Gray,
             muted: Color::DarkGray,
             activity_summary: Color::DarkGray,
@@ -477,6 +499,7 @@ impl ThemePalette {
 
     pub(super) fn light() -> Self {
         Self {
+            background: Color::Rgb(248, 248, 248),
             markdown_accent: Color::Rgb(0, 106, 108),
             markdown_renamed: Color::Rgb(102, 65, 165),
             markdown_warning: Color::Rgb(143, 85, 0),
@@ -511,6 +534,7 @@ impl ThemePalette {
 
     pub(super) fn high_contrast() -> Self {
         Self {
+            background: Color::Black,
             markdown_accent: Color::LightCyan,
             markdown_renamed: Color::LightMagenta,
             markdown_warning: Color::LightYellow,
@@ -951,14 +975,10 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
             IconModeId::Unicode => IconMode::Unicode,
             IconModeId::Ascii => IconMode::Ascii,
         });
-    let theme_id = document
-        .theme
-        .map_or_else(default_theme_id, ThemeId::id)
-        .to_owned();
-    let mut theme = ThemePalette::from_id(&theme_id).expect("validated theme id exists");
-    for (token, value) in document.colors {
-        apply_color_override(&mut theme, token, color_from_value(value));
-    }
+    let theme_id_enum = document.theme.unwrap_or(ThemeId::Default);
+    let theme_id = theme_id_enum.id().to_owned();
+    let color_overrides = document.colors;
+    let theme = resolve_theme_palette(theme_id_enum, &color_overrides);
     let composer = document
         .composer
         .map_or_else(ComposerConfig::default, |composer| ComposerConfig {
@@ -1042,6 +1062,8 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
         icon_mode,
         model_images: document.model_images,
         theme_id,
+        theme_id_enum,
+        color_overrides,
         theme,
         composer,
         panes: PaneConfig {
@@ -1120,8 +1142,20 @@ fn color_from_value(value: ColorValue) -> Color {
     }
 }
 
+pub(super) fn resolve_theme_palette(
+    theme: ThemeId,
+    overrides: &BTreeMap<ColorToken, ColorValue>,
+) -> ThemePalette {
+    let mut palette = ThemePalette::from_theme_id(theme);
+    for (&token, &value) in overrides {
+        apply_color_override(&mut palette, token, color_from_value(value));
+    }
+    palette
+}
+
 fn apply_color_override(theme: &mut ThemePalette, token: ColorToken, color: Color) {
     match token {
+        ColorToken::Background => theme.background = color,
         ColorToken::Text => theme.text = color,
         ColorToken::Muted => {
             theme.muted = color;
@@ -1278,6 +1312,10 @@ pub(super) fn save_tui_task_config(base: &Utf8Path, tasks: TaskConfig) -> Result
 
 pub(super) fn save_tui_git_config(base: &Utf8Path, git: GitConfig) -> Result<()> {
     tui_document::update_git(base, git_config_value(git))
+}
+
+pub(super) fn save_tui_theme_config(base: &Utf8Path, theme: ThemeId) -> Result<()> {
+    tui_document::update_theme(base, theme)
 }
 
 pub(super) fn save_tui_label_definitions_config(

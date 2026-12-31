@@ -285,14 +285,26 @@ pub(in crate::tui) fn focus_border(active: bool, palette: ThemePalette) -> Style
     }
 }
 
+pub(in crate::tui) fn clear_surface(frame: &mut Frame<'_>, area: Rect, palette: ThemePalette) {
+    frame.render_widget(Clear, area);
+    if palette.background != Color::Reset || palette.text != Color::Reset {
+        frame.buffer_mut().set_style(area, palette.surface_style());
+    }
+}
+
 pub(in crate::tui) fn panel_block(
     title: impl Into<String>,
     palette: ThemePalette,
 ) -> Block<'static> {
-    Block::default()
+    let block = Block::default()
         .borders(Borders::ALL)
         .title(title.into())
-        .border_style(palette.border_style())
+        .border_style(palette.border_style());
+    if palette.background != Color::Reset || palette.text != Color::Reset {
+        block.style(palette.surface_style())
+    } else {
+        block
+    }
 }
 
 pub(in crate::tui) fn focused_panel_block(

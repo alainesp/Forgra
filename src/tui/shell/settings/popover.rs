@@ -300,6 +300,22 @@ impl TuiApp {
                     },
                 );
             }
+            SettingsPopover::Theme { selected } => {
+                let entries = ThemeId::ALL
+                    .map(|theme| theme.display_label().to_owned())
+                    .to_vec();
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Theme",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ThemeOption,
+                        hint: None,
+                    },
+                );
+            }
             SettingsPopover::DashboardTasks { selected } => {
                 let entries = DashboardTasksMode::ALL
                     .iter()
@@ -364,7 +380,7 @@ impl TuiApp {
         placeholder: Option<&'static str>,
     ) {
         let popup = self.settings_popover_rect(72.min(area.width), 7.min(area.height), area);
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         frame.render_widget(
             Block::default()
                 .title(title)
@@ -395,7 +411,7 @@ impl TuiApp {
             .clamp(24, 110);
         let extra = if render.hint.is_some() { 3 } else { 0 };
         let mut popup = self.settings_popover_rect(width, height + extra, area);
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         if let Some(hint) = render.hint
             && popup.height > extra + 2
         {
@@ -470,6 +486,9 @@ impl TuiApp {
             }
             Some(SettingsPopover::DashboardTasks { .. }) => {
                 self.preference_action_anchor(SettingsAction::DashboardTasks)
+            }
+            Some(SettingsPopover::Theme { .. }) => {
+                self.preference_action_anchor(SettingsAction::Theme)
             }
             Some(SettingsPopover::AutoReviewReworks { .. }) => {
                 self.preference_action_anchor(SettingsAction::AutoReviewReworks)

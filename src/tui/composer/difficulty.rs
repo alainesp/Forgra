@@ -189,7 +189,7 @@ impl TuiApp {
             OPTIONS.len() as u16 + 2 + u16::from(hint.is_some()) + errors.len().min(4) as u16,
             area,
         );
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         frame.render_widget(panel_block(title, self.palette), popup);
         self.layout.popover_hits.push(PopoverHit {
             area: popup,

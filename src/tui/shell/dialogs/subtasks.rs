@@ -279,7 +279,7 @@ impl TuiApp {
                 body.row_count()
             ))
         }
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         frame.render_widget(block, popup);
         render_selectable_body(
             frame,

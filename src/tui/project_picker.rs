@@ -662,7 +662,7 @@ impl TuiApp {
         if let Some((text, color)) = feedback {
             block = block.title_bottom(Span::styled(text, Style::default().fg(color)));
         }
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, palette);
         frame.render_widget(block, popup);
         if inner.height == 0 || inner.width == 0 {
             return;

@@ -317,7 +317,7 @@ fn choices(items: &[String], q: &str, selected: usize) -> String {
 }
 
 impl View {
-    pub(super) fn render(&mut self, frame: &mut Frame<'_>) {
+    pub(super) fn render(&mut self, frame: &mut Frame<'_>, palette: ThemePalette) {
         let root = frame.area();
         let area = Rect::new(
             root.width / 10,
@@ -353,10 +353,10 @@ impl View {
             ),
             Self::Forked(_) => return,
         };
-        frame.render_widget(Clear, area);
+        clear_surface(frame, area, palette);
         frame.render_widget(
             Paragraph::new(body)
-                .block(Block::default().borders(Borders::ALL).title(title))
+                .block(panel_block(title, palette))
                 .wrap(Wrap { trim: false })
                 .scroll((scroll, 0)),
             area,

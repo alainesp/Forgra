@@ -379,7 +379,7 @@ impl Progress {
         }
         state.view.rendered = Some(area);
         state.view.toggles.clear();
-        frame.render_widget(Clear, area);
+        clear_surface(frame, area, palette);
         frame.render_widget(block, area);
         if content_area.width == 0 || content_area.height == 0 {
             return InlineProgressRenderOutcome {
@@ -1016,7 +1016,7 @@ fn render_progress_popup(
     view.offset = view.offset.min(lines.len().saturating_sub(visible));
     view.rendered = Some(area);
     view.toggles.clear();
-    frame.render_widget(Clear, area);
+    clear_surface(frame, area, palette);
     frame.render_widget(block, area);
     if content_area.width == 0 || content_area.height == 0 {
         return;

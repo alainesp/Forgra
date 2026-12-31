@@ -783,7 +783,7 @@ pub(in crate::tui) fn render_confirmation(
     } = options;
     let (popup, (lines, starts)) = confirmation_layout(area, message, anchor.as_ref());
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
-    frame.render_widget(Clear, popup);
+    clear_surface(frame, popup, palette);
     let inner = inner_panel_rect(popup);
     let (confirm, gap, cancel) = if inner.width >= confirmation_button_row_width() {
         (
@@ -961,7 +961,7 @@ pub(in crate::tui) fn render_step_failure_dialog(
         },
     );
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
-    frame.render_widget(Clear, popup);
+    clear_surface(frame, popup, palette);
     frame.render_widget(panel_block("Step failed", palette), popup);
     render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
 
@@ -1196,7 +1196,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
         },
     );
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
-    frame.render_widget(Clear, popup);
+    clear_surface(frame, popup, palette);
     let mut selection = selection;
     let popup = if let CompletionResult::Plan(plan) = &dialog.result {
         let Some(lower) = plan.split(
@@ -1463,7 +1463,7 @@ pub(in crate::tui) fn render_audit_findings_dialog(
         },
     );
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor);
-    frame.render_widget(Clear, popup);
+    clear_surface(frame, popup, palette);
 
     let inner = inset_rect(inner_panel_rect(popup), 2, 1);
     if inner.width == 0 || inner.height == 0 {
@@ -4517,7 +4517,7 @@ pub(in crate::tui) fn render_user_question_dialog(
     );
     let popup = layout.popup;
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
-    frame.render_widget(Clear, popup);
+    clear_surface(frame, popup, palette);
     let title = Line::from(Span::styled(
         layout.title,
         Style::default()
@@ -7161,7 +7161,7 @@ pub(in crate::tui) fn render_approval_dialog(
         layout;
     let wrapped_body_row_count = body.row_count();
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
-    frame.render_widget(Clear, popup);
+    clear_surface(frame, popup, palette);
     let popup = if let (Some(plan), Some(s)) = (question.plan(), state.as_deref_mut()) {
         let Some(lower) = plan.split(
             frame,
@@ -7707,7 +7707,7 @@ fn render_rework_picker(
             });
         }
     }
-    frame.render_widget(ratatui::widgets::Clear, menu);
+    clear_surface(frame, menu, palette);
     frame.render_widget(block, menu);
     let mut y = menu.y + 1;
     frame.render_widget(
@@ -8459,6 +8459,7 @@ impl TuiApp {
             .max(6);
         let popup = centered_rect(width, height, area);
         render_dialog_backdrop(frame, area, popup, self.palette, self.icon_mode, None);
+        clear_surface(frame, popup, self.palette);
         frame.render_widget(
             Block::default()
                 .title("Labels")
@@ -11778,6 +11779,7 @@ impl TuiApp {
         self.branch_picker = None;
         self.project_picker = None;
         self.settings.popover = None;
+        self.restore_committed_theme();
         self.charts.picker = None;
         self.composer.popover = None;
         self.composer.slash_completion = None;

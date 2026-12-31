@@ -862,7 +862,7 @@ impl TuiApp {
             return true;
         }
         render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, palette);
 
         let mut inner = inner_panel_rect(popup);
         if popup.width < 2 || popup.height < 2 {

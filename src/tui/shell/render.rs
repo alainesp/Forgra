@@ -238,6 +238,11 @@ impl TuiApp {
     }
 
     fn render_content(&mut self, frame: &mut Frame<'_>) {
+        if self.theme_preview_active
+            && !matches!(self.settings.popover, Some(SettingsPopover::Theme { .. }))
+        {
+            self.restore_committed_theme();
+        }
         self.tree.hit = None;
         self.tree.anchor = None;
         self.notifications.pause(Instant::now());
@@ -245,6 +250,11 @@ impl TuiApp {
         self.finish_commit_generation_for_frame();
         self.reset_cursor_target();
         let root = frame.area();
+        if self.palette.background != Color::Reset || self.palette.text != Color::Reset {
+            frame
+                .buffer_mut()
+                .set_style(root, self.palette.surface_style());
+        }
         self.dismiss_superseded_subtask_details();
         self.dismiss_superseded_dashboard_progress_dialog();
         self.sync_modal_dialog_reveal_override();
@@ -273,7 +283,7 @@ impl TuiApp {
             && self.select_visible_modal_dialog().is_none()
             && let Some(view) = &mut self.opencode_view
         {
-            view.render(frame);
+            view.render(frame, self.palette);
             return;
         }
         let run_dialog_anchor = run_dialog.and_then(|resolution| {
@@ -1481,7 +1491,7 @@ impl TuiApp {
             x = x.saturating_add(width);
         }
         frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Reset)),
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(self.palette.background)),
             area,
         );
     }
@@ -2113,7 +2123,7 @@ impl TuiApp {
             }
         });
         let mut state = ListState::default().with_selected(selected);
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         if hint_lines.is_empty() {
             let list = List::new(rows)
                 .style(self.palette.muted_style())
@@ -2903,13 +2913,14 @@ impl TuiApp {
             .collect::<Vec<_>>();
         self.harness_limits_overlay = Some(overlay);
 
-        frame.render_widget(Clear, popup);
+        clear_surface(frame, popup, self.palette);
         frame.render_widget(
             Paragraph::new(visible_lines).block(
                 Block::default()
                     .borders(Borders::ALL)
                     .title(title)
-                    .border_style(self.palette.border_style()),
+                    .border_style(self.palette.border_style())
+                    .style(self.palette.surface_style()),
             ),
             popup,
         );

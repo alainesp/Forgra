@@ -8745,6 +8745,44 @@ mod tests {
             .expect("dialog stays anchored");
         assert_eq!(dialog.target.reading, DashboardProgressReading::Agents);
         let rendered = dialog.view.rendered.expect("rendered dialog");
+        let title_row: String = (rendered.x..rendered.x + rendered.width)
+            .map(|x| buffer[(x, rendered.y)].symbol())
+            .collect();
+        assert!(title_row.starts_with("┌Agent Progress"), "{title_row}");
+        assert!(title_row.ends_with("Checklist 1/2┐"), "{title_row}");
+        let title = "Agent Progress";
+        for offset in 1..1 + title.len() as u16 {
+            let cell = &buffer[(rendered.x + offset, rendered.y)];
+            assert_eq!(cell.fg, app.palette.text, "left title {offset}");
+            assert!(
+                !cell.modifier.contains(Modifier::BOLD),
+                "left title bold {offset}"
+            );
+        }
+        let count = "Checklist 1/2";
+        let count_width = count.chars().count() as u16;
+        let count_start = rendered.x + rendered.width - 1 - count_width;
+        for offset in 0..count_width {
+            let cell = &buffer[(count_start + offset, rendered.y)];
+            assert_eq!(cell.fg, app.palette.accent, "count {offset}");
+            assert!(
+                !cell.modifier.contains(Modifier::BOLD),
+                "count bold {offset}"
+            );
+        }
+        let gap_start = rendered.x + 1 + title.len() as u16;
+        assert!(count_start >= gap_start + 2, "{title_row}");
+        for x in gap_start..count_start {
+            let cell = &buffer[(x, rendered.y)];
+            assert_eq!(cell.symbol(), "─", "border dash {x}");
+            assert_eq!(cell.fg, app.palette.border, "border dash {x}");
+        }
+        for y in rendered.y + 1..rendered.bottom() - 1 {
+            let row: String = (rendered.x..rendered.x + rendered.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            assert!(!row.contains("Checklist"), "body row {y}: {row}");
+        }
         app.dashboard_progress_mouse(click(rendered.x, rendered.y));
         assert!(
             app.dashboard_progress_dialog.is_some(),

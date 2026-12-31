@@ -3,6 +3,38 @@ use crate::agent_progress::{Context, Progress, Status};
 use std::collections::BTreeSet;
 
 const AGENT_PROGRESS_TITLE: &str = "Agent Progress";
+const AGENT_PROGRESS_TITLE_MIN_GAP: usize = 2;
+const PROGRESS_DIALOG_HORIZONTAL_PADDING: u16 = 1;
+
+fn progress_checklist_title(count: &str) -> String {
+    format!("Checklist {count}")
+}
+
+fn progress_title_min_width(count: Option<&str>) -> usize {
+    let left_width = display_width(AGENT_PROGRESS_TITLE);
+    match count {
+        Some(count) => left_width
+            .saturating_add(AGENT_PROGRESS_TITLE_MIN_GAP)
+            .saturating_add(display_width(&progress_checklist_title(count)))
+            .saturating_add(2),
+        None => left_width.saturating_add(4),
+    }
+}
+
+fn progress_right_title(count: Option<&str>, area_width: u16) -> Option<String> {
+    let count = count?;
+    let inner = usize::from(area_width.saturating_sub(2));
+    let reserved = display_width(AGENT_PROGRESS_TITLE).saturating_add(AGENT_PROGRESS_TITLE_MIN_GAP);
+    let available = inner.checked_sub(reserved)?;
+    let full = progress_checklist_title(count);
+    if display_width(&full) <= available {
+        Some(full)
+    } else if display_width(count) <= available {
+        Some(count.to_owned())
+    } else {
+        None
+    }
+}
 
 impl Context {
     pub(in crate::tui) fn label(self) -> String {
@@ -94,14 +126,10 @@ impl Progress {
         if let Some(note) = &self.notice {
             lines.push(Line::raw(note.clone()));
         }
-        if let Some(count) = self.count_label() {
+        if !self.entries.is_empty() {
             if !lines.is_empty() {
                 lines.push(Line::default());
             }
-            lines.push(Line::styled(
-                format!("Checklist   {count}"),
-                Style::default().fg(palette.accent),
-            ));
             for entry in &self.entries {
                 match entry.status {
                     Status::Completed => {
@@ -111,7 +139,6 @@ impl Progress {
                             "✓"
                         };
                         lines.push(Line::from(vec![
-                            Span::raw("  "),
                             Span::styled(icon, Style::default().fg(palette.success)),
                             Span::styled(
                                 format!(" {}", entry.text),
@@ -122,7 +149,7 @@ impl Progress {
                     Status::Active => {
                         let icon = tui_running_status_icon(icons, tui_running_status_frame());
                         lines.push(Line::styled(
-                            format!("  {icon} {}", entry.text),
+                            format!("{icon} {}", entry.text),
                             Style::default().fg(palette.accent),
                         ));
                     }
@@ -133,7 +160,7 @@ impl Progress {
                             "○"
                         };
                         lines.push(Line::styled(
-                            format!("  {icon} {}", entry.text),
+                            format!("{icon} {}", entry.text),
                             tui_unexecuted_step_style(),
                         ));
                     }
@@ -141,6 +168,9 @@ impl Progress {
             }
         }
         if !self.agents.is_empty() {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
             lines.push(Line::styled(
                 "Subagents",
                 Style::default().fg(palette.accent),
@@ -254,22 +284,21 @@ impl Progress {
         let anchor = anchor.intersection(terminal);
         let anchor_visible = !anchor.is_empty();
 
+        let count_label = self.count_label();
         let details = self.details(icons, palette);
-        let content_width = details
-            .iter()
-            .map(|line| line.width())
-            .max()
-            .unwrap_or(0)
-            .max(display_width(AGENT_PROGRESS_TITLE));
-        // Grow to the longest rendered line (plus padding and borders),
-        // up to 90% of the terminal width; the previous 76-column cap is
-        // preserved on terminals too small for 90% to exceed it.
+        let content_width = details.iter().map(|line| line.width()).max().unwrap_or(0);
+        let title_width = progress_title_min_width(count_label.as_deref());
+        // Grow to the longest rendered line (plus padding and borders) or
+        // the combined title row, up to 90% of the terminal width; the
+        // previous 76-column cap is preserved on terminals too small for
+        // 90% to exceed it.
         let terminal_width = usize::from(terminal.width);
         let width_cap = 76.max(terminal_width * 9 / 10).min(terminal_width);
-        let natural_width = (content_width
+        let natural_width = content_width
             .saturating_add(4)
+            .max(title_width)
             .min(width_cap)
-            .min(terminal_width)) as u16;
+            .min(terminal_width) as u16;
 
         let above = anchor
             .y
@@ -324,7 +353,15 @@ impl Progress {
             let rects = dialog_connector_rects(anchor, area);
             render_dialog_connector(frame.buffer_mut(), &rects, &dialog_anchor, icons);
         }
-        render_progress_popup(frame, area, palette, model, toggles, view, 1);
+        render_progress_popup(
+            frame,
+            area,
+            palette,
+            model,
+            toggles,
+            view,
+            count_label.as_deref(),
+        );
         Some(area)
     }
 }
@@ -659,10 +696,19 @@ fn render_progress_popup(
     ProgressRows { lines, starts }: ProgressRows,
     toggles: Vec<TaskToggleRow>,
     view: &mut ProgressViewState,
-    horizontal_padding: u16,
+    checklist_count: Option<&str>,
 ) {
-    let block = panel_block(AGENT_PROGRESS_TITLE, palette).title_style(palette.text_style());
-    let content_area = inset_rect(block.inner(area), horizontal_padding, 0);
+    let mut block = panel_block(AGENT_PROGRESS_TITLE, palette).title_style(palette.text_style());
+    if let Some(right_title) = progress_right_title(checklist_count, area.width) {
+        block = block.title_top(
+            Line::from(Span::styled(
+                right_title,
+                Style::default().fg(palette.accent),
+            ))
+            .right_aligned(),
+        );
+    }
+    let content_area = inset_rect(block.inner(area), PROGRESS_DIALOG_HORIZONTAL_PADDING, 0);
     view.rows.refit(starts.clone(), &mut view.offset);
     let visible = usize::from(content_area.height);
     view.offset = view.offset.min(lines.len().saturating_sub(visible));
@@ -882,29 +928,29 @@ impl TuiApp {
         if !progress.has_dialog_content() {
             return;
         }
+        let count_label = progress.count_label();
         let details = progress.details(self.icon_mode, self.palette);
-        // Content-aware width: fit the longest rendered line (plus
-        // borders) up to 90% of the terminal width, keeping the previous
-        // 76-column baseline for short content and on small terminals.
-        let content_width = details
-            .iter()
-            .map(|line| line.width())
-            .max()
-            .unwrap_or(0)
-            .max(display_width(AGENT_PROGRESS_TITLE));
+        // Content-aware width: fit the longest rendered line (plus padding
+        // and borders) or the combined title row, up to 90% of the terminal
+        // width, keeping the previous 76-column baseline for short content
+        // and on small terminals.
+        let content_width = details.iter().map(|line| line.width()).max().unwrap_or(0);
+        let title_width = progress_title_min_width(count_label.as_deref());
         let terminal_width = usize::from(root.width);
         let width_cap = 76.max(terminal_width * 9 / 10).min(terminal_width);
         let baseline_width = 76.min(terminal_width);
-        let width = (content_width.saturating_add(2))
+        let width = content_width
+            .saturating_add(4)
+            .max(title_width)
             .clamp(baseline_width, width_cap.max(baseline_width)) as u16;
-        let text_width = usize::from(width.saturating_sub(2));
+        let text_width = usize::from(width.saturating_sub(4));
         view.reconcile(progress);
         let (visible_lines, toggles) = progress.details_with_toggles(
             self.icon_mode,
             self.palette,
             Some((&view.expanded, text_width)),
         );
-        let model = wrap_progress_details(&visible_lines, width.saturating_sub(2));
+        let model = wrap_progress_details(&visible_lines, width.saturating_sub(4));
         let terminal_height = usize::from(root.height);
         let height_cap = 22.max(terminal_height * 9 / 10).min(terminal_height);
         let height = (model.lines.len().saturating_add(2))
@@ -912,7 +958,15 @@ impl TuiApp {
             .min(height_cap) as u16;
         let area = centered_rect(width, height, root);
         self.set_cursor_target(None);
-        render_progress_popup(frame, area, self.palette, model, toggles, &mut view, 0);
+        render_progress_popup(
+            frame,
+            area,
+            self.palette,
+            model,
+            toggles,
+            &mut view,
+            count_label.as_deref(),
+        );
         self.progress_dialog = Some((id, view));
     }
 
@@ -1497,24 +1551,24 @@ mod tests {
             .collect();
         assert_eq!(lines[0], "Provider notice here");
         assert_eq!(lines[1], "");
-        assert_eq!(lines[2], "Checklist   1/4");
-        assert_eq!(lines[3], "  ✓ First done");
+        assert_eq!(lines[2], "✓ First done");
         // The active marker is the shared animated running icon.
         let active_icon = tui_running_status_icon(IconMode::Unicode, tui_running_status_frame());
         assert!(
-            (0..4).any(|frame| lines[4]
+            (0..4).any(|frame| lines[3]
                 == format!(
-                    "  {} Second active",
+                    "{} Second active",
                     tui_running_status_icon(IconMode::Unicode, frame)
                 )),
             "active line {:?} should use a running icon (frame icon {active_icon:?})",
-            lines[4]
+            lines[3]
         );
         assert!(
             active_icon == "◐" || active_icon == "◓" || active_icon == "◑" || active_icon == "◒"
         );
-        assert_eq!(lines[5], "  ○ Third pending");
-        assert_eq!(lines[6], "  ○ Fourth pending");
+        assert_eq!(lines[4], "○ Third pending");
+        assert_eq!(lines[5], "○ Fourth pending");
+        assert_eq!(lines[6], "");
         assert_eq!(lines[7], "Subagents");
         assert_eq!(lines[8], "  #1 Alpha researcher");
         assert_eq!(lines[9], "  #2 Beta reviewer");
@@ -1532,25 +1586,22 @@ mod tests {
             "{lines:?}"
         );
         let unicode = progress.details(IconMode::Unicode, palette);
-        assert_eq!(unicode[2].style.fg, Some(palette.accent));
-        // Completed: unstyled indent, success marker, muted text.
-        assert_eq!(unicode[3].to_string(), "  ✓ First done");
-        assert_eq!(unicode[3].spans.len(), 3, "{:?}", unicode[3].spans);
-        assert_eq!(unicode[3].spans[0].content, "  ");
-        assert_eq!(unicode[3].spans[0].style.fg, None);
-        assert_eq!(unicode[3].spans[1].content, "✓");
-        assert_eq!(unicode[3].spans[1].style.fg, Some(palette.success));
-        assert_eq!(unicode[3].spans[2].content, " First done");
-        assert_eq!(unicode[3].spans[2].style.fg, Some(palette.muted));
-        assert_eq!(unicode[4].style.fg, Some(palette.accent));
+        // Completed: flush success marker and muted text.
+        assert_eq!(unicode[2].to_string(), "✓ First done");
+        assert_eq!(unicode[2].spans.len(), 2, "{:?}", unicode[2].spans);
+        assert_eq!(unicode[2].spans[0].content, "✓");
+        assert_eq!(unicode[2].spans[0].style.fg, Some(palette.success));
+        assert_eq!(unicode[2].spans[1].content, " First done");
+        assert_eq!(unicode[2].spans[1].style.fg, Some(palette.muted));
+        assert_eq!(unicode[3].style.fg, Some(palette.accent));
         // Pending: the whole row (marker and text) uses the shared
         // unexecuted-step style, not the theme muted color.
+        assert_eq!(unicode[4].style.fg, Some(Color::DarkGray));
+        assert_eq!(unicode[4].style, tui_unexecuted_step_style());
+        assert_eq!(unicode[4].to_string(), "○ Third pending");
+        assert_eq!(unicode[4].spans[0].content, "○ Third pending");
         assert_eq!(unicode[5].style.fg, Some(Color::DarkGray));
         assert_eq!(unicode[5].style, tui_unexecuted_step_style());
-        assert_eq!(unicode[5].to_string(), "  ○ Third pending");
-        assert_eq!(unicode[5].spans[0].content, "  ○ Third pending");
-        assert_eq!(unicode[6].style.fg, Some(Color::DarkGray));
-        assert_eq!(unicode[6].style, tui_unexecuted_step_style());
         assert_eq!(unicode[7].style.fg, Some(palette.accent));
         // Subagent header spans: number and role muted, name bold warning.
         assert_eq!(unicode[8].spans.len(), 4, "{:?}", unicode[8].spans);
@@ -1573,31 +1624,29 @@ mod tests {
             .iter()
             .map(|line| line.to_string())
             .collect();
-        assert_eq!(ascii[3], "  [x] First done");
+        assert_eq!(ascii[2], "[x] First done");
         assert!(
             (0..4).any(|frame| {
-                ascii[4]
+                ascii[3]
                     == format!(
-                        "  {} Second active",
+                        "{} Second active",
                         tui_running_status_icon(IconMode::Ascii, frame)
                     )
             }),
             "ascii active line {:?}",
-            ascii[4]
+            ascii[3]
         );
-        assert_eq!(ascii[5], "  [ ] Third pending");
+        assert_eq!(ascii[4], "[ ] Third pending");
         let ascii_lines = progress.details(IconMode::Ascii, palette);
-        assert_eq!(ascii_lines[3].spans.len(), 3, "{:?}", ascii_lines[3].spans);
-        assert_eq!(ascii_lines[3].spans[0].content, "  ");
-        assert_eq!(ascii_lines[3].spans[0].style.fg, None);
-        assert_eq!(ascii_lines[3].spans[1].content, "[x]");
-        assert_eq!(ascii_lines[3].spans[1].style.fg, Some(palette.success));
-        assert_eq!(ascii_lines[3].spans[2].content, " First done");
-        assert_eq!(ascii_lines[3].spans[2].style.fg, Some(palette.muted));
-        assert_eq!(ascii_lines[4].style.fg, Some(palette.accent));
-        assert_eq!(ascii_lines[5].style.fg, Some(Color::DarkGray));
-        assert_eq!(ascii_lines[5].style, tui_unexecuted_step_style());
-        assert_eq!(ascii_lines[5].spans[0].content, "  [ ] Third pending");
+        assert_eq!(ascii_lines[2].spans.len(), 2, "{:?}", ascii_lines[2].spans);
+        assert_eq!(ascii_lines[2].spans[0].content, "[x]");
+        assert_eq!(ascii_lines[2].spans[0].style.fg, Some(palette.success));
+        assert_eq!(ascii_lines[2].spans[1].content, " First done");
+        assert_eq!(ascii_lines[2].spans[1].style.fg, Some(palette.muted));
+        assert_eq!(ascii_lines[3].style.fg, Some(palette.accent));
+        assert_eq!(ascii_lines[4].style.fg, Some(Color::DarkGray));
+        assert_eq!(ascii_lines[4].style, tui_unexecuted_step_style());
+        assert_eq!(ascii_lines[4].spans[0].content, "[ ] Third pending");
         let nerd: Vec<String> = progress
             .details(IconMode::Nerd, palette)
             .iter()
@@ -1605,14 +1654,14 @@ mod tests {
             .collect();
         assert!(
             (0..4).any(|frame| {
-                nerd[4]
+                nerd[3]
                     == format!(
-                        "  {} Second active",
+                        "{} Second active",
                         tui_running_status_icon(IconMode::Nerd, frame)
                     )
             }),
             "nerd active line {:?}",
-            nerd[4]
+            nerd[3]
         );
 
         // A populated context value never reaches dialog details; the
@@ -1664,7 +1713,7 @@ mod tests {
             );
             let rect = rect.expect("wrapped popup");
             let mut cells = 0;
-            for y in rect.y + 2..rect.bottom() - 1 {
+            for y in rect.y + 1..rect.bottom() - 1 {
                 for x in rect.x + 2..rect.right() - 2 {
                     let cell = &buffer[(x, y)];
                     if cell.symbol() == "x" {
@@ -1783,23 +1832,23 @@ mod tests {
                 let lines = progress.details(icons, palette);
                 // Completed keeps its success marker and muted text.
                 assert_eq!(
-                    lines[3].spans[1].style.fg,
+                    lines[2].spans[0].style.fg,
                     Some(palette.success),
                     "completed marker {palette:?} {icons:?}"
                 );
                 assert_eq!(
-                    lines[3].spans[2].style.fg,
+                    lines[2].spans[1].style.fg,
                     Some(palette.muted),
                     "completed text {palette:?} {icons:?}"
                 );
                 // Active remains accent-colored.
                 assert_eq!(
-                    lines[4].style.fg,
+                    lines[3].style.fg,
                     Some(palette.accent),
                     "active row {palette:?} {icons:?}"
                 );
                 // Pending rows are always DarkGray, regardless of theme.
-                for index in [5, 6] {
+                for index in [4, 5] {
                     assert_eq!(
                         lines[index].style.fg,
                         Some(Color::DarkGray),
@@ -1865,7 +1914,7 @@ mod tests {
             IconMode::Unicode,
             &mut scroll,
         );
-        assert_eq!(rect, Some(Rect::new(21, 5, 28, 4)));
+        assert_eq!(rect, Some(Rect::new(20, 5, 31, 3)));
         assert!(
             buffer_text(&buffer).contains("界"),
             "{}",
@@ -1884,9 +1933,9 @@ mod tests {
             IconMode::Unicode,
             &mut scroll,
         );
-        // The longest line (104 cells) plus padding grows past the old
-        // 76-column cap to fit exactly: 108 = 90% of the 120-wide terminal.
-        assert_eq!(rect.map(|r| (r.width, r.height)), Some((108, 4)));
+        // The longest line (102 cells) plus padding and the title row fit
+        // exactly without wrapping.
+        assert_eq!(rect.map(|r| (r.width, r.height)), Some((106, 3)));
         assert!(buffer_text(&buffer).contains(&"x".repeat(100)));
 
         // Growth stops at 90% of the terminal width.
@@ -1982,19 +2031,19 @@ mod tests {
             (
                 Rect::new(0, 0, 80, 8),
                 Rect::new(30, 3, 10, 2),
-                Rect::new(42, 0, 25, 8),
+                Rect::new(42, 0, 31, 8),
             ),
             // The wider left side wins.
             (
                 Rect::new(0, 0, 80, 8),
                 Rect::new(55, 3, 10, 2),
-                Rect::new(28, 0, 25, 8),
+                Rect::new(22, 0, 31, 8),
             ),
             // Tied horizontal space prefers the right side.
             (
                 Rect::new(0, 0, 80, 8),
                 Rect::new(35, 3, 10, 2),
-                Rect::new(47, 0, 25, 8),
+                Rect::new(47, 0, 31, 8),
             ),
         ];
         for (terminal, anchor, expected) in cases {
@@ -2028,7 +2077,7 @@ mod tests {
             IconMode::Unicode,
             &mut scroll,
         );
-        assert_eq!(rect, Some(Rect::new(23, 5, 25, 12)));
+        assert_eq!(rect, Some(Rect::new(20, 5, 31, 12)));
     }
 
     #[test]
@@ -2157,7 +2206,12 @@ mod tests {
         let (rect, buffer) = render(&mut scroll);
         let rect = rect.expect("popup");
         assert!(
-            buffer_row_text(&buffer, rect, rect.y + 1).contains("Checklist   0/30"),
+            buffer_row_text(&buffer, rect, rect.y).contains("Checklist 0/30"),
+            "{}",
+            buffer_text(&buffer)
+        );
+        assert!(
+            buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 00"),
             "{}",
             buffer_text(&buffer)
         );
@@ -2167,13 +2221,15 @@ mod tests {
         let (rect, buffer) = render(&mut scroll);
         let rect = rect.unwrap();
         assert_eq!(scroll.offset, 1);
-        assert!(buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 00"));
+        assert!(buffer_row_text(&buffer, rect, rect.y).contains("Checklist 0/30"));
+        assert!(buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 01"));
 
         scroll.scroll_key(KeyCode::PageDown);
         let (rect, buffer) = render(&mut scroll);
         let rect = rect.unwrap();
         assert_eq!(scroll.offset, 11);
-        assert!(buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 10"));
+        assert!(buffer_row_text(&buffer, rect, rect.y).contains("Checklist 0/30"));
+        assert!(buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 11"));
 
         scroll.scroll_key(KeyCode::PageUp);
         let (_, _) = render(&mut scroll);
@@ -2187,15 +2243,17 @@ mod tests {
         assert_eq!(scroll.offset, 0, "scrolling past the top stays safe");
 
         scroll.scroll_key(KeyCode::End);
-        let (_, buffer) = render(&mut scroll);
-        assert_eq!(scroll.offset, 25);
+        let (rect, buffer) = render(&mut scroll);
+        let rect = rect.unwrap();
+        assert_eq!(scroll.offset, 24);
+        assert!(buffer_row_text(&buffer, rect, rect.y).contains("Checklist 0/30"));
         let text = buffer_text(&buffer);
         assert!(text.contains("Item 29"), "{text}");
         assert!(!text.contains("Item 00"), "{text}");
 
         scroll.scroll_key(KeyCode::Down);
         let (_, _) = render(&mut scroll);
-        assert_eq!(scroll.offset, 25, "scrolling past the end stays safe");
+        assert_eq!(scroll.offset, 24, "scrolling past the end stays safe");
 
         scroll.scroll_key(KeyCode::Home);
         let (_, _) = render(&mut scroll);
@@ -2233,7 +2291,7 @@ mod tests {
             &mut scroll,
         );
         let rect = rect.expect("wide popup");
-        assert!(buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 10"));
+        assert!(buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 11"));
         let (rect, buffer) = anchored_render(
             &long,
             Rect::new(0, 0, 40, 14),
@@ -2243,7 +2301,7 @@ mod tests {
         );
         let rect = rect.expect("narrow popup");
         assert!(
-            buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 10"),
+            buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 11"),
             "{}",
             buffer_text(&buffer)
         );
@@ -2255,10 +2313,24 @@ mod tests {
         let terminal = Rect::new(0, 0, 80, 24);
         let anchor = Rect::new(30, 2, 10, 1);
         let mut scroll = ProgressViewState::default();
-        let (_, buffer) =
+        let (rect, buffer) =
             anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut scroll);
+        let rect = rect.expect("popup");
+        assert!(
+            buffer_row_text(&buffer, rect, rect.y).contains("Checklist 1/4"),
+            "{}",
+            buffer_text(&buffer)
+        );
+        let body_contains_checklist = |rect: Rect, buffer: &Buffer| {
+            (rect.y + 1..rect.bottom() - 1)
+                .any(|y| buffer_row_text(buffer, rect, y).contains("Checklist"))
+        };
+        assert!(
+            !body_contains_checklist(rect, &buffer),
+            "{}",
+            buffer_text(&buffer)
+        );
         let text = buffer_text(&buffer);
-        assert!(text.contains("Checklist   1/4"), "{text}");
         assert!(!text.contains("42,000"), "{text}");
         assert!(!text.contains("Context window"), "{text}");
 
@@ -2271,12 +2343,17 @@ mod tests {
         progress.entries.truncate(2);
         progress.agents[1].status = "finished".into();
         scroll.offset = 8;
-        let (_, buffer) =
+        let (rect, buffer) =
             anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut scroll);
+        let rect = rect.expect("popup");
         let text = buffer_text(&buffer);
+        assert!(
+            buffer_row_text(&buffer, rect, rect.y).contains("Checklist 2/2"),
+            "{text}"
+        );
+        assert!(!body_contains_checklist(rect, &buffer), "{text}");
         assert!(!text.contains("100,000"), "{text}");
         assert!(!text.contains("Context window"), "{text}");
-        assert!(text.contains("Checklist   2/2"), "{text}");
         assert!(text.contains("Renamed done"), "{text}");
         assert!(text.contains("#2 Beta reviewer  finished"), "{text}");
         assert_eq!(scroll.offset, 0, "shrinking content clamps the offset");
@@ -2290,9 +2367,15 @@ mod tests {
         assert!(scroll.offset > 0);
 
         progress.apply(Update::Reset);
-        let (_, buffer) =
+        let (rect, buffer) =
             anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut scroll);
-        assert!(buffer_text(&buffer).contains("No progress reported"));
+        let rect = rect.expect("popup");
+        let text = buffer_text(&buffer);
+        assert!(text.contains("No progress reported"), "{text}");
+        assert!(
+            !buffer_row_text(&buffer, rect, rect.y).contains("Checklist"),
+            "{text}"
+        );
         assert_eq!(scroll.offset, 0);
 
         // Independent scroll states keep separate offsets and row histories
@@ -2335,7 +2418,7 @@ mod tests {
             &mut first,
         );
         let rect = rect.expect("popup");
-        assert!(buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 09"));
+        assert!(buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 10"));
         assert_eq!(second.offset, 0);
     }
 
@@ -2344,9 +2427,13 @@ mod tests {
         let mut progress = numbered_progress(30);
         let mut scroll = ProgressViewState::default();
         crate::tui::projections::reset_projection_load_counts();
-        let texts = {
+        let capture = |rect: Option<Rect>, buffer: &Buffer| {
+            let rect = rect.expect("anchored dialog");
+            (buffer_row_text(buffer, rect, rect.y), buffer_text(buffer))
+        };
+        let frames = {
             let _guard = crate::tui::guarded_fs::forbid_io();
-            let (_, cold) = anchored_render(
+            let (cold_rect, cold) = anchored_render(
                 &progress,
                 Rect::new(0, 0, 40, 12),
                 Rect::new(15, 1, 10, 1),
@@ -2354,14 +2441,14 @@ mod tests {
                 &mut scroll,
             );
             scroll.scroll_key(KeyCode::PageDown);
-            let (_, warm) = anchored_render(
+            let (warm_rect, warm) = anchored_render(
                 &progress,
                 Rect::new(0, 0, 40, 12),
                 Rect::new(15, 1, 10, 1),
                 IconMode::Unicode,
                 &mut scroll,
             );
-            let (_, resized) = anchored_render(
+            let (resized_rect, resized) = anchored_render(
                 &progress,
                 Rect::new(0, 0, 80, 24),
                 Rect::new(30, 2, 10, 1),
@@ -2373,14 +2460,15 @@ mod tests {
                 used: 42000,
                 capacity: Some(200000),
             });
-            let (_, live) = anchored_render(
+            progress.entries[0].status = Status::Completed;
+            let (live_rect, live) = anchored_render(
                 &progress,
                 Rect::new(0, 0, 40, 12),
                 Rect::new(15, 1, 10, 1),
                 IconMode::Unicode,
                 &mut scroll,
             );
-            let (_, fallback) = anchored_render(
+            let (fallback_rect, fallback) = anchored_render(
                 &progress,
                 Rect::new(0, 0, 20, 8),
                 Rect::new(6, 3, 8, 2),
@@ -2388,15 +2476,26 @@ mod tests {
                 &mut scroll,
             );
             [
-                buffer_text(&cold),
-                buffer_text(&warm),
-                buffer_text(&resized),
-                buffer_text(&live),
-                buffer_text(&fallback),
+                capture(cold_rect, &cold),
+                capture(warm_rect, &warm),
+                capture(resized_rect, &resized),
+                capture(live_rect, &live),
+                capture(fallback_rect, &fallback),
             ]
         };
+        let titles: Vec<&str> = frames.iter().map(|(title, _)| title.as_str()).collect();
+        let texts: Vec<&str> = frames.iter().map(|(_, text)| text.as_str()).collect();
         assert_eq!(crate::tui::projections::projection_load_count(), 0);
         assert_eq!(crate::tui::projections::dashboard_audit_load_count(), 0);
+        assert!(titles[0].contains("Checklist 0/30"), "{}", titles[0]);
+        assert!(titles[1].contains("Checklist 0/30"), "{}", titles[1]);
+        assert!(titles[2].contains("Checklist 0/30"), "{}", titles[2]);
+        assert!(titles[3].contains("Checklist 1/30"), "{}", titles[3]);
+        assert!(
+            !titles[4].contains("Checklist"),
+            "narrow title omits count: {}",
+            titles[4]
+        );
         assert!(texts[0].contains("Item 00"), "{}", texts[0]);
         assert!(texts[1].contains("Item 10"), "{}", texts[1]);
         assert!(texts[2].contains("Item 10"), "{}", texts[2]);
@@ -2905,6 +3004,37 @@ mod tests {
                     "title bold {x} {palette:?}"
                 );
             }
+            let right_label = progress_checklist_title("1/4");
+            let right_width = display_width(&right_label) as u16;
+            let right_start = rect.x + rect.width - 1 - right_width;
+            assert_eq!(
+                buffer[(rect.x + rect.width - 1, rect.y)].symbol(),
+                "┐",
+                "top-right corner {palette:?}"
+            );
+            for offset in 0..right_width {
+                let x = right_start + offset;
+                let cell = &buffer[(x, rect.y)];
+                assert_eq!(cell.fg, palette.accent, "count {x} {palette:?}");
+                assert!(
+                    !cell.modifier.contains(Modifier::BOLD),
+                    "count bold {x} {palette:?}"
+                );
+            }
+            let right_text: String = (right_start..right_start + right_width)
+                .map(|x| buffer[(x, rect.y)].symbol())
+                .collect();
+            assert_eq!(right_text, right_label, "{palette:?}");
+            let gap_start = rect.x + 1 + AGENT_PROGRESS_TITLE.len() as u16;
+            assert!(
+                right_start >= gap_start + 2,
+                "at least two border dashes {palette:?}: {right_start} {gap_start}"
+            );
+            for x in gap_start..right_start {
+                let cell = &buffer[(x, rect.y)];
+                assert_eq!(cell.symbol(), "─", "border dash {x} {palette:?}");
+                assert_eq!(cell.fg, palette.border, "border dash {x} {palette:?}");
+            }
             for (x, y) in [
                 (rect.x, rect.y),
                 (rect.x + rect.width - 1, rect.y),
@@ -2918,6 +3048,173 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn agent_progress_title_right_fallback_never_overlaps_across_widths() {
+        let palette = ThemePalette::default();
+        let left_width = display_width(AGENT_PROGRESS_TITLE);
+        for count in ["1/4", "12/34"] {
+            let full = progress_checklist_title(count);
+            let full_width = display_width(&full);
+            let count_width = display_width(count);
+            for width in 5..=45u16 {
+                let mut term = Terminal::new(TestBackend::new(width, 4)).unwrap();
+                term.draw(|frame| {
+                    let mut view = ProgressViewState::default();
+                    render_progress_popup(
+                        frame,
+                        Rect::new(0, 0, width, 4),
+                        palette,
+                        ProgressRows {
+                            lines: Vec::new(),
+                            starts: Vec::new(),
+                        },
+                        Vec::new(),
+                        &mut view,
+                        Some(count),
+                    );
+                })
+                .unwrap();
+                let buffer = term.backend().buffer().clone();
+                let row: Vec<String> = (0..width)
+                    .map(|x| buffer[(x, 0)].symbol().to_owned())
+                    .collect();
+                let inner = usize::from(width.saturating_sub(2));
+                let expected = if inner >= left_width + AGENT_PROGRESS_TITLE_MIN_GAP + full_width {
+                    Some(full.clone())
+                } else if inner >= left_width + AGENT_PROGRESS_TITLE_MIN_GAP + count_width {
+                    Some(count.to_owned())
+                } else {
+                    None
+                };
+                assert_eq!(
+                    progress_right_title(Some(count), width),
+                    expected,
+                    "width {width} count {count}"
+                );
+                assert_eq!(row[0], "┌", "width {width} count {count}");
+                assert_eq!(
+                    row[usize::from(width - 1)],
+                    "┐",
+                    "width {width} count {count}"
+                );
+                let visible_left = inner.min(left_width);
+                assert_eq!(
+                    row[1..1 + visible_left].concat(),
+                    &AGENT_PROGRESS_TITLE[..visible_left],
+                    "left title width {width} count {count}"
+                );
+                for x in 1..1 + visible_left {
+                    let cell = &buffer[(x as u16, 0)];
+                    assert_eq!(cell.fg, palette.text, "left title {x} width {width}");
+                    assert!(
+                        !cell.modifier.contains(Modifier::BOLD),
+                        "left title bold {x} width {width}"
+                    );
+                }
+                match &expected {
+                    Some(label) => {
+                        let label_width = display_width(label);
+                        let start = usize::from(width) - 1 - label_width;
+                        assert_eq!(
+                            row[start..start + label_width].concat(),
+                            *label,
+                            "width {width} count {count}"
+                        );
+                        assert!(
+                            start >= 1 + left_width + AGENT_PROGRESS_TITLE_MIN_GAP,
+                            "gap width {width} count {count}: start {start}"
+                        );
+                        for x in 1 + left_width..start {
+                            let cell = &buffer[(x as u16, 0)];
+                            assert_eq!(
+                                cell.symbol(),
+                                "─",
+                                "gap symbol {x} width {width} count {count}"
+                            );
+                            assert_eq!(
+                                cell.fg, palette.border,
+                                "gap color {x} width {width} count {count}"
+                            );
+                        }
+                        for x in start..start + label_width {
+                            let cell = &buffer[(x as u16, 0)];
+                            assert_eq!(
+                                cell.fg, palette.accent,
+                                "right title {x} width {width} count {count}"
+                            );
+                            assert!(
+                                !cell.modifier.contains(Modifier::BOLD),
+                                "right title bold {x} width {width} count {count}"
+                            );
+                        }
+                    }
+                    None => {
+                        let text = row.concat();
+                        assert!(
+                            !text.contains("Checklist") && !text.contains(count),
+                            "omitted right title width {width} count {count}: {text:?}"
+                        );
+                        for symbol in row
+                            .iter()
+                            .take(usize::from(width - 1))
+                            .skip(1 + visible_left)
+                        {
+                            assert_eq!(symbol, "─", "plain border width {width} count {count}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn agent_progress_section_spacing_without_checklist() {
+        let palette = ThemePalette::default();
+        let mut with_notice = single_agent_progress("call", "Alpha", "explore", None);
+        with_notice.notice = Some("Provider notice".to_owned());
+        let lines = line_texts(&with_notice.details(IconMode::Unicode, palette));
+        assert_eq!(
+            lines,
+            [
+                "Provider notice",
+                "",
+                "Subagents",
+                "  #1 Alpha explore",
+                "    Model: model-x"
+            ]
+        );
+        let (rect, buffer) = anchored_render(
+            &with_notice,
+            Rect::new(0, 0, 80, 24),
+            Rect::new(30, 2, 10, 1),
+            IconMode::Unicode,
+            &mut ProgressViewState::default(),
+        );
+        let rect = rect.expect("popup");
+        let title_row = buffer_row_text(&buffer, rect, rect.y);
+        assert!(title_row.contains("Agent Progress"), "{title_row}");
+        assert!(!title_row.contains("Checklist"), "{title_row}");
+        assert!(!buffer_text(&buffer).contains("Checklist"));
+
+        let agents_only = single_agent_progress("call", "Alpha", "explore", None);
+        let lines = line_texts(&agents_only.details(IconMode::Unicode, palette));
+        assert_eq!(
+            lines,
+            ["Subagents", "  #1 Alpha explore", "    Model: model-x"]
+        );
+        let (rect, buffer) = anchored_render(
+            &agents_only,
+            Rect::new(0, 0, 80, 24),
+            Rect::new(30, 2, 10, 1),
+            IconMode::Unicode,
+            &mut ProgressViewState::default(),
+        );
+        let rect = rect.expect("popup");
+        let title_row = buffer_row_text(&buffer, rect, rect.y);
+        assert!(title_row.contains("Agent Progress"), "{title_row}");
+        assert!(!title_row.contains("Checklist"), "{title_row}");
     }
 
     #[test]

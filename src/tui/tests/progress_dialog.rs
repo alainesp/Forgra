@@ -188,13 +188,19 @@ fn centered_progress_dialog_scroll_preserved_clamped_and_resize_keeps_expansion(
     if let Some((_, view)) = app.progress_dialog.as_mut() {
         view.offset = 15;
     }
-    let text = dialog_text(&mut app, 80, 24);
-    assert!(text.contains("Item 14"), "{text}");
+    let buffer = render_to_buffer(&mut app, 80, 24);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Item 15"), "{text}");
     assert!(!text.contains("Item 00"), "{text}");
     let view = dialog_view(&app);
     assert_eq!(view.offset, 15, "{text}");
     assert_eq!(view.toggles.len(), 1, "{text}");
     let toggle = view.toggles[0].1;
+    let rendered = view.rendered.expect("rendered dialog");
+    assert!(
+        buffer_row_text(&buffer, rendered.y, rendered.x, rendered.width).contains("Checklist 0/30"),
+        "{text}"
+    );
 
     left_click(&mut app, &tx, &logs, toggle.x, toggle.y);
     assert!(dialog_view(&app).expanded.contains("call/0"));
@@ -205,7 +211,8 @@ fn centered_progress_dialog_scroll_preserved_clamped_and_resize_keeps_expansion(
     );
     let text = dialog_text(&mut app, 80, 24);
     assert_eq!(dialog_view(&app).offset, 15, "{text}");
-    assert!(text.contains("Item 14"), "{text}");
+    assert!(text.contains("Checklist 0/30"), "{text}");
+    assert!(text.contains("Item 15"), "{text}");
     assert!(text.contains("[ Show less ]"), "{text}");
 
     // Resizing recomputes rows and rectangles but keeps the expansion.
@@ -218,7 +225,7 @@ fn centered_progress_dialog_scroll_preserved_clamped_and_resize_keeps_expansion(
     let rendered = view.rendered.expect("rendered dialog resized");
     assert_eq!(
         toggle.x + toggle.width,
-        rendered.x + rendered.width - 1,
+        rendered.x + rendered.width - 2,
         "button stays at the right edge after resize: {text}"
     );
 
@@ -400,6 +407,48 @@ fn centered_progress_dialog_title_name_highlight_and_no_launch_rows() {
         app.palette.border,
         "side border"
     );
+    // The checklist count sits flush right on the title row in accent color;
+    // border dashes separate it from the left title.
+    let right_label = "Checklist 0/1";
+    let right_width = right_label.chars().count();
+    let right_start = title_cells.len() - 1 - right_width;
+    assert_eq!(
+        title_cells[right_start..right_start + right_width].concat(),
+        right_label
+    );
+    for offset in right_start..right_start + right_width {
+        let x = rendered.x.saturating_add(offset as u16);
+        let cell = &buffer[(x, rendered.y)];
+        assert_eq!(cell.fg, app.palette.accent, "count {x}");
+        assert!(
+            !cell.modifier.contains(ratatui::style::Modifier::BOLD),
+            "count bold {x}"
+        );
+    }
+    let gap_start = title_start + "Agent Progress".len();
+    assert!(right_start >= gap_start + 2, "title gap {right_start}");
+    for offset in gap_start..right_start {
+        let x = rendered.x.saturating_add(offset as u16);
+        let cell = &buffer[(x, rendered.y)];
+        assert_eq!(cell.symbol(), "─", "border dash {x}");
+        assert_eq!(cell.fg, app.palette.border, "border dash {x}");
+    }
+    // No body row carries the old in-body Checklist heading, and the body
+    // keeps one blank padding column inside each side border.
+    for y in rendered.y + 1..rendered.bottom() - 1 {
+        let row = buffer_row_text(&buffer, y, rendered.x, rendered.width);
+        assert!(!row.contains("Checklist"), "body row {y}: {row}");
+        assert_eq!(
+            buffer[(rendered.x + 1, y)].symbol(),
+            " ",
+            "left padding row {y}"
+        );
+        assert_eq!(
+            buffer[(rendered.x + rendered.width - 2, y)].symbol(),
+            " ",
+            "right padding row {y}"
+        );
+    }
     // Subagent name cells are bold warning color.
     let mut found_name = None;
     for y in rendered.y..rendered.y.saturating_add(rendered.height) {
@@ -420,4 +469,43 @@ fn centered_progress_dialog_title_name_highlight_and_no_launch_rows() {
             "name cell bold"
         );
     }
+}
+
+#[test]
+fn centered_progress_dialog_narrow_title_fallback_and_disk_free_repaint() {
+    let (_temp, mut app, tx, logs, tab_id) = app_with_progress(1, "inspect it");
+    open_centered_dialog(&mut app, &tx, &logs, tab_id, 80, 24);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+
+    // 24 columns still fits the compact `0/1` fallback, flush right in accent.
+    let buffer = render_to_buffer(&mut app, 24, 24);
+    let rendered = dialog_view(&app).rendered.expect("rendered dialog");
+    let title_cells: Vec<String> = (rendered.x..rendered.x + rendered.width)
+        .map(|x| buffer[(x, rendered.y)].symbol().to_owned())
+        .collect();
+    let title_row = title_cells.concat();
+    assert!(title_row.contains("Agent Progress"), "{title_row}");
+    assert!(!title_row.contains("Checklist"), "{title_row}");
+    assert!(title_row.ends_with("0/1┐"), "{title_row}");
+    let label_start = usize::from(rendered.width - 1 - 3);
+    for offset in label_start..label_start + 3 {
+        let cell = &buffer[(rendered.x + offset as u16, rendered.y)];
+        assert_eq!(cell.fg, app.palette.accent, "compact count {offset}");
+        assert!(
+            !cell.modifier.contains(ratatui::style::Modifier::BOLD),
+            "compact count bold {offset}"
+        );
+    }
+
+    // 18 columns reserves at least two border dashes after the left title
+    // and omits the right title entirely.
+    let buffer = render_to_buffer(&mut app, 18, 24);
+    let rendered = dialog_view(&app).rendered.expect("rendered dialog");
+    let title_row: String = (rendered.x..rendered.x + rendered.width)
+        .map(|x| buffer[(x, rendered.y)].symbol())
+        .collect();
+    assert!(title_row.contains("Agent Progress"), "{title_row}");
+    assert!(!title_row.contains("Checklist"), "{title_row}");
+    assert!(!title_row.contains("0/1"), "{title_row}");
+    assert!(title_row.ends_with("──┐"), "{title_row}");
 }

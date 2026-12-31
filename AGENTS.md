@@ -11,7 +11,7 @@ These boundaries apply across the repository:
 - Every workflow task requires a git target and executes in one isolated task worktree, including read-only tasks.
 - The task runner captures mutating results as patches and enqueues normal delivery; it does not mutate the target checkout.
 - Normal task delivery and branch or pull-request publication use the queue safety path. Explicit TUI Git actions and target-rooted terminal sessions may also change the checkout; untracked-file deletion requires confirmation, while terminal commands remain user-directed.
-- Runtime task data, worktrees, queue state, connector state, automation state, crash reports, and TUI state stay under `.forgra/` and are excluded through `.git/info/exclude`. Portable preferences go to [global defaults](docs/tui.md#global-defaults) in `~/.forgra/defaults.json`. Only the owning TUI seeds missing project files.
+- Runtime task data, worktrees, queue state, connector state, automation state, crash reports, and TUI state stay under `.forgra/` and are excluded through `.git/info/exclude`. Portable preferences go to [global defaults](docs/tui.md#global-defaults) in `~/.forgra/defaults.json`. The user-wide Muse allowance cache is `~/.forgra/muse-usage.json`. Only the owning TUI seeds missing project files.
 
 Use the canonical guide for detail:
 

@@ -893,11 +893,12 @@ impl TuiApp {
         &mut self,
         tx: &mpsc::UnboundedSender<TuiMessage>,
         now: Instant,
+        shutdown: &tokio_util::sync::CancellationToken,
     ) -> bool {
         if !(self.limit_relevance.muse || self.muse_overlay_direct()) || !self.owns_workspace() {
             return false;
         }
-        self.muse_limits.service(tx, now)
+        self.muse_limits.service(tx, now, shutdown)
     }
 }
 
@@ -1218,6 +1219,32 @@ fn sync_terminal_title<W: std::io::Write>(
     let _ = emitter.sync(counts, |title| write_terminal_title(writer, title));
 }
 
+/// Forwards live Muse `usage/changed` readings observed by any in-process host
+/// to the owning TUI until shutdown.
+fn forward_live_muse_usage(
+    tx: mpsc::UnboundedSender<TuiMessage>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut live = crate::muse::usage::subscribe_live_usage();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                changed = live.changed() => if changed.is_err() {
+                    return;
+                },
+            }
+            let Some(observed) = live.borrow_and_update().clone() else {
+                continue;
+            };
+            let message = TuiRefreshMessage::MuseLimitsObserved(observed.allowance);
+            if tx.send(TuiMessage::Refresh(message)).is_err() {
+                return;
+            }
+        }
+    });
+}
+
 async fn run_loop(
     terminal: &mut TuiTerminal,
     app: &mut TuiApp,
@@ -1256,6 +1283,7 @@ async fn run_loop(
         app.start_queue_worker_if_needed(&app_tx);
         app.restore_queued_tasks(&app_tx);
         app.try_start_queued_tasks(&app_tx);
+        forward_live_muse_usage(app_tx.clone(), probe_shutdown.clone());
     }
 
     let mut redraw = RedrawScheduler::new(app.next_animation_redraw_at(Instant::now()));
@@ -1442,7 +1470,7 @@ async fn run_loop(
             {
                 redraw.request(RedrawRequest::StateRefresh);
             }
-            if app.service_muse_limits(&app_tx, now) {
+            if app.service_muse_limits(&app_tx, now, &probe_shutdown) {
                 redraw.request(RedrawRequest::StateRefresh);
             }
             // Copilot has no polling cadence of its own: reads stay on-demand

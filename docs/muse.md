@@ -22,7 +22,7 @@ On Windows, Linux and macOS, Forgra starts every native `muse serve` host with `
 | Workflow Review | Enabled | Disabled | `promptUnmatched` |
 | Workflow Plan, workflow Ask, Classification and restricted diagnostics | Disabled | Disabled | `promptUnmatched` |
 | Ask continuation in Plan mode | Disabled | Disabled | `promptUnmatched` |
-| Discovery, usage probes and forks | Disabled | Disabled | `promptUnmatched` |
+| Discovery and forks | Disabled | Disabled | `promptUnmatched` |
 
 Interactive Ask continuations follow the interactive chat posture: Default mode is writable under Settings chat approval (`allowAll` or `onRequest`) or an explicit `/approval` choice, while Plan mode stays read-only. A completed read-only Ask session hands off to a fresh writable session with saved Ask context in the same tab; interrupted or retracted turns still require `/fresh` without automatic replay.
 
@@ -80,7 +80,7 @@ Doctor starts `muse serve --disable-sandbox --no-session-log --disable-write --d
 
 Durable execution and restricted probes validate each connection before sending `initialized`. The server must identify itself as `muse` and report integer schema version 1 and compatibility epoch 2. The stable `schema.fingerprint` must start with exactly `sha256:` followed by 64 ASCII hexadecimal digits. Forgra compares the digits case-insensitively. Neither the launcher version nor the experimental fingerprint can substitute for this field.
 
-The [Muse host security model](https://meta-models.github.io/muse-code-sdk/next/guides/host-operations/#security-model) defines `sandboxAvailability` as an enforcement capability. Both `available` and `unavailable` are valid with the required launch flag. The host must report `experimentalApi: false`, an empty `grantedCapabilities` array and the requested session durability. Execution requires `durable` and enables user-input dialogs. Discovery and sessionless usage require `ephemeral` and disable those dialogs. Missing, mistyped or invalid fields stop initialization even for a known fingerprint.
+The [Muse host security model](https://meta-models.github.io/muse-code-sdk/next/guides/host-operations/#security-model) defines `sandboxAvailability` as an enforcement capability. Both `available` and `unavailable` are valid with the required launch flag. The host must report `experimentalApi: false`, an empty `grantedCapabilities` array and the requested session durability. Execution requires `durable` and enables user-input dialogs. Discovery requires `ephemeral` and disables those dialogs. Missing, mistyped or invalid fields stop initialization even for a known fingerprint.
 
 | Recorded Windows release | Stable fingerprint |
 | --- | --- |
@@ -107,9 +107,13 @@ Windows `1.5.5-R11585.1` originally reported the second stable fingerprint durin
 
 ## Subscription allowance
 
-The TUI first runs `muse usage --json`. If it yields no valid allowance, Forgra gives a new restricted ephemeral host five seconds to initialize, answer one stable `usage/read` request without parameters and shut down. This requires no session or turn.
+The TUI polls `muse usage --json` with a 15-second timeout while Muse is relevant, and captures live stable MSP `usage/changed` notifications from Muse workflows, Ask, and interactive chats. Every host continues to negotiate `experimentalApi: false`. Raw `usage.tier` identifiers from live notifications are never displayed; Forgra preserves a friendly display tier previously learned from `muse usage --json` while the tier identifier still matches, and omits the tier heading when none is known.
 
-The stable schema defines `usage.observedAtMs`, tier, a five-hour window and weekly usage with separate reset times. An [empty result](../tests/fixtures/muse_usage_read.json) means the host has no observation for the current account. A confirmed absence from either source gives `Muse · no usage reported` once any stale windows expire. Doctor uses only the CLI for allowance data.
+The stable schema defines `observedAtMs`, an optional tier, a current window with `windowDurationMins`, and weekly usage with separate reset times. Over-quota `usedPercent` values above 100 are valid and render as error-colored `0%` remaining. A successful CLI schema-version-1 response with `allowance: null` and reason `server_sent_no_usage` confirms missing usage.
+
+The latest valid reading is stored in the user-wide `~/.forgra/muse-usage.json` cache (version 1). Writes are atomic, monotonic by `asOfMs`, reconcile tier display names with tier identifiers, and leave corrupt or unsupported-version files untouched. The TUI hydrates unexpired windows at startup and checks the cache off the UI thread when a CLI poll returns no usage; CLI and automation Muse runs also save CLI or live readings before exiting. A fresh reading (`<= 5m`) stays clean across no-usage polls, ages to `(stale)`, and falls back to `Muse · no usage reported` once all windows expire.
+
+Doctor uses only `muse usage --json` with its five-second timeout and never consults `~/.forgra/muse-usage.json`. No ephemeral `usage/read` fallback runs.
 
 ## Model discovery
 

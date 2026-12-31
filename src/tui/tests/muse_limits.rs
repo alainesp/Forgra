@@ -287,3 +287,64 @@ fn muse_dialog_renders_title_columns_tier_age_resets_and_no_other_provider() {
     assert!(!app.confirming_banked_reset());
     assert!(popup.width > 0 && popup.height > 0);
 }
+
+#[test]
+fn muse_hydrated_and_live_limits_render_and_type_without_ui_thread_io() -> anyhow::Result<()> {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    select_muse(&mut app);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    let now_ms = crate::muse::usage::now();
+    let cached = Allowance::fixture(
+        Some("Pro"),
+        now_ms,
+        Some((25.0, now_ms + 3_600_000)),
+        Some((42.0, now_ms + 604_800_000)),
+    );
+    app.muse_limits = crate::tui::harness_limits::MuseLimits::from_cached(Some(cached));
+    app.sync_limit_relevance();
+    assert!(app.limit_relevance.muse);
+    assert!(app.owns_workspace());
+
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 160, 24);
+        assert!(text.contains("Muse 5h 75% wk 58%"), "{text}");
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )?;
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )?;
+        assert_eq!(app.composer.prompt, "hi");
+    }
+
+    let live = Allowance::fixture(
+        Some("Team"),
+        now_ms + 1,
+        Some((50.0, now_ms + 3_600_000)),
+        Some((10.0, now_ms + 604_800_000)),
+    );
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::MuseLimitsObserved(
+            live,
+        )));
+        let text = render_to_text(&mut app, 160, 24);
+        assert!(text.contains("Muse 5h 50% wk 90%"), "{text}");
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )?;
+        assert_eq!(app.composer.prompt, "hi!");
+        let warm = render_to_text(&mut app, 160, 24);
+        assert!(warm.contains("Muse 5h 50% wk 90%"), "{warm}");
+    }
+    Ok(())
+}

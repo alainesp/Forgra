@@ -107,23 +107,50 @@ fn requests(root: &Utf8Path, method: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn muse_usage_probe_launches_restricted_ephemeral_host() -> Result<()> {
+async fn muse_usage_changed_during_turn_feeds_live_observer() -> Result<()> {
+    let _guard = crate::muse::usage::test_live_usage_guard().await;
+    let live = crate::muse::usage::subscribe_live_usage();
     let (_dir, root) = crate::test_support::temp_git_repo();
-    let (_fixture, exe) = crate::test_support::muse_fixture()?;
-    let script = root.join(".git/muse-fixture");
-    fs::create_dir(&script)?;
-    let mut init = fixture::initialize(fixture::RELEASE_155, "ephemeral");
-    init["sandboxAvailability"] = json!("unavailable");
-    reply(&root, "initialize", init, &[]);
-    reply(&root, "usage/read", json!({}), &[]);
-    let mut stage = Stage::Startup;
-    restricted_probe(&exe, root.as_std_path(), &mut stage, usage_probe).await?;
-    assert_eq!(
-        fs::read_to_string(script.join("launches"))?.trim(),
-        "serve --disable-sandbox --no-session-log --disable-write --disable-shell"
+    let req = request(&root, "ask");
+    let now_ms = crate::muse::usage::now();
+    let usage_changed = json!({
+        "jsonrpc": "2.0",
+        "method": "usage/changed",
+        "params": {
+            "observedAtMs": now_ms,
+            "tier": "fixture-tier",
+            "window": {
+                "windowDurationMins": 300,
+                "usedPercent": 25,
+                "resetsAtMs": now_ms + 3_600_000
+            },
+            "weekly": {"usedPercent": 42, "resetsAtMs": now_ms + 604_800_000}
+        }
+    });
+    reply(
+        &root,
+        "turn/start",
+        json!({"commandId":"$command","turnId":"t",
+            "status":"accepted","startedNewTurn":true,"disposition":"started"}),
+        &[
+            usage_changed,
+            json!({"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"chat",
+                "item":{"turnId":"t","kind":"agentMessage","messagePhase":"finalAnswer",
+                "itemId":"agent","revision":2,"text":"{\"ok\":true}","status":"completed"}}}),
+            json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"chat",
+                "turnId":"t","terminal":"completed","viewCursor":"done"}}),
+        ],
     );
-    assert_eq!(requests(&root, "usage/read").len(), 1);
-    assert!(requests(&root, "session/start").is_empty());
+    let response = HarnessAdapterMap::real().execute(req).await?;
+    assert_eq!(
+        response.output,
+        Some(HarnessOutput::Json(json!({"ok": true})))
+    );
+    let observed = live.borrow().clone().expect("observed live usage");
+    assert_eq!(observed.tier_id.as_deref(), Some("fixture-tier"));
+    assert_eq!(observed.allowance.tier(), None);
+    assert_eq!(observed.allowance.five_hour().unwrap().used_percent(), 25.0);
+    assert_eq!(observed.allowance.weekly().unwrap().used_percent(), 42.0);
     Ok(())
 }
 

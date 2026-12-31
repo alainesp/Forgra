@@ -751,7 +751,7 @@ impl TuiApp {
             limit_relevance: LimitRelevance::default(),
             agy_limits: AntigravityLimits::default(),
             claude_limits: Default::default(),
-            muse_limits: Default::default(),
+            muse_limits: MuseLimits::from_cached(crate::muse::usage::load_cached_active()),
             opencode_limits: OpenCodeLimits::default(),
             copilot_limits: Default::default(),
             harness_limits: Vec::new(),

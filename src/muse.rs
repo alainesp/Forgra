@@ -200,18 +200,6 @@ async fn initialize_probe<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::Asyn
     Ok(compatibility)
 }
 
-async fn usage_probe<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
-    mut rpc: Connection<R, W>,
-    _root: &Path,
-    stage: &mut Stage,
-) -> Result<Value> {
-    initialize_probe(&mut rpc, stage).await?;
-    let result = rpc.call_without_params("usage/read").await?;
-    *stage = Stage::Shutdown;
-    rpc.finish().await?;
-    Ok(result)
-}
-
 async fn discover<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
     mut rpc: Connection<R, W>,
     root: &Path,
@@ -819,57 +807,6 @@ mod tests {
         assert!(verify_approval(&session, &result, &command).is_err());
         session["approvalMode"] = result["effectiveMode"].clone();
         verify_approval(&session, &result, &command).unwrap();
-    }
-
-    #[tokio::test]
-    async fn muse_usage_sessionless_exchange() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-        let (input, mut write) = tokio::io::duplex(8192);
-        let (read, output) = tokio::io::duplex(8192);
-        let fake = async move {
-            let mut lines = BufReader::new(read).lines();
-            let mut init = echo_reply(1);
-            init["result"]["schema"]["fingerprint"] = json!(fixture::FUTURE);
-            init["result"]["sessionDurability"] = json!("ephemeral");
-            for method in ["initialize", "initialized", "usage/read"] {
-                let line = lines.next_line().await.unwrap().unwrap();
-                let msg: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(msg["method"], method);
-                match method {
-                    "initialize" => {
-                        assert_eq!(msg["params"]["capabilities"]["userInputDialogs"], false);
-                        write
-                            .write_all(format!("{init}\n").as_bytes())
-                            .await
-                            .unwrap();
-                    }
-                    "usage/read" => {
-                        assert!(msg.get("params").is_none());
-                        assert_eq!(msg["id"], 2);
-                        write
-                            .write_all(include_bytes!("../tests/fixtures/muse_usage_read.json"))
-                            .await
-                            .unwrap();
-                    }
-                    _ => {}
-                }
-            }
-            assert!(lines.next_line().await.unwrap().is_none());
-        };
-        let mut stage = Stage::Startup;
-        timeout(Duration::from_secs(1), async {
-            let (res, ()) = tokio::join!(
-                usage_probe(
-                    Connection::new(BufReader::new(input), output),
-                    Path::new("."),
-                    &mut stage
-                ),
-                fake
-            );
-            assert_eq!(res.unwrap(), json!({}));
-        })
-        .await
-        .unwrap();
     }
 
     #[tokio::test]

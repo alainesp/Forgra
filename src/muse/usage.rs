@@ -5,24 +5,31 @@ use crate::{
     commands::muse_command,
     json_object::JsonObject,
 };
-use serde::{Deserialize, Deserializer};
-use std::path::Path;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 const NO_USAGE_REASON: &str = "server_sent_no_usage";
+pub(crate) const MUSE_LIMITS_TIMEOUT: Duration = Duration::from_secs(15);
+const MUSE_USAGE_CACHE_VERSION: u32 = 1;
+const CACHE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_NAME_LEN: usize = 80;
 
 // The upstream launcher's `muse --version` prefix ("Muse Code ") is external
 // product text, intentionally independent of Forgra's "Muse" provider label.
 
-async fn output(exe: &Path, root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+async fn output(exe: &Path, root: &Path, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
     let mut cmd = muse_command(exe);
     cmd.args(args).current_dir(root);
     let result = run_async_command(
         cmd,
         "Muse diagnostic",
         ProcessOptions {
-            deadline: Instant::now() + DOCTOR_PROBE_TIMEOUT,
-            timeout: DOCTOR_PROBE_TIMEOUT,
+            deadline: Instant::now() + timeout,
+            timeout,
             termination: ProcessTermination::ProcessTree,
         },
         None,
@@ -51,6 +58,8 @@ where
     Ok(Option::<JsonObject<T>>::deserialize(deserializer)?.map(|JsonObject(value)| value))
 }
 
+// CLI responses tolerate additive fields; the persisted cache uses the strict
+// `StoredAllowance` record below instead of serializing this type.
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Allowance {
@@ -61,11 +70,25 @@ pub(crate) struct Allowance {
     #[serde(default, deserialize_with = "nullable_object")]
     weekly: Option<Window>,
 }
+
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Window {
     used_percent: f64,
     resets_at_ms: i64,
+    window_duration_mins: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ObservedUsage {
+    pub(crate) allowance: Allowance,
+    pub(crate) tier_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RefreshOutcome {
+    pub(crate) outcome: UsageOutcome,
+    pub(crate) cached: Option<Allowance>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +96,22 @@ pub(crate) enum UsageOutcome {
     Reading(Allowance),
     NoUsage,
     Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CacheLoad {
+    Missing,
+    Active(ObservedUsage),
+    Expired,
+    InvalidOrUnsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveOutcome {
+    Saved,
+    SkippedOlder,
+    Untouched,
+    Failed,
 }
 
 impl UsageOutcome {
@@ -95,6 +134,7 @@ impl Allowance {
         let window = |(used_percent, resets_at_ms)| Window {
             used_percent,
             resets_at_ms,
+            window_duration_mins: None,
         };
         Self {
             tier: tier.map(str::to_owned),
@@ -102,6 +142,22 @@ impl Allowance {
             window: five_hour.map(window),
             weekly: weekly.map(window),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_with_duration(
+        tier: Option<&str>,
+        as_of_ms: i64,
+        five_hour: Option<(f64, i64, u64)>,
+        weekly: Option<(f64, i64)>,
+    ) -> Self {
+        let mut allowance = Self::fixture(tier, as_of_ms, None, weekly);
+        allowance.window = five_hour.map(|(used_percent, resets_at_ms, duration_mins)| Window {
+            used_percent,
+            resets_at_ms,
+            window_duration_mins: Some(duration_mins),
+        });
+        allowance
     }
 
     pub(crate) fn tier(&self) -> Option<&str> {
@@ -115,6 +171,12 @@ impl Allowance {
     }
     pub(crate) fn weekly(&self) -> Option<&Window> {
         self.weekly.as_ref()
+    }
+    pub(crate) fn has_active_window(&self, now: i64) -> bool {
+        [self.window.as_ref(), self.weekly.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|window| window.resets_at_ms > now.max(self.as_of_ms))
     }
     pub(crate) fn label(&self, now: i64) -> String {
         let mut windows = Vec::new();
@@ -139,7 +201,11 @@ impl Window {
     pub(crate) fn resets_at_ms(&self) -> i64 {
         self.resets_at_ms
     }
+    pub(crate) fn duration_mins(&self) -> Option<u64> {
+        self.window_duration_mins
+    }
 }
+
 fn parse(bytes: &[u8], now: i64) -> UsageOutcome {
     let Ok(JsonObject(response)) = serde_json::from_slice::<JsonObject<Usage>>(bytes) else {
         return UsageOutcome::Unavailable;
@@ -157,164 +223,544 @@ fn parse(bytes: &[u8], now: i64) -> UsageOutcome {
     validate_allowance(a, now)
 }
 
-fn validate_allowance(a: Allowance, now: i64) -> UsageOutcome {
-    if !(now.saturating_sub(300_000)..=now.saturating_add(30_000)).contains(&a.as_of_ms)
-        || [&a.window, &a.weekly]
+fn valid_name(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= MAX_NAME_LEN && !value.chars().any(char::is_control)
+}
+
+fn validate_window_shape(window: &Window) -> bool {
+    window.used_percent.is_finite()
+        && window.used_percent >= 0.0
+        && window.window_duration_mins.is_none_or(|mins| mins > 0)
+}
+
+fn validate_allowance_shape(a: &Allowance) -> bool {
+    a.tier.as_deref().is_none_or(valid_name)
+        && [a.window.as_ref(), a.weekly.as_ref()]
             .into_iter()
             .flatten()
-            .any(|w| !(0.0..=100.0).contains(&w.used_percent))
-        || a.tier
-            .as_ref()
-            .is_some_and(|s| s.trim().is_empty() || s.len() > 80 || s.chars().any(char::is_control))
-        || a.label(now).is_empty()
+            .all(validate_window_shape)
+}
+
+fn validate_observed_shape(observed: &ObservedUsage) -> bool {
+    validate_allowance_shape(&observed.allowance)
+        && observed.tier_id.as_deref().is_none_or(valid_name)
+}
+
+fn validate_allowance(a: Allowance, now: i64) -> UsageOutcome {
+    if !(now.saturating_sub(300_000)..=now.saturating_add(30_000)).contains(&a.as_of_ms)
+        || !validate_allowance_shape(&a)
+        || !a.has_active_window(now)
     {
         return UsageOutcome::Unavailable;
     }
     UsageOutcome::Reading(a)
 }
+
 pub(crate) fn now() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
-async fn read(exe: &Path, root: &Path) -> UsageOutcome {
-    let Some(bytes) = output(exe, root, &["usage", "--json"]).await else {
+
+async fn read(exe: &Path, root: &Path, timeout: Duration) -> UsageOutcome {
+    let Some(bytes) = output(exe, root, &["usage", "--json"], timeout).await else {
         return UsageOutcome::Unavailable;
     };
     parse(&bytes, now())
 }
+
 pub(super) async fn reading(exe: &Path, root: &Path) -> Option<Allowance> {
-    read(exe, root).await.into_reading()
+    read(exe, root, DOCTOR_PROBE_TIMEOUT).await.into_reading()
 }
 
-// Stable UsageReadResult has no CLI envelope. An empty result means the
-// host has not observed subscription data for the current account.
-fn parse_msp(result: serde_json::Value, now: i64) -> UsageOutcome {
-    if result == serde_json::json!({}) {
-        return UsageOutcome::NoUsage;
+fn parse_msp_window(value: &serde_json::Value, duration_required: bool) -> Option<Window> {
+    if !value.is_object() {
+        return None;
     }
-    let usage = &result["usage"];
-    let window = &usage["window"];
-    let weekly = &usage["weekly"];
-    let parse_window = |value: &serde_json::Value| {
-        Some(Window {
-            used_percent: value["usedPercent"].as_u64()? as f64,
-            resets_at_ms: value["resetsAtMs"].as_i64()?,
-        })
+    let used_percent = value.get("usedPercent")?.as_f64()?;
+    if !used_percent.is_finite() || used_percent < 0.0 {
+        return None;
+    }
+    let resets_at_ms = value.get("resetsAtMs")?.as_i64()?;
+    let window_duration_mins = if duration_required {
+        let mins = value.get("windowDurationMins")?.as_u64()?;
+        if mins == 0 {
+            return None;
+        }
+        Some(mins)
+    } else {
+        None
     };
-    let (Some(as_of_ms), Some(tier), Some(window), Some(weekly)) = (
-        usage["observedAtMs"].as_i64(),
-        usage["tier"].as_str(),
-        parse_window(window).filter(|_| window["windowDurationMins"] == 300),
-        parse_window(weekly),
-    ) else {
-        return UsageOutcome::Unavailable;
+    Some(Window {
+        used_percent,
+        resets_at_ms,
+        window_duration_mins,
+    })
+}
+
+/// Parse the stable MSP `usage/changed` notification params. The wire payload
+/// is `SubscriptionUsage`, the same shape as `usage/read`'s `usage` member.
+fn parse_msp_notification(params: &serde_json::Value, now: i64) -> Option<ObservedUsage> {
+    if !params.is_object() {
+        return None;
+    }
+    let as_of_ms = params.get("observedAtMs")?.as_i64()?;
+    let tier_id = match params.get("tier") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(tier)) if valid_name(tier) => Some(tier.clone()),
+        Some(_) => return None,
     };
-    validate_allowance(
-        Allowance {
-            tier: Some(tier.into()),
-            as_of_ms,
-            window: Some(window),
-            weekly: Some(weekly),
+    let optional_window = |key: &str, duration_required: bool| match params.get(key) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => parse_msp_window(value, duration_required),
+    };
+    let window = optional_window("window", true);
+    let weekly = optional_window("weekly", false);
+    let allowance = Allowance {
+        tier: None,
+        as_of_ms,
+        window,
+        weekly,
+    };
+    match validate_allowance(allowance, now) {
+        UsageOutcome::Reading(allowance) => Some(ObservedUsage { allowance, tier_id }),
+        UsageOutcome::NoUsage | UsageOutcome::Unavailable => None,
+    }
+}
+
+// Dedicated strict cache records: CLI and MSP parsing tolerate additive fields,
+// but a persisted cache with unknown or invalid members must be left untouched.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredAllowance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tier: Option<String>,
+    as_of_ms: i64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nullable_object"
+    )]
+    window: Option<StoredWindow>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nullable_object"
+    )]
+    weekly: Option<StoredWindow>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredWindow {
+    used_percent: f64,
+    resets_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_duration_mins: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedMuseUsage {
+    version: u32,
+    allowance: StoredAllowance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tier_id: Option<String>,
+}
+
+impl From<&Window> for StoredWindow {
+    fn from(window: &Window) -> Self {
+        Self {
+            used_percent: window.used_percent,
+            resets_at_ms: window.resets_at_ms,
+            window_duration_mins: window.window_duration_mins,
+        }
+    }
+}
+
+impl From<StoredWindow> for Window {
+    fn from(window: StoredWindow) -> Self {
+        Self {
+            used_percent: window.used_percent,
+            resets_at_ms: window.resets_at_ms,
+            window_duration_mins: window.window_duration_mins,
+        }
+    }
+}
+
+impl From<&Allowance> for StoredAllowance {
+    fn from(allowance: &Allowance) -> Self {
+        Self {
+            tier: allowance.tier.clone(),
+            as_of_ms: allowance.as_of_ms,
+            window: allowance.window.as_ref().map(StoredWindow::from),
+            weekly: allowance.weekly.as_ref().map(StoredWindow::from),
+        }
+    }
+}
+
+impl From<StoredAllowance> for Allowance {
+    fn from(allowance: StoredAllowance) -> Self {
+        Self {
+            tier: allowance.tier,
+            as_of_ms: allowance.as_of_ms,
+            window: allowance.window.map(Window::from),
+            weekly: allowance.weekly.map(Window::from),
+        }
+    }
+}
+
+impl PersistedMuseUsage {
+    fn from_observed(observed: &ObservedUsage) -> Self {
+        Self {
+            version: MUSE_USAGE_CACHE_VERSION,
+            allowance: StoredAllowance::from(&observed.allowance),
+            tier_id: observed.tier_id.clone(),
+        }
+    }
+
+    fn into_observed(self) -> ObservedUsage {
+        ObservedUsage {
+            allowance: Allowance::from(self.allowance),
+            tier_id: self.tier_id,
+        }
+    }
+}
+
+fn reconcile_display_tier(
+    observed_tier: Option<String>,
+    observed_tier_id: Option<&str>,
+    existing_tier: Option<String>,
+    existing_tier_id: Option<&str>,
+) -> Option<String> {
+    if observed_tier.is_some() {
+        return observed_tier;
+    }
+    if existing_tier_id.is_none() || observed_tier_id == existing_tier_id {
+        existing_tier
+    } else {
+        None
+    }
+}
+
+fn merge_observed(
+    existing: Option<&ObservedUsage>,
+    observed: ObservedUsage,
+) -> Option<ObservedUsage> {
+    let Some(existing) = existing else {
+        return Some(observed);
+    };
+    if observed.allowance.as_of_ms < existing.allowance.as_of_ms {
+        return None;
+    }
+    let display_tier = reconcile_display_tier(
+        observed.allowance.tier.clone(),
+        observed.tier_id.as_deref(),
+        existing.allowance.tier.clone(),
+        existing.tier_id.as_deref(),
+    );
+    let tier_id = observed
+        .tier_id
+        .clone()
+        .or_else(|| existing.tier_id.clone());
+    let mut allowance = observed.allowance;
+    allowance.tier = display_tier;
+    Some(ObservedUsage { allowance, tier_id })
+}
+
+enum RecordLoad {
+    Missing,
+    Valid(ObservedUsage),
+    Invalid,
+}
+
+fn read_record(path: &Path) -> RecordLoad {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return RecordLoad::Missing,
+        Err(_) => return RecordLoad::Invalid,
+    };
+    let Ok(persisted) = serde_json::from_slice::<PersistedMuseUsage>(&bytes) else {
+        return RecordLoad::Invalid;
+    };
+    if persisted.version != MUSE_USAGE_CACHE_VERSION {
+        return RecordLoad::Invalid;
+    }
+    let observed = persisted.into_observed();
+    if !validate_observed_shape(&observed) {
+        return RecordLoad::Invalid;
+    }
+    RecordLoad::Valid(observed)
+}
+
+pub(crate) fn load_cached_at(path: &Path, now: i64) -> CacheLoad {
+    match read_record(path) {
+        RecordLoad::Missing => CacheLoad::Missing,
+        RecordLoad::Invalid => CacheLoad::InvalidOrUnsupported,
+        RecordLoad::Valid(observed) => {
+            if observed.allowance.has_active_window(now) {
+                CacheLoad::Active(observed)
+            } else {
+                CacheLoad::Expired
+            }
+        }
+    }
+}
+
+fn load_cached_active_at(path: &Path, now: i64) -> Option<Allowance> {
+    match load_cached_at(path, now) {
+        CacheLoad::Active(observed) => Some(observed.allowance),
+        CacheLoad::Missing | CacheLoad::Expired | CacheLoad::InvalidOrUnsupported => None,
+    }
+}
+
+static CACHE_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn save_cached_observed_at(
+    path: &Path,
+    observed: ObservedUsage,
+) -> (SaveOutcome, Option<ObservedUsage>) {
+    let _guard = CACHE_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !validate_observed_shape(&observed) {
+        return (SaveOutcome::Untouched, None);
+    }
+    let existing = match read_record(path) {
+        RecordLoad::Missing => None,
+        RecordLoad::Valid(existing) => Some(existing),
+        RecordLoad::Invalid => {
+            tracing::warn!("Leaving invalid or unsupported Muse usage cache untouched");
+            return (SaveOutcome::Untouched, None);
+        }
+    };
+    let merged = match existing {
+        Some(existing) => match merge_observed(Some(&existing), observed) {
+            Some(merged) => merged,
+            None => return (SaveOutcome::SkippedOlder, Some(existing)),
         },
-        now,
-    )
+        None => observed,
+    };
+    let persisted = PersistedMuseUsage::from_observed(&merged);
+    let result = serde_json::to_string_pretty(&persisted)
+        .map_err(anyhow::Error::from)
+        .and_then(|json| crate::artifacts::write_atomic_text(path, &json));
+    match result {
+        Ok(()) => (SaveOutcome::Saved, Some(merged)),
+        Err(error) => {
+            tracing::warn!("Could not write Muse usage cache: {error:#}");
+            (SaveOutcome::Failed, None)
+        }
+    }
 }
 
-async fn resolve_usage(
-    cli: impl Future<Output = UsageOutcome>,
-    fallback: impl Future<Output = UsageOutcome>,
-) -> UsageOutcome {
-    let first = cli.await;
-    if matches!(first, UsageOutcome::Reading(_)) {
-        return first;
+pub(crate) fn save_cached_at(path: &Path, observed: &ObservedUsage) -> SaveOutcome {
+    save_cached_observed_at(path, observed.clone()).0
+}
+
+fn default_cache_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
     }
-    match fallback.await {
-        UsageOutcome::Unavailable => first,
-        result => result,
+    #[cfg(not(test))]
+    {
+        std::env::home_dir()
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join(".forgra").join("muse-usage.json"))
     }
+}
+
+pub(crate) fn load_cached_active() -> Option<Allowance> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let path = default_cache_path()?;
+        let CacheLoad::Active(observed) = load_cached_at(&path, now()) else {
+            return None;
+        };
+        // Seed the live state so later tierless `usage/changed` notifications
+        // keep the cached display tier; a newer live reading wins.
+        merge_live_usage(observed)
+            .or_else(current_live_usage)
+            .map(|observed| observed.allowance)
+    }
+}
+
+fn live_usage_sender() -> &'static Mutex<watch::Sender<Option<ObservedUsage>>> {
+    static LIVE_USAGE: OnceLock<Mutex<watch::Sender<Option<ObservedUsage>>>> = OnceLock::new();
+    LIVE_USAGE.get_or_init(|| {
+        let (sender, _receiver) = watch::channel(None);
+        Mutex::new(sender)
+    })
+}
+
+pub(crate) fn subscribe_live_usage() -> watch::Receiver<Option<ObservedUsage>> {
+    live_usage_sender()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .subscribe()
+}
+
+fn merge_live_usage(observed: ObservedUsage) -> Option<ObservedUsage> {
+    let sender = live_usage_sender()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let existing = sender.borrow().clone();
+    let merged = merge_observed(existing.as_ref(), observed)?;
+    sender.send_replace(Some(merged.clone()));
+    Some(merged)
 }
 
 #[cfg(not(test))]
-pub(crate) async fn refresh() -> UsageOutcome {
-    let Ok(dir) = tempfile::tempdir() else {
-        return UsageOutcome::Unavailable;
-    };
-    let Ok(exe) = crate::commands::resolve_muse() else {
-        return UsageOutcome::Unavailable;
-    };
-    resolve_usage(read(&exe, dir.path()), async {
-        let mut stage = super::Stage::Startup;
-        match super::restricted_probe(&exe, dir.path(), &mut stage, super::usage_probe).await {
-            Ok(result) => parse_msp(result, now()),
-            Err(_) => UsageOutcome::Unavailable,
-        }
-    })
-    .await
+fn current_live_usage() -> Option<ObservedUsage> {
+    live_usage_sender()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .borrow()
+        .clone()
 }
+
 #[cfg(test)]
-pub(crate) async fn refresh() -> UsageOutcome {
-    UsageOutcome::Unavailable
+pub(crate) async fn test_live_usage_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = TEST_LOCK.lock().await;
+    live_usage_sender()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .send_replace(None);
+    guard
+}
+
+fn pending_cache_writes() -> &'static Mutex<Vec<tokio::task::JoinHandle<()>>> {
+    static PENDING: OnceLock<Mutex<Vec<tokio::task::JoinHandle<()>>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn queue_cache_save(observed: ObservedUsage) {
+    let Some(path) = default_cache_path() else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let join = handle.spawn_blocking(move || {
+        let _ = save_cached_at(&path, &observed);
+    });
+    let mut pending = pending_cache_writes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pending.retain(|handle| !handle.is_finished());
+    pending.push(join);
+}
+
+pub(crate) async fn flush_pending_cache_writes() {
+    let handles = std::mem::take(
+        &mut *pending_cache_writes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    if handles.is_empty() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + CACHE_FLUSH_TIMEOUT;
+    for handle in handles {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = tokio::time::timeout(remaining, handle).await;
+    }
+}
+
+/// Feeds a validated MSP frame to the live observer when it is a stable
+/// `usage/changed` notification. Persistence runs off the transport reader.
+pub(crate) fn observe_msp_frame(msg: &serde_json::Value) {
+    if msg.get("id").is_some() || msg["method"] != "usage/changed" {
+        return;
+    }
+    let Some(observed) = parse_msp_notification(&msg["params"], now()) else {
+        return;
+    };
+    let Some(merged) = merge_live_usage(observed) else {
+        return;
+    };
+    queue_cache_save(merged);
+}
+
+#[cfg(not(test))]
+pub(crate) async fn refresh() -> RefreshOutcome {
+    let outcome = async {
+        let Ok(dir) = tempfile::tempdir() else {
+            return UsageOutcome::Unavailable;
+        };
+        let Ok(exe) = crate::commands::resolve_muse() else {
+            return UsageOutcome::Unavailable;
+        };
+        read(&exe, dir.path(), MUSE_LIMITS_TIMEOUT).await
+    }
+    .await;
+    match outcome {
+        UsageOutcome::Reading(allowance) => {
+            let observed = ObservedUsage {
+                allowance,
+                tier_id: None,
+            };
+            let candidate = match default_cache_path() {
+                Some(path) => {
+                    let input = observed.clone();
+                    match tokio::task::spawn_blocking(move || save_cached_observed_at(&path, input))
+                        .await
+                    {
+                        Ok((_, Some(merged))) => merged,
+                        _ => observed,
+                    }
+                }
+                None => observed,
+            };
+            let merged = merge_live_usage(candidate.clone())
+                .or_else(current_live_usage)
+                .unwrap_or(candidate);
+            RefreshOutcome {
+                outcome: UsageOutcome::Reading(merged.allowance),
+                cached: None,
+            }
+        }
+        UsageOutcome::NoUsage => {
+            let cached = match default_cache_path() {
+                Some(path) => {
+                    let now_ms = now();
+                    tokio::task::spawn_blocking(move || load_cached_active_at(&path, now_ms))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                None => None,
+            };
+            RefreshOutcome {
+                outcome: UsageOutcome::NoUsage,
+                cached,
+            }
+        }
+        UsageOutcome::Unavailable => RefreshOutcome {
+            outcome: UsageOutcome::Unavailable,
+            cached: None,
+        },
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn refresh() -> RefreshOutcome {
+    RefreshOutcome {
+        outcome: UsageOutcome::Unavailable,
+        cached: None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn muse_usage_sources_and_validation() {
-        use UsageOutcome::*;
-        use serde_json::json;
-        let data = json!({"usage":{"observedAtMs":1000000,"tier":"Pro",
-            "window":{"windowDurationMins":300,"usedPercent":25,"resetsAtMs":2000000},
-            "weekly":{"usedPercent":42,"resetsAtMs":3000000}}});
-        let reading = parse_msp(data.clone(), 1000000);
-        assert_eq!(
-            reading,
-            Reading(Allowance::fixture(
-                Some("Pro"),
-                1000000,
-                Some((25., 2000000)),
-                Some((42., 3000000))
-            ))
-        );
-        for first in [reading.clone(), NoUsage, Unavailable] {
-            for second in [reading.clone(), NoUsage, Unavailable] {
-                let mut calls = 0;
-                let result = resolve_usage(async { first.clone() }, async {
-                    calls += 1;
-                    second.clone()
-                })
-                .await;
-                assert_eq!(calls, usize::from(first != reading));
-                assert_eq!(
-                    result,
-                    if first == reading || second == Unavailable {
-                        first.clone()
-                    } else {
-                        second
-                    }
-                );
-            }
-        }
-        assert_eq!(parse_msp(json!({}), 0), NoUsage);
-        for invalid in [
-            json!({"usage":null}),
-            json!({"reason":"unknown"}),
-            json!([]),
-        ] {
-            assert_eq!(parse_msp(invalid, 0), Unavailable);
-        }
-        for time in [969999, 1300001] {
-            assert_eq!(parse_msp(data.clone(), time), Unavailable);
-        }
-        for time in [970000, 1300000] {
-            assert_eq!(parse_msp(data.clone(), time), reading);
-        }
-        for invalid in [json!(101), json!(-1), json!(1.5), json!("2")] {
-            let mut altered = data.clone();
-            altered["usage"]["window"]["usedPercent"] = invalid;
-            assert_eq!(parse_msp(altered, 1000000), Unavailable);
-        }
-    }
 
     fn parse_json(value: serde_json::Value, now: i64) -> UsageOutcome {
         parse(serde_json::to_vec(&value).unwrap().as_slice(), now)
@@ -352,6 +798,143 @@ mod tests {
     }
 
     #[test]
+    fn muse_usage_timeouts_keep_doctor_and_tui_bounds() {
+        assert_eq!(MUSE_LIMITS_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(DOCTOR_PROBE_TIMEOUT, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn muse_usage_parses_msp_usage_changed_notification() {
+        let now = 1_000_000;
+        let params = serde_json::json!({
+            "observedAtMs": 1_000_000,
+            "tier": "pro-tier-id",
+            "window": {
+                "windowDurationMins": 300,
+                "usedPercent": 25,
+                "resetsAtMs": 2_000_000
+            },
+            "weekly": {"usedPercent": 42, "resetsAtMs": 3_000_000}
+        });
+        let observed = parse_msp_notification(&params, now).unwrap();
+        assert_eq!(observed.tier_id.as_deref(), Some("pro-tier-id"));
+        assert_eq!(observed.allowance.tier(), None);
+        assert_eq!(observed.allowance.as_of_ms(), 1_000_000);
+        assert_eq!(
+            observed.allowance.five_hour().unwrap().duration_mins(),
+            Some(300)
+        );
+        assert_eq!(observed.allowance.weekly().unwrap().duration_mins(), None);
+        assert_eq!(
+            observed.allowance.label(now),
+            "5h 25% used, weekly 42% used"
+        );
+
+        let mut custom_duration = params.clone();
+        custom_duration["window"]["windowDurationMins"] = serde_json::json!(90);
+        let observed = parse_msp_notification(&custom_duration, now).unwrap();
+        assert_eq!(
+            observed.allowance.five_hour().unwrap().duration_mins(),
+            Some(90)
+        );
+
+        for used in [serde_json::json!(105), serde_json::json!(150)] {
+            let mut over_quota = params.clone();
+            over_quota["window"]["usedPercent"] = used.clone();
+            let observed = parse_msp_notification(&over_quota, now).unwrap();
+            assert_eq!(
+                observed.allowance.five_hour().unwrap().used_percent(),
+                used.as_f64().unwrap()
+            );
+        }
+
+        let mut fractional = params.clone();
+        fractional["window"]["usedPercent"] = serde_json::json!(25.5);
+        let observed = parse_msp_notification(&fractional, now).unwrap();
+        assert_eq!(observed.allowance.five_hour().unwrap().used_percent(), 25.5);
+
+        let mut weekly_only = params.clone();
+        weekly_only.as_object_mut().unwrap().remove("window");
+        let observed = parse_msp_notification(&weekly_only, now).unwrap();
+        assert!(observed.allowance.five_hour().is_none());
+        assert!(observed.allowance.weekly().is_some());
+
+        let mut window_only = params.clone();
+        window_only.as_object_mut().unwrap().remove("weekly");
+        let observed = parse_msp_notification(&window_only, now).unwrap();
+        assert!(observed.allowance.five_hour().is_some());
+        assert!(observed.allowance.weekly().is_none());
+
+        let mut malformed_window = params.clone();
+        malformed_window["window"]["windowDurationMins"] = serde_json::json!(0);
+        let observed = parse_msp_notification(&malformed_window, now).unwrap();
+        assert!(observed.allowance.five_hour().is_none());
+        assert!(observed.allowance.weekly().is_some());
+        let mut only_malformed_window = malformed_window;
+        only_malformed_window
+            .as_object_mut()
+            .unwrap()
+            .remove("weekly");
+        assert!(parse_msp_notification(&only_malformed_window, now).is_none());
+
+        let mut no_tier = params.clone();
+        no_tier.as_object_mut().unwrap().remove("tier");
+        let observed = parse_msp_notification(&no_tier, now).unwrap();
+        assert_eq!(observed.tier_id, None);
+        assert_eq!(observed.allowance.tier(), None);
+
+        for bad_tier in [
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!("x".repeat(81)),
+            serde_json::json!("Pro\u{7}"),
+            serde_json::json!(42),
+        ] {
+            let mut invalid = params.clone();
+            invalid["tier"] = bad_tier;
+            assert!(parse_msp_notification(&invalid, now).is_none());
+        }
+        let mut null_tier = params.clone();
+        null_tier["tier"] = serde_json::json!(null);
+        assert_eq!(
+            parse_msp_notification(&null_tier, now).unwrap().tier_id,
+            None
+        );
+
+        for invalid in [
+            serde_json::json!({"weekly":{"usedPercent":42,"resetsAtMs":3000000}}),
+            serde_json::json!({"observedAtMs":"1000000","window":{"windowDurationMins":300,"usedPercent":25,"resetsAtMs":2000000}}),
+            serde_json::json!({"observedAtMs":1000000}),
+            serde_json::json!([]),
+        ] {
+            assert!(parse_msp_notification(&invalid, now).is_none(), "{invalid}");
+        }
+        for invalid_window in [
+            serde_json::json!({"windowDurationMins":0,"usedPercent":25,"resetsAtMs":2000000}),
+            serde_json::json!({"windowDurationMins":"300","usedPercent":25,"resetsAtMs":2000000}),
+            serde_json::json!({"usedPercent":25,"resetsAtMs":2000000}),
+            serde_json::json!({"windowDurationMins":300,"usedPercent":-1,"resetsAtMs":2000000}),
+            serde_json::json!({"windowDurationMins":300,"usedPercent":"25","resetsAtMs":2000000}),
+            serde_json::json!({"windowDurationMins":300,"usedPercent":25,"resetsAtMs":"2000000"}),
+        ] {
+            let mut invalid = params.clone();
+            invalid.as_object_mut().unwrap().remove("weekly");
+            invalid["window"] = invalid_window.clone();
+            assert!(
+                parse_msp_notification(&invalid, now).is_none(),
+                "{invalid_window}"
+            );
+        }
+        for time in [now - 30_001, now + 300_001] {
+            assert!(parse_msp_notification(&params, time).is_none(), "{time}");
+        }
+        let mut expired = params.clone();
+        expired["window"]["resetsAtMs"] = serde_json::json!(now);
+        expired["weekly"]["resetsAtMs"] = serde_json::json!(now);
+        assert!(parse_msp_notification(&expired, now).is_none());
+    }
+
+    #[test]
     fn muse_allowance_requires_current_valid_windows() {
         let data = br#"{"schemaVersion":1,"allowance":{"asOfMs":1000000,"window":{"usedPercent":0,"resetsAtMs":1000001},"weekly":{"usedPercent":42,"resetsAtMs":2000000}}}"#;
         assert!(
@@ -365,9 +948,16 @@ mod tests {
             parse(br#"{"schemaVersion":1,"allowance":null}"#, 1000000),
             UsageOutcome::Unavailable
         );
-        assert_eq!(
+        assert!(matches!(
             parse(
                 br#"{"schemaVersion":1,"allowance":{"asOfMs":1000000,"weekly":{"usedPercent":101,"resetsAtMs":2000000}}}"#,
+                1000000
+            ),
+            UsageOutcome::Reading(_)
+        ));
+        assert_eq!(
+            parse(
+                br#"{"schemaVersion":1,"allowance":{"asOfMs":1000000,"weekly":{"usedPercent":-1,"resetsAtMs":2000000}}}"#,
                 1000000
             ),
             UsageOutcome::Unavailable
@@ -379,9 +969,11 @@ mod tests {
         let allowance = reading_json(valid_allowance(), 1_000_000);
         assert_eq!(allowance.tier(), Some("Pro"));
         assert_eq!(allowance.as_of_ms(), 1_000_000);
+        assert!(allowance.has_active_window(1_000_000));
         let five_hour = allowance.five_hour().unwrap();
         assert_eq!(five_hour.used_percent(), 25.0);
         assert_eq!(five_hour.resets_at_ms(), 2_000_000);
+        assert_eq!(five_hour.duration_mins(), None);
         let weekly = allowance.weekly().unwrap();
         assert_eq!(weekly.used_percent(), 42.0);
         assert_eq!(weekly.resets_at_ms(), 3_000_000);
@@ -424,14 +1016,19 @@ mod tests {
                 value["allowance"]["window"]["usedPercent"] = serde_json::json!(-0.1);
                 value
             }),
-            ("percentage above 100", {
+            ("zero window duration", {
                 let mut value = valid_allowance();
-                value["allowance"]["weekly"]["usedPercent"] = serde_json::json!(100.1);
+                value["allowance"]["window"]["windowDurationMins"] = serde_json::json!(0);
                 value
             }),
             ("long tier", {
                 let mut value = valid_allowance();
                 value["allowance"]["tier"] = serde_json::json!("x".repeat(81));
+                value
+            }),
+            ("empty tier", {
+                let mut value = valid_allowance();
+                value["allowance"]["tier"] = serde_json::json!("   ");
                 value
             }),
             ("control tier", {
@@ -473,6 +1070,35 @@ mod tests {
         let mut ahead = valid_allowance();
         ahead["allowance"]["asOfMs"] = serde_json::json!(now + 30_000);
         assert!(matches!(parse_json(ahead, now), UsageOutcome::Reading(_)));
+    }
+
+    #[test]
+    fn muse_usage_cli_accepts_over_quota_and_rejects_non_finite() {
+        let now = 1_000_000;
+        let mut value = valid_allowance();
+        value["allowance"]["window"]["usedPercent"] = serde_json::json!(120.5);
+        value["allowance"]["weekly"]["usedPercent"] = serde_json::json!(250);
+        let allowance = reading_json(value, now);
+        assert_eq!(allowance.five_hour().unwrap().used_percent(), 120.5);
+        assert_eq!(allowance.weekly().unwrap().used_percent(), 250.0);
+
+        let mut custom = valid_allowance();
+        custom["allowance"]["window"]["windowDurationMins"] = serde_json::json!(300);
+        let allowance = reading_json(custom, now);
+        assert_eq!(allowance.five_hour().unwrap().duration_mins(), Some(300));
+
+        let mut bad = Allowance::fixture(None, now, Some((f64::NAN, now + 1_000_000)), None);
+        assert_eq!(
+            validate_allowance(bad.clone(), now),
+            UsageOutcome::Unavailable
+        );
+        bad.window.as_mut().unwrap().used_percent = f64::INFINITY;
+        assert_eq!(
+            validate_allowance(bad.clone(), now),
+            UsageOutcome::Unavailable
+        );
+        bad.window.as_mut().unwrap().used_percent = -0.1;
+        assert_eq!(validate_allowance(bad, now), UsageOutcome::Unavailable);
     }
 
     #[test]
@@ -519,7 +1145,7 @@ mod tests {
         }
 
         let mut invalid_allowance = valid_allowance();
-        invalid_allowance["allowance"]["window"]["usedPercent"] = serde_json::json!(101);
+        invalid_allowance["allowance"]["window"]["usedPercent"] = serde_json::json!(-1);
         invalid_allowance["reason"] = serde_json::json!("server_sent_no_usage");
         let mut expired_allowance = valid_allowance();
         expired_allowance["allowance"]["window"]["resetsAtMs"] = serde_json::json!(now);
@@ -607,5 +1233,215 @@ mod tests {
         );
         assert_eq!(unavailable, UsageOutcome::Unavailable);
         assert!(unavailable.into_reading().is_none());
+    }
+
+    #[test]
+    fn muse_usage_cache_round_trips_and_skips_older_readings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".forgra").join("muse-usage.json");
+        let now = 1_700_000_000_000;
+        assert_eq!(load_cached_at(&path, now), CacheLoad::Missing);
+        let observed = ObservedUsage {
+            allowance: Allowance::fixture(
+                Some("Pro"),
+                now,
+                Some((25.0, now + 3_600_000)),
+                Some((42.0, now + 604_800_000)),
+            ),
+            tier_id: Some("tier-pro".into()),
+        };
+        assert_eq!(save_cached_at(&path, &observed), SaveOutcome::Saved);
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["tierId"], "tier-pro");
+        assert_eq!(
+            load_cached_at(&path, now),
+            CacheLoad::Active(observed.clone())
+        );
+
+        let older = ObservedUsage {
+            allowance: Allowance::fixture(Some("Old"), now - 1, Some((1.0, now + 3_600_000)), None),
+            tier_id: None,
+        };
+        assert_eq!(save_cached_at(&path, &older), SaveOutcome::SkippedOlder);
+        assert_eq!(load_cached_at(&path, now), CacheLoad::Active(observed));
+    }
+
+    #[test]
+    fn muse_usage_cache_reconciles_display_tier_with_tier_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".forgra").join("muse-usage.json");
+        let now = 1_700_000_000_000;
+        let reset = now + 3_600_000;
+        let mut observed = ObservedUsage {
+            allowance: Allowance::fixture(Some("Pro"), now, Some((10.0, reset)), None),
+            tier_id: None,
+        };
+        assert_eq!(save_cached_at(&path, &observed), SaveOutcome::Saved);
+        assert_eq!(
+            load_cached_at(&path, now),
+            CacheLoad::Active(observed.clone())
+        );
+
+        observed.allowance = Allowance::fixture(None, now + 1, Some((11.0, reset)), None);
+        observed.tier_id = Some("tier-a".into());
+        assert_eq!(save_cached_at(&path, &observed), SaveOutcome::Saved);
+        let CacheLoad::Active(loaded) = load_cached_at(&path, now + 1) else {
+            panic!("expected active cache");
+        };
+        assert_eq!(loaded.allowance.tier(), Some("Pro"));
+        assert_eq!(loaded.tier_id.as_deref(), Some("tier-a"));
+
+        let same_tier = ObservedUsage {
+            allowance: Allowance::fixture(None, now + 2, Some((12.0, reset)), None),
+            tier_id: Some("tier-a".into()),
+        };
+        assert_eq!(save_cached_at(&path, &same_tier), SaveOutcome::Saved);
+        let CacheLoad::Active(loaded) = load_cached_at(&path, now + 2) else {
+            panic!("expected active cache");
+        };
+        assert_eq!(loaded.allowance.tier(), Some("Pro"));
+        assert_eq!(loaded.tier_id.as_deref(), Some("tier-a"));
+
+        let changed_tier = ObservedUsage {
+            allowance: Allowance::fixture(None, now + 3, Some((13.0, reset)), None),
+            tier_id: Some("tier-b".into()),
+        };
+        assert_eq!(save_cached_at(&path, &changed_tier), SaveOutcome::Saved);
+        let CacheLoad::Active(loaded) = load_cached_at(&path, now + 3) else {
+            panic!("expected active cache");
+        };
+        assert_eq!(loaded.allowance.tier(), None);
+        assert_eq!(loaded.tier_id.as_deref(), Some("tier-b"));
+
+        let cli_reading = ObservedUsage {
+            allowance: Allowance::fixture(Some("Team"), now + 4, Some((14.0, reset)), None),
+            tier_id: None,
+        };
+        assert_eq!(save_cached_at(&path, &cli_reading), SaveOutcome::Saved);
+        let CacheLoad::Active(loaded) = load_cached_at(&path, now + 4) else {
+            panic!("expected active cache");
+        };
+        assert_eq!(loaded.allowance.tier(), Some("Team"));
+        assert_eq!(loaded.tier_id.as_deref(), Some("tier-b"));
+
+        let matching_notification = ObservedUsage {
+            allowance: Allowance::fixture(None, now + 5, Some((15.0, reset)), None),
+            tier_id: Some("tier-b".into()),
+        };
+        let merged = merge_observed(Some(&loaded), matching_notification).unwrap();
+        assert_eq!(merged.allowance.tier(), Some("Team"));
+        assert_eq!(merged.tier_id.as_deref(), Some("tier-b"));
+        let changed_notification = ObservedUsage {
+            allowance: Allowance::fixture(None, now + 6, Some((16.0, reset)), None),
+            tier_id: Some("tier-c".into()),
+        };
+        let merged = merge_observed(Some(&merged), changed_notification).unwrap();
+        assert_eq!(merged.allowance.tier(), None);
+        assert_eq!(merged.tier_id.as_deref(), Some("tier-c"));
+    }
+
+    #[test]
+    fn muse_usage_cache_leaves_corrupt_unknown_and_unsupported_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_700_000_000_000;
+        let observed = ObservedUsage {
+            allowance: Allowance::fixture(Some("Pro"), now, Some((25.0, now + 3_600_000)), None),
+            tier_id: None,
+        };
+        let valid = PersistedMuseUsage::from_observed(&observed);
+        let valid_json = serde_json::to_value(&valid).unwrap();
+        let mut unknown_top = valid_json.clone();
+        unknown_top["extra"] = serde_json::json!(true);
+        let mut unknown_allowance = valid_json.clone();
+        unknown_allowance["allowance"]["extra"] = serde_json::json!(true);
+        let mut unknown_window = valid_json.clone();
+        unknown_window["allowance"]["window"]["extra"] = serde_json::json!(true);
+        let mut unsupported_version = valid_json.clone();
+        unsupported_version["version"] = serde_json::json!(2);
+        let mut negative_percent = valid_json.clone();
+        negative_percent["allowance"]["window"]["usedPercent"] = serde_json::json!(-1);
+        let mut empty_tier = valid_json.clone();
+        empty_tier["allowance"]["tier"] = serde_json::json!("");
+        let mut invalid_tier_id = valid_json;
+        invalid_tier_id["tierId"] = serde_json::json!("");
+
+        for (index, (label, value)) in [
+            ("unknown top", unknown_top),
+            ("unknown allowance", unknown_allowance),
+            ("unknown window", unknown_window),
+            ("unsupported version", unsupported_version),
+            ("negative percent", negative_percent),
+            ("empty tier", empty_tier),
+            ("invalid tier id", invalid_tier_id),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("invalid-{index}.json"));
+            let bytes = serde_json::to_vec_pretty(&value).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                load_cached_at(&path, now),
+                CacheLoad::InvalidOrUnsupported,
+                "{label}"
+            );
+            assert_eq!(
+                save_cached_at(&path, &observed),
+                SaveOutcome::Untouched,
+                "{label}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{label}");
+        }
+        let corrupt = dir.path().join("corrupt.json");
+        let bytes = b"{not json".to_vec();
+        std::fs::write(&corrupt, &bytes).unwrap();
+        assert_eq!(
+            load_cached_at(&corrupt, now),
+            CacheLoad::InvalidOrUnsupported
+        );
+        assert_eq!(save_cached_at(&corrupt, &observed), SaveOutcome::Untouched);
+        assert_eq!(std::fs::read(&corrupt).unwrap(), bytes);
+    }
+
+    #[test]
+    fn muse_usage_cache_requires_an_active_window_for_hydration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".forgra").join("muse-usage.json");
+        let now = 1_700_000_000_000;
+        let partially_expired = ObservedUsage {
+            allowance: Allowance::fixture(
+                None,
+                now - 10_000,
+                Some((25.0, now - 1)),
+                Some((42.0, now + 1_000)),
+            ),
+            tier_id: None,
+        };
+        assert_eq!(
+            save_cached_at(&path, &partially_expired),
+            SaveOutcome::Saved
+        );
+        assert_eq!(
+            load_cached_at(&path, now),
+            CacheLoad::Active(partially_expired)
+        );
+        assert_eq!(
+            load_cached_active_at(&path, now)
+                .unwrap()
+                .weekly()
+                .unwrap()
+                .used_percent(),
+            42.0
+        );
+
+        let expired = ObservedUsage {
+            allowance: Allowance::fixture(None, now, Some((25.0, now)), Some((42.0, now - 1))),
+            tier_id: None,
+        };
+        assert_eq!(save_cached_at(&path, &expired), SaveOutcome::Saved);
+        assert_eq!(load_cached_at(&path, now), CacheLoad::Expired);
+        assert!(load_cached_active_at(&path, now).is_none());
     }
 }

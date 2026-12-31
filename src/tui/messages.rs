@@ -177,7 +177,8 @@ pub(super) enum TuiRefreshMessage {
     ModelCatalog(CatalogRefresh),
     HarnessLimits(u64, HarnessLimitsRefresh),
     ClaudeLimits(u64, Option<Vec<acp_adapter::usage::UsageLimit>>),
-    MuseLimits(u64, crate::muse::usage::UsageOutcome),
+    MuseLimits(u64, crate::muse::usage::RefreshOutcome),
+    MuseLimitsObserved(crate::muse::usage::Allowance),
     CopilotLimits(u64, Option<String>),
     OpenCodeLimits(u64, Result<crate::opencode_limits::LimitsOutcome, String>),
     AntigravityLimits(Result<crate::antigravity_limits::Snapshot, String>),
@@ -1250,6 +1251,11 @@ impl TuiApp {
             }
             TuiRefreshMessage::MuseLimits(generation, result) => {
                 self.muse_limits.finish(generation, result);
+            }
+            TuiRefreshMessage::MuseLimitsObserved(allowance) => {
+                if self.owns_workspace() {
+                    self.muse_limits.observe(allowance);
+                }
             }
             TuiRefreshMessage::CopilotLimits(generation, result) => {
                 self.copilot_limits.finish(generation, result);

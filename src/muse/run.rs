@@ -240,6 +240,7 @@ pub(crate) async fn execute(
         .and_then(Result::ok)
         .unwrap_or_default();
     drain.abort();
+    super::usage::flush_pending_cache_writes().await;
     match result {
         Ok(mut out) => {
             out.stderr = diagnostic;

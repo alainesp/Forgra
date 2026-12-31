@@ -509,6 +509,40 @@ fn losing_relevance_hides_copilot_even_with_a_cached_sample() {
 }
 
 #[test]
+fn muse_relevance_switches_preserve_cached_snapshot_and_request_refresh() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    select_interactive(&mut app, InteractiveHarness::Muse);
+    let now_ms = crate::muse::usage::now();
+    let cached = crate::muse::usage::Allowance::fixture(
+        Some("Pro"),
+        now_ms,
+        Some((25.0, now_ms + 3_600_000)),
+        None,
+    );
+    app.muse_limits = crate::tui::harness_limits::MuseLimits::from_cached(Some(cached.clone()));
+    app.sync_limit_relevance();
+    assert!(app.limit_relevance.muse);
+    assert!(footer_text(&mut app).contains("Muse 5h 75%"));
+
+    app.muse_limits.next = Some(Instant::now() + Duration::from_secs(300));
+    select_interactive(&mut app, InteractiveHarness::Codex);
+    app.sync_limit_relevance();
+    assert!(!app.limit_relevance.muse);
+    assert!(!footer_text(&mut app).contains("Muse"));
+    assert_eq!(app.muse_limits.snapshot_for_test(), Some(&cached));
+    assert!(app.muse_limits.next.is_none());
+    assert!(!app.muse_limits.pending_for_test());
+
+    select_interactive(&mut app, InteractiveHarness::Muse);
+    app.sync_limit_relevance();
+    assert!(app.limit_relevance.muse);
+    assert_eq!(app.muse_limits.snapshot_for_test(), Some(&cached));
+    assert!(app.muse_limits.next.is_none());
+    assert!(footer_text(&mut app).contains("Muse 5h 75%"));
+}
+
+#[test]
 fn no_relevant_provider_removes_whole_footer_field_despite_codex_data() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);

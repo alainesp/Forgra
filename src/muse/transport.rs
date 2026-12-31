@@ -112,6 +112,9 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
                             ))),
                 "unexpected MSP request"
             );
+            if self.execution {
+                super::usage::observe_msp_frame(&msg);
+            }
         }
         Ok(msg)
     }
@@ -184,9 +187,6 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
         )
         .await
         .map_err(|_| anyhow::anyhow!("MSP {method} timed out"))?
-    }
-    pub(super) async fn call_without_params(&mut self, method: &str) -> Result<Value> {
-        self.exchange(method, None, false).await
     }
     async fn exchange(&mut self, method: &str, params: Option<Value>, raw: bool) -> Result<Value> {
         let id = self.next_id;
@@ -347,6 +347,7 @@ async fn reader_loop<R: AsyncBufRead + Unpin>(
             fail_host(&failure, &pending, "unexpected MSP frame");
             return;
         }
+        super::usage::observe_msp_frame(&msg);
         if msg.get("method").is_some() {
             if !route_event(&events_tx, &pending, &failure, msg) {
                 return;
@@ -487,11 +488,6 @@ impl RoutedConnection {
 
     pub(super) async fn call_raw(&mut self, method: &str, params: Value) -> Result<Value> {
         self.exchange(method, Some(params), true).await
-    }
-
-    #[allow(dead_code)]
-    pub(super) async fn call_without_params(&mut self, method: &str) -> Result<Value> {
-        self.exchange(method, None, false).await
     }
 
     async fn exchange(&mut self, method: &str, params: Option<Value>, raw: bool) -> Result<Value> {
@@ -682,14 +678,6 @@ impl Wire<'_> {
         }
     }
 
-    #[allow(dead_code)]
-    pub(super) async fn call_without_params(&mut self, method: &str) -> Result<Value> {
-        match self {
-            Wire::Ephemeral(rpc) => rpc.call_without_params(method).await,
-            Wire::Persistent(rpc) => rpc.call_without_params(method).await,
-        }
-    }
-
     pub(super) async fn send(&mut self, message: Value) -> Result<()> {
         match self {
             Wire::Ephemeral(rpc) => rpc.send(message).await,
@@ -818,35 +806,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn muse_usage_read_rejects_errors_and_stalls() {
-        for frame in [
-            "",
-            r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
-            r#"{"jsonrpc":"2.0","id":1,"error":{"message":"secret"}}"#,
-            r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
-            r#"{"jsonrpc":"2.0","id":1,"method":"approval/request","params":{}}"#,
-        ] {
-            let input = format!("{frame}\n");
-            let mut rpc = Connection::new(
-                BufReader::with_capacity(2, input.as_bytes()),
-                tokio::io::sink(),
-            );
-            let err = rpc.call_without_params("usage/read").await.unwrap_err();
-            assert!(!err.to_string().contains("secret"));
-        }
-        let (input, _host) = tokio::io::duplex(256);
-        let mut rpc = Connection::new(BufReader::new(input), tokio::io::sink());
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(10),
-                rpc.call_without_params("usage/read")
-            )
-            .await
-            .is_err()
-        );
-    }
-
-    #[tokio::test]
     async fn workflow_steering_muse_routes_interleaved_replies_and_rejects_oversize() {
         use crate::acp::Delivery;
         let first = uuid::Uuid::new_v4();
@@ -868,10 +827,7 @@ mod tests {
         for command in [first, second, third] {
             assert!(rpc.begin_steer("s", "t", command, "text").await.unwrap());
         }
-        assert_eq!(
-            rpc.call_without_params("usage/read").await.unwrap()["ok"],
-            true
-        );
+        assert_eq!(rpc.call("usage/read", json!({})).await.unwrap()["ok"], true);
         for (id, state) in [
             (second, Delivery::NotSent),
             (first, Delivery::Accepted),
@@ -1006,5 +962,91 @@ mod tests {
         assert!(error.to_string().contains("uncorrelated"), "{error:#}");
         assert!(client.failed());
         assert!(client.event().await.is_err());
+    }
+
+    fn usage_changed_params(now: i64, used: f64, tier: &str) -> Value {
+        json!({
+            "observedAtMs": now,
+            "tier": tier,
+            "window": {
+                "windowDurationMins": 300,
+                "usedPercent": used,
+                "resetsAtMs": now + 3_600_000
+            },
+            "weekly": {"usedPercent": 42, "resetsAtMs": now + 604_800_000}
+        })
+    }
+
+    #[tokio::test]
+    async fn muse_usage_changed_notification_is_observed_on_execution_connection() {
+        let _guard = crate::muse::usage::test_live_usage_guard().await;
+        let live = crate::muse::usage::subscribe_live_usage();
+        let now = crate::muse::usage::now();
+        let params = usage_changed_params(now, 25.0, "execution-tier");
+        let frames = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc":"2.0","method":"usage/changed","params":params}),
+            json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}})
+        );
+        let mut rpc = Connection::new(BufReader::new(frames.as_bytes()), tokio::io::sink());
+        rpc.execution = true;
+        assert_eq!(
+            rpc.call("initialize", json!({})).await.unwrap(),
+            json!({"ok": true})
+        );
+        let observed = live.borrow().clone().expect("observed live usage");
+        assert_eq!(observed.tier_id.as_deref(), Some("execution-tier"));
+        assert_eq!(observed.allowance.five_hour().unwrap().used_percent(), 25.0);
+
+        let ignored_params = usage_changed_params(now, 75.0, "ignored-tier");
+        let ignored = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc":"2.0","method":"usage/changed","params":ignored_params}),
+            json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}})
+        );
+        let mut probe = Connection::new(BufReader::new(ignored.as_bytes()), tokio::io::sink());
+        assert_eq!(
+            probe.call("initialize", json!({})).await.unwrap(),
+            json!({"ok": true})
+        );
+        let observed = live.borrow().clone().expect("observed live usage");
+        assert_eq!(observed.tier_id.as_deref(), Some("execution-tier"));
+    }
+
+    #[tokio::test]
+    async fn muse_usage_changed_notification_is_observed_on_routed_connection() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let _guard = crate::muse::usage::test_live_usage_guard().await;
+        let live = crate::muse::usage::subscribe_live_usage();
+        let now = crate::muse::usage::now();
+        let params = usage_changed_params(now, 42.0, "chat-tier");
+        let (client_in, mut host_out) = tokio::io::duplex(4096);
+        let (mut host_in, client_out) = tokio::io::duplex(4096);
+        let mut client =
+            RoutedConnection::from_parts(tokio::io::BufReader::new(client_in), client_out);
+        let event = json!({"jsonrpc":"2.0","method":"usage/changed","params":params}).to_string();
+        let host = tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(&mut host_in);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("\"method\":\"initialize\""), "{line}");
+            host_out
+                .write_all(format!("{event}\n").as_bytes())
+                .await
+                .unwrap();
+            host_out
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        let result = client.call("initialize", json!({})).await.unwrap();
+        assert_eq!(result, json!({"ok": true}));
+        let observed = live.borrow().clone().expect("observed live usage");
+        assert_eq!(observed.tier_id.as_deref(), Some("chat-tier"));
+        assert_eq!(observed.allowance.five_hour().unwrap().used_percent(), 42.0);
+        let routed = client.event().await.unwrap();
+        assert_eq!(routed["method"], "usage/changed");
+        host.await.unwrap();
     }
 }

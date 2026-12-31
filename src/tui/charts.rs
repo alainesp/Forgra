@@ -1,5 +1,3 @@
-use std::hash::Hasher;
-
 use super::*;
 use crate::acp::live_usage::LiveUsage;
 
@@ -642,9 +640,41 @@ fn chart_file_signature(cancel: &CancellationToken, path: &Utf8Path) -> Option<C
 }
 
 fn task_metadata_fingerprint(metadata: &TaskMetadata) -> Option<u64> {
-    let bytes = serde_json::to_vec(metadata).ok()?;
+    use std::hash::{Hash, Hasher};
+
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    hasher.write(&bytes);
+    metadata.id.hash(&mut hasher);
+    metadata.updated_at.unix_timestamp_nanos().hash(&mut hasher);
+    metadata.status.hash(&mut hasher);
+    metadata.workflow_id.hash(&mut hasher);
+    metadata.title.hash(&mut hasher);
+    metadata.prompt.hash(&mut hasher);
+    metadata.steps.len().hash(&mut hasher);
+    for step in &metadata.steps {
+        step.id.hash(&mut hasher);
+        step.status.hash(&mut hasher);
+        step.attempts.hash(&mut hasher);
+        step.artifact.hash(&mut hasher);
+        step.patch.hash(&mut hasher);
+        step.started_at
+            .map(|time| time.unix_timestamp_nanos())
+            .hash(&mut hasher);
+        step.completed_at
+            .map(|time| time.unix_timestamp_nanos())
+            .hash(&mut hasher);
+    }
+    metadata.step_executions.len().hash(&mut hasher);
+    for execution in &metadata.step_executions {
+        execution.sequence.hash(&mut hasher);
+        execution.step_id.hash(&mut hasher);
+        execution.attempt.hash(&mut hasher);
+        execution.execution_dir.hash(&mut hasher);
+        execution.transcripts.len().hash(&mut hasher);
+        for transcript in &execution.transcripts {
+            transcript.request.filename().hash(&mut hasher);
+            transcript.status.hash(&mut hasher);
+        }
+    }
     Some(hasher.finish())
 }
 

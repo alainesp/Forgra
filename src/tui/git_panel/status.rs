@@ -295,6 +295,77 @@ pub(in crate::tui) fn is_changed_status(status: char) -> bool {
     !matches!(status, ' ' | '?' | '!')
 }
 
+fn git_status_groups_fingerprint(snapshot: &GitStatusSnapshot) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (status, entries) in snapshot.groups.groups() {
+        std::mem::discriminant(&status).hash(&mut hasher);
+        entries.len().hash(&mut hasher);
+        for entry in entries {
+            entry.path.hash(&mut hasher);
+            entry.old_path.hash(&mut hasher);
+            snapshot.groups.change(entry).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct ExplorerGitStatusIndex {
+    fingerprint: Option<u64>,
+    files: std::collections::HashMap<String, GitFileStatus>,
+    directories: std::collections::HashMap<String, GitFileStatus>,
+}
+
+impl ExplorerGitStatusIndex {
+    pub(in crate::tui) fn rebuild(&mut self, snapshot: &GitStatusSnapshot) {
+        self.fingerprint = Some(git_status_groups_fingerprint(snapshot));
+        self.files.clear();
+        self.directories.clear();
+        for (path, status) in git_status_paths(snapshot) {
+            self.files
+                .entry(path.clone())
+                .and_modify(|current| *current = (*current).max(status))
+                .or_insert(status);
+            let mut prefix = path.as_str();
+            while let Some(index) = prefix.rfind('/') {
+                prefix = &path[..index];
+                if prefix.is_empty() {
+                    break;
+                }
+                self.directories
+                    .entry(prefix.to_owned())
+                    .and_modify(|current| *current = (*current).max(status))
+                    .or_insert(status);
+            }
+        }
+    }
+
+    pub(in crate::tui) fn matches(&self, snapshot: &GitStatusSnapshot) -> bool {
+        self.fingerprint == Some(git_status_groups_fingerprint(snapshot))
+    }
+
+    pub(in crate::tui) fn status(
+        &self,
+        base: &Utf8Path,
+        row: &ExplorerRow,
+    ) -> Option<GitFileStatus> {
+        let relative = row.path.strip_prefix(base).ok()?;
+        let relative = relative.as_str().replace('\\', "/");
+        let relative = relative.trim_end_matches('/');
+        if relative.is_empty() {
+            return None;
+        }
+        if row.is_dir {
+            self.directories.get(relative).copied()
+        } else {
+            self.files.get(relative).copied()
+        }
+    }
+}
+
+#[cfg(test)]
 pub(in crate::tui) fn explorer_row_status(
     base: &Utf8Path,
     row: &ExplorerRow,

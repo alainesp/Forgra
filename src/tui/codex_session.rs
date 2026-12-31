@@ -163,7 +163,7 @@ pub(super) struct CodexSessionTab {
     pub(super) transcript_only: bool,
     pub(super) history_error: Option<String>,
     pub(super) history: Option<(u64, tasks::SemanticTranscriptSource)>,
-    pub(super) semantic_transcript: Vec<crate::artifacts::TranscriptEvent>,
+    pub(super) semantic_transcript: BoundedSemanticBuffer,
     pub(super) semantic_transcript_version: u64,
     pub(super) turn_body_bytes: usize,
     pub(super) semantic_overflow: SemanticOverflowStats,
@@ -284,7 +284,7 @@ impl CodexSessionTab {
             transcript_only: false,
             history_error: None,
             history: None,
-            semantic_transcript: Vec::new(),
+            semantic_transcript: BoundedSemanticBuffer::new(),
             semantic_transcript_version: 0,
             turn_body_bytes: 0,
             semantic_overflow: SemanticOverflowStats::default(),
@@ -2568,19 +2568,23 @@ impl TuiApp {
                 let Some(item) = event.item_id().map(str::to_owned) else {
                     continue;
                 };
-                if let Some(existing) = draft
-                    .semantic_transcript
-                    .iter_mut()
-                    .rev()
-                    .find(|candidate| candidate.item_id() == Some(item.as_str()))
-                {
-                    if existing != &event {
-                        *existing = event;
+                match draft.semantic_transcript.update_rev_matching(
+                    |candidate| candidate.item_id() == Some(item.as_str()),
+                    |existing| {
+                        if *existing != event {
+                            *existing = event.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                ) {
+                    Some(true) => {
                         draft.semantic_transcript_version =
                             draft.semantic_transcript_version.wrapping_add(1);
                     }
-                } else {
-                    append_codex_session_semantic_event(&mut draft, event);
+                    Some(false) => {}
+                    None => append_codex_session_semantic_event(&mut draft, event),
                 }
             }
         }
@@ -2954,7 +2958,14 @@ impl TuiApp {
                 if refresh {
                     tab.render_cache = None;
                 }
-                let mut transcript_body = codex_session_transcript_body(
+                let session_id = tab.session_id;
+                let ask = tab.ask;
+                let ask_answer = ask.is_some()
+                    && tab
+                        .history
+                        .as_ref()
+                        .is_some_and(|(_, h)| h.includes_ask_answer);
+                let cache = ensure_codex_session_render_cache(
                     tab,
                     &fold_state,
                     palette,
@@ -2963,28 +2974,22 @@ impl TuiApp {
                     (icon_mode, animation_frame),
                     &self.images,
                 );
-                let ask_answer = tab.ask.is_some()
-                    && tab
-                        .history
-                        .as_ref()
-                        .is_some_and(|(_, h)| h.includes_ask_answer);
-                if (ask_answer || !transcript_body.body.image_slots.empty())
-                    && transcript_body.body.images.fresh()
-                {
-                    let scope = image_history::display::Scope::Session(tab.session_id, tab.ask);
-                    let end = transcript_body.body.row_count();
-                    let slots = &mut Arc::make_mut(&mut transcript_body.body).image_slots;
-                    slots.ask_answer = ask_answer;
-                    let layout = self.images.project(slots, scope, inner, end);
-                    for (row, _) in &mut transcript_body.header_lines {
-                        *row = layout.map(*row)
+                if (ask_answer || !cache.body.image_slots.empty()) && cache.body.images.fresh() {
+                    let scope = image_history::display::Scope::Session(session_id, ask);
+                    let end = cache.body.row_count();
+                    let body = Arc::make_mut(&mut cache.body);
+                    body.image_slots.ask_answer = ask_answer;
+                    let layout = self.images.project(&body.image_slots, scope, inner, end);
+                    for (row, _) in &mut cache.header_lines {
+                        *row = layout.map(*row);
                     }
-                    Arc::make_mut(&mut transcript_body.body).insert_images(layout, inner.width);
-                    if let Some(cache) = &mut tab.render_cache {
-                        cache.body = transcript_body.body.clone();
-                        cache.header_lines.clone_from(&transcript_body.header_lines);
-                    }
+                    body.insert_images(layout, inner.width);
                 }
+                let transcript_body = CodexSessionTranscriptBody {
+                    body: cache.body.clone(),
+                    header_lines: cache.header_lines.clone(),
+                    has_running_commands: cache.has_running_commands,
+                };
                 if let Some(old) = previous {
                     let remap = |position| transcript_body.body.remap_position(&old, position);
                     if let Some(top) = remap(SelectableTextPosition {
@@ -3493,7 +3498,7 @@ impl TuiApp {
             }
             let ask_boundary = tab.ask_boundary;
             let boundary = *boundary;
-            let live = tab.semantic_transcript.clone();
+            let live = tab.semantic_transcript.clone_vec();
             let overflow = tab.semantic_overflow;
             let folds = self
                 .transcript_fold_states
@@ -6925,8 +6930,7 @@ pub(super) fn append_codex_session_semantic_event(
     tab: &mut CodexSessionTab,
     event: crate::artifacts::TranscriptEvent,
 ) {
-    append_bounded_semantic_event(
-        &mut tab.semantic_transcript,
+    tab.semantic_transcript.append(
         event,
         &mut tab.semantic_overflow,
         tab.markdown_log_path.as_str(),
@@ -6994,15 +6998,15 @@ fn codex_session_stop_button_area(prompt_area: Rect, width: u16) -> Option<Rect>
     })
 }
 
-fn codex_session_transcript_body(
-    tab: &mut CodexSessionTab,
+fn ensure_codex_session_render_cache<'a>(
+    tab: &'a mut CodexSessionTab,
     fold_state: &TranscriptFoldState,
     palette: ThemePalette,
     markdown_options: MarkdownPreviewOptions,
     viewport_width: u16,
     (icon_mode, animation_frame): (IconMode, usize),
     images: &model_images::Images,
-) -> CodexSessionTranscriptBody {
+) -> &'a mut CodexSessionRenderCache {
     let key = codex_session_render_cache_key(
         tab,
         fold_state,
@@ -7059,15 +7063,9 @@ fn codex_session_transcript_body(
             has_running_commands: transcript_body.has_running_commands,
         });
     }
-    let cache = tab
-        .render_cache
-        .as_ref()
-        .expect("Codex session render cache was populated");
-    CodexSessionTranscriptBody {
-        body: cache.body.clone(),
-        header_lines: cache.header_lines.clone(),
-        has_running_commands: cache.has_running_commands,
-    }
+    tab.render_cache
+        .as_mut()
+        .expect("Codex session render cache was populated")
 }
 
 fn codex_session_transcript_body_for_read(
@@ -7481,7 +7479,7 @@ fn codex_session_transcript_text(
         if tab.semantic_transcript.is_empty() || !fold_state.at_tail(&history.page_counts) {
             &history.events
         } else {
-            let live = &tab.semantic_transcript;
+            let live = tab.semantic_transcript.events();
             joined = Vec::with_capacity(history.events.len() + live.len());
             joined.extend_from_slice(&history.events);
             absorbed = join_streamed_message(&mut joined, live);
@@ -7489,7 +7487,7 @@ fn codex_session_transcript_text(
             &joined
         }
     } else {
-        &tab.semantic_transcript
+        tab.semantic_transcript.events()
     };
     render_semantic_at(
         events,

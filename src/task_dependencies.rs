@@ -9,7 +9,10 @@ use crate::artifacts::{
     TaskDependencyMetadata, TaskMetadata, TaskStatus, read_task_dependency_metadata,
 };
 use crate::queue::QueueItemStatus;
-use crate::task_delivery::{DeliveryChannel, TaskDeliveryState, classify_dependency_delivery};
+use crate::task_delivery::{
+    DeliveryChannel, TaskDeliveryState, classify_dependency_delivery_with_queue,
+    load_dependency_queue_items,
+};
 
 pub(crate) const DEPENDENCY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -143,16 +146,15 @@ pub fn evaluate_task_dependencies(
             }],
         };
     }
-    TaskDependencyEvaluation {
-        dependencies: metadata
-            .depends_on
-            .iter()
-            .map(|dependency| TaskDependencyStatus {
-                task_id: *dependency,
-                state: evaluate_one_dependency(base, metadata, *dependency),
-            })
-            .collect(),
+    let mut queue_items = None;
+    let mut dependencies = Vec::with_capacity(metadata.depends_on.len());
+    for dependency in &metadata.depends_on {
+        dependencies.push(TaskDependencyStatus {
+            task_id: *dependency,
+            state: evaluate_one_dependency(base, metadata, *dependency, &mut queue_items),
+        });
     }
+    TaskDependencyEvaluation { dependencies }
 }
 
 struct DependencyValidator<'a> {
@@ -250,6 +252,7 @@ fn evaluate_one_dependency(
     base: &Utf8Path,
     owner: &TaskMetadata,
     dependency: Uuid,
+    queue_items: &mut Option<std::result::Result<Vec<crate::queue::QueueItem>, String>>,
 ) -> TaskDependencyState {
     let metadata = match read_task_dependency_metadata(base, dependency) {
         Ok(m) => m,
@@ -277,8 +280,9 @@ fn evaluate_one_dependency(
         metadata.status,
         TaskStatus::Completed | TaskStatus::CompletedPendingDelivery
     ) {
-        return dependency_state_from_delivery(classify_dependency_delivery(
-            base, dependency, &metadata,
+        let loaded = queue_items.get_or_insert_with(|| load_dependency_queue_items(base));
+        return dependency_state_from_delivery(classify_dependency_delivery_with_queue(
+            base, dependency, &metadata, loaded,
         ));
     }
 

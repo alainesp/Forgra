@@ -3,6 +3,18 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const PROMPT_AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(450);
+const PROMPT_EXTERNAL_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+fn prompt_file_signature_for_path(path: &Utf8Path) -> Option<(u64, u64)> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((metadata.len(), modified))
+}
 const PROMPT_UNDO_LIMIT: usize = 100;
 const PROMPT_LIST_ITEM_HEIGHT: usize = 2;
 const PROMPT_VIEWPORT_WHEEL_ROWS: isize = 3;
@@ -256,6 +268,301 @@ impl TuiApp {
         }
     }
 
+    pub(in crate::tui) fn prompt_settings_service_deadline(&self, now: Instant) -> Option<Instant> {
+        if !self.prompt_settings_visible() || self.settings.prompts.catalog.is_none() {
+            return None;
+        }
+        let mut deadline = (!self.settings.prompts.external_poll_in_flight).then(|| {
+            self.settings
+                .prompts
+                .next_external_poll
+                .unwrap_or(now + PROMPT_EXTERNAL_POLL_INTERVAL)
+        });
+        if self.prompt_autosave_eligible()
+            && let Some(last_edit) = self.settings.prompts.last_edit
+        {
+            let autosave = last_edit + PROMPT_AUTOSAVE_DEBOUNCE;
+            deadline = Some(deadline.map_or(autosave, |current| current.min(autosave)));
+        }
+        deadline
+    }
+
+    pub(in crate::tui) fn service_prompt_settings(
+        &mut self,
+        now: Instant,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) -> bool {
+        if !self.prompt_settings_visible() || self.settings.prompts.catalog.is_none() {
+            return false;
+        }
+        if let Some(tx) = app_tx
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            self.spawn_prompt_external_poll_worker(now, tx);
+            self.spawn_prompt_autosave_worker(tx);
+            return false;
+        }
+        let mut changed = false;
+        if self
+            .settings
+            .prompts
+            .next_external_poll
+            .is_none_or(|deadline| now >= deadline)
+        {
+            self.settings.prompts.next_external_poll = Some(now + PROMPT_EXTERNAL_POLL_INTERVAL);
+            changed |= self.detect_external_prompt_change();
+        }
+        changed |= self.maybe_autosave_prompt_draft();
+        changed
+    }
+
+    pub(in crate::tui) fn handle_prompt_settings_message(
+        &mut self,
+        message: super::super::messages::PromptSettingsMessage,
+    ) {
+        use super::super::messages::{PromptExternalPollOutcome, PromptSettingsMessage};
+
+        match message {
+            PromptSettingsMessage::ExternalPoll {
+                generation,
+                outcome,
+            } => {
+                self.settings.prompts.external_poll_in_flight = false;
+                if generation != self.settings.prompts.generation {
+                    return;
+                }
+                match outcome {
+                    PromptExternalPollOutcome::Unchanged => {}
+                    PromptExternalPollOutcome::Conflict => {
+                        self.settings.prompts.external_conflict = true;
+                    }
+                    PromptExternalPollOutcome::Reloaded {
+                        catalog,
+                        signature,
+                        keep_draft,
+                    } => {
+                        if keep_draft {
+                            self.settings.prompts.catalog = Some(*catalog);
+                            self.reset_prompt_inspector_offsets();
+                            self.settings.prompts.external_signature = signature;
+                        } else {
+                            let preferred_id = self.selected_prompt_id();
+                            self.apply_reloaded_prompt_catalog(
+                                *catalog,
+                                signature,
+                                preferred_id.as_deref(),
+                            );
+                        }
+                    }
+                    PromptExternalPollOutcome::Error(error) => {
+                        self.error_message = Some(error);
+                    }
+                }
+            }
+            PromptSettingsMessage::Autosave {
+                generation,
+                prompt_id,
+                draft_hash,
+                result,
+            } => {
+                if self
+                    .settings
+                    .prompts
+                    .autosave_in_flight
+                    .as_ref()
+                    .is_some_and(|(id, hash)| *id == prompt_id && *hash == draft_hash)
+                {
+                    self.settings.prompts.autosave_in_flight = None;
+                }
+                if generation != self.settings.prompts.generation {
+                    return;
+                }
+                match result {
+                    Ok((catalog, signature)) => {
+                        self.settings.prompts.catalog = Some(*catalog);
+                        self.settings.prompts.source_template_hash = draft_hash.clone();
+                        self.settings.prompts.acknowledged_warnings.clear();
+                        self.settings.prompts.source_mixed = false;
+                        self.settings.prompts.external_conflict = false;
+                        self.settings.prompts.external_signature = signature;
+                        if prompt_content_hash(&self.settings.prompts.draft) == draft_hash {
+                            self.settings.prompts.last_edit = None;
+                        }
+                        self.status_message = Some(format!("saved prompt override {prompt_id}"));
+                    }
+                    Err(error) => {
+                        self.error_message = Some(format!("Prompt autosave failed: {error}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn prompt_settings_visible(&self) -> bool {
+        if self.settings.page != SettingsPage::Prompts {
+            return false;
+        }
+        self.pane_tree.active_tab_ids().into_iter().any(|tab_id| {
+            self.tab_by_id(tab_id)
+                .is_some_and(|tab| matches!(tab.kind, MainTabKind::Core(MainView::Settings)))
+        })
+    }
+
+    fn prompt_autosave_eligible(&self) -> bool {
+        self.owns_workspace()
+            && self.settings.prompts.last_edit.is_some()
+            && self.settings.prompts.confirmation.is_none()
+            && !self.settings.prompts.external_conflict
+            && !self.settings.prompts.source_mixed
+            && self.settings.prompts.dirty()
+            && self.settings.prompts.validation_error.is_none()
+            && self.settings.prompts.draft_warnings.is_empty()
+    }
+
+    fn spawn_prompt_external_poll_worker(
+        &mut self,
+        now: Instant,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        use super::super::messages::{PromptExternalPollOutcome, PromptSettingsMessage};
+
+        if self.settings.prompts.external_poll_in_flight
+            || self
+                .settings
+                .prompts
+                .next_external_poll
+                .is_some_and(|deadline| now < deadline)
+        {
+            return;
+        }
+        let Some(catalog) = self.settings.prompts.catalog.as_ref() else {
+            return;
+        };
+        self.settings.prompts.external_poll_in_flight = true;
+        self.settings.prompts.next_external_poll = Some(now + PROMPT_EXTERNAL_POLL_INTERVAL);
+        let generation = self.settings.prompts.generation;
+        let path = catalog.path();
+        let owner_root = catalog.owner_root().to_path_buf();
+        let previous_signature = self.settings.prompts.external_signature;
+        let pending_family_draft = self.settings.prompts.pending_family_draft();
+        let selected_id = self.selected_prompt_id();
+        let current_catalog = pending_family_draft.then(|| catalog.clone());
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let outcome = tokio::task::spawn_blocking(move || {
+                let signature = prompt_file_signature_for_path(&path);
+                if signature == previous_signature {
+                    return PromptExternalPollOutcome::Unchanged;
+                }
+                if pending_family_draft {
+                    let Some(id) = selected_id else {
+                        return PromptExternalPollOutcome::Conflict;
+                    };
+                    let changed = current_catalog
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("prompt catalog is not loaded"))
+                        .and_then(|catalog| catalog.family_changed_on_disk(&id));
+                    match changed {
+                        Ok(true) => PromptExternalPollOutcome::Conflict,
+                        Ok(false) => match PromptCatalog::load_from_owner(&owner_root) {
+                            Ok(reloaded) => PromptExternalPollOutcome::Reloaded {
+                                catalog: Box::new(reloaded),
+                                signature,
+                                keep_draft: true,
+                            },
+                            Err(error) => PromptExternalPollOutcome::Error(format!(
+                                "Reloading externally changed prompts failed: {error:#}"
+                            )),
+                        },
+                        Err(error) => PromptExternalPollOutcome::Error(format!(
+                            "Inspecting externally changed prompt failed: {error:#}"
+                        )),
+                    }
+                } else {
+                    match PromptCatalog::load_from_owner(&owner_root) {
+                        Ok(reloaded) => PromptExternalPollOutcome::Reloaded {
+                            signature: prompt_file_signature_for_path(&reloaded.path()),
+                            catalog: Box::new(reloaded),
+                            keep_draft: false,
+                        },
+                        Err(error) => PromptExternalPollOutcome::Error(format!(
+                            "Reloading externally changed prompts failed: {error:#}"
+                        )),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|error| {
+                PromptExternalPollOutcome::Error(format!(
+                    "Checking prompt overrides failed: {error:#}"
+                ))
+            });
+            let _ = tx.send(TuiMessage::PromptSettings(
+                PromptSettingsMessage::ExternalPoll {
+                    generation,
+                    outcome,
+                },
+            ));
+        });
+    }
+
+    fn spawn_prompt_autosave_worker(&mut self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
+        use super::super::messages::PromptSettingsMessage;
+
+        if !self.prompt_autosave_eligible() {
+            return;
+        }
+        let Some(last_edit) = self.settings.prompts.last_edit else {
+            return;
+        };
+        if last_edit.elapsed() < PROMPT_AUTOSAVE_DEBOUNCE {
+            return;
+        }
+        let Some(id) = self.selected_prompt_id() else {
+            return;
+        };
+        let draft = self.settings.prompts.draft.clone();
+        let draft_hash = prompt_content_hash(&draft);
+        if self
+            .settings
+            .prompts
+            .autosave_in_flight
+            .as_ref()
+            .is_some_and(|(in_flight_id, in_flight_hash)| {
+                *in_flight_id == id && *in_flight_hash == draft_hash
+            })
+        {
+            return;
+        }
+        let Some(mut catalog) = self.settings.prompts.catalog.clone() else {
+            return;
+        };
+        self.settings.prompts.autosave_in_flight = Some((id.clone(), draft_hash.clone()));
+        let generation = self.settings.prompts.generation;
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let prompt_id = id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                catalog
+                    .save_family_override(&prompt_id, draft, Vec::new())
+                    .map_err(|error| format!("{error:#}"))?;
+                let signature = prompt_file_signature_for_path(&catalog.path());
+                Ok((Box::new(catalog), signature))
+            })
+            .await
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|result| result);
+            let _ = tx.send(TuiMessage::PromptSettings(
+                PromptSettingsMessage::Autosave {
+                    generation,
+                    prompt_id: id,
+                    draft_hash,
+                    result,
+                },
+            ));
+        });
+    }
+
     pub(in crate::tui) fn render_prompt_settings(
         &mut self,
         frame: &mut Frame<'_>,
@@ -264,8 +571,6 @@ impl TuiApp {
         tab_id: u64,
         pane_focused: bool,
     ) {
-        self.detect_external_prompt_change();
-        self.maybe_autosave_prompt_draft();
         if self.settings.prompts.catalog.is_none() {
             frame.render_widget(
                 Paragraph::new("Prompt catalog unavailable. Press g to return to General.")
@@ -738,9 +1043,23 @@ impl TuiApp {
 
     fn reload_prompt_catalog(&mut self, preferred_id: Option<&str>) -> Result<()> {
         let catalog = PromptCatalog::load_from_owner(&self.state_dir)?;
+        let signature = prompt_file_signature_for_path(&catalog.path());
+        self.apply_reloaded_prompt_catalog(catalog, signature, preferred_id);
+        Ok(())
+    }
+
+    fn apply_reloaded_prompt_catalog(
+        &mut self,
+        catalog: PromptCatalog,
+        signature: Option<(u64, u64)>,
+        preferred_id: Option<&str>,
+    ) {
+        self.settings.prompts.generation = self.settings.prompts.generation.wrapping_add(1);
+        self.settings.prompts.external_poll_in_flight = false;
+        self.settings.prompts.autosave_in_flight = None;
         self.settings.prompts.catalog = Some(catalog);
         self.reset_prompt_inspector_offsets();
-        self.settings.prompts.external_signature = self.prompt_file_signature();
+        self.settings.prompts.external_signature = signature;
         let entries = self.filtered_prompt_entries();
         let index = preferred_id
             .and_then(|id| {
@@ -755,10 +1074,12 @@ impl TuiApp {
                     .selected
                     .min(entries.len().saturating_sub(1))
             });
-        self.load_selected_prompt_draft(index)
+        let _ = self.load_selected_prompt_draft(index);
     }
 
     fn load_selected_prompt_draft(&mut self, index: usize) -> Result<()> {
+        self.settings.prompts.generation = self.settings.prompts.generation.wrapping_add(1);
+        self.settings.prompts.autosave_in_flight = None;
         let entries = self.filtered_prompt_entries();
         let Some((_, entry)) = entries.get(index) else {
             self.settings.prompts.last_edit = None;
@@ -1055,6 +1376,8 @@ impl TuiApp {
                 acknowledgments.clone(),
             )?;
         }
+        self.settings.prompts.generation = self.settings.prompts.generation.wrapping_add(1);
+        self.settings.prompts.autosave_in_flight = None;
         self.settings.prompts.source_template_hash =
             prompt_content_hash(&self.settings.prompts.draft);
         self.settings.prompts.acknowledged_warnings = acknowledgments;
@@ -1066,26 +1389,20 @@ impl TuiApp {
         Ok(())
     }
 
-    fn maybe_autosave_prompt_draft(&mut self) {
-        if !self.owns_workspace() {
-            return;
+    fn maybe_autosave_prompt_draft(&mut self) -> bool {
+        if !self.prompt_autosave_eligible() {
+            return false;
         }
         let Some(last_edit) = self.settings.prompts.last_edit else {
-            return;
+            return false;
         };
-        if self.settings.prompts.confirmation.is_some()
-            || self.settings.prompts.external_conflict
-            || self.settings.prompts.source_mixed
-            || !self.settings.prompts.dirty()
-            || last_edit.elapsed() < PROMPT_AUTOSAVE_DEBOUNCE
-            || self.settings.prompts.validation_error.is_some()
-            || !self.settings.prompts.draft_warnings.is_empty()
-        {
-            return;
+        if last_edit.elapsed() < PROMPT_AUTOSAVE_DEBOUNCE {
+            return false;
         }
         if let Err(error) = self.save_prompt_draft(PromptSave::Normal) {
             self.error_message = Some(format!("Prompt autosave failed: {error:#}"));
         }
+        true
     }
 
     fn reset_current_prompt(&mut self) -> Result<()> {
@@ -1147,25 +1464,18 @@ impl TuiApp {
 
     fn prompt_file_signature(&self) -> Option<(u64, u64)> {
         let path = self.settings.prompts.catalog.as_ref()?.path();
-        let metadata = fs::metadata(path).ok()?;
-        let modified = metadata
-            .modified()
-            .ok()?
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .ok()?
-            .as_nanos() as u64;
-        Some((metadata.len(), modified))
+        prompt_file_signature_for_path(&path)
     }
 
-    fn detect_external_prompt_change(&mut self) {
+    fn detect_external_prompt_change(&mut self) -> bool {
         let signature = self.prompt_file_signature();
         if signature == self.settings.prompts.external_signature {
-            return;
+            return false;
         }
         if self.settings.prompts.pending_family_draft() {
             let Some(id) = self.selected_prompt_id() else {
                 self.settings.prompts.external_conflict = true;
-                return;
+                return true;
             };
             let changed = self
                 .settings
@@ -1212,6 +1522,7 @@ impl TuiApp {
                 ));
             }
         }
+        true
     }
 
     fn render_prompt_catalog_list(
@@ -3031,5 +3342,40 @@ mod tests {
         app.settings.prompts.search_editing = true;
         app.handle_prompt_settings_paste("plan\r\nreview");
         assert_eq!(app.settings.prompts.filter, "plan review");
+    }
+
+    #[tokio::test]
+    async fn prompt_settings_render_and_typing_perform_no_ui_thread_disk_io() {
+        let (_temp, root) = temp_git_repo();
+        let mut app = TuiApp::new(root).unwrap();
+        app.open_core_tab(MainView::Settings);
+        app.open_prompt_settings();
+        app.settings.prompts.region = PromptSettingsRegion::Editor;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let _ = render_prompt_settings_text(&mut app, 120, 24, 1, 1);
+            app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+            app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+            let _ = render_prompt_settings_text(&mut app, 120, 24, 1, 1);
+            let now = Instant::now();
+            assert!(app.prompt_settings_service_deadline(now).is_some());
+            // Service hook with an active Tokio runtime spawns background workers without UI-thread I/O.
+            app.settings.prompts.last_edit = Some(now - PROMPT_AUTOSAVE_DEBOUNCE);
+            assert!(!app.service_prompt_settings(now, Some(&tx)));
+        }
+
+        // Background workers publish their results back over the TUI message channel.
+        let mut received = 0usize;
+        while received < 2 {
+            let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("prompt settings worker should respond")
+                .expect("channel open");
+            assert!(matches!(msg, TuiMessage::PromptSettings(_)));
+            app.handle_tui_message(msg);
+            received += 1;
+        }
     }
 }

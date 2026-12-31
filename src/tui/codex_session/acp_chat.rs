@@ -19,11 +19,8 @@ pub(super) fn insert_prompt_notice(tab: &mut CodexSessionTab, notice: Transcript
     };
     tab.semantic_transcript
         .insert(index + usize::from(tab.ask.is_some()), notice);
-    trim_bounded_semantic_events(
-        &mut tab.semantic_transcript,
-        &mut tab.semantic_overflow,
-        tab.markdown_log_path.as_str(),
-    );
+    tab.semantic_transcript
+        .trim(&mut tab.semantic_overflow, tab.markdown_log_path.as_str());
     tab.semantic_transcript_version = tab.semantic_transcript_version.wrapping_add(1);
 }
 

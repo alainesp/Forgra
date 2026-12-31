@@ -303,6 +303,10 @@ pub(in crate::tui) struct PromptSettingsState {
     pub(in crate::tui) external_signature: Option<(u64, u64)>,
     pub(in crate::tui) external_conflict: bool,
     pub(in crate::tui) source_mixed: bool,
+    pub(in crate::tui) next_external_poll: Option<Instant>,
+    pub(in crate::tui) external_poll_in_flight: bool,
+    pub(in crate::tui) autosave_in_flight: Option<(String, String)>,
+    pub(in crate::tui) generation: u64,
 }
 
 impl Default for PromptSettingsState {
@@ -331,6 +335,10 @@ impl Default for PromptSettingsState {
             external_signature: None,
             external_conflict: false,
             source_mixed: false,
+            next_external_poll: None,
+            external_poll_in_flight: false,
+            autosave_in_flight: None,
+            generation: 0,
         }
     }
 }

@@ -100,7 +100,7 @@ pub(super) fn active_task_parser(size: HarnessTerminalSize) -> vt100::Parser {
 pub(super) struct ActiveTaskTerminalState {
     size: HarnessTerminalSize,
     parser: vt100::Parser,
-    raw_bytes: Vec<u8>,
+    raw_bytes: VecDeque<u8>,
     pending_bytes: Vec<u8>,
     parser_dirty: bool,
 }
@@ -110,7 +110,7 @@ impl ActiveTaskTerminalState {
         Self {
             size,
             parser: active_task_parser(size),
-            raw_bytes: Vec::new(),
+            raw_bytes: VecDeque::new(),
             pending_bytes: Vec::new(),
             parser_dirty: false,
         }
@@ -127,7 +127,7 @@ impl ActiveTaskTerminalState {
     }
 
     #[cfg(test)]
-    pub(super) fn raw_bytes(&self) -> &[u8] {
+    pub(super) fn raw_bytes(&self) -> &VecDeque<u8> {
         &self.raw_bytes
     }
 
@@ -141,17 +141,17 @@ impl ActiveTaskTerminalState {
     }
 
     pub(super) fn append_output(&mut self, bytes: &[u8]) {
-        self.raw_bytes.extend_from_slice(bytes);
-        if self.raw_bytes.len() > ACTIVE_TASK_RAW_BUFFER_LIMIT {
-            let overflow = self.raw_bytes.len() - ACTIVE_TASK_RAW_BUFFER_LIMIT;
-            self.raw_bytes.drain(0..overflow);
-            self.mark_parser_dirty();
+        self.raw_bytes.extend(bytes);
+        while self.raw_bytes.len() > ACTIVE_TASK_RAW_BUFFER_LIMIT {
+            self.raw_bytes.pop_front();
         }
 
         self.pending_bytes.extend_from_slice(bytes);
         if self.pending_bytes.len() > ACTIVE_TASK_RAW_BUFFER_LIMIT {
+            if !self.parser_dirty {
+                self.parser.process(&self.pending_bytes);
+            }
             self.pending_bytes.clear();
-            self.mark_parser_dirty();
         }
     }
 
@@ -173,7 +173,9 @@ impl ActiveTaskTerminalState {
     pub(super) fn sync_parser(&mut self) {
         if self.parser_dirty {
             let mut parser = active_task_parser(self.size);
-            parser.process(&self.raw_bytes);
+            let (first, second) = self.raw_bytes.as_slices();
+            parser.process(first);
+            parser.process(second);
             self.parser = parser;
             self.pending_bytes.clear();
             self.parser_dirty = false;
@@ -201,7 +203,7 @@ pub(super) struct ActiveTaskSemanticTranscriptState {
     pub(super) queued_history: Option<TranscriptFoldState>,
     pub(super) retry_history: Option<std::time::Instant>,
     pub(super) history: Option<SemanticTranscriptSource>,
-    events: Vec<crate::artifacts::TranscriptEvent>,
+    events: BoundedSemanticBuffer,
     overflow: SemanticOverflowStats,
     version: u64,
     pub(super) render_cache: Option<LiveSemanticTranscriptRenderCache>,
@@ -217,7 +219,7 @@ impl ActiveTaskSemanticTranscriptState {
             queued_history: None,
             retry_history: None,
             history: None,
-            events: Vec::new(),
+            events: BoundedSemanticBuffer::new(),
             overflow: SemanticOverflowStats::default(),
             version: 0,
             render_cache: None,
@@ -284,7 +286,8 @@ impl ActiveTaskSemanticTranscriptState {
         event: crate::artifacts::TranscriptEvent,
         transcript_path: &str,
     ) {
-        append_bounded_semantic_event(&mut self.events, event, &mut self.overflow, transcript_path);
+        self.events
+            .append(event, &mut self.overflow, transcript_path);
         self.version = self.version.wrapping_add(1);
     }
 
@@ -307,7 +310,7 @@ impl ActiveTaskSemanticTranscriptState {
     }
 
     pub(super) fn events(&self) -> &[crate::artifacts::TranscriptEvent] {
-        &self.events
+        self.events.events()
     }
 
     // A newer announced boundary can still be loading when the tab is saved.
@@ -499,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_append_trims_buffers_and_marks_parser_dirty() {
+    fn terminal_append_trims_buffers_without_rebuilding_parser() {
         let mut terminal = ActiveTaskTerminalState::new(terminal_size(10, 80));
         let bytes = vec![b'x'; ACTIVE_TASK_RAW_BUFFER_LIMIT + 32];
 
@@ -507,7 +510,8 @@ mod tests {
 
         assert_eq!(terminal.raw_bytes().len(), ACTIVE_TASK_RAW_BUFFER_LIMIT);
         assert!(terminal.pending_bytes().is_empty());
-        assert!(terminal.parser_dirty());
+        assert!(!terminal.parser_dirty());
+        assert!(terminal.screen().contents().contains("xxxxxxxx"));
     }
 
     #[test]

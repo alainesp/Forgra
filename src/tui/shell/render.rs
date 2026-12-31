@@ -1400,7 +1400,7 @@ impl TuiApp {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let tab_scroll = self.visible_tab_scroll_for_pane(pane, area.width);
+        let (tab_scroll, titles) = self.visible_tab_scroll_and_titles_for_pane(pane, area.width);
         let mut spans = Vec::new();
         let mut x = area.x;
         if tab_scroll > 0 {
@@ -1428,7 +1428,10 @@ impl TuiApp {
             let Some(tab) = self.tab_by_id(tab_id) else {
                 continue;
             };
-            let mut title = self.tab_title(tab);
+            let mut title = titles
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| self.tab_title(tab));
             let max_title = usize::from(area.width.saturating_sub(x.saturating_sub(area.x) + 4));
             if max_title == 0 {
                 break;
@@ -1479,16 +1482,16 @@ impl TuiApp {
         );
     }
 
-    pub(in crate::tui) fn visible_tab_scroll_for_pane(
+    fn visible_tab_scroll_and_titles_for_pane(
         &mut self,
         pane: PaneLayout,
         width: u16,
-    ) -> usize {
+    ) -> (usize, Vec<String>) {
         let Some(tab_ids) = self.pane_tree.tab_ids_for_pane(pane.id) else {
-            return pane.tab_scroll;
+            return (pane.tab_scroll, Vec::new());
         };
         if tab_ids.is_empty() {
-            return 0;
+            return (0, Vec::new());
         }
         let active_index = pane
             .tab_id
@@ -1513,7 +1516,7 @@ impl TuiApp {
             }
             self.pane_tree.set_tab_scroll_for_pane(pane.id, scroll);
         }
-        scroll
+        (scroll, titles)
     }
 
     pub(in crate::tui) fn render_side_panel(&mut self, frame: &mut Frame<'_>, area: Rect) {

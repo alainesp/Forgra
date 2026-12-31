@@ -3,10 +3,11 @@ use super::*;
 #[cfg(any(windows, test))]
 mod redraw_recovery;
 
-const TERMINAL_INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const TERMINAL_WAIT_SAFETY_CEILING: Duration = Duration::from_secs(60);
 pub(in crate::tui) const COMPOSER_PASTE_ENTER_GUARD: Duration = Duration::from_millis(150);
 const RUNNING_ANIMATION_REDRAW_INTERVAL: Duration = Duration::from_millis(250);
 const STREAM_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
+const SESSION_BURST_REDRAW_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_APP_MESSAGES_PER_LOOP: usize = 64;
 #[cfg(any(unix, test))]
 const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -106,11 +107,24 @@ impl TuiApp {
     }
 
     pub(super) fn has_working_agent_session_animation(&self) -> bool {
-        self.tabs.iter().any(|tab| match &tab.kind {
-            MainTabKind::CodexSession(session) => {
-                codex_session_agent_state(session) == AgentSessionState::Working
+        let restrict_to_visible =
+            !self.layout.tab_hits.is_empty() && !self.dashboard_visible_in_any_pane();
+        let active_tabs = restrict_to_visible.then(|| self.pane_tree.active_tab_ids());
+        self.tabs.iter().any(|tab| {
+            if restrict_to_visible
+                && !self.layout.tab_hits.iter().any(|hit| hit.id == tab.id)
+                && !active_tabs
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&tab.id))
+            {
+                return false;
             }
-            _ => false,
+            match &tab.kind {
+                MainTabKind::CodexSession(session) => {
+                    codex_session_agent_state(session) == AgentSessionState::Working
+                }
+                _ => false,
+            }
         })
     }
 
@@ -222,6 +236,7 @@ impl TuiApp {
         self.opencode_quit_receipts.extend(receipts);
         self.kill_all_codex_session_tabs();
         self.kill_all_process_tabs();
+        self.flush_pending_tui_state();
         self.persist_tui_state_if_changed();
         if self.active_tasks.is_empty() && self.opencode_quit_receipts.is_empty() {
             return true;
@@ -503,6 +518,7 @@ fn handle_terminal_event_batch_with_guard(
     }
     let before = LoopMutationSnapshot::capture(app);
     let mut persist_tui_state = false;
+    let mut debounce_tui_state = false;
     for event in events {
         let guarded_events = if let Some(guard) = paste_guard.as_deref_mut() {
             guard.push_event(app, event, now)
@@ -510,8 +526,17 @@ fn handle_terminal_event_batch_with_guard(
             vec![event]
         };
         for event in guarded_events {
-            if !terminal_event_is_transient_composer_prompt(app, &event) {
-                persist_tui_state = true;
+            if !terminal_event_is_transient_composer_prompt(app, &event)
+                && !matches!(
+                    &event,
+                    Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Moved)
+                )
+            {
+                if terminal_event_is_debounced_state_change(&event) {
+                    debounce_tui_state = true;
+                } else {
+                    persist_tui_state = true;
+                }
             }
             effects.redraw_request = effects
                 .redraw_request
@@ -527,7 +552,10 @@ fn handle_terminal_event_batch_with_guard(
     }
     let after = LoopMutationSnapshot::capture(app);
     if persist_tui_state {
+        app.tui_state_dirty = TuiStateDirty::Clean;
         app.persist_tui_state_if_changed();
+    } else if debounce_tui_state {
+        app.mark_tui_state_dirty_debounced(now);
     }
     effects.check_work_queues = terminal_event_should_check_work_queues(&before, &after);
     Ok(effects)
@@ -577,6 +605,7 @@ struct RedrawScheduler {
     requested: bool,
     animation_deadline: Option<Instant>,
     stream_redraw_deadline: Option<Instant>,
+    last_drawn_at: Option<Instant>,
 }
 
 impl RedrawScheduler {
@@ -585,6 +614,7 @@ impl RedrawScheduler {
             requested: true,
             animation_deadline,
             stream_redraw_deadline: None,
+            last_drawn_at: None,
         }
     }
 
@@ -602,8 +632,9 @@ impl RedrawScheduler {
         requested
     }
 
-    fn mark_drawn(&mut self) {
+    fn mark_drawn(&mut self, now: Instant) {
         self.stream_redraw_deadline = None;
+        self.last_drawn_at = Some(now);
     }
 
     fn set_animation_deadline(&mut self, deadline: Option<Instant>) {
@@ -626,6 +657,20 @@ impl RedrawScheduler {
             .get_or_insert(now + STREAM_REDRAW_INTERVAL);
     }
 
+    fn request_session_output(&mut self, now: Instant) {
+        if let Some(last_drawn) = self.last_drawn_at {
+            let next_allowed = last_drawn + SESSION_BURST_REDRAW_INTERVAL;
+            if now < next_allowed {
+                self.stream_redraw_deadline = Some(
+                    self.stream_redraw_deadline
+                        .map_or(next_allowed, |existing| existing.min(next_allowed)),
+                );
+                return;
+            }
+        }
+        self.request(RedrawRequest::TuiMessage);
+    }
+
     fn request_due_stream(&mut self, now: Instant) -> bool {
         if self
             .stream_redraw_deadline
@@ -638,10 +683,10 @@ impl RedrawScheduler {
     }
 
     fn next_timeout(&self, now: Instant, next_deadline: Option<Instant>) -> Duration {
-        let deadline_timeout = next_deadline
+        next_deadline
             .map(|deadline| deadline.saturating_duration_since(now))
-            .unwrap_or(TERMINAL_INPUT_POLL_INTERVAL);
-        deadline_timeout.min(TERMINAL_INPUT_POLL_INTERVAL)
+            .unwrap_or(TERMINAL_WAIT_SAFETY_CEILING)
+            .min(TERMINAL_WAIT_SAFETY_CEILING)
     }
 
     fn next_deadline(&self, deadlines: RedrawDeadlines) -> Option<Instant> {
@@ -672,6 +717,8 @@ struct RedrawDeadlines {
     plan_choice_activation: Option<Instant>,
     plan_activation: Option<Instant>,
     pending_plan_activation: Option<Instant>,
+    tui_state_debounce: Option<Instant>,
+    prompt_settings: Option<Instant>,
 }
 
 impl RedrawDeadlines {
@@ -693,6 +740,8 @@ impl RedrawDeadlines {
             self.plan_choice_activation,
             self.plan_activation,
             self.pending_plan_activation,
+            self.tui_state_debounce,
+            self.prompt_settings,
         ]
         .into_iter()
         .flatten()
@@ -756,12 +805,28 @@ fn next_interval_after(epoch: Instant, interval: Duration, now: Instant) -> Inst
     epoch.checked_add(next_tick).unwrap_or(now + interval)
 }
 
+fn terminal_event_is_debounced_state_change(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(mouse)
+            if matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown
+                    | MouseEventKind::ScrollLeft
+                    | MouseEventKind::ScrollRight
+                    | MouseEventKind::Drag(_)
+            )
+    )
+}
+
 fn terminal_event_redraw_request(event: &Event) -> Option<RedrawRequest> {
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => Some(RedrawRequest::Input),
         Event::Paste(_) => Some(RedrawRequest::Input),
         Event::Resize(_, _) => Some(RedrawRequest::Resize),
         Event::FocusGained | Event::FocusLost => Some(RedrawRequest::Focus),
+        Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Moved) => None,
         Event::Mouse(_) => Some(RedrawRequest::Mouse),
         _ => None,
     }
@@ -869,8 +934,11 @@ fn handle_available_terminal_input<E>(
 where
     E: TerminalEventSource,
 {
-    if !terminal_events.poll(Duration::ZERO)? {
-        return Ok(AvailableTerminalInput::None);
+    match terminal_events.poll(Duration::ZERO)? {
+        TerminalPollOutcome::InputReady => {}
+        TerminalPollOutcome::Woken | TerminalPollOutcome::Timeout => {
+            return Ok(AvailableTerminalInput::None);
+        }
     }
     let events = terminal_events.read_available()?;
     if events.is_empty() {
@@ -1137,6 +1205,7 @@ struct ConnectorSyncDeadline {
 
 #[derive(Debug, Default)]
 struct ConnectorSyncSchedule {
+    config_generation: Option<u64>,
     deadlines: BTreeMap<String, ConnectorSyncDeadline>,
 }
 
@@ -1148,6 +1217,11 @@ impl ConnectorSyncSchedule {
     }
 
     fn refresh_from_config(&mut self, app: &TuiApp, now: Instant) {
+        let generation = app.connector_config_projection.published_generation();
+        if self.config_generation == Some(generation) {
+            return;
+        }
+        self.config_generation = Some(generation);
         let intervals = enabled_connector_sync_intervals(app);
         self.deadlines
             .retain(|connector_id, _| intervals.contains_key(connector_id));
@@ -1252,7 +1326,20 @@ async fn run_loop(
 ) -> Result<RunLoopExit> {
     let probe_shutdown = CancellationToken::new();
     let _cancel_probes_on_exit = probe_shutdown.drop_guard_ref();
-    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let event_waker = EventLoopWaker::new()?;
+    let _waker_guard = register_event_loop_waker(event_waker.clone());
+    let (app_tx, sender_rx) = mpsc::unbounded_channel();
+    let (bridge_tx, mut app_rx) = mpsc::unbounded_channel();
+    let bridge_waker = event_waker.clone();
+    tokio::spawn(async move {
+        let mut sender_rx = sender_rx;
+        while let Some(message) = sender_rx.recv().await {
+            if bridge_tx.send(message).is_err() {
+                break;
+            }
+            bridge_waker.wake();
+        }
+    });
     app.tree.tx = Some(app_tx.clone());
     let (log_tx, _log_rx) = mpsc::unbounded_channel();
     let mut next_project_refresh = Instant::now() + PROJECT_REFRESH_INTERVAL;
@@ -1262,6 +1349,11 @@ async fn run_loop(
     let mut next_harness_limits_refresh = Instant::now() + HARNESS_LIMITS_REFRESH_INTERVAL;
     let mut connector_sync_schedule = ConnectorSyncSchedule::new(app, Instant::now());
 
+    preview_layout::spawn_blocking(|| {
+        let _ = crate::tui::syntax::syntax_set();
+        let _ = crate::tui::syntax::syntax_theme(false);
+        let _ = crate::tui::syntax::syntax_theme(true);
+    });
     app.start_full_doctor(&app_tx);
     app.runtime_tx = Some(app_tx.clone());
     app.start_restored_histories();
@@ -1287,7 +1379,7 @@ async fn run_loop(
     }
 
     let mut redraw = RedrawScheduler::new(app.next_animation_redraw_at(Instant::now()));
-    let mut terminal_events = TerminalEventReader::new()?;
+    let mut terminal_events = TerminalEventReader::new_with_waker(event_waker.clone())?;
     terminal_events.detect_images(&mut app.images);
     let mut terminal_title = TerminalTitleEmitter::default();
     let mut composer_paste_enter_guard = ComposerPlainEnterPasteGuard::default();
@@ -1359,6 +1451,7 @@ async fn run_loop(
                 if outcome == redraw_recovery::Outcome::Quit {
                     return Ok(RunLoopExit::Normal);
                 }
+                terminal_events.repair_virtual_terminal_input()?;
                 check_work_queues = true;
             }
             #[cfg(not(windows))]
@@ -1375,9 +1468,10 @@ async fn run_loop(
                 }
                 return Err(error);
             }
+            let drawn_at = Instant::now();
             sync_terminal_title(&mut terminal_title, app, terminal.backend_mut());
-            redraw.mark_drawn();
-            redraw.set_animation_deadline(app.next_animation_redraw_at(Instant::now()));
+            redraw.mark_drawn(drawn_at);
+            redraw.set_animation_deadline(app.next_animation_redraw_at(drawn_at));
         }
 
         let message_drain =
@@ -1387,11 +1481,19 @@ async fn run_loop(
             app.invalidate_task_dashboard_projection(Some(&app_tx));
         }
         if message_drain.received_messages() {
-            app.persist_tui_state_if_changed();
+            let drained_at = Instant::now();
+            if message_drain.effects.persist_state {
+                app.mark_tui_state_dirty_immediate();
+            }
+            app.service_tui_state_persistence(drained_at);
             if message_drain.effects.redraw {
-                redraw.request(RedrawRequest::TuiMessage);
+                if message_drain.effects.session_output_only {
+                    redraw.request_session_output(drained_at);
+                } else {
+                    redraw.request(RedrawRequest::TuiMessage);
+                }
             } else if message_drain.effects.deferred_redraw {
-                redraw.request_deferred_stream(Instant::now());
+                redraw.request_deferred_stream(drained_at);
             }
             if message_drain.effects.check_work_queues {
                 check_work_queues = true;
@@ -1416,7 +1518,7 @@ async fn run_loop(
                 .pending_quit_deadline()
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or(Duration::ZERO)
-                .min(TERMINAL_INPUT_POLL_INTERVAL);
+                .min(TERMINAL_WAIT_SAFETY_CEILING);
             if !wait.is_zero()
                 && let Ok(Some(message)) = tokio::time::timeout(wait, app_rx.recv()).await
             {
@@ -1489,6 +1591,10 @@ async fn run_loop(
             if app.service_pending_plan_choice(now, &app_tx)? {
                 redraw.request(RedrawRequest::StateRefresh);
             }
+            app.service_tui_state_persistence(now);
+            if app.service_prompt_settings(now, Some(&app_tx)) {
+                redraw.request(RedrawRequest::StateRefresh);
+            }
             if app.service_error_message_timeout(now) {
                 redraw.request(RedrawRequest::StateRefresh);
             }
@@ -1525,9 +1631,7 @@ async fn run_loop(
                 redraw.request(RedrawRequest::StateRefresh);
             }
             if now >= next_project_refresh {
-                if app.start_project_refresh_worker_if_needed(&app_tx, now) {
-                    redraw.request(RedrawRequest::StateRefresh);
-                }
+                app.start_project_refresh_worker_if_needed(&app_tx, now);
                 if app.active_tasks.is_empty() {
                     app.invalidate_task_dashboard_projection(Some(&app_tx));
                 }
@@ -1572,7 +1676,6 @@ async fn run_loop(
             redraw.set_animation_deadline(app.next_animation_redraw_at(now));
         }
         redraw.request_due_stream(now);
-        sync_terminal_title(&mut terminal_title, app, terminal.backend_mut());
         let next_connector_sync = connector_sync_schedule.next_due(app, now);
         let deadlines = RedrawDeadlines {
             project_refresh: Some(next_project_refresh),
@@ -1592,20 +1695,16 @@ async fn run_loop(
             user_question_submission: app.pending_user_question_submission_deadline(),
             pending_plan_choice: app.pending_plan_choice_deadline(),
             error_message_timeout: app.error_message_deadline(),
+            tui_state_debounce: app.tui_state_debounce_deadline(),
+            prompt_settings: app.prompt_settings_service_deadline(now),
             ..RedrawDeadlines::default()
         };
         let timeout = loop_terminal_poll_timeout(
             redraw.requested(),
             redraw.next_timeout(now, redraw.next_deadline(deadlines)),
         );
-        // Sample worker publication slots independently of the animation clock.
-        let timeout = if app.loading_diffs() || app.layouts_loading() {
-            timeout.min(Duration::from_millis(10))
-        } else {
-            timeout
-        };
-        let poll_ready = match terminal_events.poll(timeout) {
-            Ok(ready) => ready,
+        let poll_outcome = match terminal_events.poll(timeout) {
+            Ok(outcome) => outcome,
             Err(error) => {
                 #[cfg(unix)]
                 if shutdown_signals.any_received() || is_terminal_hangup_error(&error) {
@@ -1644,7 +1743,7 @@ async fn run_loop(
             }
             continue;
         }
-        if poll_ready {
+        if poll_outcome == TerminalPollOutcome::InputReady {
             let events = match terminal_events.read_available() {
                 Ok(events) => events,
                 Err(error) => {
@@ -1660,6 +1759,10 @@ async fn run_loop(
                     return Err(error);
                 }
             };
+            #[cfg(windows)]
+            let focus_gained = events
+                .iter()
+                .any(|event| matches!(event, Event::FocusGained));
             let effects = match handle_terminal_event_batch(
                 app,
                 &app_tx,
@@ -1684,6 +1787,10 @@ async fn run_loop(
             };
             if apply_terminal_event_batch_effects(effects, &mut redraw, &mut check_work_queues) {
                 return Ok(RunLoopExit::Normal);
+            }
+            #[cfg(windows)]
+            if focus_gained {
+                terminal_events.repair_virtual_terminal_input()?;
             }
         }
         if redraw.requested() {
@@ -1721,9 +1828,13 @@ mod redraw_scheduler_tests {
     }
 
     impl TerminalEventSource for FakeTerminalEvents {
-        fn poll(&mut self, timeout: Duration) -> Result<bool> {
+        fn poll(&mut self, timeout: Duration) -> Result<TerminalPollOutcome> {
             self.polls.push(timeout);
-            Ok(!self.events.is_empty())
+            Ok(if self.events.is_empty() {
+                TerminalPollOutcome::Timeout
+            } else {
+                TerminalPollOutcome::InputReady
+            })
         }
 
         fn read_available(&mut self) -> Result<Vec<Event>> {
@@ -1820,7 +1931,7 @@ mod redraw_scheduler_tests {
 
         assert_eq!(
             scheduler.next_timeout(now, Some(deadline)),
-            TERMINAL_INPUT_POLL_INTERVAL
+            Duration::from_millis(250)
         );
         assert!(!scheduler.requested());
     }
@@ -1854,10 +1965,7 @@ mod redraw_scheduler_tests {
             row: 1,
             modifiers: KeyModifiers::NONE,
         };
-        assert_eq!(
-            terminal_event_redraw_request(&Event::Mouse(mouse)),
-            Some(RedrawRequest::Mouse)
-        );
+        assert_eq!(terminal_event_redraw_request(&Event::Mouse(mouse)), None);
     }
 
     #[test]
@@ -1961,7 +2069,7 @@ mod redraw_scheduler_tests {
         scheduler.request(RedrawRequest::Input);
         assert!(scheduler.requested());
         assert!(scheduler.take_request());
-        scheduler.mark_drawn();
+        scheduler.mark_drawn(now);
         assert!(!scheduler.request_due_stream(now + STREAM_REDRAW_INTERVAL));
     }
 
@@ -1985,7 +2093,7 @@ mod redraw_scheduler_tests {
         );
         assert_eq!(
             scheduler.next_timeout(now, Some(submission_deadline)),
-            TERMINAL_INPUT_POLL_INTERVAL
+            USER_QUESTION_SUBMISSION_FEEDBACK
         );
     }
 
@@ -2005,7 +2113,7 @@ mod redraw_scheduler_tests {
         );
         assert_eq!(
             scheduler.next_timeout(now, Some(deadline)),
-            TERMINAL_INPUT_POLL_INTERVAL
+            PLAN_CHOICE_ACTIVATION_DELAY
         );
         assert!(!scheduler.requested());
     }
@@ -2180,5 +2288,72 @@ mod redraw_scheduler_tests {
         assert!(is_terminal_hangup_error(&broken_pipe));
         assert!(is_terminal_hangup_error(&eof));
         assert!(!is_terminal_hangup_error(&other));
+    }
+
+    #[test]
+    fn mouse_move_skips_redraw_and_scroll_debounces_until_flush() {
+        let moved = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 4,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(terminal_event_redraw_request(&moved).is_none());
+        assert!(!terminal_event_is_debounced_state_change(&moved));
+
+        let scroll = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 4,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            terminal_event_redraw_request(&scroll),
+            Some(RedrawRequest::Mouse)
+        );
+        assert!(terminal_event_is_debounced_state_change(&scroll));
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root).unwrap();
+        let now = Instant::now();
+        assert!(app.tui_state_debounce_deadline().is_none());
+        app.mark_tui_state_dirty_debounced(now);
+        assert!(app.tui_state_debounce_deadline().is_some());
+        app.flush_pending_tui_state();
+        assert!(app.tui_state_debounce_deadline().is_none());
+
+        // No-op projection messages must not request redraw or workspace state persistence.
+        let unchanged = TuiMessage::Projection(TuiProjectionMessage::Unchanged {
+            generation: 1,
+            domain: super::messages::ProjectionDomain::Queue,
+        });
+        let effects = unchanged.effects();
+        assert!(!effects.redraw);
+        assert!(!effects.persist_state);
+    }
+
+    #[test]
+    fn session_output_burst_redraws_immediately_on_leading_edge_and_paces_trailing_burst() {
+        let now = Instant::now();
+        let mut scheduler = RedrawScheduler::new(None);
+        assert!(scheduler.take_request());
+
+        // Leading edge redraws immediately with zero delay.
+        scheduler.request_session_output(now);
+        assert!(scheduler.take_request());
+        scheduler.mark_drawn(now);
+
+        // Burst within 16 ms paces via trailing-edge deadline instead of immediate redraw.
+        let burst_at = now + Duration::from_millis(4);
+        scheduler.request_session_output(burst_at);
+        assert!(!scheduler.requested());
+        assert_eq!(
+            scheduler.stream_redraw_deadline,
+            Some(now + SESSION_BURST_REDRAW_INTERVAL)
+        );
+        assert!(!scheduler.request_due_stream(now + Duration::from_millis(10)));
+        assert!(scheduler.request_due_stream(now + SESSION_BURST_REDRAW_INTERVAL));
+        assert!(scheduler.take_request());
     }
 }

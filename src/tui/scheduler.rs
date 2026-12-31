@@ -9,7 +9,7 @@ pub(super) use crate::launch_manifest::{
     write_tui_launch_manifest,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ActiveTaskPhase {
     Queued,
     Running,

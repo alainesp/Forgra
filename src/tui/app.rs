@@ -13,6 +13,7 @@ pub struct TuiApp {
     pub(super) recent_tasks: Vec<RecentTask>,
     pub(super) recent_task_cache: RecentTaskCache,
     pub(super) dashboard_audit_cache: DashboardAuditCache,
+    pub(super) projection_signatures: Arc<Mutex<ProjectionSignatures>>,
     pub(super) live_acp_usage: crate::acp::live_usage::LiveUsageStore,
     pub(super) live_step_costs: BTreeMap<Uuid, BTreeMap<String, UsageCostResult>>,
     pub(super) live_execution_usages:
@@ -112,6 +113,7 @@ pub struct TuiApp {
     pub(super) explorer_trace: Option<ExplorerTrace>,
     pub(super) git_view: GitStatusView,
     pub(super) git_status: GitStatusSnapshot,
+    pub(super) explorer_git_status_index: ExplorerGitStatusIndex,
     pub(super) git_history: GitHistorySnapshot,
     pub(super) git_panel_focus: GitPanelFocus,
     pub(super) git_selected_line: usize,
@@ -175,6 +177,8 @@ pub struct TuiApp {
     pub(super) chart_generation: Option<u64>,
     pub(super) chart_loading: bool,
     pub(super) runtime_tx: Option<mpsc::UnboundedSender<TuiMessage>>,
+    pub(super) tui_state_dirty: TuiStateDirty,
+    pub(super) crash_context_fingerprint: std::cell::Cell<Option<u64>>,
     pub(super) awaiting_dependency_refresh: bool,
     pub(super) pending_finishes: Vec<PendingFinish>,
     pub(super) last_answer_order: u64,
@@ -361,8 +365,12 @@ impl TuiApp {
     ) -> Result<Self> {
         let workflows = tui_workflow_list(built_in_registry()?.list());
         let base_dir = current_dir.clone();
-        let (git_dir, git_warning) = match GitRepo::discover(&current_dir) {
-            Ok(Some(repo)) => (Some(repo.root), None),
+        let git_repo = match crate::crash::take_initial_repo(&current_dir) {
+            Some(repo) => Ok(repo),
+            None => GitRepo::discover(&current_dir),
+        };
+        let (git_dir, git_warning) = match &git_repo {
+            Ok(Some(repo)) => (Some(repo.root.clone()), None),
             Ok(None) => (
                 None,
                 Some(
@@ -372,14 +380,20 @@ impl TuiApp {
             ),
             Err(error) => (None, Some(format!("Git diagnostics unavailable: {error:#}"))),
         };
-        let state_dir = match discover_forgra_state_root(&current_dir) {
+        let state_dir = match crate::git::discover_forgra_state_root_with_repo(
+            &current_dir,
+            git_repo.as_ref().ok().and_then(|repo| repo.as_ref()),
+        ) {
             Ok(Some(root)) => root,
             Ok(None) => current_dir.clone(),
             Err(_) if git_warning.is_some() => current_dir.clone(),
             Err(error) => return Err(error).with_context(|| "resolving Forgra state root"),
         };
 
-        let ownership = TuiOwnerLock::acquire(&state_dir, &base_dir);
+        let ownership = match &git_repo {
+            Ok(repo) => TuiOwnerLock::acquire_with_repo(&state_dir, &base_dir, repo.as_ref()),
+            Err(_) => TuiOwnerLock::acquire(&state_dir, &base_dir),
+        };
         let workspace_owner_warning = ownership.warning;
         let workspace_owner = ownership.owner;
         let owns_workspace = workspace_owner.is_some();
@@ -400,13 +414,32 @@ impl TuiApp {
 
         let (ui_state, ui_state_warning) = load_tui_state(&state_dir);
         let mut pending_finishes = Vec::new();
-        let mut task_recovery_warning = if owns_workspace {
-            recover_startup_tasks(&state_dir, &mut pending_finishes, &ui_state.tabs)
-                .err()
-                .map(|error| format!("Task recovery failed: {error:#}"))
+        let mut startup_scan_error = None;
+        let (mut startup_tasks, mut recent_task_cache) = if owns_workspace {
+            match scan_startup_tasks_for_restore(&state_dir, &ui_state.tabs) {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    startup_scan_error = Some(format!("Task recovery failed: {error:#}"));
+                    (Vec::new(), RecentTaskCache::default())
+                }
+            }
         } else {
-            None
+            (Vec::new(), RecentTaskCache::default())
         };
+        let startup_scan_succeeded = owns_workspace && startup_scan_error.is_none();
+        let mut task_recovery_warning = startup_scan_error;
+        if owns_workspace
+            && task_recovery_warning.is_none()
+            && let Err(error) = recover_startup_tasks_from_scan(
+                &state_dir,
+                &mut startup_tasks,
+                &mut recent_task_cache,
+                &mut pending_finishes,
+                &ui_state.tabs,
+            )
+        {
+            task_recovery_warning = Some(format!("Task recovery failed: {error:#}"));
+        }
         let interactive_session_warning = if owns_workspace {
             recover_running_interactive_sessions_on_startup(&state_dir)
                 .err()
@@ -415,19 +448,32 @@ impl TuiApp {
             None
         };
         if owns_workspace && launch_settings_valid {
-            match reconcile_pending_task_deliveries(&state_dir) {
-                Ok(report) if !report.errors.is_empty() => {
-                    let message = format!(
-                        "Task delivery reconciliation reported {} error(s)",
-                        report.errors.len()
-                    );
-                    if let Some(warning) = &mut task_recovery_warning {
-                        warning.push_str(&format!("; {message}"));
-                    } else {
-                        task_recovery_warning = Some(message);
+            let mut task_pairs = startup_tasks
+                .iter()
+                .map(|task| (task.task_dir.clone(), task.metadata.clone()))
+                .collect::<Vec<_>>();
+            match crate::queue::reconcile_pending_task_deliveries_from_tasks(
+                &state_dir,
+                &mut task_pairs,
+            ) {
+                Ok(report) => {
+                    for (index, (_, metadata)) in task_pairs.into_iter().enumerate() {
+                        if let Some(task) = startup_tasks.get_mut(index) {
+                            update_scanned_task_metadata(task, metadata, &mut recent_task_cache);
+                        }
+                    }
+                    if !report.errors.is_empty() {
+                        let message = format!(
+                            "Task delivery reconciliation reported {} error(s)",
+                            report.errors.len()
+                        );
+                        if let Some(warning) = &mut task_recovery_warning {
+                            warning.push_str(&format!("; {message}"));
+                        } else {
+                            task_recovery_warning = Some(message);
+                        }
                     }
                 }
-                Ok(_) => {}
                 Err(error) => {
                     let message = format!("Task delivery reconciliation failed: {error:#}");
                     if let Some(warning) = &mut task_recovery_warning {
@@ -438,25 +484,25 @@ impl TuiApp {
                 }
             }
         }
-        let recent_tasks = Vec::new();
-        let recent_task_cache = RecentTaskCache::default();
+        let recent_tasks = startup_tasks;
         let task_dashboard_projection = ProjectionStore::default();
         let mut tree = chat_tree::Switcher::default();
         let mut interactive_session_warning = interactive_session_warning;
         if owns_workspace {
-            let root = state_dir.clone();
-            match std::thread::spawn(move || chat_tree::Switcher::restore(&root)).join() {
-                Ok(Ok(saved)) => {
+            match chat_tree::Switcher::restore_with_repo(
+                &state_dir,
+                git_repo.as_ref().ok().and_then(|repo| repo.as_ref()),
+            ) {
+                Ok(saved) => {
                     if !saved.warnings.is_empty() {
                         interactive_session_warning = Some(saved.warnings.join("\n"));
                     }
                     tree = saved;
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     interactive_session_warning =
                         Some(format!("Check chat worktree recovery: {e:#}"))
                 }
-                Err(_) => interactive_session_warning = Some("Chat recovery worker failed".into()),
             }
         }
         let interactive_sessions = Vec::new();
@@ -517,9 +563,13 @@ impl TuiApp {
         let connector_config_projection = ProjectionStore::from_snapshot(
             load_connector_config_projection(&state_dir).unwrap_or_default(),
         );
-        let (backlog_items, backlog_warning) = match load_backlog_items(&state_dir) {
-            Ok(items) => (items, None),
-            Err(error) => (Vec::new(), Some(format!("Backlog load failed: {error:#}"))),
+        let (backlog_items, backlog_warning) = if startup_scan_succeeded {
+            (backlog_items_from_tasks(&recent_tasks), None)
+        } else {
+            match load_backlog_items(&state_dir) {
+                Ok(items) => (items, None),
+                Err(error) => (Vec::new(), Some(format!("Backlog load failed: {error:#}"))),
+            }
         };
         let crash_warning = crate::crash::tui_recent_crash_warning(&state_dir);
         let worktree_snapshot = WorktreeSnapshot::default();
@@ -556,6 +606,7 @@ impl TuiApp {
             recent_tasks,
             recent_task_cache,
             dashboard_audit_cache: DashboardAuditCache::default(),
+            projection_signatures: Arc::new(Mutex::new(ProjectionSignatures::default())),
             queue_order,
             parked_launches: BTreeMap::new(),
             dashboard_task_projections: BTreeMap::new(),
@@ -662,6 +713,7 @@ impl TuiApp {
             explorer,
             explorer_trace,
             git_status,
+            explorer_git_status_index: ExplorerGitStatusIndex::default(),
             git_view: GitStatusView::new(ui_state.git_selected_line),
             git_history,
             git_panel_focus: restore_git_panel_focus(&ui_state),
@@ -731,6 +783,8 @@ impl TuiApp {
             chart_generation: None,
             chart_loading: false,
             runtime_tx: None,
+            tui_state_dirty: TuiStateDirty::Clean,
+            crash_context_fingerprint: std::cell::Cell::new(None),
             awaiting_dependency_refresh: false,
             pending_finishes,
             last_answer_order: 0,
@@ -958,7 +1012,59 @@ impl TuiApp {
     }
 
     pub(super) fn update_crash_contexts(&self) {
+        let fingerprint = self.crash_context_fingerprint();
+        if self.crash_context_fingerprint.get() == Some(fingerprint) {
+            return;
+        }
+        self.crash_context_fingerprint.set(Some(fingerprint));
         crate::crash::set_active_contexts(self.crash_contexts());
+    }
+
+    fn crash_context_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut count = 0_usize;
+        for (task_key, task) in &self.active_tasks {
+            0_u8.hash(&mut hasher);
+            task_key.hash(&mut hasher);
+            task.task_id.hash(&mut hasher);
+            task.prompt.hash(&mut hasher);
+            task.workflow_id.hash(&mut hasher);
+            task.phase.hash(&mut hasher);
+            count += 1;
+            if count >= crate::crash::MAX_CRASH_CONTEXTS {
+                return hasher.finish();
+            }
+        }
+        for tab in &self.tabs {
+            match &tab.kind {
+                MainTabKind::ActiveTask(task) => {
+                    1_u8.hash(&mut hasher);
+                    task.task_id.hash(&mut hasher);
+                    task.workflow_id.hash(&mut hasher);
+                }
+                MainTabKind::CodexSession(session) => {
+                    2_u8.hash(&mut hasher);
+                    session.thread_id.hash(&mut hasher);
+                    session.session_id.hash(&mut hasher);
+                    session.title.hash(&mut hasher);
+                    std::mem::discriminant(&session.status).hash(&mut hasher);
+                }
+                MainTabKind::Process(process) => {
+                    3_u8.hash(&mut hasher);
+                    tab.id.hash(&mut hasher);
+                    process.title.hash(&mut hasher);
+                    std::mem::discriminant(&process.status).hash(&mut hasher);
+                }
+                _ => continue,
+            }
+            count += 1;
+            if count >= crate::crash::MAX_CRASH_CONTEXTS {
+                break;
+            }
+        }
+        hasher.finish()
     }
 
     fn crash_contexts(&self) -> Vec<crate::crash::CrashContext> {

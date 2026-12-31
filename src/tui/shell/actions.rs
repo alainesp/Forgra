@@ -1134,32 +1134,80 @@ impl TuiApp {
         let git_base_dir = self.git_base_dir().to_path_buf();
         let explorer_root = self.explorer.root.clone();
         let explorer_expanded = self.explorer.expanded.clone();
+        let explorer_visible = self.explorer_visible();
         let workflow_target_git_root = self.workflow_target_git_root.clone();
+        let signatures = self.projection_signatures.clone();
         let tx = app_tx.clone();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                crate::git::with_git_intent_sync(intent, || {
-                    load_project_refresh_snapshot_with_context(
-                        &base_dir,
-                        &state_dir,
-                        &git_base_dir,
-                        &explorer_root,
-                        &explorer_expanded,
-                        workflow_target_git_root.as_deref(),
-                        needs,
-                        &fingerprints,
-                        repo_context,
-                        history_hint,
-                        force,
-                    )
-                })
+                crate::git::with_git_intent_sync(
+                    intent,
+                    || -> std::result::Result<Option<ProjectRefreshSnapshot>, String> {
+                        let can_skip = !force
+                            && !needs.status
+                            && !needs.stashes
+                            && !needs.history
+                            && !needs.config
+                            && !needs.skills
+                            && !needs.worktree_sizes;
+                        let signature = project_refresh_signature(
+                            &state_dir,
+                            &explorer_root,
+                            explorer_visible,
+                            &explorer_expanded,
+                            workflow_target_git_root.as_deref(),
+                        );
+                        if can_skip {
+                            let guard = signatures
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if guard.project.as_ref() == Some(&signature) {
+                                return Ok(None);
+                            }
+                        }
+                        let snapshot = load_project_refresh_snapshot_with_context(
+                            &base_dir,
+                            &state_dir,
+                            &git_base_dir,
+                            &explorer_root,
+                            &explorer_expanded,
+                            workflow_target_git_root.as_deref(),
+                            needs,
+                            &fingerprints,
+                            repo_context,
+                            history_hint,
+                            force,
+                        );
+                        signatures
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .project = Some(signature);
+                        Ok(Some(snapshot))
+                    },
+                )
             })
             .await
-            .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::Project {
-                request_id,
-                result: Box::new(result),
-            }));
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|result| result);
+            match result {
+                Ok(Some(snapshot)) => {
+                    let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::Project {
+                        request_id,
+                        result: Box::new(Ok(snapshot)),
+                    }));
+                }
+                Ok(None) => {
+                    let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::ProjectUnchanged {
+                        request_id,
+                    }));
+                }
+                Err(error) => {
+                    let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::Project {
+                        request_id,
+                        result: Box::new(Err(error)),
+                    }));
+                }
+            }
         });
         true
     }
@@ -1199,6 +1247,10 @@ impl TuiApp {
         let follow_up_explicit = pending.explicit_load;
         self.project_refresh_pending = None;
         if invalidated {
+            self.projection_signatures
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .project = None;
             if (follow_up_force || self.terminal_focused)
                 && let Some(tx) = self.runtime_tx.clone()
             {
@@ -1229,6 +1281,35 @@ impl TuiApp {
             Err(error) => {
                 self.fail_git_status(error.clone());
                 self.project_warning = Some(format!("Project refresh failed: {error}"));
+            }
+        }
+    }
+
+    pub(in crate::tui) fn handle_project_refresh_unchanged(&mut self, request_id: u64) {
+        let Some(pending) = self.project_refresh_pending.as_ref() else {
+            return;
+        };
+        if pending.request_id != request_id {
+            return;
+        }
+        let invalidated = pending.invalidated;
+        let follow_up_force = pending.force;
+        let follow_up_explicit = pending.explicit_load;
+        self.project_refresh_pending = None;
+        if invalidated {
+            self.projection_signatures
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .project = None;
+            if (follow_up_force || self.terminal_focused)
+                && let Some(tx) = self.runtime_tx.clone()
+            {
+                self.start_project_refresh_worker_internal(
+                    &tx,
+                    Instant::now(),
+                    follow_up_force,
+                    follow_up_explicit,
+                );
             }
         }
     }
@@ -1486,10 +1567,12 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn persist_tui_state(&mut self) {
+        self.tui_state_dirty = TuiStateDirty::Clean;
         self.persist_tui_state_snapshot(capture_tui_state(self));
     }
 
     pub(in crate::tui) fn persist_tui_state_if_changed(&mut self) {
+        self.tui_state_dirty = TuiStateDirty::Clean;
         let state = capture_tui_state(self);
         if self.latest_layout() == Some(&state) {
             return;

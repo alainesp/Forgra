@@ -61,6 +61,5 @@ pub async fn run() -> anyhow::Result<()> {
         return Ok(());
     }
     crash::init();
-    log_redaction::initialize_redaction_patterns();
     cli::run().await
 }

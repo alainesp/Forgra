@@ -332,7 +332,8 @@ fn pooled_worktree_slot_inventory(
         .map(|(slot_id, slot)| {
             let path = root.join(&slot_id);
             let status = pooled_slot_status(base, &slot);
-            let size_bytes = if include_sizes && slot.has_dir {
+            let size_bytes = if include_sizes && slot.has_dir && status == WorktreeSlotStatus::Idle
+            {
                 Some(directory_size_bytes(&path)?)
             } else {
                 None
@@ -370,12 +371,32 @@ fn pooled_worktree_slot_inventory(
         .collect()
 }
 
+pub(crate) fn worktree_pool_has_any_lease(base: &Utf8Path) -> Result<bool> {
+    let root = worktree_pool_root(base);
+    if !root.exists() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        if entry.path().extension() == Some(std::ffi::OsStr::new(POOL_LEASE_EXTENSION)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn pooled_slot_status(base: &Utf8Path, slot: &PooledWorktreeSlotState) -> WorktreeSlotStatus {
-    let owner_tasks = [slot.metadata_owner.as_ref(), slot.lease_owner.as_ref()]
-        .into_iter()
-        .flatten()
-        .map(|owner| owner.task_id)
-        .collect::<Vec<_>>();
+    let metadata_task = slot.metadata_owner.as_ref().map(|owner| owner.task_id);
+    let lease_task = slot.lease_owner.as_ref().map(|owner| owner.task_id);
+    let mut owner_tasks = Vec::with_capacity(2);
+    if let Some(task_id) = metadata_task {
+        owner_tasks.push(task_id);
+    }
+    if let Some(task_id) = lease_task
+        && lease_task != metadata_task
+    {
+        owner_tasks.push(task_id);
+    }
     if owner_tasks
         .iter()
         .any(|task_id| task_status(base, *task_id).is_some_and(TaskStatus::is_running))
@@ -596,8 +617,7 @@ impl GitRepo {
 
         let add_result = self
             .git_status(["worktree", "add", "--detach", path.as_str(), "HEAD"])
-            .with_context(|| format!("creating pooled git worktree at {path}"))
-            .and_then(|_| self.reset_pooled_worktree(&path));
+            .with_context(|| format!("creating pooled git worktree at {path}"));
         if let Err(error) = add_result {
             if path.exists() {
                 let _ = self.git_status(["worktree", "remove", "--force", path.as_str()]);
@@ -850,6 +870,18 @@ impl GitRepo {
         })
     }
 
+    pub(crate) fn release_pooled_worktrees_for_owners(
+        &self,
+        owners: &std::collections::HashSet<(Uuid, String)>,
+    ) -> Result<bool> {
+        if owners.is_empty() {
+            return Ok(false);
+        }
+        self.release_pooled_worktrees_matching_owner(|owner| {
+            owners.contains(&(owner.task_id, owner.step_id.clone()))
+        })
+    }
+
     pub fn acquire_resolver_worktree(
         &self,
         task_id: Uuid,
@@ -857,6 +889,10 @@ impl GitRepo {
         base_head: &str,
     ) -> Result<Utf8PathBuf> {
         let path = self.acquire_pooled_worktree(task_id, step_id)?;
+        let current_head = super::commands::run_git_at(&path, ["rev-parse", "HEAD"])?;
+        if current_head.trim() == base_head.trim() {
+            return Ok(path);
+        }
         Self::reset_worktree_to(&path, base_head)
             .with_context(|| format!("resetting pooled resolver worktree {path} to {base_head}"))?;
         Ok(path)
@@ -1055,7 +1091,6 @@ impl GitRepo {
     fn reset_pooled_worktree(&self, path: &Utf8Path) -> Result<()> {
         let head = self.git_stdout(["rev-parse", "HEAD"])?;
         run_git_status_at(path, ["checkout", "--force", "--detach", head.trim()])?;
-        run_git_status_at(path, ["reset", "--hard", head.trim()])?;
         run_git_status_at(path, ["clean", "-ffd"])?;
         Ok(())
     }

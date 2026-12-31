@@ -179,7 +179,7 @@ fn queue_test_failure_excerpt(result: &TestCommandResult, fallback: &str) -> Str
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
 pub enum QueueItemStatus {
@@ -936,6 +936,44 @@ pub struct QueueStore {
     base: Utf8PathBuf,
 }
 
+type QueueItemFileStamp = (u64, Option<std::time::SystemTime>);
+
+fn queue_item_file_stamp(path: &Utf8Path) -> Option<QueueItemFileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()))
+}
+
+fn queue_item_validation_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<Utf8PathBuf, QueueItemFileStamp>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<Utf8PathBuf, QueueItemFileStamp>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn remember_queue_item_file_stamp(path: &Utf8Path) {
+    if let Some(stamp) = queue_item_file_stamp(path) {
+        let mut cache = queue_item_validation_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= 2048 {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), stamp);
+    }
+}
+
+fn queue_item_file_stamp_is_cached(path: &Utf8Path, stamp: Option<&QueueItemFileStamp>) -> bool {
+    let Some(stamp) = stamp else {
+        return false;
+    };
+    queue_item_validation_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(path)
+        == Some(stamp)
+}
+
 #[derive(Debug)]
 struct QueueItemScan {
     items: Vec<QueueItem>,
@@ -991,11 +1029,17 @@ impl QueueStore {
     }
 
     pub fn list_items(&self) -> Result<Vec<QueueItem>> {
-        Ok(self.list_items_with_quarantine()?.items)
+        Ok(self.list_items_with_quarantine(None)?.items)
+    }
+
+    pub(crate) fn list_items_with_state(&self) -> Result<(QueueState, Vec<QueueItem>)> {
+        let state = self.read_state().unwrap_or_default();
+        let items = self.list_items_with_quarantine(Some(&state))?.items;
+        Ok((state, items))
     }
 
     pub(crate) fn list_items_for_cli(&self) -> Result<Vec<QueueItem>> {
-        let scan = self.list_items_with_quarantine()?;
+        let scan = self.list_items_with_quarantine(None)?;
         if !scan.unsupported.is_empty() {
             eprintln!(
                 "skipped {} unsupported queue item(s): {}",
@@ -1007,7 +1051,7 @@ impl QueueStore {
     }
 
     pub(crate) fn list_items_for_drain(&self) -> Result<Vec<QueueItem>> {
-        let scan = self.list_items_with_quarantine()?;
+        let scan = self.list_items_with_quarantine(None)?;
         if !scan.unsupported.is_empty() {
             return Err(crate::artifacts::UnsupportedRecord(format!(
                 "queue drain paused for {} unsupported item(s): {}",
@@ -1025,7 +1069,10 @@ impl QueueStore {
         Ok(scan.items)
     }
 
-    fn list_items_with_quarantine(&self) -> Result<QueueItemScan> {
+    fn list_items_with_quarantine(
+        &self,
+        loaded_state: Option<&QueueState>,
+    ) -> Result<QueueItemScan> {
         let items_dir = self.items_dir();
         if !items_dir.exists() {
             return Ok(QueueItemScan {
@@ -1064,10 +1111,15 @@ impl QueueStore {
                 unsupported.join(", ")
             );
         }
-        let priority_groups = self.read_state()?.priority_groups;
+        let items = if let Some(state) = loaded_state {
+            order_queue_items_with_groups(items, &state.priority_groups)
+        } else {
+            let priority_groups = self.read_state()?.priority_groups;
+            order_queue_items_with_groups(items, &priority_groups)
+        };
         Ok(QueueItemScan {
             unsupported,
-            items: order_queue_items_with_groups(items, &priority_groups),
+            items,
             quarantined,
         })
     }
@@ -1131,6 +1183,7 @@ impl QueueStore {
                     .map_err(|error| anyhow!("invalid recovery data for {path}: {error:#}"))?;
             }
         }
+        remember_queue_item_file_stamp(path);
         Ok(item)
     }
 
@@ -1145,8 +1198,13 @@ impl QueueStore {
 
     fn persist_item(&self, item: &QueueItem) -> Result<()> {
         let mut item = redacted_queue_item_for_persistence(item);
-        if self.item_path(item.id).try_exists()? {
-            item.prompt_snapshot = self.read_item(item.id)?.prompt_snapshot;
+        let path = self.item_path(item.id);
+        if path.try_exists()? {
+            let stamp = queue_item_file_stamp(&path);
+            let validated = queue_item_file_stamp_is_cached(&path, stamp.as_ref());
+            if !validated || item.prompt_snapshot.is_none() {
+                item.prompt_snapshot = self.read_item(item.id)?.prompt_snapshot;
+            }
         }
         if item.prompt_snapshot.is_none() {
             let catalog = PromptCatalog::load_from_owner(&self.base)?;
@@ -1160,7 +1218,9 @@ impl QueueStore {
             item.warnings.sort();
             item.warnings.dedup();
         }
-        write_json(self.item_path(item.id), &item)
+        write_json(self.item_path(item.id), &item)?;
+        remember_queue_item_file_stamp(&self.item_path(item.id));
+        Ok(())
     }
 
     pub fn item_path(&self, id: Uuid) -> Utf8PathBuf {
@@ -1806,12 +1866,25 @@ impl QueueStore {
         Ok(released)
     }
 
-    fn cleanup_completed_rehearsal_leases(&self) -> Result<()> {
-        for mut item in self.list_items_for_drain()? {
-            if item.status.drain_state() == QueueDrainState::Completed {
-                self.cleanup_conflict_resolution_lease(&mut item, false)?;
-            }
+    fn cleanup_completed_rehearsal_leases_from(&self, items: &[QueueItem]) -> Result<()> {
+        if !crate::git::worktree_pool_has_any_lease(&self.base)? {
+            return Ok(());
         }
+        let owners = items
+            .iter()
+            .filter(|item| item.status.drain_state() == QueueDrainState::Completed)
+            .filter_map(|item| match &item.kind {
+                QueueItemKind::TaskDelivery { task_id, .. } => {
+                    Some((*task_id, queue_resolver_pool_step_id(item.id)))
+                }
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>();
+        if owners.is_empty() {
+            return Ok(());
+        }
+        let repo = GitRepo::require(&self.base)?;
+        repo.release_pooled_worktrees_for_owners(&owners)?;
         Ok(())
     }
 
@@ -2445,6 +2518,75 @@ pub fn task_has_any_prior_delivery_item(base: &Utf8Path, task_id: Uuid) -> Resul
         .any(|item| delivery_queue_item_matches(item, task_id)))
 }
 
+fn reconcile_pending_task_delivery_entry(
+    base: &Utf8Path,
+    metadata: &mut TaskMetadata,
+    queue_items: &[QueueItem],
+    report: &mut TaskDeliveryReconciliationReport,
+    refresh_metadata: bool,
+) -> Result<()> {
+    crate::checkout_gate::reconcile(base, metadata, queue_items)?;
+    if metadata.status != TaskStatus::CompletedPendingDelivery || metadata.parent_subtask.is_some()
+    {
+        return Ok(());
+    }
+    let store = ArtifactStore::open(base, metadata.id)?;
+    if crate::checkout_gate::cancelled(base, metadata)? {
+        return Ok(());
+    }
+    let has_patch = crate::checkout_gate::has_patch(&store)?;
+    let state =
+        crate::task_delivery::classify_task_delivery_for_parts(metadata, has_patch, queue_items);
+    let counts_prior_delivery = !matches!(state, TaskDeliveryState::NotRequired);
+    match state {
+        TaskDeliveryState::Delivered { .. }
+        | TaskDeliveryState::InFlight { .. }
+        | TaskDeliveryState::Blocked { .. }
+        | TaskDeliveryState::NotRequired => {
+            let updated = store.complete_pending_delivery()?;
+            if !counts_prior_delivery && updated.status == TaskStatus::Completed {
+                crate::checkout_gate::finish(base, &updated, false)?;
+            }
+            *metadata = updated;
+            report.marked_completed += 1;
+            if counts_prior_delivery {
+                report.skipped_prior_delivery += 1;
+            }
+        }
+        TaskDeliveryState::Ready => {
+            reconcile_one_pending_delivery(base, &store, metadata.clone(), report)?;
+            if refresh_metadata && let Ok(updated) = store.read_metadata() {
+                *metadata = updated;
+            }
+        }
+        TaskDeliveryState::Problem(message) => {
+            let message = format!(
+                "reconciling delivery for completed task {} failed: {message}",
+                metadata.id
+            );
+            store.append_history_event("delivery_reconciliation_error", &message, None)?;
+            report.errors.push(message);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn reconcile_pending_task_deliveries_from_tasks(
+    base: &Utf8Path,
+    tasks: &mut [(Utf8PathBuf, TaskMetadata)],
+) -> Result<TaskDeliveryReconciliationReport> {
+    let mut report = TaskDeliveryReconciliationReport::default();
+    if tasks.is_empty() {
+        return Ok(report);
+    }
+    let queue_store = QueueStore::new(base.to_path_buf());
+    let queue_items = queue_store.list_items_for_drain()?;
+    for (_, metadata) in tasks.iter_mut() {
+        reconcile_pending_task_delivery_entry(base, metadata, &queue_items, &mut report, true)?;
+    }
+    Ok(report)
+}
+
 pub fn reconcile_pending_task_deliveries(
     base: &Utf8Path,
 ) -> Result<TaskDeliveryReconciliationReport> {
@@ -2472,49 +2614,13 @@ pub fn reconcile_pending_task_deliveries(
         ) else {
             continue;
         };
-        crate::checkout_gate::reconcile(base, &metadata, &queue_items)?;
-        if metadata.status != TaskStatus::CompletedPendingDelivery
-            || metadata.parent_subtask.is_some()
-        {
-            continue;
-        }
-        let store = ArtifactStore::open(base, metadata.id)?;
-        if crate::checkout_gate::cancelled(base, &metadata)? {
-            continue;
-        }
-        let has_patch = crate::checkout_gate::has_patch(&store)?;
-        let state = crate::task_delivery::classify_task_delivery_for_parts(
-            &metadata,
-            has_patch,
+        reconcile_pending_task_delivery_entry(
+            base,
+            &mut metadata,
             &queue_items,
-        );
-        let counts_prior_delivery = !matches!(state, TaskDeliveryState::NotRequired);
-        match state {
-            TaskDeliveryState::Delivered { .. }
-            | TaskDeliveryState::InFlight { .. }
-            | TaskDeliveryState::Blocked { .. }
-            | TaskDeliveryState::NotRequired => {
-                metadata = store.complete_pending_delivery()?;
-                if !counts_prior_delivery && metadata.status == TaskStatus::Completed {
-                    crate::checkout_gate::finish(base, &metadata, false)?;
-                }
-                report.marked_completed += 1;
-                if counts_prior_delivery {
-                    report.skipped_prior_delivery += 1;
-                }
-            }
-            TaskDeliveryState::Ready => {
-                reconcile_one_pending_delivery(base, &store, metadata, &mut report)?;
-            }
-            TaskDeliveryState::Problem(message) => {
-                let message = format!(
-                    "reconciling delivery for completed task {} failed: {message}",
-                    metadata.id
-                );
-                store.append_history_event("delivery_reconciliation_error", &message, None)?;
-                report.errors.push(message);
-            }
-        }
+            &mut report,
+            false,
+        )?;
     }
     Ok(report)
 }
@@ -3691,16 +3797,26 @@ impl QueueExecutor {
             }
         };
         let _drain_lock = acquired_lock.lock;
-        self.store.list_items_for_drain()?;
-        self.store.read_state()?;
+        let mut initial_items = Some(self.store.list_items_for_drain()?);
+        let mut initial_state = Some(self.store.read_state()?);
         if acquired_lock.recovered_stale {
             self.store.recover_interrupted()?;
+            initial_items = Some(self.store.list_items_for_drain()?);
+            initial_state = Some(self.store.read_state()?);
         }
-        self.store.cleanup_completed_rehearsal_leases()?;
+        if let Some(items) = initial_items.as_deref() {
+            self.store.cleanup_completed_rehearsal_leases_from(items)?;
+        }
         let mut report = QueueDrainReport::default();
         loop {
-            let state = self.store.read_state()?;
-            let items = self.store.list_items_for_drain()?;
+            let state = match initial_state.take() {
+                Some(state) => state,
+                None => self.store.read_state()?,
+            };
+            let items = match initial_items.take() {
+                Some(items) => items,
+                None => self.store.list_items_for_drain()?,
+            };
             if items
                 .iter()
                 .any(|item| item.status == QueueItemStatus::Running)
@@ -3793,7 +3909,11 @@ impl QueueExecutor {
                         item_id,
                         bypassed_item_ids,
                     } if item_id == item.id => {
-                        let current = self.store.read_item(item.id)?;
+                        let current = fresh_items
+                            .iter()
+                            .find(|candidate| candidate.id == item.id)
+                            .cloned()
+                            .unwrap_or(item.clone());
                         // Admission owns the task execution lock before checking Running.
                         // Probe it under the claim lock so neither side can miss the other.
                         if self.store.delivery_execution_busy(&current)? {
@@ -3812,7 +3932,11 @@ impl QueueExecutor {
                         self.mark_running(&mut item)?;
                     }
                     QueueSelection::Ordinary { item_id } if item_id == item.id => {
-                        let current = self.store.read_item(item.id)?;
+                        let current = fresh_items
+                            .iter()
+                            .find(|candidate| candidate.id == item.id)
+                            .cloned()
+                            .unwrap_or(item.clone());
                         if self.store.delivery_execution_busy(&current)? {
                             return Ok(report);
                         }

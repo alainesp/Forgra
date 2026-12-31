@@ -91,13 +91,10 @@ pub(super) fn steering_event(
 pub(in crate::tui) fn refresh(tab: &mut CodexSessionTab, items: &[SteeringSubmission]) {
     for item in items {
         let key = item.id.to_string();
-        if let Some(event) = tab
-            .semantic_transcript
-            .iter_mut()
-            .find(|e| matches!(e,TranscriptEvent::ToolOutput{item_id:Some(id),..} if id==&key))
-        {
-            *event = item.event();
-        }
+        tab.semantic_transcript.update_matching(
+            |e| matches!(e, TranscriptEvent::ToolOutput { item_id: Some(id), .. } if id == &key),
+            |event| *event = item.event(),
+        );
     }
     tab.semantic_transcript_version = tab.semantic_transcript_version.wrapping_add(1);
 }

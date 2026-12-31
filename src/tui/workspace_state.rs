@@ -16,6 +16,16 @@ use panes::{
 use paths::{path_for_state, path_from_state};
 use tabs::{main_tab_from_state, restored_main_view, workspace_tab_state};
 
+pub(super) const TUI_STATE_SCROLL_DEBOUNCE: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) enum TuiStateDirty {
+    #[default]
+    Clean,
+    Debounced(Instant),
+    Immediate,
+}
+
 pub(super) struct RestoredWorkspace {
     pub(super) tabs: Vec<MainTab>,
     pub(super) active_tab: usize,
@@ -491,6 +501,7 @@ impl WorkspaceWriter {
                         .map_err(|e| format!("Provider health save failed: {e:#}"));
                     let _ = tx.send(WriteAck::ProviderHealth(result));
                 }
+                super::terminal::wake_active_event_loop();
             }
         });
         Self {
@@ -541,6 +552,45 @@ impl Drop for WorkspaceWriter {
 }
 
 impl TuiApp {
+    pub(super) fn mark_tui_state_dirty_debounced(&mut self, now: Instant) {
+        if !matches!(self.tui_state_dirty, TuiStateDirty::Immediate) {
+            self.tui_state_dirty = TuiStateDirty::Debounced(now + TUI_STATE_SCROLL_DEBOUNCE);
+        }
+    }
+
+    pub(super) fn mark_tui_state_dirty_immediate(&mut self) {
+        self.tui_state_dirty = TuiStateDirty::Immediate;
+    }
+
+    pub(super) fn tui_state_debounce_deadline(&self) -> Option<Instant> {
+        match self.tui_state_dirty {
+            TuiStateDirty::Debounced(deadline) => Some(deadline),
+            TuiStateDirty::Clean | TuiStateDirty::Immediate => None,
+        }
+    }
+
+    pub(super) fn service_tui_state_persistence(&mut self, now: Instant) -> bool {
+        match self.tui_state_dirty {
+            TuiStateDirty::Clean => false,
+            TuiStateDirty::Debounced(deadline) if now < deadline => false,
+            TuiStateDirty::Debounced(_) | TuiStateDirty::Immediate => {
+                self.tui_state_dirty = TuiStateDirty::Clean;
+                self.persist_tui_state_if_changed();
+                true
+            }
+        }
+    }
+
+    pub(super) fn flush_pending_tui_state(&mut self) {
+        if matches!(self.tui_state_dirty, TuiStateDirty::Debounced(_)) {
+            self.tui_state_dirty = TuiStateDirty::Immediate;
+        }
+        if matches!(self.tui_state_dirty, TuiStateDirty::Immediate) {
+            self.tui_state_dirty = TuiStateDirty::Clean;
+            self.persist_tui_state_if_changed();
+        }
+    }
+
     pub(super) fn latest_layout(&self) -> Option<&TuiState> {
         self.writer
             .as_ref()
@@ -574,6 +624,7 @@ impl TuiApp {
     }
 
     pub(super) fn flush_workspace_writer(&mut self) -> Result<()> {
+        self.flush_pending_tui_state();
         if let Some(writer) = self.writer.as_mut() {
             writer.join()?;
             self.poll_workspace_writer();

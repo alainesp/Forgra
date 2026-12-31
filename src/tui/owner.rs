@@ -51,8 +51,49 @@ impl TuiOwnerLock {
         }
     }
 
+    pub(super) fn acquire_with_repo(
+        base: &Utf8Path,
+        cwd: &Utf8Path,
+        repo: Option<&GitRepo>,
+    ) -> TuiOwnershipAttempt {
+        match Self::try_acquire_with_repo(base, cwd, repo) {
+            Ok(Some(owner)) => TuiOwnershipAttempt {
+                owner: Some(owner),
+                warning: None,
+            },
+            Ok(None) => TuiOwnershipAttempt {
+                owner: None,
+                warning: Some(format!(
+                    "{PASSIVE_TUI_WARNING} Task launch, resume, stop, queue mutation, model refresh, and worktree prune are disabled."
+                )),
+            },
+            Err(error) => TuiOwnershipAttempt {
+                owner: None,
+                warning: Some(format!(
+                    "{PASSIVE_TUI_WARNING} Workspace ownership could not be acquired: {error:#}"
+                )),
+            },
+        }
+    }
+
     pub(super) fn try_acquire(base: &Utf8Path, cwd: &Utf8Path) -> Result<Option<Self>> {
         ensure_forgra_runtime_ignored(base)?;
+        Self::try_acquire_locked(base, cwd)
+    }
+
+    fn try_acquire_with_repo(
+        base: &Utf8Path,
+        cwd: &Utf8Path,
+        repo: Option<&GitRepo>,
+    ) -> Result<Option<Self>> {
+        if let Some(repo) = repo {
+            repo.ensure_forgra_excluded()
+                .with_context(|| format!("ensuring .forgra/ is ignored for {}", repo.root))?;
+        }
+        Self::try_acquire_locked(base, cwd)
+    }
+
+    fn try_acquire_locked(base: &Utf8Path, cwd: &Utf8Path) -> Result<Option<Self>> {
         let dir = forgra_root(base);
         fs::create_dir_all(&dir).with_context(|| format!("creating TUI owner directory {dir}"))?;
         let lock_path = dir.join(TUI_OWNER_LOCK_FILE);

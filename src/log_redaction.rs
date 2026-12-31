@@ -1,11 +1,56 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
-use regex::{Captures, Regex};
+use regex::{Captures, Regex, RegexSet};
 
 const REDACTED: &str = "[REDACTED]";
 const SENSITIVE_KEY_PATTERN: &str =
     r"(?:AUTH[-_]?TOKEN|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|API[-_]?KEY|PASSWORD|SECRET|TOKEN)";
+const URL_USERINFO_PATTERN: &str = r"(?i)\b(https?://)([^/?#\s@]+@)";
+const AUTHORIZATION_HEADER_PATTERN: &str = r"(?i)\b(Authorization\s*[:=]\s*)([^\r\n]*)";
+const BEARER_BASIC_PATTERN: &str = r"(?i)\b(Bearer|Basic)(\s+)([A-Za-z0-9._~+/=-]{8,})";
+const PROVIDER_TOKEN_PATTERN: &str = r"(?i)\b(?:github_pat_[A-Za-z0-9_]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}|lin_api_[A-Za-z0-9]{12,})\b";
 
+fn image_payload_pattern() -> String {
+    let signatures = IMAGE_SIGNATURES.join("|").replace('?', "[a-zA-Z0-9+/]");
+    format!(
+        r#"(?i:data:image(?:/|\\/)[^\s"'<>`),]*,[^\s"'<>`)]+)|(?:{signatures})[a-zA-Z0-9+/]{{24,}}={{0,2}}"#
+    )
+}
+
+fn secret_option_value_pattern() -> String {
+    format!(
+        r#"(?i)(^|[\s,;])(-{{1,2}}[A-Za-z0-9_.-]*{})([:=])([^"'\s,;]+)"#,
+        SENSITIVE_KEY_PATTERN
+    )
+}
+
+fn command_secret_option_prefix_pattern() -> String {
+    format!(
+        r#"(?i)(?:^|[^A-Za-z0-9_.-])-{{1,2}}[A-Za-z0-9_.-]*{}["']?(?:[:=]|\s+)"#,
+        SENSITIVE_KEY_PATTERN
+    )
+}
+
+fn transcript_secret_option_pattern() -> String {
+    format!(r"({})[^\r\n]*", command_secret_option_prefix_pattern())
+}
+
+fn secret_key_quoted_value_pattern() -> String {
+    format!(
+        r#"(?i)(^|[^A-Za-z0-9_])((?:["']?)(?:[A-Za-z_][A-Za-z0-9_.-]*)?{}(?:["']?)\s*[:=]\s*)(["'])([^"'\r\n]*)(["'])"#,
+        SENSITIVE_KEY_PATTERN
+    )
+}
+
+fn secret_key_unquoted_value_pattern() -> String {
+    format!(
+        r#"(?i)(^|[^A-Za-z0-9_])((?:["']?)(?:[A-Za-z_][A-Za-z0-9_.-]*)?{}(?:["']?)\s*[:=]\s*)([^"'\s,;]+)"#,
+        SENSITIVE_KEY_PATTERN
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn initialize_redaction_patterns() {
     let _ = url_userinfo_regex();
     let _ = authorization_header_regex();
@@ -31,13 +76,7 @@ const IMAGE_SIGNATURES: [&str; 6] = [
 
 fn image_payloads() -> &'static Regex {
     static DATA: OnceLock<Regex> = OnceLock::new();
-    DATA.get_or_init(|| {
-        let signatures = IMAGE_SIGNATURES.join("|").replace('?', "[a-zA-Z0-9+/]");
-        Regex::new(&format!(
-            r#"(?i:data:image(?:/|\\/)[^\s"'<>`),]*,[^\s"'<>`)]+)|(?:{signatures})[a-zA-Z0-9+/]{{24,}}={{0,2}}"#
-        ))
-        .unwrap()
-    })
+    DATA.get_or_init(|| Regex::new(&image_payload_pattern()).unwrap())
 }
 
 pub(crate) fn scrub_images(text: &str) -> std::borrow::Cow<'_, str> {
@@ -419,12 +458,52 @@ pub(crate) fn provider_log(text: &str) -> String {
 }
 
 pub(crate) fn redact_secrets(text: &str) -> String {
-    let redacted = replace_url_userinfo(&scrub_images(text));
-    let redacted = replace_authorization_headers(&redacted);
-    let redacted = replace_bearer_basic_tokens(&redacted);
-    let redacted = replace_secret_option_values(&redacted);
-    let redacted = replace_secret_key_values(&redacted);
-    replace_provider_tokens(&redacted)
+    redact_secrets_cow(text).into_owned()
+}
+
+fn redaction_precheck_set() -> &'static RegexSet {
+    static SET: OnceLock<RegexSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        RegexSet::new([
+            image_payload_pattern(),
+            URL_USERINFO_PATTERN.to_owned(),
+            AUTHORIZATION_HEADER_PATTERN.to_owned(),
+            BEARER_BASIC_PATTERN.to_owned(),
+            secret_option_value_pattern(),
+            transcript_secret_option_pattern(),
+            secret_key_quoted_value_pattern(),
+            secret_key_unquoted_value_pattern(),
+            PROVIDER_TOKEN_PATTERN.to_owned(),
+        ])
+        .expect("valid redaction regex set")
+    })
+}
+
+fn may_contain_json_image_envelope(text: &str) -> bool {
+    text.trim_start().starts_with(['{', '[']) && text.contains('"')
+}
+
+fn apply_cow_stage<'a>(current: Cow<'a, str>, transform: fn(&str) -> Cow<'_, str>) -> Cow<'a, str> {
+    match current {
+        Cow::Borrowed(text) => transform(text),
+        Cow::Owned(text) => match transform(&text) {
+            Cow::Borrowed(_) => Cow::Owned(text),
+            Cow::Owned(replacement) => Cow::Owned(replacement),
+        },
+    }
+}
+
+pub(crate) fn redact_secrets_cow(text: &str) -> Cow<'_, str> {
+    if !may_contain_json_image_envelope(text) && !redaction_precheck_set().is_match(text) {
+        return Cow::Borrowed(text);
+    }
+    let current = scrub_images(text);
+    let current = apply_cow_stage(current, replace_url_userinfo);
+    let current = apply_cow_stage(current, replace_authorization_headers);
+    let current = apply_cow_stage(current, replace_bearer_basic_tokens);
+    let current = apply_cow_stage(current, replace_secret_option_values);
+    let current = apply_cow_stage(current, replace_secret_key_values);
+    apply_cow_stage(current, replace_provider_tokens)
 }
 
 pub(crate) fn redact_command_args(args: &[String]) -> Vec<String> {
@@ -463,73 +542,70 @@ pub(crate) fn redact_command_text(text: &str) -> String {
 
 pub(crate) fn redact_transcript_text(text: &str) -> String {
     // A transcript body may contain many unrelated lines after the command.
+    if !may_contain_json_image_envelope(text) && !redaction_precheck_set().is_match(text) {
+        return text.to_owned();
+    }
+    let redacted = redact_secrets_cow(text);
     transcript_secret_option_regex()
-        .replace_all(&redact_secrets(text), |captures: &Captures<'_>| {
+        .replace_all(redacted.as_ref(), |captures: &Captures<'_>| {
             format!("{}{}", &captures[1], REDACTED)
         })
         .into_owned()
 }
 
-fn replace_url_userinfo(text: &str) -> String {
-    url_userinfo_regex()
-        .replace_all(text, |captures: &Captures<'_>| {
-            format!("{}{}@", &captures[1], REDACTED)
-        })
-        .into_owned()
+fn replace_url_userinfo(text: &str) -> Cow<'_, str> {
+    url_userinfo_regex().replace_all(text, |captures: &Captures<'_>| {
+        format!("{}{}@", &captures[1], REDACTED)
+    })
 }
 
-fn replace_authorization_headers(text: &str) -> String {
-    authorization_header_regex()
-        .replace_all(text, |captures: &Captures<'_>| {
-            format!(
-                "{}{}",
-                &captures[1],
-                redact_authorization_value(&captures[2])
-            )
-        })
-        .into_owned()
+fn replace_authorization_headers(text: &str) -> Cow<'_, str> {
+    authorization_header_regex().replace_all(text, |captures: &Captures<'_>| {
+        format!(
+            "{}{}",
+            &captures[1],
+            redact_authorization_value(&captures[2])
+        )
+    })
 }
 
-fn replace_bearer_basic_tokens(text: &str) -> String {
-    bearer_basic_regex()
-        .replace_all(text, |captures: &Captures<'_>| {
+fn replace_bearer_basic_tokens(text: &str) -> Cow<'_, str> {
+    bearer_basic_regex().replace_all(text, |captures: &Captures<'_>| {
+        format!("{}{}{}", &captures[1], &captures[2], REDACTED)
+    })
+}
+
+fn replace_secret_option_values(text: &str) -> Cow<'_, str> {
+    secret_option_value_regex().replace_all(text, |captures: &Captures<'_>| {
+        format!(
+            "{}{}{}{}",
+            &captures[1], &captures[2], &captures[3], REDACTED
+        )
+    })
+}
+
+fn replace_secret_key_values(text: &str) -> Cow<'_, str> {
+    let redacted = secret_key_quoted_value_regex().replace_all(text, |captures: &Captures<'_>| {
+        format!(
+            "{}{}{}{}{}",
+            &captures[1], &captures[2], &captures[3], REDACTED, &captures[5]
+        )
+    });
+    let replaced = secret_key_unquoted_value_regex()
+        .replace_all(redacted.as_ref(), |captures: &Captures<'_>| {
             format!("{}{}{}", &captures[1], &captures[2], REDACTED)
-        })
-        .into_owned()
+        });
+    match replaced {
+        Cow::Borrowed(_) => match redacted {
+            Cow::Borrowed(_) => Cow::Borrowed(text),
+            Cow::Owned(value) => Cow::Owned(value),
+        },
+        Cow::Owned(value) => Cow::Owned(value),
+    }
 }
 
-fn replace_secret_option_values(text: &str) -> String {
-    secret_option_value_regex()
-        .replace_all(text, |captures: &Captures<'_>| {
-            format!(
-                "{}{}{}{}",
-                &captures[1], &captures[2], &captures[3], REDACTED
-            )
-        })
-        .into_owned()
-}
-
-fn replace_secret_key_values(text: &str) -> String {
-    let redacted = secret_key_quoted_value_regex()
-        .replace_all(text, |captures: &Captures<'_>| {
-            format!(
-                "{}{}{}{}{}",
-                &captures[1], &captures[2], &captures[3], REDACTED, &captures[5]
-            )
-        })
-        .into_owned();
-
-    secret_key_unquoted_value_regex()
-        .replace_all(&redacted, |captures: &Captures<'_>| {
-            format!("{}{}{}", &captures[1], &captures[2], REDACTED)
-        })
-        .into_owned()
-}
-
-fn replace_provider_tokens(text: &str) -> String {
-    provider_token_regex()
-        .replace_all(text, REDACTED)
-        .into_owned()
+fn replace_provider_tokens(text: &str) -> Cow<'_, str> {
+    provider_token_regex().replace_all(text, REDACTED)
 }
 
 fn redact_authorization_value(value: &str) -> String {
@@ -601,86 +677,47 @@ fn secret_key_name_regex() -> &'static Regex {
 
 fn url_userinfo_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| Regex::new(r"(?i)\b(https?://)([^/?#\s@]+@)").expect("valid regex"))
+    REGEX.get_or_init(|| Regex::new(URL_USERINFO_PATTERN).expect("valid regex"))
 }
 
 fn authorization_header_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r"(?i)\b(Authorization\s*[:=]\s*)([^\r\n]*)").expect("valid regex")
-    })
+    REGEX.get_or_init(|| Regex::new(AUTHORIZATION_HEADER_PATTERN).expect("valid regex"))
 }
 
 fn bearer_basic_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r"(?i)\b(Bearer|Basic)(\s+)([A-Za-z0-9._~+/=-]{8,})").expect("valid regex")
-    })
+    REGEX.get_or_init(|| Regex::new(BEARER_BASIC_PATTERN).expect("valid regex"))
 }
 
 fn secret_option_value_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(&format!(
-            r#"(?i)(^|[\s,;])(-{{1,2}}[A-Za-z0-9_.-]*{})([:=])([^"'\s,;]+)"#,
-            SENSITIVE_KEY_PATTERN
-        ))
-        .expect("valid regex")
-    })
+    REGEX.get_or_init(|| Regex::new(&secret_option_value_pattern()).expect("valid regex"))
 }
 
 fn command_secret_option_prefix_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(&format!(
-            r#"(?i)(?:^|[^A-Za-z0-9_.-])-{{1,2}}[A-Za-z0-9_.-]*{}["']?(?:[:=]|\s+)"#,
-            SENSITIVE_KEY_PATTERN
-        ))
-        .expect("valid regex")
-    })
+    REGEX.get_or_init(|| Regex::new(&command_secret_option_prefix_pattern()).expect("valid regex"))
 }
 
 fn transcript_secret_option_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(&format!(
-            r"({})[^\r\n]*",
-            command_secret_option_prefix_regex().as_str()
-        ))
-        .expect("valid regex")
-    })
+    REGEX.get_or_init(|| Regex::new(&transcript_secret_option_pattern()).expect("valid regex"))
 }
 
 fn secret_key_quoted_value_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(&format!(
-            r#"(?i)(^|[^A-Za-z0-9_])((?:["']?)(?:[A-Za-z_][A-Za-z0-9_.-]*)?{}(?:["']?)\s*[:=]\s*)(["'])([^"'\r\n]*)(["'])"#,
-            SENSITIVE_KEY_PATTERN
-        ))
-        .expect("valid regex")
-    })
+    REGEX.get_or_init(|| Regex::new(&secret_key_quoted_value_pattern()).expect("valid regex"))
 }
 
 fn secret_key_unquoted_value_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(&format!(
-            r#"(?i)(^|[^A-Za-z0-9_])((?:["']?)(?:[A-Za-z_][A-Za-z0-9_.-]*)?{}(?:["']?)\s*[:=]\s*)([^"'\s,;]+)"#,
-            SENSITIVE_KEY_PATTERN
-        ))
-        .expect("valid regex")
-    })
+    REGEX.get_or_init(|| Regex::new(&secret_key_unquoted_value_pattern()).expect("valid regex"))
 }
 
 fn provider_token_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(
-            r"(?i)\b(?:github_pat_[A-Za-z0-9_]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}|lin_api_[A-Za-z0-9]{12,})\b",
-        )
-        .expect("valid regex")
-    })
+    REGEX.get_or_init(|| Regex::new(PROVIDER_TOKEN_PATTERN).expect("valid regex"))
 }
 
 #[cfg(test)]
@@ -839,5 +876,14 @@ mod tests {
     fn redact_normal_output_remains_unchanged() {
         let input = "commit 0123456789abcdef0123456789abcdef01234567\nstatus: all checks passed\n";
         assert_eq!(redact_secrets(input), input);
+    }
+
+    #[test]
+    fn redact_secrets_still_scrubs_json_image_envelopes_without_magic_header() {
+        let payload = "A".repeat(256);
+        let input = format!(r#"{{"type":"image","data":"{payload}"}}"#);
+        let redacted = redact_secrets(&input);
+        assert!(!redacted.contains(&payload), "{redacted}");
+        assert!(redacted.contains("[payload omitted]"), "{redacted}");
     }
 }

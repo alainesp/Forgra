@@ -193,6 +193,9 @@ pub(super) fn prompt_with_attachment_manifest(
     request: &HarnessRequest,
     prompt: String,
 ) -> Result<String> {
+    if request.image_attachments.is_empty() {
+        return Ok(prompt);
+    }
     let catalog = crate::prompt_catalog::PromptCatalog::load_for_target(&request.cwd)?;
     let image_attachments = request
         .image_attachments

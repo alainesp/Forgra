@@ -29,7 +29,9 @@ pub(crate) use context::{
     cat_file_batch_at_with_index, run_git_diff_paths_at, with_git_intent_sync,
 };
 pub use repo::GitRepo;
-pub(crate) use repo::{discover_forgra_state_root, managed_owner_for_git_root};
+pub(crate) use repo::{
+    discover_forgra_state_root, discover_forgra_state_root_with_repo, managed_owner_for_git_root,
+};
 pub(crate) use review::ReviewComparison;
 #[cfg(all(test, unix))]
 pub(crate) use status::parse_nul_terminated_paths;
@@ -43,8 +45,8 @@ pub(crate) use task_cwd::{
     ensure_task_process_cwd, existing_task_process_cwd, mirrored_task_process_cwd,
     task_target_relative_path,
 };
-pub(crate) use worktrees::worktree_inventory;
 pub use worktrees::{
     PooledWorktreeOwner, PooledWorktreeSlotInventory, TaskWorktreeInventory, WorktreeCounts,
     WorktreeInventory, WorktreePruneFailure, WorktreePruneReport, WorktreeSlotStatus,
 };
+pub(crate) use worktrees::{worktree_inventory, worktree_pool_has_any_lease};

@@ -453,17 +453,19 @@ impl TuiApp {
             tab.title = item.title.clone();
         }
         let inner_width = area.width.saturating_sub(2);
-        let text = backlog_detail_tab_text(tab, item, palette, options);
-        let text = soft_wrap_text(&text, inner_width);
+        let text = backlog_detail_tab_wrapped_text(tab, item, palette, options, inner_width);
         tab.scroll = tab.scroll.min(text.lines.len().saturating_sub(1));
         frame.render_widget(
-            Paragraph::new(text)
-                .block(focused_panel_block(
-                    "read-only backlog",
-                    pane_focused,
-                    palette,
-                ))
-                .scroll((tab.scroll.min(u16::MAX as usize) as u16, 0)),
+            Paragraph::new(tasks::artifact_preview_viewport_text(
+                text.as_ref(),
+                tab.scroll,
+                area.height.saturating_sub(2),
+            ))
+            .block(focused_panel_block(
+                "read-only backlog",
+                pane_focused,
+                palette,
+            )),
             area,
         );
     }
@@ -608,26 +610,31 @@ fn backlog_metadata_display(item: &BacklogItem) -> String {
     format!("{}{}{}{}", item.workflow_id, source, labels, attachments)
 }
 
-fn backlog_detail_tab_text(
+fn backlog_detail_tab_wrapped_text(
     tab: &mut BacklogDetailTab,
     item: Option<&BacklogItem>,
     palette: ThemePalette,
     options: MarkdownPreviewOptions,
-) -> Text<'static> {
+    width: u16,
+) -> std::sync::Arc<Text<'static>> {
     let lines = backlog_detail_markdown_lines(tab.item_id, item);
     let key = markdown_preview_cache_key(&lines, palette, options);
-    if let Some(cache) = &tab.markdown_preview_cache
-        && cache.key == key
+    if !tab
+        .markdown_preview_cache
+        .as_ref()
+        .is_some_and(|cache| cache.key == key)
     {
-        return cache.preview.text.clone();
+        let preview = markdown_preview_text_with_source_map(&lines, palette, options);
+        tab.markdown_preview_cache = Some(MarkdownPreviewCache {
+            preview: preview.into(),
+            key,
+            wrapped: None,
+        });
     }
-    let preview = markdown_preview_text_with_source_map(&lines, palette, options);
-    let text = preview.text.clone();
-    tab.markdown_preview_cache = Some(MarkdownPreviewCache {
-        preview: preview.into(),
-        key,
-    });
-    text
+    tab.markdown_preview_cache
+        .as_mut()
+        .expect("backlog markdown preview cache populated")
+        .wrapped_text(width)
 }
 
 fn backlog_detail_tab_max_scroll(
@@ -637,8 +644,8 @@ fn backlog_detail_tab_max_scroll(
     options: MarkdownPreviewOptions,
     visible_width: usize,
 ) -> usize {
-    let text = backlog_detail_tab_text(tab, item, palette, options);
-    soft_wrap_text(&text, visible_width.min(usize::from(u16::MAX)) as u16)
+    let width = visible_width.min(usize::from(u16::MAX)) as u16;
+    backlog_detail_tab_wrapped_text(tab, item, palette, options, width)
         .lines
         .len()
         .saturating_sub(1)

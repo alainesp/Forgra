@@ -500,7 +500,7 @@ pub(super) fn codex_session_stub(title: &str) -> CodexSessionTab {
         restoring_history: false,
         transcript_only: false,
         history_error: None,
-        semantic_transcript: Vec::new(),
+        semantic_transcript: BoundedSemanticBuffer::new(),
         semantic_transcript_version: 0,
         turn_body_bytes: 0,
         semantic_overflow: SemanticOverflowStats::default(),

@@ -86,6 +86,70 @@ fn send_wake(signal: WakeSignal) {
     let _ = signal.tx.send(signal.message);
 }
 
+type DelayedWakeJob = Box<dyn FnOnce() + Send>;
+
+struct DelayedWakeQueue {
+    state: std::sync::Mutex<Vec<(Instant, DelayedWakeJob)>>,
+    condvar: std::sync::Condvar,
+}
+
+impl DelayedWakeQueue {
+    fn run(self: std::sync::Arc<Self>) {
+        loop {
+            let mut jobs = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
+            if let Some(index) = jobs.iter().position(|(deadline, _)| *deadline <= now) {
+                let (_, job) = jobs.swap_remove(index);
+                drop(jobs);
+                job();
+                continue;
+            }
+            let Some(next) = jobs.iter().map(|(deadline, _)| *deadline).min() else {
+                let _guard = self
+                    .condvar
+                    .wait(jobs)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                continue;
+            };
+            let wait = next.saturating_duration_since(now);
+            let _ = self
+                .condvar
+                .wait_timeout(jobs, wait)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+fn schedule_delayed_wake(delay: Duration, job: impl FnOnce() + Send + 'static) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            tokio::time::sleep(delay).await;
+            job();
+        });
+        return;
+    }
+    static QUEUE: std::sync::OnceLock<std::sync::Arc<DelayedWakeQueue>> =
+        std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let queue = std::sync::Arc::new(DelayedWakeQueue {
+            state: std::sync::Mutex::new(Vec::new()),
+            condvar: std::sync::Condvar::new(),
+        });
+        let worker = queue.clone();
+        std::thread::spawn(move || worker.run());
+        queue
+    });
+    queue
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((Instant::now() + delay, Box::new(job)));
+    queue.condvar.notify_one();
+}
+
 fn push_coalesced<T>(
     buffer: &Arc<Mutex<T>>,
     push: impl FnOnce(&mut T),
@@ -112,8 +176,7 @@ fn push_coalesced<T>(
     }
     if schedule {
         let buffer = buffer.clone();
-        thread::spawn(move || {
-            thread::sleep(OUTPUT_COALESCE_INTERVAL);
+        schedule_delayed_wake(OUTPUT_COALESCE_INTERVAL, move || {
             let ready = {
                 let Ok(mut buffer) = buffer.lock() else {
                     return;
@@ -132,7 +195,7 @@ pub(super) struct BoundedOutputBuffer {
     tab_id: u64,
     transcript_path: Utf8PathBuf,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
-    bytes: Vec<u8>,
+    bytes: VecDeque<u8>,
     pending_status_queries: usize,
     pending_overflow_bytes: usize,
     pending_overflow_chunks: usize,
@@ -157,7 +220,7 @@ impl BoundedOutputBuffer {
             tab_id,
             transcript_path,
             app_tx,
-            bytes: Vec::new(),
+            bytes: VecDeque::new(),
             pending_status_queries: 0,
             pending_overflow_bytes: 0,
             pending_overflow_chunks: 0,
@@ -173,7 +236,7 @@ impl BoundedOutputBuffer {
         self.pending_status_queries = self
             .pending_status_queries
             .saturating_add(count_cursor_position_queries(bytes));
-        self.bytes.extend_from_slice(bytes);
+        self.bytes.extend(bytes);
         self.trim_to_cap();
     }
 
@@ -193,7 +256,7 @@ impl BoundedOutputBuffer {
             self.pending_overflow_bytes = 0;
             self.pending_overflow_chunks = 0;
         }
-        bytes.append(&mut self.bytes);
+        bytes.extend(self.bytes.drain(..));
         let status_query_count = std::mem::take(&mut self.pending_status_queries);
         OutputBufferDrain {
             bytes,
@@ -206,7 +269,7 @@ impl BoundedOutputBuffer {
             return;
         }
         let drop_len = self.bytes.len().saturating_sub(self.cap_bytes);
-        self.bytes.drain(0..drop_len);
+        drop(self.bytes.drain(..drop_len));
         self.pending_overflow_bytes = self.pending_overflow_bytes.saturating_add(drop_len);
         self.pending_overflow_chunks = self.pending_overflow_chunks.saturating_add(1);
     }

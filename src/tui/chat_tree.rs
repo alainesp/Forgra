@@ -1472,13 +1472,16 @@ fn reconcile_transfer(
 }
 
 impl Switcher {
-    pub fn restore(root: &Utf8Path) -> Result<Self> {
+    pub fn restore_with_repo(root: &Utf8Path, repo: Option<&GitRepo>) -> Result<Self> {
         let dir = root.join(".forgra/chat-worktrees");
         let mut state = Self::default();
         if !dir.try_exists()? {
             return Ok(state);
         }
-        let repo = GitRepo::require(root)?;
+        let repo = match repo {
+            Some(repo) => repo.clone(),
+            None => GitRepo::require(root)?,
+        };
         let operations = dir.join("operations");
         if operations.try_exists()? {
             for entry in std::fs::read_dir(operations)? {

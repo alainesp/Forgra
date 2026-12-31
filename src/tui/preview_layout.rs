@@ -4,11 +4,27 @@ use super::*;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 pub(super) const INLINE: u64 = 256 * 1024;
+
 type Work = Box<dyn FnOnce() + Send>;
 
+pub(super) fn spawn_blocking(work: impl FnOnce() + Send + 'static) {
+    let work: Work = Box::new(work);
+    if let Err(work) = try_enqueue(work) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(work);
+        } else {
+            std::thread::spawn(work);
+        }
+    }
+}
+
 fn enqueue(work: Work) -> bool {
+    try_enqueue(work).is_ok()
+}
+
+fn try_enqueue(work: Work) -> std::result::Result<(), Work> {
     static POOL: OnceLock<mpsc::SyncSender<Work>> = OnceLock::new();
-    POOL.get_or_init(|| {
+    let pool = POOL.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<Work>(8);
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..2 {
@@ -23,9 +39,11 @@ fn enqueue(work: Work) -> bool {
             });
         }
         tx
-    })
-    .try_send(work)
-    .is_ok()
+    });
+    match pool.try_send(work) {
+        Ok(()) => Ok(()),
+        Err(mpsc::TrySendError::Full(work) | mpsc::TrySendError::Disconnected(work)) => Err(work),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +130,7 @@ impl<K: PartialEq, T: Send + 'static> Job<K, T> {
             if let Some(slot) = slot.upgrade() {
                 *slot.lock().unwrap() = Some(result);
             }
+            super::terminal::wake_active_event_loop();
         })) {
             self.key = Some(key);
         }

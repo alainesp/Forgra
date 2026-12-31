@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -364,7 +365,7 @@ impl PromptCatalog {
     pub(crate) fn compiled_ask_snapshot() -> Result<PromptSnapshot> {
         let catalog = Self {
             owner_root: Utf8PathBuf::new(),
-            definitions: compiled_definitions()?,
+            definitions: compiled_definitions()?.clone(),
             overrides: PromptOverridesFile::default(),
             raw_overrides: BTreeMap::new(),
             invalid_overrides: BTreeMap::new(),
@@ -381,7 +382,7 @@ impl PromptCatalog {
     }
 
     pub fn load_from_owner(owner_root: &Utf8Path) -> Result<Self> {
-        let mut definitions = compiled_definitions()?;
+        let mut definitions = compiled_definitions()?.clone();
         for definition in configured_automation_definitions(owner_root) {
             if definitions
                 .insert(definition.id.clone(), definition)
@@ -1347,15 +1348,22 @@ fn referenced_variables(nodes: &[TemplateNode]) -> BTreeSet<String> {
     variables
 }
 
-fn compiled_definitions() -> Result<BTreeMap<String, PromptDefinition>> {
-    let mut definitions = BTreeMap::new();
-    for definition in static_definitions() {
-        let id = definition.id.clone();
-        if definitions.insert(id.clone(), definition).is_some() {
-            bail!("duplicate prompt definition id '{id}'");
+fn compiled_definitions() -> Result<&'static BTreeMap<String, PromptDefinition>> {
+    static CACHE: OnceLock<std::result::Result<BTreeMap<String, PromptDefinition>, String>> =
+        OnceLock::new();
+    match CACHE.get_or_init(|| {
+        let mut definitions = BTreeMap::new();
+        for definition in static_definitions() {
+            let id = definition.id.clone();
+            if definitions.insert(id.clone(), definition).is_some() {
+                return Err(format!("duplicate prompt definition id '{id}'"));
+            }
         }
+        Ok(definitions)
+    }) {
+        Ok(definitions) => Ok(definitions),
+        Err(message) => bail!("{message}"),
     }
-    Ok(definitions)
 }
 
 #[derive(Clone, Copy)]

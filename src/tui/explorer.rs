@@ -196,9 +196,20 @@ fn explorer_index_entry_visible(
 impl TuiApp {
     pub(super) fn render_explorer_panel(&mut self, frame: &mut Frame<'_>, area: Rect) {
         self.layout.explorer_row_hits.clear();
-        let items = self
-            .explorer
-            .rows
+        if !self.explorer_git_status_index.matches(&self.git_status) {
+            self.explorer_git_status_index.rebuild(&self.git_status);
+        }
+        let visible_rows = area.height.saturating_sub(2) as usize;
+        let total_rows = self.explorer.rows.len();
+        let selected = self.explorer.selected.min(total_rows.saturating_sub(1));
+        let start = if visible_rows == 0 || selected < visible_rows {
+            0
+        } else {
+            selected + 1 - visible_rows
+        };
+        let end = start.saturating_add(visible_rows).min(total_rows);
+        let git_base = self.git_base_dir();
+        let items = self.explorer.rows[start..end]
             .iter()
             .map(|row| {
                 let marker = explorer_marker(row, self.icon_mode);
@@ -211,7 +222,7 @@ impl TuiApp {
                 );
                 let suffix = if row.is_dir { "/" } else { "" };
                 let indent = "  ".repeat(row.depth);
-                let status = explorer_row_status(self.git_base_dir(), row, &self.git_status);
+                let status = self.explorer_git_status_index.status(git_base, row);
                 ListItem::new(Line::from(vec![
                     Span::raw(format!("{indent}{marker}")),
                     icon,
@@ -220,16 +231,15 @@ impl TuiApp {
                 .style(git_status_style(status, self.palette))
             })
             .collect::<Vec<_>>();
-        let visible_rows = area.height.saturating_sub(2) as usize;
-        for index in 0..self.explorer.rows.len().min(visible_rows) {
+        for (offset, index) in (start..end).enumerate() {
             self.layout.explorer_row_hits.push(RowHit {
                 index,
-                y: area.y.saturating_add(1 + index as u16),
+                y: area.y.saturating_add(1 + offset as u16),
             });
         }
         let mut state = ListState::default();
         if !items.is_empty() {
-            state.select(Some(self.explorer.selected.min(items.len() - 1)));
+            state.select(Some(selected.saturating_sub(start).min(items.len() - 1)));
         }
         let list = List::new(if items.is_empty() {
             vec![ListItem::new("No files found")]
@@ -284,6 +294,10 @@ impl TuiApp {
             return;
         }
         let text = if let Some(wrapped) = cached_inline_source_wrapped(file, palette, inner_width) {
+            wrapped
+        } else if let Some(wrapped) =
+            cached_inline_markdown_wrapped(file, palette, options, inner_width)
+        {
             wrapped
         } else {
             let render_text = file_tab_render_text(file, palette, options);
@@ -878,30 +892,44 @@ fn file_tab_preview_lines(file: &FileTab) -> Option<&[String]> {
     None
 }
 
+fn ensure_markdown_preview_cache(
+    file: &mut FileTab,
+    palette: ThemePalette,
+    options: MarkdownPreviewOptions,
+) -> Option<&mut MarkdownPreviewCache> {
+    let lines = file_tab_preview_lines(file)?;
+    let key = markdown_preview_cache_key(lines, palette, options);
+    if !file
+        .markdown_preview_cache
+        .as_ref()
+        .is_some_and(|cache| cache.key == key)
+    {
+        let preview = markdown_preview_text_with_source_map(lines, palette, options);
+        file.markdown_preview_cache = Some(MarkdownPreviewCache {
+            preview: preview.into(),
+            key,
+            wrapped: None,
+        });
+    }
+    file.markdown_preview_cache.as_mut()
+}
+
+fn cached_inline_markdown_wrapped(
+    file: &mut FileTab,
+    palette: ThemePalette,
+    options: MarkdownPreviewOptions,
+    width: u16,
+) -> Option<std::sync::Arc<Text<'static>>> {
+    Some(ensure_markdown_preview_cache(file, palette, options)?.wrapped_text(width))
+}
+
 fn cached_markdown_preview_text(
     file: &mut FileTab,
     palette: ThemePalette,
     options: MarkdownPreviewOptions,
 ) -> Text<'static> {
-    let (key, preview) = {
-        let Some(lines) = file_tab_preview_lines(file) else {
-            return Text::from("");
-        };
-        let key = markdown_preview_cache_key(lines, palette, options);
-        if let Some(cache) = &file.markdown_preview_cache
-            && cache.key == key
-        {
-            return cache.preview.text.clone();
-        }
-        let preview = markdown_preview_text_with_source_map(lines, palette, options);
-        (key, preview)
-    };
-    let text = preview.text.clone();
-    file.markdown_preview_cache = Some(MarkdownPreviewCache {
-        preview: preview.into(),
-        key,
-    });
-    text
+    ensure_markdown_preview_cache(file, palette, options)
+        .map_or_else(|| Text::from(""), |cache| cache.preview.text.clone())
 }
 
 pub(super) fn build_explorer_rows(
@@ -1074,6 +1102,9 @@ pub(super) fn file_tab_max_scroll(
     }
     let width = visible_width.min(usize::from(u16::MAX)) as u16;
     if let Some(wrapped) = cached_inline_source_wrapped(file, palette, width) {
+        return wrapped.lines.len().saturating_sub(1);
+    }
+    if let Some(wrapped) = cached_inline_markdown_wrapped(file, palette, options, width) {
         return wrapped.lines.len().saturating_sub(1);
     }
     let render_text = file_tab_render_text(file, palette, options);

@@ -58,7 +58,7 @@ pub use self::records::{
     StepUserAnswerKind, TaskHistoryEvent, TestRework,
 };
 pub(crate) use self::rework::reset_rework_descendants;
-pub(crate) use self::store::TaskExecutionLock;
+pub(crate) use self::store::{ActiveTranscriptAppender, TaskExecutionLock};
 pub use self::store::{ArtifactStore, ExecutionArtifactStore};
 #[cfg(test)]
 pub(crate) use self::transcript::TRANSCRIPT_CONTEXT_COMPACTION_BODY;

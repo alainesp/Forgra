@@ -53,6 +53,214 @@ pub(in crate::tui) struct ProjectionRefreshOutcome {
     pub(in crate::tui) follow_up: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProjectionFileStamp {
+    path: String,
+    kind: u8,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DomainSignature {
+    stamps: Vec<ProjectionFileStamp>,
+    context: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct ProjectionSignatures {
+    task_dashboard: Option<DomainSignature>,
+    queue: Option<DomainSignature>,
+    connector_config: Option<DomainSignature>,
+    pub(in crate::tui) project: Option<u64>,
+}
+
+fn collect_tree_signature(
+    root: &Utf8Path,
+    relative: &str,
+    depth: usize,
+    stamps: &mut Vec<ProjectionFileStamp>,
+) {
+    let Ok(read_dir) = fs::read_dir(root) else {
+        stamps.push(ProjectionFileStamp {
+            path: format!("{relative}:missing"),
+            kind: 0,
+            len: 0,
+            modified: None,
+        });
+        return;
+    };
+    let mut entries = read_dir.flatten().collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child_relative = format!("{relative}/{name}");
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            stamps.push(ProjectionFileStamp {
+                path: child_relative,
+                kind: 0,
+                len: 0,
+                modified: None,
+            });
+            continue;
+        };
+        let kind = if metadata.file_type().is_symlink() {
+            3
+        } else if metadata.is_dir() {
+            1
+        } else {
+            2
+        };
+        stamps.push(ProjectionFileStamp {
+            path: child_relative,
+            kind,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        });
+        if kind == 1 && depth > 0 {
+            let child = Utf8PathBuf::from_path_buf(path).unwrap_or_default();
+            if !child.as_str().is_empty() {
+                collect_tree_signature(&child, &format!("{relative}/{name}"), depth - 1, stamps);
+            }
+        }
+    }
+}
+
+fn stamp_signature(stamps: Vec<ProjectionFileStamp>, context: u64) -> DomainSignature {
+    DomainSignature { stamps, context }
+}
+
+fn file_stamp(path: &Utf8Path, label: &str) -> ProjectionFileStamp {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => ProjectionFileStamp {
+            path: label.to_owned(),
+            kind: if metadata.is_dir() { 1 } else { 2 },
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        },
+        Err(_) => ProjectionFileStamp {
+            path: label.to_owned(),
+            kind: 0,
+            len: 0,
+            modified: None,
+        },
+    }
+}
+
+fn queue_projection_signature(base: &Utf8Path) -> DomainSignature {
+    let mut stamps = vec![file_stamp(
+        &base.join(".forgra/queue/state.json"),
+        "queue/state.json",
+    )];
+    collect_tree_signature(
+        &base.join(".forgra/queue/items"),
+        "queue/items",
+        1,
+        &mut stamps,
+    );
+    collect_tree_signature(
+        &base.join(".forgra/queue/logs"),
+        "queue/logs",
+        1,
+        &mut stamps,
+    );
+    stamp_signature(stamps, 0)
+}
+
+fn connector_config_signature(base: &Utf8Path) -> DomainSignature {
+    let stamps = vec![
+        file_stamp(&base.join(".forgra/tui.json"), "tui.json"),
+        file_stamp(&base.join(".forgra/config.json"), "config.json"),
+    ];
+    stamp_signature(stamps, 0)
+}
+
+pub(in crate::tui) fn project_refresh_signature(
+    state_dir: &Utf8Path,
+    explorer_root: &Utf8Path,
+    explorer_visible: bool,
+    explorer_expanded: &BTreeSet<Utf8PathBuf>,
+    workflow_target_git_root: Option<&Utf8Path>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    explorer_visible.hash(&mut hasher);
+    workflow_target_git_root
+        .map(Utf8Path::as_str)
+        .hash(&mut hasher);
+    for path in explorer_expanded {
+        path.as_str().hash(&mut hasher);
+    }
+    // Backlog reads only `.forgra/tasks/<id>/metadata.json` (depth 1).
+    let tasks_dir = tasks_root(state_dir);
+    let mut task_stamps = Vec::new();
+    if let Ok(read_dir) = fs::read_dir(&tasks_dir) {
+        let mut entries = read_dir.flatten().collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let metadata_path = tasks_dir.join(&name).join("metadata.json");
+            task_stamps.push(file_stamp(&metadata_path, &name));
+        }
+    }
+    task_stamps.hash(&mut hasher);
+    let mut worktrees = Vec::new();
+    collect_tree_signature(
+        &state_dir.join(".forgra/worktrees"),
+        "worktrees",
+        1,
+        &mut worktrees,
+    );
+    worktrees.hash(&mut hasher);
+    file_stamp(&state_dir.join(".forgra/tui.json"), "state/tui.json").hash(&mut hasher);
+    file_stamp(&state_dir.join(".forgra/config.json"), "state/config.json").hash(&mut hasher);
+    if let Some(target_root) = workflow_target_git_root {
+        file_stamp(&target_root.join(".forgra/tui.json"), "target/tui.json").hash(&mut hasher);
+        file_stamp(
+            &target_root.join(".forgra/config.json"),
+            "target/config.json",
+        )
+        .hash(&mut hasher);
+    }
+    if explorer_visible {
+        // Inspect only immediate entries of the explorer root and explicitly
+        // expanded directories so unexpanded trees like target/ or node_modules/
+        // are never traversed.
+        let mut explorer = Vec::new();
+        collect_tree_signature(explorer_root, "explorer", 0, &mut explorer);
+        for expanded in explorer_expanded {
+            collect_tree_signature(expanded, expanded.as_str(), 0, &mut explorer);
+        }
+        explorer.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn task_dashboard_projection_signature(base: &Utf8Path, context: u64) -> DomainSignature {
+    let mut stamps = Vec::new();
+    collect_tree_signature(&base.join(".forgra/tasks"), "tasks", 4, &mut stamps);
+    collect_tree_signature(&base.join(".forgra/sessions"), "sessions", 2, &mut stamps);
+    collect_tree_signature(
+        &base.join(".forgra/queue/items"),
+        "queue/items",
+        1,
+        &mut stamps,
+    );
+    stamps.push(file_stamp(
+        &base.join(".forgra/queue/state.json"),
+        "queue/state.json",
+    ));
+    stamps.push(file_stamp(
+        &base.join(".forgra/tui-model-catalog.json"),
+        "tui-model-catalog.json",
+    ));
+    stamps.push(file_stamp(&base.join(".forgra/config.json"), "config.json"));
+    stamps.push(file_stamp(&base.join(".forgra/tui.json"), "tui.json"));
+    stamp_signature(stamps, context)
+}
+
 impl<T: Default> Default for ProjectionStore<T> {
     fn default() -> Self {
         Self {
@@ -131,6 +339,21 @@ impl<T> ProjectionStore<T> {
         self.loading = true;
         self.refresh_again = false;
         Some(self.generation)
+    }
+
+    /// Completes a worker generation that found no change without publishing.
+    pub(in crate::tui) fn finish_unchanged(&mut self, generation: u64) -> bool {
+        if !self.loading {
+            return false;
+        }
+        self.loading = false;
+        let stale = generation != self.generation;
+        if !stale {
+            self.warning = None;
+        }
+        let refresh_again = stale || self.refresh_again;
+        self.refresh_again = false;
+        refresh_again
     }
 
     /// Publishes a worker result if it still belongs to the current generation.
@@ -1517,8 +1740,7 @@ pub(in crate::tui) struct QueueProjectionSnapshot {
 pub(in crate::tui) fn load_queue_projection(base: &Utf8Path) -> Result<QueueProjectionSnapshot> {
     record_projection_load();
     let store = QueueStore::new(base.to_path_buf());
-    let state = store.read_state().unwrap_or_default();
-    let items = store.list_items()?;
+    let (state, items) = store.list_items_with_state()?;
     let eligible = queue_work_eligible(&items, &state);
     Ok(QueueProjectionSnapshot {
         items,
@@ -1621,7 +1843,6 @@ impl TuiApp {
         app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
     ) {
         self.task_dashboard_projection.invalidate();
-        self.dashboard_frame_cache.clear();
         if let Some(app_tx) = app_tx {
             self.start_task_dashboard_projection_worker(app_tx);
         }
@@ -1632,7 +1853,6 @@ impl TuiApp {
         app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
     ) {
         self.queue_projection.invalidate();
-        self.dashboard_frame_cache.clear();
         if let Some(app_tx) = app_tx {
             self.start_queue_projection_worker(app_tx);
         }
@@ -1733,15 +1953,53 @@ impl TuiApp {
             .map(|r| r.metadata.id)
             .collect::<Vec<_>>();
         let finishes = self.pending_finishes.clone();
+        let signatures = self.projection_signatures.clone();
+        let context = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for request in &output_requests {
+                request.tab_id.hash(&mut hasher);
+                request.task_id.hash(&mut hasher);
+                for step in &request.expanded_steps {
+                    step.hash(&mut hasher);
+                }
+            }
+            for (id, path) in &previews {
+                id.hash(&mut hasher);
+                path.as_str().hash(&mut hasher);
+            }
+            for finish in &finishes {
+                finish.task_id.hash(&mut hasher);
+                finish.status.hash(&mut hasher);
+            }
+            for id in &groups {
+                id.hash(&mut hasher);
+            }
+            hasher.finish()
+        };
         let tx = app_tx.clone();
         tokio::spawn(async move {
             let snapshot_base = base.clone();
             let result = tokio::task::spawn_blocking(move || {
+                let groups_empty = groups.is_empty();
                 for id in groups {
                     crate::task_runner::plan_subtasks::reconcile(&snapshot_base, id)
                         .map_err(|e| format!("{e:#}"))?;
                 }
-                load_task_dashboard_snapshot(
+                let signature = groups_empty
+                    .then(|| task_dashboard_projection_signature(&snapshot_base, context));
+                if let Some(signature) = &signature {
+                    let unchanged = {
+                        let guard = signatures
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.task_dashboard.as_ref() == Some(signature)
+                    };
+                    if unchanged {
+                        return Ok(None);
+                    }
+                }
+                let loaded = load_task_dashboard_snapshot(
                     &snapshot_base,
                     recent_cache,
                     audit_cache,
@@ -1802,25 +2060,60 @@ impl TuiApp {
                     }
                     Box::new(snapshot)
                 })
-                .map_err(|error| format!("{error:#}"))
+                .map_err(|error| format!("{error:#}"))?;
+                if let Some(signature) = signature {
+                    signatures
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .task_dashboard = Some(signature);
+                }
+                Ok(Some(loaded))
             })
             .await
             .map_err(|error| format!("{error:#}"))
             .and_then(|result| result);
             let blocked = result
-                .iter()
-                .flat_map(|snapshot| &snapshot.tasks)
-                .filter(|task| {
-                    owns_workspace
-                        && crate::task_runner::blocked_worktree::needs_reconciliation(
-                            &task.metadata,
-                        )
+                .as_ref()
+                .ok()
+                .and_then(|snapshot| snapshot.as_ref())
+                .map(|snapshot| {
+                    snapshot
+                        .tasks
+                        .iter()
+                        .filter(|task| {
+                            owns_workspace
+                                && crate::task_runner::blocked_worktree::needs_reconciliation(
+                                    &task.metadata,
+                                )
+                        })
+                        .map(|task| task.metadata.id)
+                        .collect::<Vec<_>>()
                 })
-                .map(|task| task.metadata.id)
-                .collect::<Vec<_>>();
-            let _ = tx.send(TuiMessage::Projection(
-                TuiProjectionMessage::TaskDashboard { generation, result },
-            ));
+                .unwrap_or_default();
+            match result {
+                Ok(Some(snapshot)) => {
+                    let _ = tx.send(TuiMessage::Projection(
+                        TuiProjectionMessage::TaskDashboard {
+                            generation,
+                            result: Ok(snapshot),
+                        },
+                    ));
+                }
+                Ok(None) => {
+                    let _ = tx.send(TuiMessage::Projection(TuiProjectionMessage::Unchanged {
+                        generation,
+                        domain: super::messages::ProjectionDomain::TaskDashboard,
+                    }));
+                }
+                Err(error) => {
+                    let _ = tx.send(TuiMessage::Projection(
+                        TuiProjectionMessage::TaskDashboard {
+                            generation,
+                            result: Err(error),
+                        },
+                    ));
+                }
+            }
             if !blocked.is_empty() {
                 let _ = tokio::task::spawn_blocking(move || {
                     for id in blocked {
@@ -1849,18 +2142,50 @@ impl TuiApp {
             return false;
         };
         let base = self.state_dir.clone();
+        let signatures = self.projection_signatures.clone();
         let tx = app_tx.clone();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                load_queue_projection(&base).map_err(|error| format!("{error:#}"))
+                let signature = queue_projection_signature(&base);
+                {
+                    let guard = signatures
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.queue.as_ref() == Some(&signature) {
+                        return Ok(None);
+                    }
+                }
+                let snapshot =
+                    load_queue_projection(&base).map_err(|error| format!("{error:#}"))?;
+                signatures
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .queue = Some(signature);
+                Ok(Some(snapshot))
             })
             .await
             .map_err(|error| format!("{error:#}"))
             .and_then(|result| result);
-            let _ = tx.send(TuiMessage::Projection(TuiProjectionMessage::Queue {
-                generation,
-                result,
-            }));
+            match result {
+                Ok(Some(snapshot)) => {
+                    let _ = tx.send(TuiMessage::Projection(TuiProjectionMessage::Queue {
+                        generation,
+                        result: Ok(snapshot),
+                    }));
+                }
+                Ok(None) => {
+                    let _ = tx.send(TuiMessage::Projection(TuiProjectionMessage::Unchanged {
+                        generation,
+                        domain: super::messages::ProjectionDomain::Queue,
+                    }));
+                }
+                Err(error) => {
+                    let _ = tx.send(TuiMessage::Projection(TuiProjectionMessage::Queue {
+                        generation,
+                        result: Err(error),
+                    }));
+                }
+            }
         });
         true
     }
@@ -1876,17 +2201,54 @@ impl TuiApp {
             return false;
         };
         let base = self.state_dir.clone();
+        let signatures = self.projection_signatures.clone();
         let tx = app_tx.clone();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                load_connector_config_projection(&base).map_err(|error| format!("{error:#}"))
+                let signature = connector_config_signature(&base);
+                {
+                    let guard = signatures
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.connector_config.as_ref() == Some(&signature) {
+                        return Ok(None);
+                    }
+                }
+                let projection = load_connector_config_projection(&base)
+                    .map_err(|error| format!("{error:#}"))?;
+                signatures
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .connector_config = Some(signature);
+                Ok(Some(projection))
             })
             .await
             .map_err(|error| format!("{error:#}"))
             .and_then(|result| result);
-            let _ = tx.send(TuiMessage::Projection(
-                TuiProjectionMessage::ConnectorConfig { generation, result },
-            ));
+            match result {
+                Ok(Some(projection)) => {
+                    let _ = tx.send(TuiMessage::Projection(
+                        TuiProjectionMessage::ConnectorConfig {
+                            generation,
+                            result: Ok(projection),
+                        },
+                    ));
+                }
+                Ok(None) => {
+                    let _ = tx.send(TuiMessage::Projection(TuiProjectionMessage::Unchanged {
+                        generation,
+                        domain: super::messages::ProjectionDomain::ConnectorConfig,
+                    }));
+                }
+                Err(error) => {
+                    let _ = tx.send(TuiMessage::Projection(
+                        TuiProjectionMessage::ConnectorConfig {
+                            generation,
+                            result: Err(error),
+                        },
+                    ));
+                }
+            }
         });
         true
     }
@@ -2037,6 +2399,51 @@ impl TuiApp {
         app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
     ) {
         match message {
+            TuiProjectionMessage::Unchanged { generation, domain } => match domain {
+                super::messages::ProjectionDomain::TaskDashboard => {
+                    let follow_up = self.task_dashboard_projection.finish_unchanged(generation);
+                    if self.task_dashboard_projection.warning().is_none()
+                        && self.task_dashboard_projection.is_loaded()
+                    {
+                        self.projection_warning = None;
+                    }
+                    if follow_up {
+                        self.projection_signatures
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .task_dashboard = None;
+                        if let Some(app_tx) = app_tx {
+                            self.start_task_dashboard_projection_worker(app_tx);
+                        }
+                    }
+                }
+                super::messages::ProjectionDomain::Queue => {
+                    let follow_up = self.queue_projection.finish_unchanged(generation);
+                    if follow_up {
+                        self.projection_signatures
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .queue = None;
+                        if let Some(app_tx) = app_tx {
+                            self.start_queue_projection_worker(app_tx);
+                        }
+                    }
+                }
+                super::messages::ProjectionDomain::ConnectorConfig => {
+                    let follow_up = self
+                        .connector_config_projection
+                        .finish_unchanged(generation);
+                    if follow_up {
+                        self.projection_signatures
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .connector_config = None;
+                        if let Some(app_tx) = app_tx {
+                            self.start_connector_config_projection_worker(app_tx);
+                        }
+                    }
+                }
+            },
             TuiProjectionMessage::Charts { generation, result } => {
                 self.publish_charts(generation, result)
             }
@@ -2104,10 +2511,14 @@ impl TuiApp {
                 } else if self.task_dashboard_projection.is_loaded() {
                     self.projection_warning = None;
                 }
-                if outcome.follow_up
-                    && let Some(app_tx) = app_tx
-                {
-                    self.start_task_dashboard_projection_worker(app_tx);
+                if outcome.follow_up {
+                    self.projection_signatures
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .task_dashboard = None;
+                    if let Some(app_tx) = app_tx {
+                        self.start_task_dashboard_projection_worker(app_tx);
+                    }
                 }
             }
             TuiProjectionMessage::Queue { generation, result } => {
@@ -2126,20 +2537,28 @@ impl TuiApp {
                 if let Some(error) = self.queue_projection.warning() {
                     self.queue_warning = Some(format!("Queue projection refresh failed: {error}"));
                 }
-                if outcome.follow_up
-                    && let Some(app_tx) = app_tx
-                {
-                    self.start_queue_projection_worker(app_tx);
+                if outcome.follow_up {
+                    self.projection_signatures
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .queue = None;
+                    if let Some(app_tx) = app_tx {
+                        self.start_queue_projection_worker(app_tx);
+                    }
                 }
             }
             TuiProjectionMessage::ConnectorConfig { generation, result } => {
                 let outcome = self
                     .connector_config_projection
                     .finish_refresh(generation, result);
-                if outcome.follow_up
-                    && let Some(app_tx) = app_tx
-                {
-                    self.start_connector_config_projection_worker(app_tx);
+                if outcome.follow_up {
+                    self.projection_signatures
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .connector_config = None;
+                    if let Some(app_tx) = app_tx {
+                        self.start_connector_config_projection_worker(app_tx);
+                    }
                 }
             }
             TuiProjectionMessage::RepositoryIndex {
@@ -2466,5 +2885,50 @@ mod tests {
         assert!(store.finish_refresh(recovered, Ok(vec![8])).published);
         assert_eq!(store.snapshot().as_slice(), &[8]);
         assert_eq!(store.warning(), None);
+    }
+
+    #[test]
+    fn unchanged_projection_completion_preserves_published_generation_and_follows_up_on_invalidation()
+     {
+        let mut store = ProjectionStore::<Vec<u8>>::default();
+        let first = store.begin_refresh().unwrap();
+        assert!(store.finish_refresh(first, Ok(vec![1])).published);
+        assert_eq!(store.published_generation(), first);
+
+        // Unchanged completion does not advance published_generation or request follow-up.
+        store.invalidate();
+        let second = store.begin_refresh().unwrap();
+        assert!(!store.finish_unchanged(second));
+        assert_eq!(store.published_generation(), first);
+        assert_eq!(store.snapshot().as_slice(), &[1]);
+
+        // An invalidation arriving while a refresh is in-flight triggers a follow-up even on unchanged.
+        store.invalidate();
+        let third = store.begin_refresh().unwrap();
+        store.invalidate();
+        assert!(store.finish_unchanged(third));
+        assert_eq!(store.published_generation(), first);
+    }
+
+    #[test]
+    fn project_refresh_signature_ignores_unexpanded_subdirectories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let target_nested = root.join("target").join("debug").join("deps");
+        let expanded_dir = root.join("src");
+        std::fs::create_dir_all(&target_nested).unwrap();
+        std::fs::create_dir_all(&expanded_dir).unwrap();
+        let expanded = BTreeSet::from([expanded_dir.clone()]);
+
+        let before = project_refresh_signature(&root, &root, true, &expanded, None);
+        // Mutating files inside an unexpanded directory (e.g. target/) must not change signature.
+        std::fs::write(target_nested.join("artifact.rlib"), b"12345").unwrap();
+        let after_unexpanded = project_refresh_signature(&root, &root, true, &expanded, None);
+        assert_eq!(before, after_unexpanded);
+
+        // Mutating an expanded directory's immediate entries must change the signature.
+        std::fs::write(expanded_dir.join("lib.rs"), b"pub fn hi() {}\n").unwrap();
+        let after_expanded = project_refresh_signature(&root, &root, true, &expanded, None);
+        assert_ne!(before, after_expanded);
     }
 }

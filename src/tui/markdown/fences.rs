@@ -352,6 +352,34 @@ fn is_markdown_token(token: Option<&str>) -> bool {
 /// normal parse of `source`, with the blockquote/list container stack
 /// enclosing each one. Fence-looking text inside another block never
 /// produces a candidate.
+fn source_might_contain_markdown_fence(source: &str) -> bool {
+    for line in source.lines() {
+        let bytes = line.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            let ch = bytes[index];
+            if ch != b'`' && ch != b'~' {
+                index += 1;
+                continue;
+            }
+            let run_start = index;
+            while index < bytes.len() && bytes[index] == ch {
+                index += 1;
+            }
+            if index - run_start < 3 {
+                continue;
+            }
+            let rest = line[index..].trim_start();
+            if let Some(token) = rest.split_whitespace().next()
+                && is_markdown_token(Some(token))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn find_candidates(source: &str) -> Vec<(usize, Vec<Container>)> {
     let mut candidates = Vec::new();
     let mut containers: Vec<Container> = Vec::new();
@@ -383,6 +411,9 @@ pub(super) fn recover_nested_fences(source: &str) -> RecoveredSource<'_> {
         unclosed_starts: Vec::new(),
     };
     if !source.contains("```") && !source.contains("~~~") {
+        return borrowed();
+    }
+    if !source_might_contain_markdown_fence(source) {
         return borrowed();
     }
     let mut lines: Vec<SrcLine<'_>> = Vec::new();

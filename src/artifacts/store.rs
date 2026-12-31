@@ -15,6 +15,29 @@ const EXECUTION_LOCK_FILE: &str = "execution.lock";
 const METADATA_LOCK_POLL: Duration = Duration::from_millis(10);
 const METADATA_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskHistorySignatureEntry {
+    path: String,
+    kind: u8,
+    len: u64,
+    modified: Option<u128>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskHistorySignature {
+    metadata_fingerprint: u64,
+    entries: Vec<TaskHistorySignatureEntry>,
+}
+
+type TaskValidationCache =
+    HashMap<String, (TaskHistorySignature, HashMap<u32, Option<RetryCause>>)>;
+
+fn validation_cache() -> &'static std::sync::Mutex<TaskValidationCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<TaskValidationCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
 struct MetadataWriteLock {
     file: File,
 }
@@ -60,6 +83,48 @@ impl TranscriptStamp {
             modified: meta.modified()?,
             created: meta.created().ok(),
         })
+    }
+}
+
+pub(crate) struct ActiveTranscriptAppender {
+    path: Utf8PathBuf,
+    writer: std::io::BufWriter<File>,
+    byte_offset: u64,
+    writes: std::sync::Arc<std::sync::Mutex<HashMap<Utf8PathBuf, TranscriptStamp>>>,
+}
+
+impl ActiveTranscriptAppender {
+    pub(crate) fn append_events(
+        &mut self,
+        events: impl IntoIterator<Item = impl std::borrow::Borrow<TranscriptEvent>>,
+    ) -> Result<u64> {
+        use std::io::Write;
+        let mut batch = String::new();
+        for event in events {
+            batch.push_str(&encode_transcript_event(event.borrow())?);
+        }
+        if batch.is_empty() {
+            return Ok(self.byte_offset);
+        }
+        self.writer
+            .write_all(batch.as_bytes())
+            .and_then(|()| self.writer.flush())
+            .with_context(|| format!("appending attempt transcript {}", self.path))?;
+        self.byte_offset = self.byte_offset.saturating_add(batch.len() as u64);
+        Ok(self.byte_offset)
+    }
+}
+
+impl Drop for ActiveTranscriptAppender {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if self.writer.flush().is_ok()
+            && let Ok(stamp) = TranscriptStamp::read(self.writer.get_ref())
+            && stamp.len == self.byte_offset
+            && let Ok(mut writes) = self.writes.lock()
+        {
+            writes.insert(self.path.clone(), stamp);
+        }
     }
 }
 
@@ -137,15 +202,20 @@ impl ExecutionArtifactStore {
 }
 
 impl ArtifactStore {
-    fn load_execution_v1(root: Utf8PathBuf, task_id: Uuid) -> Result<Self> {
+    fn load_execution_v1(root: Utf8PathBuf, task_id: Uuid) -> Result<(Self, TaskMetadata)> {
         let store = Self {
             root,
             task_id,
             transcript_writes: Default::default(),
         };
-        let metadata = store.ensure_execution_layout_task()?;
-        store.validate_history(&metadata)?;
-        Ok(store)
+        let mut metadata = store.ensure_execution_layout_task()?;
+        let retries = store.validate_history(&metadata)?;
+        for execution in &mut metadata.step_executions {
+            if let Some(Some(cause)) = retries.get(&execution.sequence) {
+                execution.retry_cause = Some(*cause);
+            }
+        }
+        Ok((store, metadata))
     }
 
     fn execution_store(&self, record: StepExecutionRecord) -> ExecutionArtifactStore {
@@ -191,6 +261,13 @@ impl ArtifactStore {
     }
 
     pub fn open(base: &Utf8Path, task_id: Uuid) -> Result<Self> {
+        Self::open_with_metadata(base, task_id).map(|(store, _)| store)
+    }
+
+    pub(crate) fn open_with_metadata(
+        base: &Utf8Path,
+        task_id: Uuid,
+    ) -> Result<(Self, TaskMetadata)> {
         let root = task_root(base, task_id);
         if !root.exists() {
             bail!("task '{task_id}' was not found under {}", base);
@@ -204,7 +281,7 @@ impl ArtifactStore {
         crate::tui::guarded_fs::check();
         let direct = task_root(base, task_id);
         if direct.exists() {
-            return Self::load_execution_v1(direct, task_id);
+            return Self::load_execution_v1(direct, task_id).map(|(store, _)| store);
         }
 
         bail!("task '{task_id}' was not found from {}", base);
@@ -982,6 +1059,38 @@ impl ArtifactStore {
     ) -> Result<()> {
         self.append_attempt_transcript_events(step_id, attempt, std::iter::once(event))
             .map(|_| ())
+    }
+
+    pub(crate) fn open_attempt_transcript_appender(
+        &self,
+        step_id: &str,
+        attempt: u32,
+    ) -> Result<ActiveTranscriptAppender> {
+        let path = self
+            .acquire_execution_for_write(step_id, Some(attempt))?
+            .transcript_path();
+        ensure_parent_dir(path.as_std_path())?;
+        let mut writes = self
+            .transcript_writes
+            .lock()
+            .map_err(|_| anyhow!("transcript writer poisoned"))?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        let before = TranscriptStamp::read(&file)?;
+        if before.len != 0 && writes.get(&path) != Some(&before) {
+            super::transcript::validate_transcript_file(&file, &path)?;
+        }
+        writes.remove(&path);
+        drop(writes);
+        Ok(ActiveTranscriptAppender {
+            path,
+            writer: std::io::BufWriter::with_capacity(16 * 1024, file),
+            byte_offset: before.len,
+            writes: std::sync::Arc::clone(&self.transcript_writes),
+        })
     }
 
     pub(crate) fn append_attempt_transcript_events(
@@ -1970,8 +2079,152 @@ impl ArtifactStore {
         &self,
         metadata: &TaskMetadata,
     ) -> Result<HashMap<u32, Option<RetryCause>>> {
+        fn entry_signature(path: &Utf8Path, relative: &str) -> Option<TaskHistorySignatureEntry> {
+            let meta = fs::symlink_metadata(path.as_std_path()).ok()?;
+            let kind = if crate::path_containment::redirected(&meta) {
+                3
+            } else if meta.is_dir() {
+                1
+            } else {
+                2
+            };
+            Some(TaskHistorySignatureEntry {
+                path: relative.to_owned(),
+                kind,
+                len: meta.len(),
+                modified: meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos()),
+            })
+        }
+        fn push_dir_entries(
+            entries: &mut Vec<TaskHistorySignatureEntry>,
+            dir: &Utf8Path,
+            label: &str,
+        ) {
+            if let Some(dir_entry) = entry_signature(dir, label) {
+                entries.push(dir_entry);
+            }
+            let Ok(read_dir) = dir.read_dir_utf8() else {
+                entries.push(TaskHistorySignatureEntry {
+                    path: format!("{label}:missing"),
+                    kind: 0,
+                    len: 0,
+                    modified: None,
+                });
+                return;
+            };
+            let mut children = Vec::new();
+            for child in read_dir.flatten() {
+                let name = child.file_name().to_owned();
+                let relative = format!("{label}/{name}");
+                children.push(entry_signature(child.path(), &relative).unwrap_or(
+                    TaskHistorySignatureEntry {
+                        path: relative,
+                        kind: 0,
+                        len: 0,
+                        modified: None,
+                    },
+                ));
+            }
+            children.sort_by(|left, right| left.path.cmp(&right.path));
+            entries.extend(children);
+        }
+        fn validation_metadata_fingerprint(metadata: &TaskMetadata) -> u64 {
+            use std::hash::{Hash, Hasher};
+
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            metadata.id.hash(&mut hasher);
+            metadata.workflow_id.hash(&mut hasher);
+            metadata.claude_acp_backed.hash(&mut hasher);
+            metadata.step_executions.len().hash(&mut hasher);
+            for execution in &metadata.step_executions {
+                execution.sequence.hash(&mut hasher);
+                execution.step_id.hash(&mut hasher);
+                execution.attempt.hash(&mut hasher);
+                execution.execution_dir.hash(&mut hasher);
+                execution
+                    .started_at
+                    .unix_timestamp_nanos()
+                    .hash(&mut hasher);
+                execution
+                    .retry_cause
+                    .as_ref()
+                    .map(std::mem::discriminant)
+                    .hash(&mut hasher);
+                execution.transcripts.len().hash(&mut hasher);
+                for transcript in &execution.transcripts {
+                    transcript.request.filename().hash(&mut hasher);
+                }
+            }
+            if let Some(graph) = &metadata.graph {
+                graph.steps().len().hash(&mut hasher);
+                for step in graph.steps() {
+                    step.id.hash(&mut hasher);
+                    if !step.output_schema.is_null() {
+                        step.output_schema.to_string().hash(&mut hasher);
+                    }
+                }
+            }
+            hasher.finish()
+        }
+        fn history_signature(root: &Utf8Path, metadata: &TaskMetadata) -> TaskHistorySignature {
+            let mut entries = Vec::new();
+            if let Some(root_entry) = entry_signature(root, ".") {
+                entries.push(root_entry);
+            }
+            if let Ok(read_dir) = root.read_dir_utf8() {
+                let mut root_children = Vec::new();
+                for child in read_dir.flatten() {
+                    let name = child.file_name().to_owned();
+                    if let Some(entry) = entry_signature(child.path(), &name) {
+                        root_children.push(entry);
+                    }
+                }
+                root_children.sort_by(|left, right| left.path.cmp(&right.path));
+                entries.extend(root_children);
+            }
+            push_dir_entries(&mut entries, &task_history_dir(root), "history");
+            for execution in &metadata.step_executions {
+                let dir = task_execution_path(root, &execution.execution_dir);
+                push_dir_entries(&mut entries, &dir, &execution.execution_dir);
+            }
+            TaskHistorySignature {
+                metadata_fingerprint: validation_metadata_fingerprint(metadata),
+                entries,
+            }
+        }
+        let root_redirected = self
+            .root
+            .symlink_metadata()
+            .is_ok_and(|meta| crate::path_containment::redirected(&meta));
+        let cache_key = (!root_redirected).then(|| {
+            std::fs::canonicalize(self.root.as_std_path())
+                .ok()
+                .and_then(|path| path.to_str().map(str::to_owned))
+                .unwrap_or_else(|| self.root.as_str().to_owned())
+        });
+        let signature = cache_key
+            .as_ref()
+            .map(|_| history_signature(&self.root, metadata));
+        if let (Some(cache_key), Some(signature)) = (cache_key.as_deref(), signature.as_ref()) {
+            let cache = super::store::validation_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_signature, retries)) = cache.get(cache_key)
+                && cached_signature == signature
+            {
+                return Ok(retries.clone());
+            }
+        }
         // Opening the store itself reads history, before a caller can check
         // an individual execution path. Check each component before descent.
+        let containment_roots = crate::path_containment::ContainmentRoots::from_existing_dirs([(
+            self.root(),
+            "task directory",
+        )])?;
         let check = |path: &Utf8Path| -> Result<bool> {
             match path.symlink_metadata() {
                 Ok(meta) if crate::path_containment::redirected(&meta) => {
@@ -2038,10 +2291,7 @@ impl ArtifactStore {
                             e.transcripts.iter().any(|t| t.request.filename() == name)
                         }) =>
                     {
-                        let file = crate::path_containment::ContainmentRoots::from_existing_dirs(
-                            [(self.root(), "task directory")],
-                        )?
-                        .resolve_existing_relative_file(
+                        let file = containment_roots.resolve_existing_relative_file(
                             &dir,
                             Utf8Path::new(name),
                             "transcript",
@@ -2170,6 +2420,15 @@ impl ArtifactStore {
                     _ => {}
                 }
             }
+        }
+        if let (Some(cache_key), Some(signature)) = (cache_key, signature) {
+            let mut cache = super::store::validation_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(cache_key, (signature, retries.clone()));
         }
         Ok(retries)
     }
@@ -2393,6 +2652,35 @@ mod execution_path_tests {
         assert_eq!(
             implement.output_path(StepArtifactFormat::Markdown),
             implement.root().join("output.md")
+        );
+    }
+
+    #[test]
+    fn validate_history_cache_rejects_corrupt_or_modified_records() {
+        let temp = tempdir().unwrap();
+        let target = utf8_path_buf(temp.path().to_path_buf(), "test temp directory").unwrap();
+        let metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+        let store = ArtifactStore::create(&target, &metadata).unwrap();
+        let plan = store.acquire_execution_for_write("plan", None).unwrap();
+        std::fs::create_dir_all(plan.root()).unwrap();
+        let valid_transcript = crate::artifacts::encode_transcript_event(
+            &crate::artifacts::TranscriptEvent::agent("hello"),
+        )
+        .unwrap();
+        std::fs::write(plan.transcript_path(), &valid_transcript).unwrap();
+
+        // First open validates and seeds the signature cache; second open hits cache cleanly.
+        assert!(ArtifactStore::open(&target, metadata.id).is_ok());
+        assert!(ArtifactStore::open(&target, metadata.id).is_ok());
+
+        // Introducing a retired v2 transcript marker must immediately invalidate the cache
+        // and reject without rewriting the unsupported file.
+        let corrupt = "<!-- forgra:transcript-v2 {} -->\nlegacy\n";
+        std::fs::write(plan.transcript_path(), corrupt).unwrap();
+        assert!(ArtifactStore::open(&target, metadata.id).is_err());
+        assert_eq!(
+            std::fs::read_to_string(plan.transcript_path()).unwrap(),
+            corrupt
         );
     }
 }

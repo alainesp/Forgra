@@ -77,7 +77,7 @@ pub(super) enum TaskCardSelection {
     Session(Uuid),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum WorkflowQuestionKind {
     Question,
     Checkpoint,
@@ -102,7 +102,7 @@ impl From<&UserQuestionPresentation> for WorkflowQuestionKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum UserQuestionKey {
     Workflow {
         task_id: Uuid,

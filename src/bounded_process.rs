@@ -147,6 +147,7 @@ fn wait_for_blocking_output(
     options: ProcessOptions<StdInstant>,
 ) -> Result<Output> {
     let mut readers = BlockingOutputReaders::spawn(child.stdout.take(), child.stderr.take());
+    let mut backoff = Duration::from_micros(250);
 
     let status = loop {
         if let Some(status) = child
@@ -168,12 +169,8 @@ fn wait_for_blocking_output(
                 .with_context(|| format!("terminating {label}"))?;
             return Err(BoundedProcessTimeout::new(label, options.timeout, stdout, stderr).into());
         }
-        thread::sleep(
-            options
-                .deadline
-                .saturating_duration_since(StdInstant::now())
-                .min(Duration::from_millis(20)),
-        );
+        wait_for_blocking_child_exit(&child, options.deadline, &mut backoff)
+            .with_context(|| format!("waiting for {label}"))?;
     };
 
     let (stdout, stderr) = readers.read_after_exit(&label, options.deadline, options.timeout)?;
@@ -182,6 +179,45 @@ fn wait_for_blocking_output(
         stdout,
         stderr,
     })
+}
+
+#[cfg(windows)]
+fn wait_for_blocking_child_exit(
+    child: &StdChild,
+    deadline: StdInstant,
+    _backoff: &mut Duration,
+) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_FAILED;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let remaining = deadline.saturating_duration_since(StdInstant::now());
+    if remaining.is_zero() {
+        return Ok(());
+    }
+    let wait_ms = remaining
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .clamp(1, u128::from(u32::MAX - 1)) as u32;
+    let result = unsafe { WaitForSingleObject(child.as_raw_handle(), wait_ms) };
+    if result == WAIT_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn wait_for_blocking_child_exit(
+    _child: &StdChild,
+    deadline: StdInstant,
+    backoff: &mut Duration,
+) -> io::Result<()> {
+    let remaining = deadline.saturating_duration_since(StdInstant::now());
+    if !remaining.is_zero() {
+        thread::sleep((*backoff).min(remaining));
+        *backoff = backoff.saturating_mul(2).min(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 pub(crate) async fn run_async_command(

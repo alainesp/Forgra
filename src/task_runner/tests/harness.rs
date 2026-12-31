@@ -109,12 +109,14 @@ fn raw_harness_stream_after_existing_semantic_transcript_is_recorded_as_tool_out
         .unwrap();
     let mut stream_capture = transcript_stream_capture_for_attempt(&store, "plan", 1).unwrap();
 
+    let mut event_batcher = HarnessStreamBatcher::default();
     record_and_forward_batched_harness_events(
         &store,
         &control,
         "plan",
         1,
         &mut stream_capture,
+        &mut event_batcher,
         vec![
             HarnessStreamEvent::Stdout {
                 step_id: "plan".to_owned(),

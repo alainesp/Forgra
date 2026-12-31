@@ -570,7 +570,7 @@ pub(super) async fn append_stdout(
         });
     }
     if let Some(path) = &request.execution.output.stdout_log_path {
-        append_bytes_lossless(path, chunk.as_bytes()).await?;
+        stdout.append_log(path, chunk.as_bytes())?;
     }
     if request.execution.output.event_sender.is_none()
         && let Some(path) = &request.execution.output.transcript_log_path
@@ -595,7 +595,7 @@ pub(super) async fn append_stderr(
         });
     }
     if let Some(path) = &request.execution.output.stderr_log_path {
-        append_bytes_lossless(path, chunk.as_bytes()).await?;
+        stderr.append_log(path, chunk.as_bytes())?;
     }
     if request.execution.output.event_sender.is_none()
         && let Some(path) = &request.execution.output.transcript_log_path

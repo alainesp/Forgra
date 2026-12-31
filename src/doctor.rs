@@ -129,14 +129,34 @@ pub fn run_doctor() -> DoctorReport {
 }
 
 pub fn run_doctor_with_options(options: DoctorOptions) -> DoctorReport {
-    DoctorReport {
-        tools: TOOL_SPECS.iter().map(check_tool).collect(),
-        harnesses: HarnessKind::REAL_HARNESSES
+    let (tools, harnesses, recent_crashes) = std::thread::scope(|scope| {
+        let tool_handles = TOOL_SPECS
+            .iter()
+            .map(|spec| scope.spawn(move || check_tool(spec)))
+            .collect::<Vec<_>>();
+        let harness_handles = HarnessKind::REAL_HARNESSES
             .iter()
             .copied()
-            .map(|harness| check_harness(harness, options))
-            .collect(),
-        recent_crashes: recent_crashes_for_current_dir(),
+            .map(|harness| scope.spawn(move || check_harness(harness, options)))
+            .collect::<Vec<_>>();
+        let crash_handle = scope.spawn(recent_crashes_for_current_dir);
+        let tools = tool_handles
+            .into_iter()
+            .map(|handle| handle.join().expect("tool probe thread panicked"))
+            .collect();
+        let harnesses = harness_handles
+            .into_iter()
+            .map(|handle| handle.join().expect("harness probe thread panicked"))
+            .collect();
+        let recent_crashes = crash_handle
+            .join()
+            .expect("recent crash scan thread panicked");
+        (tools, harnesses, recent_crashes)
+    });
+    DoctorReport {
+        tools,
+        harnesses,
+        recent_crashes,
     }
 }
 

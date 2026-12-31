@@ -403,10 +403,19 @@ impl CodexProcessPool {
                 None
             }
         };
-        if let Some(worker) = shutdown
-            && let Err(error) = worker.shutdown_blocking()
-        {
-            tracing::error!(error = %error, "Codex worker shutdown failed");
+        if let Some(worker) = shutdown {
+            let run_shutdown = move || {
+                if let Err(error) = worker.shutdown_blocking() {
+                    tracing::error!(error = %error, "Codex worker shutdown failed");
+                }
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = thread::Builder::new()
+                    .name("codex-worker-shutdown".to_owned())
+                    .spawn(run_shutdown);
+            } else {
+                run_shutdown();
+            }
         }
     }
 

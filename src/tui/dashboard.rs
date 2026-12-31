@@ -83,14 +83,14 @@ impl DashboardTaskFeed {
         }
     }
 
-    fn cache(self, cache: &DashboardFrameCache) -> &Option<Vec<DashboardCard>> {
+    fn cache(self, cache: &DashboardFrameCache) -> &Option<Arc<[DashboardCard]>> {
         match self {
             Self::Dashboard => &cache.dashboard_cards,
             Self::Archived => &cache.archived_task_cards,
         }
     }
 
-    fn cache_mut(self, cache: &mut DashboardFrameCache) -> &mut Option<Vec<DashboardCard>> {
+    fn cache_mut(self, cache: &mut DashboardFrameCache) -> &mut Option<Arc<[DashboardCard]>> {
         match self {
             Self::Dashboard => &mut cache.dashboard_cards,
             Self::Archived => &mut cache.archived_task_cards,
@@ -183,10 +183,10 @@ struct DashboardStyledTextSegment {
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardFrameCache {
     key: Option<DashboardFrameCacheKey>,
-    dashboard_cards: Option<Vec<DashboardCard>>,
-    archived_task_cards: Option<Vec<DashboardCard>>,
-    dashboard_layout: Option<(Rect, DashboardGridLayout)>,
-    archived_task_layout: Option<(Rect, DashboardGridLayout)>,
+    dashboard_cards: Option<Arc<[DashboardCard]>>,
+    archived_task_cards: Option<Arc<[DashboardCard]>>,
+    dashboard_layout: Option<(Rect, Arc<DashboardGridLayout>)>,
+    archived_task_layout: Option<(Rect, Arc<DashboardGridLayout>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -951,11 +951,15 @@ impl TuiApp {
         let grid = cached_layout
             .as_ref()
             .filter(|(cached_area, _)| *cached_area == grid_area)
-            .map(|(_, layout)| layout.clone())
+            .map(|(_, layout)| Arc::clone(layout))
             .unwrap_or_else(|| {
-                let layout =
-                    DashboardGridLayout::new(grid_area, &cards, self.icon_mode, group_sections);
-                *cached_layout = Some((grid_area, layout.clone()));
+                let layout = Arc::new(DashboardGridLayout::new(
+                    grid_area,
+                    &cards,
+                    self.icon_mode,
+                    group_sections,
+                ));
+                *cached_layout = Some((grid_area, Arc::clone(&layout)));
                 layout
             });
         self.set_task_card_grid_metrics(scope, &cards, &grid, grid_area.height);
@@ -1221,7 +1225,7 @@ impl TuiApp {
                 .created_at
                 .unix_timestamp_nanos()
                 .hash(&mut hasher);
-            format!("{:?}", run.metadata.status).hash(&mut hasher);
+            run.metadata.status.hash(&mut hasher);
             run.metadata
                 .worktree_recovery
                 .as_ref()
@@ -1242,7 +1246,7 @@ impl TuiApp {
             run.metadata.steps.len().hash(&mut hasher);
             for step in &run.metadata.steps {
                 step.id.hash(&mut hasher);
-                format!("{:?}", step.status).hash(&mut hasher);
+                step.status.hash(&mut hasher);
                 step.attempts.hash(&mut hasher);
                 step.latest_harness_invocation.is_some().hash(&mut hasher);
                 step.pending_question.hash(&mut hasher);
@@ -1278,7 +1282,7 @@ impl TuiApp {
             task_key.hash(&mut hasher);
             active.progress.hash(&mut hasher);
             active.task_id.hash(&mut hasher);
-            format!("{:?}", active.phase).hash(&mut hasher);
+            active.phase.hash(&mut hasher);
             active.live_answer_sender.is_some().hash(&mut hasher);
             active.worker_exited.hash(&mut hasher);
             active
@@ -1296,11 +1300,11 @@ impl TuiApp {
         }
         for item in &self.queue_items {
             item.id.hash(&mut hasher);
-            format!("{:?}", item.status).hash(&mut hasher);
+            item.status.hash(&mut hasher);
         }
         for session in &self.interactive_sessions {
             session.id.hash(&mut hasher);
-            format!("{:?}", session.status).hash(&mut hasher);
+            session.status.hash(&mut hasher);
             session.favorite.hash(&mut hasher);
             session
                 .ask
@@ -1317,7 +1321,7 @@ impl TuiApp {
             session.turns.len().hash(&mut hasher);
             for turn in &session.turns {
                 turn.index.hash(&mut hasher);
-                format!("{:?}", turn.status).hash(&mut hasher);
+                turn.status.hash(&mut hasher);
                 turn.started_at
                     .map(|started_at| started_at.unix_timestamp_nanos())
                     .hash(&mut hasher);
@@ -1341,9 +1345,9 @@ impl TuiApp {
         }
         self.modal_dialog_reveal_override.hash(&mut hasher);
         self.composer.prompt.trim().is_empty().hash(&mut hasher);
-        format!("{:?}", self.dismissed_user_questions).hash(&mut hasher);
-        format!("{:?}", self.restored_blocked_questions).hash(&mut hasher);
-        format!("{:?}", self.protected_user_question_key).hash(&mut hasher);
+        self.dismissed_user_questions.hash(&mut hasher);
+        self.restored_blocked_questions.hash(&mut hasher);
+        self.protected_user_question_key.hash(&mut hasher);
         hasher.finish()
     }
 
@@ -1893,9 +1897,9 @@ impl TuiApp {
             .unwrap_or_default()
     }
 
-    fn task_cards_for_scope_in_frame(&mut self, scope: TaskDetailHitScope) -> Vec<DashboardCard> {
+    fn task_cards_for_scope_in_frame(&mut self, scope: TaskDetailHitScope) -> Arc<[DashboardCard]> {
         let Some(feed) = DashboardTaskFeed::from_scope(scope) else {
-            return Vec::new();
+            return Arc::from([]);
         };
         self.task_cards_for_feed_in_frame(feed)
     }
@@ -1993,7 +1997,15 @@ impl TuiApp {
         if grouped_only && !self.task_belongs_to_subtask_group(task_id) {
             return None;
         }
-        let cards = self.task_cards_for_feed(DashboardTaskFeed::Dashboard);
+        let fresh;
+        let cards: &[DashboardCard] =
+            match DashboardTaskFeed::Dashboard.cache(&self.dashboard_frame_cache) {
+                Some(cards) => cards.as_ref(),
+                None => {
+                    fresh = self.task_cards_for_feed(DashboardTaskFeed::Dashboard);
+                    &fresh
+                }
+            };
         let active_selection = self
             .active_tasks
             .iter()
@@ -2032,13 +2044,14 @@ impl TuiApp {
         target_task_id: Uuid,
     ) -> Option<DialogSubtaskIndicator> {
         let fresh;
-        let cards = match DashboardTaskFeed::Dashboard.cache(&self.dashboard_frame_cache) {
-            Some(cards) => cards,
-            None => {
-                fresh = self.task_cards_for_feed(DashboardTaskFeed::Dashboard);
-                &fresh
-            }
-        };
+        let cards: &[DashboardCard] =
+            match DashboardTaskFeed::Dashboard.cache(&self.dashboard_frame_cache) {
+                Some(cards) => cards.as_ref(),
+                None => {
+                    fresh = self.task_cards_for_feed(DashboardTaskFeed::Dashboard);
+                    &fresh
+                }
+            };
         let card = cards.iter().find(|card| card.selection == selection)?;
         let parent_id = self.card_group_parent_task_id(card)?;
         self.dashboard_subtask_indicator(parent_id, card.task_id, Some(target_task_id))
@@ -2052,6 +2065,9 @@ impl TuiApp {
         let Some(feed) = DashboardTaskFeed::from_scope(scope) else {
             return false;
         };
+        if let Some(cards) = feed.cache(&self.dashboard_frame_cache) {
+            return cards.iter().any(|card| card.selection == selection);
+        }
         let cards = self.task_cards_for_feed(feed);
         cards.iter().any(|card| card.selection == selection)
     }
@@ -2064,18 +2080,19 @@ impl TuiApp {
         self.task_cards_for_feed(DashboardTaskFeed::Archived)
     }
 
-    fn task_cards_for_feed_in_frame(&mut self, feed: DashboardTaskFeed) -> Vec<DashboardCard> {
+    fn task_cards_for_feed_in_frame(&mut self, feed: DashboardTaskFeed) -> Arc<[DashboardCard]> {
         self.ensure_task_cards_for_feed_in_frame(feed);
         feed.cache(&self.dashboard_frame_cache)
-            .clone()
-            .unwrap_or_default()
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::from([]))
     }
 
     fn ensure_task_cards_for_feed_in_frame(&mut self, feed: DashboardTaskFeed) {
         if feed.cache(&self.dashboard_frame_cache).is_some() {
             return;
         }
-        let cards = self.task_cards_for_feed(feed);
+        let cards = Arc::from(self.task_cards_for_feed(feed));
         *feed.cache_mut(&mut self.dashboard_frame_cache) = Some(cards);
     }
 
@@ -2125,6 +2142,7 @@ impl TuiApp {
         feed: DashboardTaskFeed,
         now: OffsetDateTime,
     ) -> Vec<DashboardCardEntry> {
+        let live_snapshots = self.live_acp_usage.snapshots();
         self.interactive_sessions
             .iter()
             .filter(|record| record.ask.is_none())
@@ -2142,7 +2160,7 @@ impl TuiApp {
                 DashboardCardEntry::new(
                     sort_key,
                     finish_time,
-                    self.interactive_session_card(record, now),
+                    self.interactive_session_card(record, now, &live_snapshots),
                 )
             })
             .collect()
@@ -2152,15 +2170,18 @@ impl TuiApp {
         &self,
         record: &InteractiveSessionRecord,
         now: OffsetDateTime,
+        live_snapshots: &BTreeMap<
+            crate::acp::live_usage::InvocationKey,
+            crate::acp::live_usage::LiveUsage,
+        >,
     ) -> DashboardCard {
         let running = record.status.is_running();
         let done = record.status == InteractiveSessionStatus::Completed;
         let progress = self.session_progress(record.id);
-        let live_snapshots = self.live_acp_usage.snapshots();
         let mut aggregate_metadata = DashboardAggregateMetadata::from_parts(vec![
             DashboardAggregateMetadataPart::muted(interactive_session_elapsed_text(record, now)),
             DashboardAggregateMetadataPart::muted(
-                interactive_session_cost_summary_with_live(record, &live_snapshots).text(),
+                interactive_session_cost_summary_with_live(record, live_snapshots).text(),
             ),
         ])
         .with_progress(progress.map(|p| (DashboardProgressSource::ChatSession(record.id), p)));
@@ -2205,7 +2226,7 @@ impl TuiApp {
             waiting_for_user: false,
             done,
             actions,
-            steps: interactive_session_step_summaries_with_live(record, now, &live_snapshots),
+            steps: interactive_session_step_summaries_with_live(record, now, live_snapshots),
         }
     }
 

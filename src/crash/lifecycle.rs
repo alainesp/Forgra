@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::{Layer, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
@@ -21,6 +21,17 @@ const FILE_LOG_ENV: &str = "FORGRA_FILE_LOG";
 
 static CRASH_STATE: OnceLock<CrashState> = OnceLock::new();
 static ACTIVE_CONTEXTS: Mutex<Vec<CrashContext>> = Mutex::new(Vec::new());
+type InitialRepoEntry = (Utf8PathBuf, Option<crate::git::GitRepo>);
+static INITIAL_REPO: OnceLock<Mutex<Option<InitialRepoEntry>>> = OnceLock::new();
+
+pub(crate) fn take_initial_repo(cwd: &Utf8Path) -> Option<Option<crate::git::GitRepo>> {
+    let slot = INITIAL_REPO.get_or_init(|| Mutex::new(None));
+    let mut slot = slot.lock().ok()?;
+    if slot.as_ref().is_some_and(|(path, _)| path == cwd) {
+        return slot.take().map(|(_, repo)| repo);
+    }
+    None
+}
 
 pub fn init() {
     if should_skip_persistence_for_env_args() {
@@ -32,8 +43,11 @@ pub fn init() {
         return;
     };
     let (base_dir, repo) = resolve_storage_base(&cwd);
-    if let Some(repo) = repo {
+    if let Some(repo) = &repo {
         let _ = repo.ensure_forgra_excluded();
+    }
+    if let Ok(mut slot) = INITIAL_REPO.get_or_init(|| Mutex::new(None)).lock() {
+        *slot = Some((cwd.clone(), repo));
     }
 
     let state = CrashState::capture(base_dir, cwd);

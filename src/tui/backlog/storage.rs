@@ -3,6 +3,19 @@ use super::*;
 pub(in crate::tui::backlog) const BACKLOG_DIR: &str = "backlog";
 const BACKLOG_ATTACHMENTS_DIR: &str = "attachments";
 
+pub(in crate::tui) fn backlog_items_from_tasks(tasks: &[RecentTask]) -> Vec<BacklogItem> {
+    let mut items = tasks
+        .iter()
+        .filter(|task| {
+            task.metadata.status == TaskStatus::Backlog
+                || recoverable_graphless_workflow_task(&task.metadata)
+        })
+        .filter_map(|task| backlog_item_from_task(task.metadata.clone()).ok())
+        .collect::<Vec<_>>();
+    sort_backlog_items(&mut items);
+    items
+}
+
 pub(in crate::tui) fn load_backlog_items(base: &Utf8Path) -> Result<Vec<BacklogItem>> {
     let tasks_dir = tasks_root(base);
     if !tasks_dir.exists() {

@@ -165,23 +165,33 @@ pub(crate) fn remove_file_if_exists(path: impl AsRef<Path>) -> Result<()> {
 }
 
 pub(crate) fn sync_parent_dir_best_effort(path: &Path) {
-    let Some(parent) = non_empty_parent(path) else {
-        return;
-    };
-    match fs::OpenOptions::new().read(true).open(parent) {
-        Ok(dir) => {
-            if let Err(error) = dir.sync_all() {
+    #[cfg(windows)]
+    {
+        // Opening a directory for `sync_all` on Windows fails with
+        // ERROR_ACCESS_DENIED; directory metadata durability is handled by
+        // the filesystem once the atomic rename has completed.
+        let _ = path;
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(parent) = non_empty_parent(path) else {
+            return;
+        };
+        match fs::OpenOptions::new().read(true).open(parent) {
+            Ok(dir) => {
+                if let Err(error) = dir.sync_all() {
+                    tracing::debug!(
+                        "best-effort parent directory sync failed for {}: {error}",
+                        parent.display()
+                    );
+                }
+            }
+            Err(error) => {
                 tracing::debug!(
-                    "best-effort parent directory sync failed for {}: {error}",
+                    "best-effort parent directory open failed for {}: {error}",
                     parent.display()
                 );
             }
-        }
-        Err(error) => {
-            tracing::debug!(
-                "best-effort parent directory open failed for {}: {error}",
-                parent.display()
-            );
         }
     }
 }

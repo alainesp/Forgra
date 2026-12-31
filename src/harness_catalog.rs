@@ -245,11 +245,43 @@ impl HarnessCatalog {
         }
     }
 
+    pub fn harness_ref(&self, harness: HarnessKind) -> Option<&HarnessCatalogEntry> {
+        self.harnesses.get(&harness.real_kind())
+    }
+
     pub fn harness(&self, harness: HarnessKind) -> HarnessCatalogEntry {
         let harness = harness.real_kind();
         let mut catalog = self.harnesses.get(&harness).cloned().unwrap_or_default();
         catalog.apply_static_fallbacks(harness);
         catalog
+    }
+
+    fn static_fallback_entry(harness: HarnessKind) -> &'static HarnessCatalogEntry {
+        static FALLBACKS: std::sync::OnceLock<HarnessCatalog> = std::sync::OnceLock::new();
+        let catalog = FALLBACKS.get_or_init(HarnessCatalog::with_static_fallbacks);
+        catalog
+            .harnesses
+            .get(&harness.real_kind())
+            .expect("static fallback entry exists for real harness")
+    }
+
+    fn model_ref_for_harness(&self, harness: HarnessKind, model: &str) -> Option<&HarnessModel> {
+        let harness = harness.real_kind();
+        if let Some(entry) = self.harness_ref(harness)
+            && let Some(found) = entry.models.iter().find(|entry| entry.value == model)
+        {
+            return Some(found);
+        }
+        if self
+            .harness_ref(harness)
+            .is_some_and(|entry| !entry.models.is_empty())
+        {
+            return None;
+        }
+        Self::static_fallback_entry(harness)
+            .models
+            .iter()
+            .find(|entry| entry.value == model)
     }
 
     pub fn models_for_harness(&self, harness: HarnessKind) -> Vec<HarnessModel> {
@@ -349,7 +381,7 @@ impl HarnessCatalog {
 
     pub fn model_is_text_only(&self, harness: HarnessKind, model: Option<&str>) -> bool {
         model
-            .and_then(|id| self.model_for_harness(harness, id))
+            .and_then(|id| self.model_ref_for_harness(harness, id))
             .is_some_and(|model| model.is_text_only())
     }
 
@@ -358,7 +390,7 @@ impl HarnessCatalog {
         harness: HarnessKind,
         model: Option<&str>,
     ) -> Result<()> {
-        let Some(model) = model.and_then(|id| self.model_for_harness(harness, id)) else {
+        let Some(model) = model.and_then(|id| self.model_ref_for_harness(harness, id)) else {
             return Ok(());
         };
         if let Some(inputs) = &model.input_modalities
@@ -373,7 +405,7 @@ impl HarnessCatalog {
             };
             bail!(UnsupportedImageInput {
                 harness: harness.real_kind().display_name(),
-                model: model.value,
+                model: model.value.clone(),
                 capabilities,
             });
         }
@@ -388,7 +420,7 @@ impl HarnessCatalog {
         if speed == CodexServiceTier::Standard {
             return CodexFastCapability::Supported;
         }
-        let Some(model) = model.and_then(|id| self.model_for_harness(HarnessKind::Codex, id))
+        let Some(model) = model.and_then(|id| self.model_ref_for_harness(HarnessKind::Codex, id))
         else {
             return CodexFastCapability::Unknown;
         };
@@ -419,10 +451,7 @@ impl HarnessCatalog {
     }
 
     fn model_for_harness(&self, harness: HarnessKind, model: &str) -> Option<HarnessModel> {
-        self.harness(harness)
-            .models
-            .into_iter()
-            .find(|entry| entry.value == model)
+        self.model_ref_for_harness(harness, model).cloned()
     }
 }
 
@@ -686,6 +715,35 @@ pub fn load_tui_model_catalog(base: &Utf8Path) -> (HarnessCatalog, Option<String
     }
 }
 
+pub(crate) fn load_tui_model_catalog_cached(base: &Utf8Path) -> std::sync::Arc<HarnessCatalog> {
+    type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+    type CacheMap = std::collections::HashMap<Utf8PathBuf, (Stamp, std::sync::Arc<HarnessCatalog>)>;
+
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<CacheMap>> = std::sync::OnceLock::new();
+    let path = tui_model_catalog_path(base);
+    let stamp: Stamp = fs::metadata(&path)
+        .ok()
+        .map(|meta| (meta.len(), meta.modified().ok()));
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some((cached_stamp, catalog)) = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&path)
+        && *cached_stamp == stamp
+    {
+        return std::sync::Arc::clone(catalog);
+    }
+    let catalog = std::sync::Arc::new(load_tui_model_catalog(base).0);
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    guard.insert(path, (stamp, std::sync::Arc::clone(&catalog)));
+    catalog
+}
+
 pub fn save_tui_model_catalog(base: &Utf8Path, catalog: &HarnessCatalog) -> Result<()> {
     write_json(tui_model_catalog_path(base), catalog)
 }
@@ -816,6 +874,54 @@ pub(crate) async fn refresh_progressively(
     refresh_with_muse(base, cached, priority, unchanged, publish, muse).await
 }
 
+async fn catalog_lock_blocking(base: &Utf8Path) -> Result<std::fs::File> {
+    #[cfg(test)]
+    {
+        catalog_lock(base)
+    }
+    #[cfg(not(test))]
+    {
+        let base = base.to_path_buf();
+        tokio::task::spawn_blocking(move || catalog_lock(&base))
+            .await
+            .map_err(|error| anyhow::anyhow!("catalog lock task failed: {error}"))?
+    }
+}
+
+async fn load_tui_model_catalog_blocking(base: &Utf8Path) -> (HarnessCatalog, Option<String>) {
+    #[cfg(test)]
+    {
+        load_tui_model_catalog(base)
+    }
+    #[cfg(not(test))]
+    {
+        let base = base.to_path_buf();
+        tokio::task::spawn_blocking(move || load_tui_model_catalog(&base))
+            .await
+            .unwrap_or_else(|error| {
+                (
+                    HarnessCatalog::with_static_fallbacks(),
+                    Some(format!("catalog load task failed: {error}")),
+                )
+            })
+    }
+}
+
+async fn save_tui_model_catalog_blocking(base: &Utf8Path, catalog: &HarnessCatalog) -> Result<()> {
+    #[cfg(test)]
+    {
+        save_tui_model_catalog(base, catalog)
+    }
+    #[cfg(not(test))]
+    {
+        let base = base.to_path_buf();
+        let catalog = catalog.clone();
+        tokio::task::spawn_blocking(move || save_tui_model_catalog(&base, &catalog))
+            .await
+            .map_err(|error| anyhow::anyhow!("catalog save task failed: {error}"))?
+    }
+}
+
 async fn refresh_with_muse(
     base: Utf8PathBuf,
     cached: HarnessCatalog,
@@ -928,97 +1034,106 @@ async fn refresh_with_muse(
             }
             let mut outcome_status: Option<ModelDiscoveryStatus> = None;
             let outcome_slot = &mut outcome_status;
-            let result = result.and_then(|(mut entry, warnings)| {
-                if scrub_probe_catalog_entry(&mut entry) {
-                    report.local_warnings.push(format!(
-                        "{} model discovery returned probe fake entries; ignoring them",
-                        kind.display_name()
-                    ));
-                }
-                if entry.models.is_empty() {
-                    note_discovery(&mut report, kind, DiscoveryState::Empty);
-                    if kind == HarnessKind::Muse {
-                        anyhow::bail!("Muse returned no usable models.");
-                    }
-                    anyhow::bail!("empty model list");
-                }
-                report.local_warnings.extend(warnings.iter().cloned());
-                report.warnings.extend(warnings);
-                let _lock = match catalog_lock(&base) {
-                    Ok(lock) => lock,
-                    Err(error) => {
-                        let warning = format!("TUI model catalog cache lock failed: {error:#}");
-                        if !report.warnings.contains(&warning) {
-                            report.warnings.push(warning.clone());
-                            report.local_warnings.push(warning);
+            let result: Result<()> = match result {
+                Err(error) => Err(error),
+                Ok((mut entry, warnings)) => {
+                    async {
+                        if scrub_probe_catalog_entry(&mut entry) {
+                            report.local_warnings.push(format!(
+                                "{} model discovery returned probe fake entries; ignoring them",
+                                kind.display_name()
+                            ));
                         }
-                        *outcome_slot = Some(ModelDiscoveryStatus::Success);
-                        return Ok(());
-                    }
-                };
-                let (disk, _) = load_tui_model_catalog(&base);
-                // Reconcile durable entries before staging this result, so a failed
-                // save cannot discard the last good in-memory snapshot.
-                let current = &mut report.catalog;
-                for (k, v) in disk.harnesses {
-                    if k == HarnessKind::Muse && v.models.is_empty() {
-                        continue;
-                    }
-                    if k == HarnessKind::OpenCode {
-                        current.harnesses.entry(k).or_default().publish(v);
-                    } else if v.generation.is_some()
-                        && v.generation >= current.harnesses.get(&k).and_then(|h| h.generation)
-                    {
-                        if v.generation > Some(started) {
-                            report.fresh.retain(|kind| *kind != k);
+                        if entry.models.is_empty() {
+                            note_discovery(&mut report, kind, DiscoveryState::Empty);
+                            if kind == HarnessKind::Muse {
+                                anyhow::bail!("Muse returned no usable models.");
+                            }
+                            anyhow::bail!("empty model list");
                         }
-                        current.harnesses.insert(k, v);
+                        report.local_warnings.extend(warnings.iter().cloned());
+                        report.warnings.extend(warnings);
+                        let _lock = match catalog_lock_blocking(&base).await {
+                            Ok(lock) => lock,
+                            Err(error) => {
+                                let warning =
+                                    format!("TUI model catalog cache lock failed: {error:#}");
+                                if !report.warnings.contains(&warning) {
+                                    report.warnings.push(warning.clone());
+                                    report.local_warnings.push(warning);
+                                }
+                                *outcome_slot = Some(ModelDiscoveryStatus::Success);
+                                return Ok(());
+                            }
+                        };
+                        let (disk, _) = load_tui_model_catalog_blocking(&base).await;
+                        // Reconcile durable entries before staging this result, so a failed
+                        // save cannot discard the last good in-memory snapshot.
+                        let current = &mut report.catalog;
+                        for (k, v) in disk.harnesses {
+                            if k == HarnessKind::Muse && v.models.is_empty() {
+                                continue;
+                            }
+                            if k == HarnessKind::OpenCode {
+                                current.harnesses.entry(k).or_default().publish(v);
+                            } else if v.generation.is_some()
+                                && v.generation
+                                    >= current.harnesses.get(&k).and_then(|h| h.generation)
+                            {
+                                if v.generation > Some(started) {
+                                    report.fresh.retain(|kind| *kind != k);
+                                }
+                                current.harnesses.insert(k, v);
+                            }
+                        }
+                        entry.generation = Some(started);
+                        for model in &entry.discovered_effort_models {
+                            entry.effort_generations.insert(model.clone(), started);
+                        }
+                        let stale =
+                            current.harnesses.get(&kind).and_then(|h| h.generation) > Some(started);
+                        let catalog = if stale {
+                            if kind != HarnessKind::OpenCode {
+                                return Ok(());
+                            }
+                            let mut updated = current.clone();
+                            updated
+                                .harnesses
+                                .entry(kind)
+                                .or_default()
+                                .merge_effort_updates(&entry);
+                            updated
+                        } else {
+                            let (catalog, warnings) =
+                                merge_catalog_results(current.clone(), [(kind, Ok(entry))]);
+                            report.local_warnings.extend(warnings.iter().cloned());
+                            report.warnings.extend(warnings);
+                            catalog
+                        };
+                        if let Err(error) = save_tui_model_catalog_blocking(&base, &catalog).await {
+                            let warning = format!("TUI model catalog cache save failed: {error:#}");
+                            if !report.warnings.contains(&warning) {
+                                report.warnings.push(warning.clone());
+                                report.local_warnings.push(warning);
+                            }
+                            if !stale {
+                                *outcome_slot = Some(ModelDiscoveryStatus::Success);
+                            }
+                            return Ok(());
+                        }
+                        report.catalog = catalog;
+                        note_discovery(&mut report, kind, DiscoveryState::Fresh);
+                        if !stale {
+                            *outcome_slot = Some(ModelDiscoveryStatus::Success);
+                            if !report.fresh.contains(&kind) {
+                                report.fresh.push(kind);
+                            }
+                        }
+                        Ok(())
                     }
+                    .await
                 }
-                entry.generation = Some(started);
-                for model in &entry.discovered_effort_models {
-                    entry.effort_generations.insert(model.clone(), started);
-                }
-                let stale = current.harnesses.get(&kind).and_then(|h| h.generation) > Some(started);
-                let catalog = if stale {
-                    if kind != HarnessKind::OpenCode {
-                        return Ok(());
-                    }
-                    let mut updated = current.clone();
-                    updated
-                        .harnesses
-                        .entry(kind)
-                        .or_default()
-                        .merge_effort_updates(&entry);
-                    updated
-                } else {
-                    let (catalog, warnings) =
-                        merge_catalog_results(current.clone(), [(kind, Ok(entry))]);
-                    report.local_warnings.extend(warnings.iter().cloned());
-                    report.warnings.extend(warnings);
-                    catalog
-                };
-                if let Err(error) = save_tui_model_catalog(&base, &catalog) {
-                    let warning = format!("TUI model catalog cache save failed: {error:#}");
-                    if !report.warnings.contains(&warning) {
-                        report.warnings.push(warning.clone());
-                        report.local_warnings.push(warning);
-                    }
-                    if !stale {
-                        *outcome_slot = Some(ModelDiscoveryStatus::Success);
-                    }
-                    return Ok(());
-                }
-                report.catalog = catalog;
-                note_discovery(&mut report, kind, DiscoveryState::Fresh);
-                if !stale {
-                    *outcome_slot = Some(ModelDiscoveryStatus::Success);
-                    if !report.fresh.contains(&kind) {
-                        report.fresh.push(kind);
-                    }
-                }
-                Ok(())
-            });
+            };
             let mut failure_detail: Option<String> = None;
             if let Err(error) = result {
                 let detail = crate::log_redaction::redact_secrets(&format!("{error:#}"));

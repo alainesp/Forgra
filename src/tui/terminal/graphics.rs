@@ -160,11 +160,11 @@ impl TerminalEventReader {
                 let mut replay = VecDeque::new();
                 while let Some(wait) = deadline.checked_duration_since(Instant::now()) {
                     match self.inner.poll(wait) {
-                        Ok(true) => match self.inner.read_available() {
+                        Ok(TerminalPollOutcome::InputReady) => match self.inner.read_available() {
                             Ok(events) => replay.extend(events),
                             Err(_) => break,
                         },
-                        Ok(false) => continue,
+                        Ok(TerminalPollOutcome::Woken | TerminalPollOutcome::Timeout) => continue,
                         Err(_) => break,
                     }
                 }

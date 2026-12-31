@@ -16,6 +16,7 @@ pub(crate) use summaries::{recent_crashes_for_current_dir, tui_recent_crash_warn
 pub use types::{CrashContext, CrashDeleteOutcome};
 
 pub(crate) use lifecycle::report_tui_owner_lost;
+pub(crate) use lifecycle::take_initial_repo;
 pub(crate) use types::CrashSummary;
 pub(crate) use types::PreviousTuiOwner;
 

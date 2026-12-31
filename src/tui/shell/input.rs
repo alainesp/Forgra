@@ -981,6 +981,16 @@ impl TuiApp {
         if self.pending_quit.is_some() {
             return Ok(false);
         }
+        if matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+                | MouseEventKind::Drag(_)
+        ) {
+            self.mark_tui_state_dirty_debounced(Instant::now());
+        }
         self.dismiss_superseded_subtask_details();
         self.dismiss_superseded_dashboard_progress_dialog();
         if self.tree.open {

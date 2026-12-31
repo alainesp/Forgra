@@ -1652,20 +1652,31 @@ impl TuiApp {
                         .seen_messages
                         .entry(record.item.clone())
                         .or_default();
-                    if let Some(TranscriptEvent::ToolOutput {
-                        status: existing, ..
-                    }) = tab.semantic_transcript.iter_mut().rev().find(|event| {
-                        matches!(
-                            event,
-                            TranscriptEvent::ToolOutput {
-                                method: Some(method),
-                                item_id: Some(id),
-                                ..
-                            } if method == "opencode/background" && id == &record.item
-                        )
-                    }) && *existing != event_status
+                    if tab.semantic_transcript.update_rev_matching(
+                        |event| {
+                            matches!(
+                                event,
+                                TranscriptEvent::ToolOutput {
+                                    method: Some(method),
+                                    item_id: Some(id),
+                                    ..
+                                } if method == "opencode/background" && id == &record.item
+                            )
+                        },
+                        |event| {
+                            if let TranscriptEvent::ToolOutput {
+                                status: existing, ..
+                            } = event
+                                && *existing != event_status
+                            {
+                                *existing = event_status.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    ) == Some(true)
                     {
-                        *existing = event_status;
                         tab.semantic_transcript_version =
                             tab.semantic_transcript_version.wrapping_add(1);
                     }
@@ -1687,12 +1698,12 @@ impl TuiApp {
                     )
                 });
                 if let Some(index) = existing {
-                    if let Some(TranscriptEvent::ToolOutput { body, status, .. }) =
-                        tab.semantic_transcript.get_mut(index)
-                    {
-                        body.push_str(&record.body);
-                        *status = event_status;
-                    }
+                    tab.semantic_transcript.update_at(index, |event| {
+                        if let TranscriptEvent::ToolOutput { body, status, .. } = event {
+                            body.push_str(&record.body);
+                            *status = event_status;
+                        }
+                    });
                     tab.semantic_transcript_version =
                         tab.semantic_transcript_version.wrapping_add(1);
                 } else {
@@ -1701,11 +1712,20 @@ impl TuiApp {
             }
             BackgroundKind::Tool | BackgroundKind::Usage | BackgroundKind::Image => {
                 let event = record.transcript_event();
-                if let Some(existing) = tab.semantic_transcript.iter_mut().rev().find(|e| {
-                    e.item_id() == Some(record.item.as_str())
-                        && matches!(e, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == "opencode/background")
-                }) {
-                    *existing = event;
+                if tab
+                    .semantic_transcript
+                    .update_rev_matching(
+                        |e| {
+                            e.item_id() == Some(record.item.as_str())
+                                && matches!(e, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == "opencode/background")
+                        },
+                        |existing| {
+                            *existing = event.clone();
+                            true
+                        },
+                    )
+                    .is_some()
+                {
                     tab.semantic_transcript_version =
                         tab.semantic_transcript_version.wrapping_add(1);
                 } else {

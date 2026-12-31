@@ -25,6 +25,94 @@ pub(in crate::tui) fn load_recent_tasks(base: &Utf8Path) -> Result<Vec<RecentTas
     load_recent_tasks_cached(base, &mut cache)
 }
 
+pub(in crate::tui) fn scan_startup_tasks_for_restore(
+    base: &Utf8Path,
+    tabs: &[WorkspaceTabState],
+) -> Result<(Vec<RecentTask>, RecentTaskCache)> {
+    let mut restored_ask = std::collections::HashMap::<Uuid, Vec<u32>>::new();
+    for tab in tabs {
+        if let WorkspaceTabKindState::Ask { task_id, sequence } = tab.kind {
+            restored_ask.entry(task_id).or_default().push(sequence);
+        }
+    }
+    if restored_ask.is_empty() {
+        let mut cache = RecentTaskCache::default();
+        let tasks = load_recent_tasks_cached(base, &mut cache)?;
+        return Ok((tasks, cache));
+    }
+
+    let tasks_dir = tasks_root(base);
+    let mut cache = RecentTaskCache::default();
+    if !tasks_dir.exists() {
+        return Ok((Vec::new(), cache));
+    }
+    let has_unfinished_transcript = |task: &TaskMetadata| {
+        task.step_executions
+            .iter()
+            .flat_map(|e| &e.transcripts)
+            .any(|t| t.status == crate::artifacts::TranscriptStatus::Running)
+    };
+    let mut tasks = Vec::new();
+    let mut skipped = Vec::new();
+    for entry in fs::read_dir(&tasks_dir).with_context(|| format!("reading {tasks_dir}"))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let task_dir = utf8_path_buf(entry.path(), "task path")?;
+        let metadata_path = task_metadata_path(&task_dir);
+        if !metadata_path.exists() {
+            continue;
+        }
+        // A restored Ask with no other recovery work is validated by the history worker.
+        if let Some(id) = task_dir
+            .file_name()
+            .and_then(|name| Uuid::parse_str(name).ok())
+            && let Some(sequences) = restored_ask.get(&id)
+            && let Ok(preview) = ArtifactStore::preview_task(base, id)
+            && let Ok(metadata) = preview.read_metadata()
+            && metadata.is_user_ask()
+            && crate::diagnostic::origin(&metadata).is_none()
+            && metadata.status != TaskStatus::Running
+            && !has_unfinished_transcript(&metadata)
+            && ask_executions(&metadata).all(|key| sequences.contains(&key.sequence))
+        {
+            tasks.push(RecentTask { metadata, task_dir });
+            continue;
+        }
+        if let Some(task) =
+            load_recent_task_at_path_cached(task_dir, metadata_path.clone(), &mut cache)?
+        {
+            tasks.push(task);
+        } else {
+            skipped.push(metadata_path);
+        }
+    }
+    if !skipped.is_empty() {
+        tracing::warn!("skipped {} task records: {skipped:?}", skipped.len());
+    }
+    tasks.sort_by_key(|run| std::cmp::Reverse(run.metadata.updated_at));
+    Ok((tasks, cache))
+}
+
+pub(in crate::tui) fn update_scanned_task_metadata(
+    task: &mut RecentTask,
+    metadata: TaskMetadata,
+    cache: &mut RecentTaskCache,
+) {
+    task.metadata = metadata;
+    let metadata_path = task_metadata_path(&task.task_dir);
+    if let Ok(signature) = recent_task_metadata_signature(&metadata_path) {
+        cache.entries.insert(
+            metadata_path,
+            RecentTaskCacheEntry {
+                signature,
+                task: task.clone(),
+            },
+        );
+    }
+}
+
 pub(in crate::tui) fn load_recent_tasks_cached(
     base: &Utf8Path,
     cache: &mut RecentTaskCache,
@@ -109,8 +197,20 @@ pub(in crate::tui) fn recover_running_tasks_on_startup(base: &Utf8Path) -> Resul
     recover_startup_tasks(base, &mut Vec::new(), &[])
 }
 
+#[cfg(test)]
 pub(in crate::tui) fn recover_startup_tasks(
     base: &Utf8Path,
+    finishes: &mut Vec<crate::tui::app::PendingFinish>,
+    tabs: &[WorkspaceTabState],
+) -> Result<usize> {
+    let (mut tasks, mut cache) = scan_startup_tasks_for_restore(base, tabs)?;
+    recover_startup_tasks_from_scan(base, &mut tasks, &mut cache, finishes, tabs)
+}
+
+pub(in crate::tui) fn recover_startup_tasks_from_scan(
+    base: &Utf8Path,
+    tasks: &mut [RecentTask],
+    cache: &mut RecentTaskCache,
     finishes: &mut Vec<crate::tui::app::PendingFinish>,
     tabs: &[WorkspaceTabState],
 ) -> Result<usize> {
@@ -126,45 +226,28 @@ pub(in crate::tui) fn recover_startup_tasks(
             .flat_map(|e| &e.transcripts)
             .any(|t| t.status == crate::artifacts::TranscriptStatus::Running)
     };
-    let tasks_dir = tasks_root(base);
-    if !tasks_dir.exists() {
-        return Ok(0);
-    }
 
     let mut groups = vec![];
     let mut recovered = 0;
     let mut queue_items = None;
-    for entry in fs::read_dir(&tasks_dir).with_context(|| format!("reading {tasks_dir}"))? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let task_dir = utf8_path_buf(entry.path(), "task path")?;
-        let metadata_path = task_metadata_path(&task_dir);
-        if !metadata_path.exists() {
-            continue;
-        }
+    for task in tasks.iter_mut() {
+        let task_dir = task.task_dir.clone();
         // A restored Ask with no other recovery work is validated by the history worker.
         if !restored.is_empty()
             && let Some(id) = task_dir
                 .file_name()
                 .and_then(|name| Uuid::parse_str(name).ok())
             && let Some(sequences) = restored.get(&id)
-            && let Ok(preview) = ArtifactStore::preview_task(base, id)
-            && let Ok(task) = preview.read_metadata()
-            && task.is_user_ask()
-            && crate::diagnostic::origin(&task).is_none()
-            && task.status != TaskStatus::Running
-            && !has_unfinished_transcript(&task)
-            && ask_executions(&task).all(|key| sequences.contains(&key.sequence))
+            && task.metadata.is_user_ask()
+            && crate::diagnostic::origin(&task.metadata).is_none()
+            && task.metadata.status != TaskStatus::Running
+            && !has_unfinished_transcript(&task.metadata)
+            && ask_executions(&task.metadata).all(|key| sequences.contains(&key.sequence))
         {
             continue;
         }
-        let Some(metadata) =
-            read_execution_task_metadata_or_quarantine(&metadata_path, "task metadata")
-        else {
-            continue;
-        };
+        let metadata = task.metadata.clone();
+        let mut mutated = false;
         if metadata.plan_group().is_some() && metadata.status == TaskStatus::WaitingForDependencies
         {
             groups.push(metadata.id);
@@ -172,6 +255,7 @@ pub(in crate::tui) fn recover_startup_tasks(
         match crate::task_runner::fix::reconcile_attempt(base, &metadata) {
             Ok(true) => {
                 recovered += 1;
+                mutated = true;
                 finishes.push(crate::tui::app::PendingFinish {
                     task_id: metadata.id,
                     status: Some(metadata.status),
@@ -183,12 +267,16 @@ pub(in crate::tui) fn recover_startup_tasks(
         }
         for key in ask_executions(&metadata) {
             match key.recover(base) {
-                Ok(true) => recovered += 1,
+                Ok(true) => {
+                    recovered += 1;
+                    mutated = true;
+                }
                 Ok(false) => {}
                 Err(error) => tracing::warn!("Cannot recover Ask chat for {task_dir}: {error:#}"),
             }
         }
         let unfinished = has_unfinished_transcript(&metadata);
+        let mut updated_metadata = None;
         if metadata.status == TaskStatus::Running || unfinished {
             let store = ArtifactStore::open(base, metadata.id)?;
             let Some(_owner) = store.try_acquire_execution_lock()? else {
@@ -221,31 +309,46 @@ pub(in crate::tui) fn recover_startup_tasks(
                     }
                     Ok(changed)
                 })?;
+                mutated = true;
             }
             let mut metadata = store.read_metadata()?;
             if metadata.status != TaskStatus::Running {
-                continue;
-            }
-            if metadata.in_plan_group()
+                if mutated {
+                    updated_metadata = Some(metadata);
+                }
+            } else if metadata.in_plan_group()
                 && crate::task_runner::plan_subtasks::recover_completion(&store, &mut metadata)?
             {
                 recovered += 1;
-                continue;
+                updated_metadata = Some(metadata);
+            } else {
+                crate::user_questions::reconcile_queued_user_question(&store, &mut metadata)?;
+                if metadata.status != TaskStatus::Running {
+                    updated_metadata = Some(metadata);
+                } else {
+                    let items = match &queue_items {
+                        Some(items) => items,
+                        None => queue_items.insert(
+                            crate::queue::QueueStore::new(base.to_owned())
+                                .list_items_for_drain()?,
+                        ),
+                    };
+                    crate::checkout_gate::reconcile(base, &metadata, items)?;
+                    mark_task_interrupted_on_startup(&mut metadata);
+                    store.write_runtime_metadata_preserving_user_fields(&mut metadata)?;
+                    preserve_tui_launch_manifest_for_recovered_task(&task_dir)?;
+                    recovered += 1;
+                    updated_metadata = Some(metadata);
+                }
             }
-            crate::user_questions::reconcile_queued_user_question(&store, &mut metadata)?;
-            if metadata.status != TaskStatus::Running {
-                continue;
-            }
-            let items = match &queue_items {
-                Some(items) => items,
-                None => queue_items
-                    .insert(crate::queue::QueueStore::new(base.to_owned()).list_items_for_drain()?),
-            };
-            crate::checkout_gate::reconcile(base, &metadata, items)?;
-            mark_task_interrupted_on_startup(&mut metadata);
-            store.write_runtime_metadata_preserving_user_fields(&mut metadata)?;
-            preserve_tui_launch_manifest_for_recovered_task(&task_dir)?;
-            recovered += 1;
+        }
+        if updated_metadata.is_none() && mutated {
+            updated_metadata = ArtifactStore::open(base, task.metadata.id)
+                .and_then(|store| store.read_metadata())
+                .ok();
+        }
+        if let Some(metadata) = updated_metadata {
+            update_scanned_task_metadata(task, metadata, cache);
         }
     }
     for id in groups {

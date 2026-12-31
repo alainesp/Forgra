@@ -188,7 +188,7 @@ impl Gate {
                         && (pending.is_some() || m.status == TaskStatus::CompletedPendingDelivery)))
                     && self.contains_target(&m.target)?
                 {
-                    let current = ArtifactStore::open(base, id)?.read_metadata()?;
+                    let (_, current) = ArtifactStore::open_with_metadata(base, id)?;
                     ensure!(
                         current.id == id,
                         "delivery owner identity mismatch for {id}"
@@ -669,7 +669,7 @@ fn validate_diagnostic_owners(
     if let Some(id) = origin.blocker
         && local.contains(&id)
     {
-        let blocker = ArtifactStore::open(base, id)?.read_metadata()?;
+        let (_, blocker) = ArtifactStore::open_with_metadata(base, id)?;
         ensure!(
             blocker.id == id
                 && blocker.target == task.target
@@ -698,10 +698,7 @@ fn snapshot(
     let snapshot = gate.update(|l| Ok(l.owners.clone()))?;
     let mut delivered = vec![];
     for o in snapshot.iter().filter(|o| !o.cancelled) {
-        let Ok(store) = ArtifactStore::open(&o.workspace, o.task) else {
-            continue;
-        };
-        let Ok(m) = store.read_metadata() else {
+        let Ok((store, m)) = ArtifactStore::open_with_metadata(&o.workspace, o.task) else {
             continue;
         };
         if let Some(id) = o.queue_item {
@@ -865,7 +862,7 @@ fn ensure_idle(base: &Utf8Path, id: Uuid) -> Result<()> {
 }
 
 pub(crate) fn stop_if_owner(base: &Utf8Path, id: Uuid) -> Result<()> {
-    let m = ArtifactStore::open(base, id)?.read_metadata()?;
+    let (_, m) = ArtifactStore::open_with_metadata(base, id)?;
     if GitRepo::discover(&m.target)?.is_some() && owns(base, &m)? {
         stop(base, id)?;
     }

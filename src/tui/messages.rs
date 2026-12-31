@@ -84,7 +84,35 @@ pub(super) enum TuiMessage {
     WorktreePruneFinished {
         result: Result<WorktreePruneReport, String>,
     },
+    PromptSettings(PromptSettingsMessage),
     Onboarding(TuiOnboardingMessage),
+}
+
+pub(super) enum PromptExternalPollOutcome {
+    Unchanged,
+    Conflict,
+    Reloaded {
+        catalog: Box<PromptCatalog>,
+        signature: Option<(u64, u64)>,
+        keep_draft: bool,
+    },
+    Error(String),
+}
+
+pub(super) type PromptCatalogLoadResult =
+    std::result::Result<(Box<PromptCatalog>, Option<(u64, u64)>), String>;
+
+pub(super) enum PromptSettingsMessage {
+    ExternalPoll {
+        generation: u64,
+        outcome: PromptExternalPollOutcome,
+    },
+    Autosave {
+        generation: u64,
+        prompt_id: String,
+        draft_hash: String,
+        result: PromptCatalogLoadResult,
+    },
 }
 
 pub(super) enum TuiProjectMessage {
@@ -128,6 +156,17 @@ pub(super) enum TuiProjectionMessage {
         generation: u64,
         files: Vec<(u64, FileContent)>,
     },
+    Unchanged {
+        generation: u64,
+        domain: ProjectionDomain,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProjectionDomain {
+    TaskDashboard,
+    Queue,
+    ConnectorConfig,
 }
 
 pub(super) enum TuiTaskMessage {
@@ -190,6 +229,9 @@ pub(super) enum TuiRefreshMessage {
         request_id: u64,
         result: Box<ProjectRefreshResult>,
     },
+    ProjectUnchanged {
+        request_id: u64,
+    },
 }
 
 pub(super) enum TuiBacklogMessage {
@@ -230,6 +272,8 @@ pub(super) struct TuiMessageEffects {
     pub(super) redraw: bool,
     pub(super) deferred_redraw: bool,
     pub(super) check_work_queues: bool,
+    pub(super) persist_state: bool,
+    pub(super) session_output_only: bool,
 }
 
 impl TuiMessageEffects {
@@ -238,6 +282,18 @@ impl TuiMessageEffects {
             redraw: true,
             deferred_redraw: false,
             check_work_queues: false,
+            persist_state: true,
+            session_output_only: false,
+        }
+    }
+
+    pub(super) fn session_output() -> Self {
+        Self {
+            redraw: true,
+            deferred_redraw: false,
+            check_work_queues: false,
+            persist_state: false,
+            session_output_only: true,
         }
     }
 
@@ -246,6 +302,8 @@ impl TuiMessageEffects {
             redraw: false,
             deferred_redraw: true,
             check_work_queues: false,
+            persist_state: false,
+            session_output_only: false,
         }
     }
 
@@ -254,13 +312,20 @@ impl TuiMessageEffects {
             redraw: true,
             deferred_redraw: false,
             check_work_queues: true,
+            persist_state: true,
+            session_output_only: false,
         }
     }
 
     pub(super) fn merge(&mut self, other: Self) {
+        let had_non_session_redraw = self.redraw && !self.session_output_only;
+        let other_non_session_redraw = other.redraw && !other.session_output_only;
         self.redraw |= other.redraw;
         self.deferred_redraw |= other.deferred_redraw;
         self.check_work_queues |= other.check_work_queues;
+        self.persist_state |= other.persist_state;
+        self.session_output_only =
+            self.redraw && !had_non_session_redraw && !other_non_session_redraw;
     }
 }
 
@@ -292,6 +357,19 @@ impl TuiMessage {
             Self::Projection(
                 TuiProjectionMessage::Queue { .. } | TuiProjectionMessage::TaskDashboard { .. },
             ) => TuiMessageEffects::redraw_and_check_work_queues(),
+            Self::Projection(TuiProjectionMessage::Unchanged { .. })
+            | Self::Refresh(TuiRefreshMessage::ProjectUnchanged { .. })
+            | Self::PromptSettings(PromptSettingsMessage::ExternalPoll {
+                outcome: PromptExternalPollOutcome::Unchanged,
+                ..
+            }) => TuiMessageEffects::default(),
+            Self::PromptSettings(_) => TuiMessageEffects {
+                redraw: true,
+                deferred_redraw: false,
+                check_work_queues: false,
+                persist_state: false,
+                session_output_only: false,
+            },
             Self::DoctorFinished(_)
             | Self::MuseRecheckFinished { .. }
             | Self::Refresh(_)
@@ -340,7 +418,15 @@ impl TuiTaskMessage {
 impl TuiSessionMessage {
     fn effects(&self) -> TuiMessageEffects {
         match self {
-            Self::OutputReady(_) | Self::CodexEvent { .. } => TuiMessageEffects::redraw(),
+            Self::OutputReady(_) => TuiMessageEffects::session_output(),
+            Self::CodexEvent {
+                event:
+                    CodexSessionEvent::Output { .. }
+                    | CodexSessionEvent::ActiveTools(_)
+                    | CodexSessionEvent::Progress(_),
+                ..
+            } => TuiMessageEffects::session_output(),
+            Self::CodexEvent { .. } => TuiMessageEffects::redraw(),
         }
     }
 }
@@ -410,6 +496,7 @@ impl TuiApp {
     ) {
         match message {
             TuiMessage::OpenCode(id, result) => self.opencode_result(id, *result),
+            TuiMessage::PromptSettings(message) => self.handle_prompt_settings_message(message),
             TuiMessage::Efforts(model, result) => {
                 self.model_probes.remove(&model);
                 match *result {
@@ -1368,6 +1455,9 @@ impl TuiApp {
             }
             TuiRefreshMessage::Project { request_id, result } => {
                 self.handle_project_refresh_finished(request_id, *result);
+            }
+            TuiRefreshMessage::ProjectUnchanged { request_id } => {
+                self.handle_project_refresh_unchanged(request_id);
             }
         }
     }

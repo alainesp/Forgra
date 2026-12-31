@@ -1,6 +1,4 @@
-use super::super::task_labels::{
-    active_task_display_name, active_task_full_title, task_display_name, task_full_title,
-};
+use super::super::task_labels::{active_task_display_name, active_task_full_title};
 use super::*;
 
 #[derive(Debug, Clone)]
@@ -252,28 +250,28 @@ impl TuiApp {
                 let labels = run
                     .map(|run| labels_match_text(&run.metadata.labels))
                     .unwrap_or_default();
+                let display_name = run
+                    .map(|run| self.projected_task_display_name(run))
+                    .unwrap_or_else(|| active_task_display_name(active, None));
+                let full_title = run
+                    .map(|run| self.projected_task_full_title(run))
+                    .unwrap_or_else(|| active_task_full_title(active, None));
                 let label = match active.task_id {
                     Some(task_id) => {
-                        let name = run
-                            .map(task_display_name)
-                            .unwrap_or_else(|| active_task_display_name(active, None));
                         if labels.is_empty() {
-                            format!("Active task: {name}  {task_id}")
+                            format!("Active task: {display_name}  {task_id}")
                         } else {
-                            format!("Active task: {name}  {task_id}  {labels}")
+                            format!("Active task: {display_name}  {task_id}  {labels}")
                         }
                     }
                     None => {
-                        format!(
-                            "Active task: {}  local #{task_key}",
-                            active_task_display_name(active, None)
-                        )
+                        format!("Active task: {display_name}  local #{task_key}")
                     }
                 };
                 PaletteEntry::with_search_terms(
                     label,
                     PaletteEntryKind::ActiveTask(*task_key),
-                    [active_task_full_title(active, run), labels],
+                    [full_title, labels],
                 )
             })
             .collect()
@@ -284,20 +282,16 @@ impl TuiApp {
             .iter()
             .map(|run| {
                 let labels = labels_match_text(&run.metadata.labels);
+                let display_name = self.projected_task_display_name(run);
                 let label = if labels.is_empty() {
-                    format!("Task: {}  {}", task_display_name(run), run.metadata.id)
+                    format!("Task: {}  {}", display_name, run.metadata.id)
                 } else {
-                    format!(
-                        "Task: {}  {}  {}",
-                        task_display_name(run),
-                        run.metadata.id,
-                        labels
-                    )
+                    format!("Task: {}  {}  {}", display_name, run.metadata.id, labels)
                 };
                 PaletteEntry::with_search_terms(
                     label,
                     PaletteEntryKind::RecentTask(run.metadata.id),
-                    [task_full_title(run), labels],
+                    [self.projected_task_full_title(run), labels],
                 )
             })
             .collect()
@@ -491,11 +485,15 @@ fn waiting_plan_approval_entries(
             };
             let task_labels = labels_match_text(&run.metadata.labels);
             Some(PaletteEntry::with_search_terms(
-                format!("{label}: {}  {}", task_display_name(run), run.metadata.id),
+                format!(
+                    "{label}: {}  {}",
+                    app.projected_task_display_name(run),
+                    run.metadata.id
+                ),
                 PaletteEntryKind::PlanApproval {
                     key: UserQuestionKey::new(run.metadata.id, step, &presentation),
                 },
-                [task_full_title(run), task_labels],
+                [app.projected_task_full_title(run), task_labels],
             ))
         })
         .collect()

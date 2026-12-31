@@ -9,6 +9,14 @@ build = "tests/fixtures/build.rs"
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2
+
 [[bin]]
 name = "forgra"
 path = "src/main.rs"

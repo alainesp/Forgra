@@ -308,7 +308,13 @@ impl TuiApp {
             input: None,
             image_attachments: Vec::new(),
         };
-        let registry = built_in_registry()?;
+        static REGISTRY: std::sync::OnceLock<
+            std::result::Result<crate::registry::WorkflowRegistry, String>,
+        > = std::sync::OnceLock::new();
+        let registry = REGISTRY
+            .get_or_init(|| built_in_registry().map_err(|error| format!("{error:#}")))
+            .as_ref()
+            .map_err(|error| anyhow!("{error}"))?;
         registry.require(workflow_id)?.graph(&input)
     }
 

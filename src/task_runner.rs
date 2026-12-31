@@ -2444,6 +2444,7 @@ fn track_acp_usage_persistence(request: &mut HarnessRequest) -> Option<watch::Se
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_harness_usage_event_for_invocation(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -2452,6 +2453,7 @@ fn record_harness_usage_event_for_invocation(
     invocation_index: u32,
     event: &HarnessStreamEvent,
     usage_persisted: Option<&watch::Sender<()>>,
+    event_batcher: &mut HarnessStreamBatcher,
 ) -> Result<bool> {
     let HarnessStreamEvent::Usage {
         step_id,
@@ -2462,16 +2464,24 @@ fn record_harness_usage_event_for_invocation(
         return Ok(false);
     };
     if step_id == invocation_step_id {
-        update_harness_invocation_audit_usage(
-            store,
-            metadata,
-            parent_step_id,
-            invocation_index,
-            *usage,
-            request_usage.clone(),
-        )?;
         if let Some(sender) = usage_persisted {
+            event_batcher.clear_pending_usage();
+            update_harness_invocation_audit_usage(
+                store,
+                metadata,
+                parent_step_id,
+                invocation_index,
+                *usage,
+                request_usage.clone(),
+            )?;
             sender.send_replace(());
+        } else {
+            event_batcher.queue_usage(
+                parent_step_id,
+                invocation_index,
+                *usage,
+                request_usage.clone(),
+            );
         }
     }
     Ok(true)
@@ -2554,6 +2564,7 @@ fn record_harness_invocation_event(
             stream_capture,
             event_batcher,
         )?;
+        event_batcher.flush_pending_usage(store, metadata)?;
         record_auto_answered_question(
             store,
             parent_step_id,
@@ -2578,6 +2589,9 @@ fn record_harness_invocation_event(
             parent_step_id.clone_into(step_id);
         }
     }
+    if matches!(&event, HarnessStreamEvent::RateLimit { .. }) {
+        event_batcher.flush_pending_usage(store, metadata)?;
+    }
     if record_harness_usage_event_for_invocation(
         store,
         metadata,
@@ -2586,6 +2600,7 @@ fn record_harness_invocation_event(
         invocation_index,
         &event,
         usage_persisted,
+        event_batcher,
     )? {
         return Ok(());
     }
@@ -5926,6 +5941,7 @@ impl TaskRunner {
                     stream_capture,
                     &mut event_batcher,
                 )?;
+                event_batcher.flush_pending_usage(store, metadata)?;
                 if let Some(pending) = pending_live_question.take() {
                     pending.close(store, control, &step.id, attempt)?;
                 }
@@ -5985,6 +6001,7 @@ impl TaskRunner {
                         stream_capture,
                         &mut event_batcher,
                     )?;
+                    event_batcher.flush_pending_usage(store, metadata)?;
                     if let Some(pending) = pending_live_question.take() {
                         pending.close(store, control, &step.id, attempt)?;
                     }
@@ -6011,6 +6028,7 @@ impl TaskRunner {
                         flush_harness_event_batcher(
                             store, control, &step.id, attempt, stream_capture, &mut event_batcher,
                         )?;
+                        event_batcher.flush_pending_usage(store, metadata)?;
                         pending.close(store, control, &step.id, attempt)?;
                         if !pending.batch.first.kind.correlated() {
                             live_answer_sender.take();
@@ -6061,6 +6079,7 @@ impl TaskRunner {
                         stream_capture,
                         &mut event_batcher,
                     )?;
+                    event_batcher.flush_due_usage(store, metadata)?;
                 }
                 event = event_receiver.recv() => {
                     let Some(event) = event else {
@@ -6087,6 +6106,7 @@ impl TaskRunner {
                     if let HarnessStreamEvent::UserQuestion { step_id, batch } = &event
                         && *step_id == step.id
                     {
+                        event_batcher.flush_pending_usage(store, metadata)?;
                         let pending = start_live_harness_question(
                             store,
                             metadata,
@@ -7110,6 +7130,7 @@ impl TaskRunner {
                     stream_capture,
                     &mut event_batcher,
                 )?;
+                event_batcher.flush_pending_usage(store, metadata)?;
                 if let Some(pending) = pending_live_question.take() {
                     pending.close(store, control, transcript_step_id, transcript_attempt)?;
                 }
@@ -7169,6 +7190,7 @@ impl TaskRunner {
                         stream_capture,
                         &mut event_batcher,
                     )?;
+                    event_batcher.flush_pending_usage(store, metadata)?;
                     if let Some(pending) = pending_live_question.take() {
                         pending.close(store, control, transcript_step_id, transcript_attempt)?;
                     }
@@ -7195,6 +7217,7 @@ impl TaskRunner {
                         flush_harness_event_batcher(
                             store, control, transcript_step_id, transcript_attempt, stream_capture, &mut event_batcher,
                         )?;
+                        event_batcher.flush_pending_usage(store, metadata)?;
                         pending.close(store, control, transcript_step_id, transcript_attempt)?;
                         if !pending.batch.first.kind.correlated() {
                             live_sender.take();
@@ -7245,6 +7268,7 @@ impl TaskRunner {
                         stream_capture,
                         &mut event_batcher,
                     )?;
+                    event_batcher.flush_due_usage(store, metadata)?;
                 }
                 event = event_receiver.recv() => {
                     let Some(event) = event else {
@@ -7269,6 +7293,7 @@ impl TaskRunner {
                         continue;
                     };
                     if let HarnessStreamEvent::UserQuestion { batch, .. } = &event && interactive && request_harness.uses_provider_defaults() {
+                        event_batcher.flush_pending_usage(store, metadata)?;
                         let step = metadata.runtime_graph().as_ref().and_then(|graph| graph.step(parent_step_id)).context("Missing parent step for ACP question")?.clone();
                         let pending = start_live_harness_question(
                             store,
@@ -11713,31 +11738,137 @@ struct PendingSemanticTranscript {
     first_buffered_at: Instant,
 }
 
-#[derive(Debug, Default)]
+const USAGE_PERSIST_COALESCE_INTERVAL: Duration = Duration::from_millis(500);
+
+struct PendingUsagePersist {
+    parent_step_id: String,
+    invocation_index: u32,
+    usage: StepUsageMetrics,
+    request_usage: Vec<crate::artifacts::RequestUsageRecord>,
+    first_buffered_at: Instant,
+}
+
+#[derive(Default)]
 struct HarnessStreamBatcher {
     pending_stream: Option<PendingHarnessStream>,
     pending_semantic: Option<PendingSemanticTranscript>,
+    pending_usage: Option<PendingUsagePersist>,
+    transcript_appender: Option<((String, u32), crate::artifacts::ActiveTranscriptAppender)>,
 }
 
 impl HarnessStreamBatcher {
     fn has_pending(&self) -> bool {
-        self.pending_stream.is_some() || self.pending_semantic.is_some()
+        self.pending_stream.is_some()
+            || self.pending_semantic.is_some()
+            || self.pending_usage.is_some()
     }
 
     fn flush_deadline(&self) -> Option<Instant> {
-        let stream_deadline = self
-            .pending_stream
-            .as_ref()
-            .map(|pending| pending.first_buffered_at + HARNESS_STREAM_BATCH_WINDOW);
-        let semantic_deadline = self
-            .pending_semantic
-            .as_ref()
-            .map(|pending| pending.first_buffered_at + HARNESS_STREAM_BATCH_WINDOW);
-        match (stream_deadline, semantic_deadline) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
-            (None, None) => None,
+        [
+            self.pending_stream
+                .as_ref()
+                .map(|pending| pending.first_buffered_at + HARNESS_STREAM_BATCH_WINDOW),
+            self.pending_semantic
+                .as_ref()
+                .map(|pending| pending.first_buffered_at + HARNESS_STREAM_BATCH_WINDOW),
+            self.pending_usage
+                .as_ref()
+                .map(|pending| pending.first_buffered_at + USAGE_PERSIST_COALESCE_INTERVAL),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn queue_usage(
+        &mut self,
+        parent_step_id: &str,
+        invocation_index: u32,
+        usage: StepUsageMetrics,
+        request_usage: Vec<crate::artifacts::RequestUsageRecord>,
+    ) {
+        if usage.is_empty() && request_usage.is_empty() {
+            return;
         }
+        let first_buffered_at = self
+            .pending_usage
+            .as_ref()
+            .filter(|pending| {
+                pending.parent_step_id == parent_step_id
+                    && pending.invocation_index == invocation_index
+            })
+            .map_or_else(Instant::now, |pending| pending.first_buffered_at);
+        self.pending_usage = Some(PendingUsagePersist {
+            parent_step_id: parent_step_id.to_owned(),
+            invocation_index,
+            usage,
+            request_usage,
+            first_buffered_at,
+        });
+    }
+
+    fn clear_pending_usage(&mut self) {
+        self.pending_usage = None;
+    }
+
+    fn flush_due_usage(
+        &mut self,
+        store: &ArtifactStore,
+        metadata: &mut TaskMetadata,
+    ) -> Result<()> {
+        if self.pending_usage.as_ref().is_some_and(|pending| {
+            pending.first_buffered_at + USAGE_PERSIST_COALESCE_INTERVAL <= Instant::now()
+        }) {
+            self.flush_pending_usage(store, metadata)?;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_usage(
+        &mut self,
+        store: &ArtifactStore,
+        metadata: &mut TaskMetadata,
+    ) -> Result<()> {
+        let Some(pending) = self.pending_usage.take() else {
+            return Ok(());
+        };
+        update_harness_invocation_audit_usage(
+            store,
+            metadata,
+            &pending.parent_step_id,
+            pending.invocation_index,
+            pending.usage,
+            pending.request_usage,
+        )
+    }
+
+    fn append_transcript_events(
+        &mut self,
+        store: &ArtifactStore,
+        step_id: &str,
+        attempt: u32,
+        events: impl IntoIterator<Item = impl std::borrow::Borrow<TranscriptEvent>>,
+    ) -> Result<u64> {
+        let needs_open =
+            self.transcript_appender
+                .as_ref()
+                .is_none_or(|((cached_step, cached_attempt), _)| {
+                    cached_step != step_id || *cached_attempt != attempt
+                });
+        if needs_open {
+            self.transcript_appender = None;
+            let appender = store.open_attempt_transcript_appender(step_id, attempt)?;
+            self.transcript_appender = Some(((step_id.to_owned(), attempt), appender));
+        }
+        self.transcript_appender
+            .as_mut()
+            .expect("transcript appender initialized")
+            .1
+            .append_events(events)
+    }
+
+    fn close_transcript_appender(&mut self) {
+        self.transcript_appender = None;
     }
 
     fn push_stream(
@@ -11882,6 +12013,7 @@ fn record_and_forward_batched_harness_events(
     transcript_step_id: &str,
     attempt: u32,
     stream_capture: &mut TranscriptStreamCapture,
+    event_batcher: &mut HarnessStreamBatcher,
     events: Vec<HarnessStreamEvent>,
 ) -> Result<()> {
     for event in events {
@@ -11898,8 +12030,12 @@ fn record_and_forward_batched_harness_events(
                     eprintln!("{body}");
                 }
                 stream_capture.mark_semantic_seen();
-                let boundary =
-                    store.append_attempt_transcript_events(transcript_step_id, attempt, [event])?;
+                let boundary = event_batcher.append_transcript_events(
+                    store,
+                    transcript_step_id,
+                    attempt,
+                    [event],
+                )?;
                 if send_transcript_boundary(control, transcript_step_id, boundary) {
                     continue;
                 }
@@ -11907,6 +12043,7 @@ fn record_and_forward_batched_harness_events(
             HarnessStreamEvent::Stdout { chunk, .. } => {
                 stream_capture.push(TranscriptStreamKind::Stdout, chunk);
                 if !stream_capture.has_semantic_stream() {
+                    event_batcher.close_transcript_appender();
                     append_attempt_transcript_stream_text(
                         store,
                         transcript_step_id,
@@ -11920,6 +12057,7 @@ fn record_and_forward_batched_harness_events(
             HarnessStreamEvent::Stderr { chunk, .. } => {
                 stream_capture.push(TranscriptStreamKind::Stderr, chunk);
                 if !stream_capture.has_semantic_stream() {
+                    event_batcher.close_transcript_appender();
                     append_attempt_transcript_stream_text(
                         store,
                         transcript_step_id,
@@ -11957,8 +12095,11 @@ fn flush_harness_event_batcher(
         transcript_step_id,
         attempt,
         stream_capture,
+        event_batcher,
         events,
-    )
+    )?;
+    event_batcher.close_transcript_appender();
+    Ok(())
 }
 
 fn flush_due_harness_event_batcher(
@@ -11976,6 +12117,7 @@ fn flush_due_harness_event_batcher(
         transcript_step_id,
         attempt,
         stream_capture,
+        event_batcher,
         events,
     )
 }
@@ -12000,6 +12142,7 @@ fn record_and_forward_harness_event(
                 transcript_step_id,
                 attempt,
                 stream_capture,
+                event_batcher,
                 events,
             )?;
         }
@@ -12014,6 +12157,7 @@ fn record_and_forward_harness_event(
                     transcript_step_id,
                     attempt,
                     stream_capture,
+                    event_batcher,
                     events,
                 )?;
             }
@@ -12027,6 +12171,7 @@ fn record_and_forward_harness_event(
                 transcript_step_id,
                 attempt,
                 stream_capture,
+                event_batcher,
                 events,
             )?;
         }
@@ -12078,6 +12223,7 @@ fn flush_harness_event_formatter(
         transcript_step_id,
         attempt,
         stream_capture,
+        event_batcher,
         events,
     )?;
     Ok(())

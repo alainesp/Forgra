@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde::{Serialize, de::DeserializeOwned};
@@ -274,7 +275,7 @@ pub(crate) fn read_task_dependency_metadata(
     base: &camino::Utf8Path,
     id: Uuid,
 ) -> Result<TaskDependencyMetadata> {
-    let metadata = super::ArtifactStore::open(base, id)?.read_metadata()?;
+    let (_, metadata) = super::ArtifactStore::open_with_metadata(base, id)?;
     Ok(TaskDependencyMetadata {
         group: metadata.plan_group().cloned(),
         target: metadata.target,
@@ -382,8 +383,34 @@ fn move_corrupt_json_to_quarantine(path: &Path) -> Result<PathBuf> {
     Ok(candidate)
 }
 
+fn compiled_schema_validator(schema: &Value) -> Result<Arc<jsonschema::Validator>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<Vec<u8>, Arc<jsonschema::Validator>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = serde_json::to_vec(schema)?;
+    if let Some(validator) = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(validator);
+    }
+    let validator = Arc::new(jsonschema::validator_for(schema)?);
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert(key, Arc::clone(&validator));
+    Ok(validator)
+}
+
 pub fn validate_json(value: &Value, schema: &Value) -> Result<()> {
-    let validator = jsonschema::validator_for(schema)?;
+    let validator = compiled_schema_validator(schema)?;
     if validator.is_valid(value) {
         return Ok(());
     }

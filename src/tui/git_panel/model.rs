@@ -640,6 +640,7 @@ impl TuiApp {
             .filter(|_| self.git_view.loaded);
         self.git_view.menu = None;
         self.git_status = status;
+        self.explorer_git_status_index.rebuild(&self.git_status);
         self.git_view.stale = false;
         self.git_view.loaded = true;
         self.rebuild_git_rows();
@@ -668,6 +669,7 @@ impl TuiApp {
             self.git_view.stale = true;
         } else {
             self.git_status = GitStatusSnapshot::unavailable(error);
+            self.explorer_git_status_index.rebuild(&self.git_status);
             self.rebuild_git_rows();
         }
     }

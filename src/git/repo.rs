@@ -80,11 +80,17 @@ impl GitRepo {
     }
 
     pub fn ensure_forgra_excluded(&self) -> Result<()> {
-        let path_text = self.git_stdout(["rev-parse", "--git-path", "info/exclude"])?;
-        let mut exclude = Utf8PathBuf::from(path_text.trim());
-        if exclude.is_relative() {
-            exclude = self.root.join(exclude);
-        }
+        let dot_git = self.root.join(".git");
+        let exclude = if dot_git.is_dir() {
+            dot_git.join("info/exclude")
+        } else {
+            let path_text = self.git_stdout(["rev-parse", "--git-path", "info/exclude"])?;
+            let mut exclude = Utf8PathBuf::from(path_text.trim());
+            if exclude.is_relative() {
+                exclude = self.root.join(exclude);
+            }
+            exclude
+        };
         ensure_parent_dir(&exclude)?;
 
         let current = fs::read_to_string(&exclude).unwrap_or_default();
@@ -159,9 +165,17 @@ impl GitRepo {
 }
 
 pub(crate) fn discover_forgra_state_root(target: &Utf8Path) -> Result<Option<Utf8PathBuf>> {
-    if let Some(repo) = GitRepo::discover(target)? {
+    let repo = GitRepo::discover(target)?;
+    discover_forgra_state_root_with_repo(target, repo.as_ref())
+}
+
+pub(crate) fn discover_forgra_state_root_with_repo(
+    target: &Utf8Path,
+    repo: Option<&GitRepo>,
+) -> Result<Option<Utf8PathBuf>> {
+    if let Some(repo) = repo {
         return Ok(Some(
-            managed_owner_for_git_root(&repo.root)?.unwrap_or(repo.root),
+            managed_owner_for_git_root(&repo.root)?.unwrap_or_else(|| repo.root.clone()),
         ));
     }
 

@@ -4,8 +4,7 @@ use super::task_labels::active_task_display_name;
 use super::*;
 #[cfg(test)]
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 #[cfg(not(any(test, target_os = "macos")))]
 use std::process::Command;
 
@@ -1378,7 +1377,7 @@ impl TuiApp {
             );
             let run = run.clone();
             let expanded = expanded_steps.clone();
-            std::thread::spawn(move || {
+            preview_layout::spawn_blocking(move || {
                 let entries = task_output_entries(&run, &expanded);
                 let _ = tx.send(TuiMessage::ArtifactEntries(
                     tab_id,
@@ -1553,7 +1552,7 @@ impl TuiApp {
                     .iter()
                     .find(|r| file_tab && r.transcript_path.as_ref() == Some(&path))
                     .cloned();
-                std::thread::spawn(move || {
+                preview_layout::spawn_blocking(move || {
                     let result = ArtifactPreviewSource::load(&path, &folds, record.as_ref())
                         .and_then(|mut source| {
                             if let Some((start, live)) = suffix
@@ -1857,6 +1856,19 @@ impl TuiApp {
             icon_mode: self.icon_mode,
             animation_frame: cached_has_running_commands.then_some(animation_frame),
         };
+        if let Some(cache) = active.semantic_transcript.render_cache.as_mut()
+            && cache.has_running_commands
+            && cache.key.animation_frame != Some(animation_frame)
+            && cache.key.icon_mode == self.icon_mode
+        {
+            crate::tui::transcript::animate_headers(
+                &mut cache.text,
+                &cache.header_lines,
+                self.icon_mode,
+                animation_frame,
+            );
+            cache.key.animation_frame = Some(animation_frame);
+        }
         if !active.semantic_transcript.render_cache_matches(&key) {
             let live = &active.semantic_transcript;
             if let Some(window) = live.history.as_ref().and_then(|h| h.window.as_ref()) {

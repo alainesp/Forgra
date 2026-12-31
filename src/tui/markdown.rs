@@ -48,6 +48,20 @@ pub(super) struct MarkdownPreviewCacheKey {
 pub(super) struct MarkdownPreviewCache {
     pub(super) key: MarkdownPreviewCacheKey,
     pub(super) preview: std::sync::Arc<MarkdownPreviewText>,
+    pub(super) wrapped: Option<(u16, std::sync::Arc<Text<'static>>)>,
+}
+
+impl MarkdownPreviewCache {
+    pub(super) fn wrapped_text(&mut self, width: u16) -> std::sync::Arc<Text<'static>> {
+        if let Some((cached_width, wrapped)) = &self.wrapped
+            && *cached_width == width
+        {
+            return std::sync::Arc::clone(wrapped);
+        }
+        let wrapped = std::sync::Arc::new(soft_wrap_text(&self.preview.text, width));
+        self.wrapped = Some((width, std::sync::Arc::clone(&wrapped)));
+        wrapped
+    }
 }
 
 #[derive(Debug, Clone)]

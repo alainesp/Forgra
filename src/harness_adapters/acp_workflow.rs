@@ -6,7 +6,7 @@ use crate::artifacts::{
     ArtifactStore, TranscriptEvent, encode_transcript_event, read_json, write_json,
 };
 use crate::git::GitRepo;
-use crate::harness_output::append_bytes_lossless_blocking;
+use crate::harness_output::BufferedLogWriter;
 use crate::workflows::types::{
     HarnessKind, HarnessRole, PermissionPosture, StepArtifactFormat, UserQuestionOption,
 };
@@ -474,9 +474,36 @@ struct WorkflowHost<'a> {
     // Both writers must update the same checkpoint.
     prior: Option<Arc<Mutex<Pause>>>,
     clarification_sent: bool,
+    stdout_log: Option<(Utf8PathBuf, BufferedLogWriter)>,
+    transcript_log: Option<(Utf8PathBuf, BufferedLogWriter)>,
 }
 
-impl WorkflowHost<'_> {
+impl<'a> WorkflowHost<'a> {
+    fn new(
+        request: &'a HarnessRequest,
+        session: Option<Session>,
+        prior: Option<Arc<Mutex<Pause>>>,
+        clarification_sent: bool,
+    ) -> Self {
+        Self {
+            request,
+            session,
+            prior,
+            clarification_sent,
+            stdout_log: None,
+            transcript_log: None,
+        }
+    }
+
+    fn flush_logs(&mut self) -> Result<()> {
+        if let Some((_, writer)) = &mut self.stdout_log {
+            writer.flush()?;
+        }
+        if let Some((_, writer)) = &mut self.transcript_log {
+            writer.flush()?;
+        }
+        Ok(())
+    }
     fn explain_origin(&self) -> (Utf8PathBuf, HarnessOptions) {
         let mut options = self.request.options.clone();
         if let Some(session) = &self.session {
@@ -923,7 +950,7 @@ impl Host for WorkflowHost<'_> {
         if let TranscriptEvent::Agent { body } = &event
             && let Some(path) = &out.stdout_log_path
         {
-            append_bytes_lossless_blocking(path, body.as_bytes())?;
+            BufferedLogWriter::append_to_slot(&mut self.stdout_log, path, body.as_bytes())?;
         }
         if let Some(sender) = &out.event_sender {
             sender
@@ -933,15 +960,21 @@ impl Host for WorkflowHost<'_> {
                 })
                 .context("workflow transcript receiver closed")?;
         } else if let Some(path) = &out.transcript_log_path {
-            append_bytes_lossless_blocking(path, encode_transcript_event(&event)?.as_bytes())?;
+            BufferedLogWriter::append_to_slot(
+                &mut self.transcript_log,
+                path,
+                encode_transcript_event(&event)?.as_bytes(),
+            )?;
         }
         Ok(())
     }
     fn immediate_answer(&mut self, dialog: &AcpDialog) -> Result<Option<Value>> {
+        self.flush_logs()?;
         workflow_immediate_answer_inner(self, dialog)
     }
 
     async fn finish_prompt(&mut self, text: &mut String) -> Result<PromptAction> {
+        self.flush_logs()?;
         if !is_markdown_plan(self.request) {
             return Ok(PromptAction::Complete);
         }
@@ -1373,13 +1406,14 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
     } else {
         &request.image_attachments
     };
+    let prior_clarification_sent = prior.as_ref().is_some_and(|p| p.clarification_sent);
     let prompt = continuation.unwrap_or(prompt);
-    let mut host = WorkflowHost {
-        request: &request,
-        session: None,
-        clarification_sent: prior.as_ref().is_some_and(|p| p.clarification_sent),
-        prior: prior.map(|p| Arc::new(Mutex::new(p))),
-    };
+    let mut host = WorkflowHost::new(
+        &request,
+        None,
+        prior.map(|p| Arc::new(Mutex::new(p))),
+        prior_clarification_sent,
+    );
     let result = acp::run(
         acp::Turn {
             cwd: &request.cwd,
@@ -1491,24 +1525,14 @@ mod tests {
     fn acp_idle_records_each_independent_recovery_and_honors_zero_budget() {
         let mut request = extraction_request(".".into());
         let timeout = Duration::from_secs(3600);
-        let mut host = WorkflowHost {
-            request: &request,
-            session: None,
-            prior: None,
-            clarification_sent: false,
-        };
+        let mut host = WorkflowHost::new(&request, None, None, false);
         host.recover_idle(0, timeout).unwrap();
         host.recover_idle(0, timeout).unwrap();
         let notes = request.execution.idle_recovery_notes();
         assert_eq!(notes.len(), 2);
         assert!(notes.iter().all(|note| note.contains("3600s")));
         request.execution.idle_recovery.policy.max_recoveries = 0;
-        let host = &mut WorkflowHost {
-            request: &request,
-            session: None,
-            prior: None,
-            clarification_sent: false,
-        };
+        let host = &mut WorkflowHost::new(&request, None, None, false);
         assert!(
             host.recover_idle(0, timeout)
                 .unwrap_err()
@@ -1523,12 +1547,7 @@ mod tests {
         let mut request = extraction_request(".".into());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         request.execution.output.event_sender = Some(tx);
-        let mut host = WorkflowHost {
-            request: &request,
-            session: None,
-            prior: None,
-            clarification_sent: false,
-        };
+        let mut host = WorkflowHost::new(&request, None, None, false);
         let mut s = Session {
             provider: Some(HarnessKind::Antigravity),
             completed_compaction_ids: Default::default(),
@@ -1572,12 +1591,7 @@ mod tests {
         let mut request = extraction_request(".".into());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         request.execution.output.event_sender = Some(tx);
-        let mut host = WorkflowHost {
-            request: &request,
-            session: None,
-            prior: None,
-            clarification_sent: false,
-        };
+        let mut host = WorkflowHost::new(&request, None, None, false);
         let mut s = Session {
             provider: Some(HarnessKind::Antigravity),
             completed_compaction_ids: Default::default(),
@@ -1722,12 +1736,7 @@ mod tests {
         let mut request = extraction_request(cwd);
         request.execution.output.stdout_log_path = Some(stdout.clone());
         request.execution.output.transcript_log_path = Some(transcript.clone());
-        let mut host = WorkflowHost {
-            request: &request,
-            session: None,
-            prior: None,
-            clarification_sent: false,
-        };
+        let mut host = WorkflowHost::new(&request, None, None, false);
         let mut pending = String::new();
         for chunk in ["API_", "KEY=example", "secret\n", "done\n"] {
             acp::emit_agent_chunk(&mut host, &mut pending, chunk).unwrap();
@@ -1895,12 +1904,7 @@ mod tests {
         request.harness = HarnessKind::OpenCode;
         request.execution.workspace.diagnostic = true;
         request.options.approval_policy = Some(ApprovalPolicy::Auto);
-        let mut host = WorkflowHost {
-            request: &request,
-            session: None,
-            prior: None,
-            clarification_sent: false,
-        };
+        let mut host = WorkflowHost::new(&request, None, None, false);
         for (command, allowed) in [("git status --short", true), ("cargo test", false)] {
             let dialog = AcpDialog::new_for(
                 crate::acp::provider::Provider::OpenCode,
@@ -1978,12 +1982,7 @@ mod tests {
         .unwrap();
         let allowed = Some(json!({"outcome":{"outcome":"selected","optionId":"once"}}));
         assert_eq!(dialog.automatic, allowed);
-        let mut host = WorkflowHost {
-            request: &request,
-            session: Some(session),
-            prior: None,
-            clarification_sent: false,
-        };
+        let mut host = WorkflowHost::new(&request, Some(session), None, false);
         assert_eq!(host.immediate_answer(&dialog).unwrap(), allowed);
         assert!(received.try_recv().is_err());
         assert!(!pause_path.try_exists().unwrap());
@@ -2029,9 +2028,9 @@ mod tests {
             )),
             fresh: false,
         });
-        let mut host = WorkflowHost {
-            request: &request,
-            session: Some(Session {
+        let mut host = WorkflowHost::new(
+            &request,
+            Some(Session {
                 provider: Some(HarnessKind::Antigravity),
                 completed_compaction_ids: Default::default(),
                 last_session_usd: None,
@@ -2044,9 +2043,9 @@ mod tests {
                 copilot: None,
                 writable_agent: None,
             }),
-            prior: Some(Arc::new(Mutex::new(prior))),
-            clarification_sent: false,
-        };
+            Some(Arc::new(Mutex::new(prior))),
+            false,
+        );
         let dialog = AcpDialog::new(
             &json!({
                 "id": 7,

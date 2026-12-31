@@ -71,10 +71,29 @@ pub(crate) fn classify_task_delivery(base: &Utf8Path, task_id: Uuid) -> TaskDeli
     }
 }
 
+#[cfg(test)]
 pub(crate) fn classify_dependency_delivery(
     base: &Utf8Path,
     task_id: Uuid,
     metadata: &TaskDependencyMetadata,
+) -> TaskDeliveryState {
+    let queue_items = load_dependency_queue_items(base);
+    classify_dependency_delivery_with_queue(base, task_id, metadata, &queue_items)
+}
+
+pub(crate) fn load_dependency_queue_items(
+    base: &Utf8Path,
+) -> std::result::Result<Vec<QueueItem>, String> {
+    QueueStore::new(base.to_path_buf())
+        .list_items()
+        .map_err(|error| format!("queue cannot be read: {error:#}"))
+}
+
+pub(crate) fn classify_dependency_delivery_with_queue(
+    base: &Utf8Path,
+    task_id: Uuid,
+    metadata: &TaskDependencyMetadata,
+    queue_items: &std::result::Result<Vec<QueueItem>, String>,
 ) -> TaskDeliveryState {
     if metadata.group.is_some() {
         return match ArtifactStore::open(base, task_id).and_then(|store| {
@@ -82,28 +101,28 @@ pub(crate) fn classify_dependency_delivery(
             crate::task_runner::plan_subtasks::check_delivery(&store, &task)
         }) {
             Err(e) => TaskDeliveryState::Problem(format!("{e:#}")),
-            Ok(()) => classify_task_delivery_for_group(base, task_id, metadata),
+            Ok(()) => classify_task_delivery_for_group(base, task_id, metadata, queue_items),
         };
     }
-    classify_task_delivery_for_group(base, task_id, metadata)
+    classify_task_delivery_for_group(base, task_id, metadata, queue_items)
 }
+
 fn classify_task_delivery_for_group(
     base: &Utf8Path,
     task_id: Uuid,
     metadata: &TaskDependencyMetadata,
+    queue_items: &std::result::Result<Vec<QueueItem>, String>,
 ) -> TaskDeliveryState {
-    let queue_items = match QueueStore::new(base.to_path_buf()).list_items() {
+    let queue_items = match queue_items {
         Ok(items) => items,
-        Err(error) => {
-            return TaskDeliveryState::Problem(format!("queue cannot be read: {error:#}"));
-        }
+        Err(error) => return TaskDeliveryState::Problem(error.clone()),
     };
     classify_delivery(
         task_id,
         metadata.status,
         DeliveryChannel::from_records(metadata.pull_request.as_ref(), metadata.git_commit.as_ref()),
         final_patch_path_is_real(task_final_patch_path(&task_root(base, task_id))),
-        &queue_items,
+        queue_items,
         &metadata.previous_deliveries,
     )
 }

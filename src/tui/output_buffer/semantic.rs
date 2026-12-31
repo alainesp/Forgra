@@ -12,75 +12,427 @@ pub(in crate::tui) struct SemanticOverflowStats {
     pub(in crate::tui) dropped_bytes: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct BoundedSemanticBuffer {
+    events: Vec<TranscriptEvent>,
+    sizes: Vec<usize>,
+    head: usize,
+    approx_bytes: usize,
+    visible_count: usize,
+}
+
+impl std::ops::Deref for BoundedSemanticBuffer {
+    type Target = [TranscriptEvent];
+
+    fn deref(&self) -> &Self::Target {
+        self.events()
+    }
+}
+
+impl BoundedSemanticBuffer {
+    pub(in crate::tui) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(in crate::tui) fn from_vec(events: Vec<TranscriptEvent>) -> Self {
+        let sizes = events
+            .iter()
+            .map(semantic_event_approx_bytes)
+            .collect::<Vec<_>>();
+        let approx_bytes = sizes.iter().copied().sum();
+        let visible_count = events
+            .iter()
+            .filter(|event| semantic_overflow_marker_body(event).is_none())
+            .count();
+        Self {
+            events,
+            sizes,
+            head: 0,
+            approx_bytes,
+            visible_count,
+        }
+    }
+
+    pub(in crate::tui) fn into_vec(mut self) -> Vec<TranscriptEvent> {
+        if self.head > 0 {
+            self.events.drain(..self.head);
+        }
+        self.events
+    }
+
+    pub(in crate::tui) fn clone_vec(&self) -> Vec<TranscriptEvent> {
+        self.events[self.head..].to_vec()
+    }
+
+    pub(in crate::tui) fn clear(&mut self) {
+        self.events.clear();
+        self.sizes.clear();
+        self.head = 0;
+        self.approx_bytes = 0;
+        self.visible_count = 0;
+    }
+
+    pub(in crate::tui) fn is_empty(&self) -> bool {
+        self.head >= self.events.len()
+    }
+
+    pub(in crate::tui) fn len(&self) -> usize {
+        self.events.len().saturating_sub(self.head)
+    }
+
+    pub(in crate::tui) fn events(&self) -> &[TranscriptEvent] {
+        &self.events[self.head..]
+    }
+
+    pub(in crate::tui) fn insert(&mut self, logical_index: usize, event: TranscriptEvent) {
+        let size = semantic_event_approx_bytes(&event);
+        let visible = semantic_overflow_marker_body(&event).is_none();
+        let absolute_index = self
+            .head
+            .saturating_add(logical_index)
+            .min(self.events.len());
+        self.events.insert(absolute_index, event);
+        self.sizes.insert(absolute_index, size);
+        self.approx_bytes = self.approx_bytes.saturating_add(size);
+        if visible {
+            self.visible_count = self.visible_count.saturating_add(1);
+        }
+    }
+
+    pub(in crate::tui) fn retain(&mut self, mut keep: impl FnMut(&TranscriptEvent) -> bool) {
+        let mut new_events = Vec::with_capacity(self.len());
+        let mut new_sizes = Vec::with_capacity(self.len());
+        let mut approx_bytes = 0_usize;
+        let mut visible_count = 0_usize;
+        for (event, size) in self
+            .events
+            .drain(self.head..)
+            .zip(self.sizes.drain(self.head..))
+        {
+            if keep(&event) {
+                approx_bytes = approx_bytes.saturating_add(size);
+                if semantic_overflow_marker_body(&event).is_none() {
+                    visible_count = visible_count.saturating_add(1);
+                }
+                new_events.push(event);
+                new_sizes.push(size);
+            }
+        }
+        self.events = new_events;
+        self.sizes = new_sizes;
+        self.head = 0;
+        self.approx_bytes = approx_bytes;
+        self.visible_count = visible_count;
+    }
+
+    pub(in crate::tui) fn update_at(
+        &mut self,
+        logical_index: usize,
+        update: impl FnOnce(&mut TranscriptEvent),
+    ) -> bool {
+        let Some(index) = self.head.checked_add(logical_index) else {
+            return false;
+        };
+        if index >= self.events.len() {
+            return false;
+        }
+        let old_size = self.sizes[index];
+        let old_visible = semantic_overflow_marker_body(&self.events[index]).is_none();
+        update(&mut self.events[index]);
+        let new_size = semantic_event_approx_bytes(&self.events[index]);
+        let new_visible = semantic_overflow_marker_body(&self.events[index]).is_none();
+        self.sizes[index] = new_size;
+        self.approx_bytes = self
+            .approx_bytes
+            .saturating_sub(old_size)
+            .saturating_add(new_size);
+        if old_visible != new_visible {
+            if new_visible {
+                self.visible_count = self.visible_count.saturating_add(1);
+            } else {
+                self.visible_count = self.visible_count.saturating_sub(1);
+            }
+        }
+        true
+    }
+
+    pub(in crate::tui) fn update_rev_matching(
+        &mut self,
+        predicate: impl Fn(&TranscriptEvent) -> bool,
+        update: impl FnOnce(&mut TranscriptEvent) -> bool,
+    ) -> Option<bool> {
+        let index = (self.head..self.events.len())
+            .rev()
+            .find(|&index| predicate(&self.events[index]))?;
+        let old_size = self.sizes[index];
+        let old_visible = semantic_overflow_marker_body(&self.events[index]).is_none();
+        let changed = update(&mut self.events[index]);
+        if changed {
+            let new_size = semantic_event_approx_bytes(&self.events[index]);
+            let new_visible = semantic_overflow_marker_body(&self.events[index]).is_none();
+            self.sizes[index] = new_size;
+            self.approx_bytes = self
+                .approx_bytes
+                .saturating_sub(old_size)
+                .saturating_add(new_size);
+            if old_visible != new_visible {
+                if new_visible {
+                    self.visible_count = self.visible_count.saturating_add(1);
+                } else {
+                    self.visible_count = self.visible_count.saturating_sub(1);
+                }
+            }
+        }
+        Some(changed)
+    }
+
+    pub(in crate::tui) fn update_matching(
+        &mut self,
+        predicate: impl Fn(&TranscriptEvent) -> bool,
+        update: impl FnOnce(&mut TranscriptEvent),
+    ) -> bool {
+        let Some(index) =
+            (self.head..self.events.len()).find(|&index| predicate(&self.events[index]))
+        else {
+            return false;
+        };
+        let logical = index - self.head;
+        self.update_at(logical, update)
+    }
+
+    pub(in crate::tui) fn append(
+        &mut self,
+        event: TranscriptEvent,
+        overflow: &mut SemanticOverflowStats,
+        transcript_path: &str,
+    ) {
+        let prior = match &event {
+            TranscriptEvent::ToolOutput {
+                method: Some(method),
+                item_id: Some(id),
+                ..
+            } if method == "acp/tool" || method == "forgra/steer" => self.events[self.head..]
+                .iter()
+                .rev()
+                .take_while(|previous| {
+                    crate::tui::transcript::native_prompt_text(previous).is_none()
+                })
+                .position(|previous| {
+                    matches!(previous, TranscriptEvent::ToolOutput { method: Some(m), item_id: Some(i), .. } if m == method && i == id)
+                })
+                .map(|offset| self.events.len() - 1 - offset),
+            _ => None,
+        };
+        if let Some(index) = prior {
+            self.replace_event_at(index, event);
+        } else if let Some(last_index) = self.events.len().checked_sub(1)
+            && last_index >= self.head
+            && semantic_overflow_marker_body(&self.events[last_index]).is_none()
+            && self.events[last_index].coalesces_with(&event)
+        {
+            let added = event.body().len();
+            self.events[last_index].push_body(event.body());
+            self.sizes[last_index] = self.sizes[last_index].saturating_add(added);
+            self.approx_bytes = self.approx_bytes.saturating_add(added);
+        } else {
+            self.push_event(event);
+        }
+        self.trim(overflow, transcript_path);
+    }
+
+    pub(in crate::tui) fn trim(
+        &mut self,
+        overflow: &mut SemanticOverflowStats,
+        transcript_path: &str,
+    ) {
+        while self.visible_count > SEMANTIC_TRANSCRIPT_EVENT_LIMIT {
+            let Some(dropped) = self.remove_first_visible() else {
+                break;
+            };
+            overflow.dropped_events = overflow.dropped_events.saturating_add(1);
+            overflow.dropped_bytes = overflow.dropped_bytes.saturating_add(dropped);
+        }
+
+        while self.approx_bytes > SEMANTIC_TRANSCRIPT_BYTE_LIMIT {
+            let excess = self
+                .approx_bytes
+                .saturating_sub(SEMANTIC_TRANSCRIPT_BYTE_LIMIT);
+            let Some(index) = self.body_trim_index() else {
+                break;
+            };
+            if is_exchange(&self.events[index]) {
+                let dropped = self.remove_at(index);
+                overflow.dropped_events = overflow.dropped_events.saturating_add(1);
+                overflow.dropped_bytes = overflow.dropped_bytes.saturating_add(dropped);
+                continue;
+            }
+            let dropped =
+                trim_string_prefix_to_char_boundary(self.events[index].body_mut(), excess);
+            if dropped == 0 {
+                break;
+            }
+            self.sizes[index] = self.sizes[index].saturating_sub(dropped);
+            self.approx_bytes = self.approx_bytes.saturating_sub(dropped);
+            overflow.dropped_bytes = overflow.dropped_bytes.saturating_add(dropped);
+        }
+
+        if overflow.dropped_events > 0 || overflow.dropped_bytes > 0 {
+            self.upsert_overflow_marker(*overflow, transcript_path);
+        }
+    }
+
+    fn push_event(&mut self, event: TranscriptEvent) {
+        let size = semantic_event_approx_bytes(&event);
+        let visible = semantic_overflow_marker_body(&event).is_none();
+        self.events.push(event);
+        self.sizes.push(size);
+        self.approx_bytes = self.approx_bytes.saturating_add(size);
+        if visible {
+            self.visible_count = self.visible_count.saturating_add(1);
+        }
+    }
+
+    fn replace_event_at(&mut self, index: usize, event: TranscriptEvent) {
+        let old_size = self.sizes[index];
+        let old_visible = semantic_overflow_marker_body(&self.events[index]).is_none();
+        let new_size = semantic_event_approx_bytes(&event);
+        let new_visible = semantic_overflow_marker_body(&event).is_none();
+        self.events[index] = event;
+        self.sizes[index] = new_size;
+        self.approx_bytes = self
+            .approx_bytes
+            .saturating_sub(old_size)
+            .saturating_add(new_size);
+        if old_visible != new_visible {
+            if new_visible {
+                self.visible_count = self.visible_count.saturating_add(1);
+            } else {
+                self.visible_count = self.visible_count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.head == 0 {
+            return;
+        }
+        if self.head >= self.events.len()
+            || (self.head >= 256 && self.head * 2 >= self.events.len())
+        {
+            self.events.drain(..self.head);
+            self.sizes.drain(..self.head);
+            self.head = 0;
+        }
+    }
+
+    fn remove_first_visible(&mut self) -> Option<usize> {
+        if self.head >= self.events.len() {
+            return None;
+        }
+        let first_is_marker = semantic_overflow_marker_body(&self.events[self.head]).is_some();
+        let index = if first_is_marker {
+            self.head + 1
+        } else {
+            self.head
+        };
+        if index >= self.events.len() {
+            return None;
+        }
+        Some(self.remove_at(index))
+    }
+
+    fn remove_at(&mut self, index: usize) -> usize {
+        let size = self.sizes[index];
+        let visible = semantic_overflow_marker_body(&self.events[index]).is_none();
+        let first_is_marker =
+            self.head < index && semantic_overflow_marker_body(&self.events[self.head]).is_some();
+        if index == self.head {
+            self.events[self.head] = TranscriptEvent::Agent {
+                body: String::new(),
+            };
+            self.sizes[self.head] = 0;
+            self.head += 1;
+            self.approx_bytes = self.approx_bytes.saturating_sub(size);
+        } else if first_is_marker && index == self.head + 1 {
+            // Keep the single overflow marker at the logical front while
+            // evicting the first visible event in O(1).
+            let marker = std::mem::replace(
+                &mut self.events[self.head],
+                TranscriptEvent::Agent {
+                    body: String::new(),
+                },
+            );
+            let marker_size = self.sizes[self.head];
+            self.sizes[self.head] = 0;
+            self.head += 1;
+            self.events[self.head] = marker;
+            self.sizes[self.head] = marker_size;
+            self.approx_bytes = self.approx_bytes.saturating_sub(size);
+        } else {
+            self.events.remove(index);
+            self.sizes.remove(index);
+            self.approx_bytes = self.approx_bytes.saturating_sub(size);
+        }
+        if visible {
+            self.visible_count = self.visible_count.saturating_sub(1);
+        }
+        self.compact_if_needed();
+        size
+    }
+
+    fn body_trim_index(&self) -> Option<usize> {
+        (self.head..self.events.len()).find(|&index| {
+            semantic_overflow_marker_body(&self.events[index]).is_none()
+                && (!self.events[index].body().is_empty() || is_exchange(&self.events[index]))
+        })
+    }
+
+    fn upsert_overflow_marker(&mut self, overflow: SemanticOverflowStats, transcript_path: &str) {
+        let marker = semantic_overflow_marker_event(overflow, transcript_path);
+        let marker_size = semantic_event_approx_bytes(&marker);
+        if self.head < self.events.len()
+            && semantic_overflow_marker_body(&self.events[self.head]).is_some()
+        {
+            let old_size = self.sizes[self.head];
+            self.events[self.head] = marker;
+            self.sizes[self.head] = marker_size;
+            self.approx_bytes = self
+                .approx_bytes
+                .saturating_sub(old_size)
+                .saturating_add(marker_size);
+        } else if self.head > 0 {
+            self.head -= 1;
+            self.events[self.head] = marker;
+            self.sizes[self.head] = marker_size;
+            self.approx_bytes = self.approx_bytes.saturating_add(marker_size);
+        } else {
+            self.events.insert(0, marker);
+            self.sizes.insert(0, marker_size);
+            self.approx_bytes = self.approx_bytes.saturating_add(marker_size);
+        }
+    }
+}
+
 pub(in crate::tui) fn append_bounded_semantic_event(
     events: &mut Vec<TranscriptEvent>,
     event: TranscriptEvent,
     overflow: &mut SemanticOverflowStats,
     transcript_path: &str,
 ) {
-    let prior = match &event {
-        TranscriptEvent::ToolOutput { method: Some(method), item_id: Some(id), .. } if method == "acp/tool" || method == "forgra/steer" => {
-            events.iter_mut().rev().take_while(|previous| crate::tui::transcript::native_prompt_text(previous).is_none()).find(|previous| matches!(previous, TranscriptEvent::ToolOutput { method: Some(m), item_id: Some(i), .. } if m == method && i == id))
-        }
-        _ => None,
-    };
-    if let Some(previous) = prior {
-        *previous = event;
-    } else if let Some(last) = events.last_mut()
-        && semantic_overflow_marker_body(last).is_none()
-        && last.coalesces_with(&event)
-    {
-        last.push_body(event.body());
-    } else {
-        events.push(event);
-    }
-    trim_bounded_semantic_events(events, overflow, transcript_path);
+    let mut buffer = BoundedSemanticBuffer::from_vec(std::mem::take(events));
+    buffer.append(event, overflow, transcript_path);
+    *events = buffer.into_vec();
 }
 
+#[cfg(test)]
 pub(in crate::tui) fn trim_bounded_semantic_events(
     events: &mut Vec<TranscriptEvent>,
     overflow: &mut SemanticOverflowStats,
     transcript_path: &str,
 ) {
-    let mut byte_count = semantic_events_approx_bytes(events);
-    while semantic_visible_event_count(events) > SEMANTIC_TRANSCRIPT_EVENT_LIMIT {
-        let Some(drop_index) = semantic_event_drop_index(events) else {
-            break;
-        };
-        let removed = events.remove(drop_index);
-        overflow.dropped_events = overflow.dropped_events.saturating_add(1);
-        overflow.dropped_bytes = overflow
-            .dropped_bytes
-            .saturating_add(semantic_event_approx_bytes(&removed));
-        byte_count = semantic_events_approx_bytes(events);
-    }
-
-    while byte_count > SEMANTIC_TRANSCRIPT_BYTE_LIMIT {
-        let excess = byte_count.saturating_sub(SEMANTIC_TRANSCRIPT_BYTE_LIMIT);
-        let Some(trim_index) = semantic_event_body_trim_index(events) else {
-            break;
-        };
-        // Exchange text lives in both the Markdown body and structured parameters.
-        // Evict the pair as a unit so neither copy outlives the byte budget.
-        if is_exchange(&events[trim_index]) {
-            let removed = events.remove(trim_index);
-            let dropped = semantic_event_approx_bytes(&removed);
-            overflow.dropped_events += 1;
-            overflow.dropped_bytes = overflow.dropped_bytes.saturating_add(dropped);
-            byte_count = byte_count.saturating_sub(dropped);
-            continue;
-        }
-        let dropped = trim_string_prefix_to_char_boundary(events[trim_index].body_mut(), excess);
-        if dropped == 0 {
-            break;
-        }
-        overflow.dropped_bytes = overflow.dropped_bytes.saturating_add(dropped);
-        byte_count = byte_count.saturating_sub(dropped);
-    }
-
-    if overflow.dropped_events > 0 || overflow.dropped_bytes > 0 {
-        upsert_semantic_overflow_marker(events, *overflow, transcript_path);
-    }
+    let mut buffer = BoundedSemanticBuffer::from_vec(std::mem::take(events));
+    buffer.trim(overflow, transcript_path);
+    *events = buffer.into_vec();
 }
 
 pub(in crate::tui) fn semantic_overflow_marker_event(
@@ -110,6 +462,47 @@ pub(in crate::tui) fn semantic_overflow_marker_body(event: &TranscriptEvent) -> 
     }
 }
 
+fn json_number_approx_bytes(number: &serde_json::Number) -> usize {
+    fn decimal_digits(mut value: u64) -> usize {
+        let mut digits = 1;
+        while value >= 10 {
+            value /= 10;
+            digits += 1;
+        }
+        digits
+    }
+    if let Some(value) = number.as_u64() {
+        decimal_digits(value)
+    } else if let Some(value) = number.as_i64() {
+        decimal_digits(value.unsigned_abs()).saturating_add(1)
+    } else {
+        8
+    }
+}
+
+fn json_value_approx_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(_) => 5,
+        serde_json::Value::Number(number) => json_number_approx_bytes(number),
+        serde_json::Value::String(text) => text.len().saturating_add(2),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(json_value_approx_bytes)
+            .sum::<usize>()
+            .saturating_add(items.len().saturating_add(1)),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| {
+                key.len()
+                    .saturating_add(4)
+                    .saturating_add(json_value_approx_bytes(value))
+            })
+            .sum::<usize>()
+            .saturating_add(1),
+    }
+}
+
 pub(in crate::tui) fn semantic_event_approx_bytes(event: &TranscriptEvent) -> usize {
     let metadata_bytes = match event {
         TranscriptEvent::Agent { .. } => 16,
@@ -127,7 +520,7 @@ pub(in crate::tui) fn semantic_event_approx_bytes(event: &TranscriptEvent) -> us
                 + item_id.as_ref().map_or(0, String::len)
                 + command.as_ref().map_or(0, String::len)
                 + status.as_ref().map_or(0, String::len)
-                + params.to_string().len()
+                + json_value_approx_bytes(params)
         }
         TranscriptEvent::ToolOutput {
             method,
@@ -147,8 +540,17 @@ pub(in crate::tui) fn semantic_event_approx_bytes(event: &TranscriptEvent) -> us
     metadata_bytes.saturating_add(event.body().len())
 }
 
+#[cfg(test)]
 pub(in crate::tui) fn semantic_events_approx_bytes(events: &[TranscriptEvent]) -> usize {
     events.iter().map(semantic_event_approx_bytes).sum()
+}
+
+#[cfg(test)]
+fn semantic_visible_event_count(events: &[TranscriptEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| semantic_overflow_marker_body(event).is_none())
+        .count()
 }
 
 pub(in crate::tui) fn trim_string_prefix_to_char_boundary(
@@ -166,44 +568,8 @@ pub(in crate::tui) fn trim_string_prefix_to_char_boundary(
     end
 }
 
-fn semantic_visible_event_count(events: &[TranscriptEvent]) -> usize {
-    events
-        .iter()
-        .filter(|event| semantic_overflow_marker_body(event).is_none())
-        .count()
-}
-
-fn semantic_event_drop_index(events: &[TranscriptEvent]) -> Option<usize> {
-    events
-        .iter()
-        .position(|event| semantic_overflow_marker_body(event).is_none())
-}
-
 fn is_exchange(event: &TranscriptEvent) -> bool {
     matches!(event, TranscriptEvent::ToolCall { method, .. } if method == crate::user_questions::EXCHANGE)
-}
-
-fn semantic_event_body_trim_index(events: &[TranscriptEvent]) -> Option<usize> {
-    events.iter().position(|event| {
-        semantic_overflow_marker_body(event).is_none()
-            && (!event.body().is_empty() || is_exchange(event))
-    })
-}
-
-fn upsert_semantic_overflow_marker(
-    events: &mut Vec<TranscriptEvent>,
-    overflow: SemanticOverflowStats,
-    transcript_path: &str,
-) {
-    let marker = semantic_overflow_marker_event(overflow, transcript_path);
-    if events
-        .first()
-        .is_some_and(|event| semantic_overflow_marker_body(event).is_some())
-    {
-        events[0] = marker;
-    } else {
-        events.insert(0, marker);
-    }
 }
 
 #[cfg(test)]
@@ -256,5 +622,51 @@ mod tests {
                 .iter()
                 .any(|event| event.body().starts_with("old semantic prefix"))
         );
+    }
+
+    #[test]
+    fn bounded_semantic_buffer_evicts_updates_and_compacts_cleanly() {
+        let mut buffer = BoundedSemanticBuffer::new();
+        let mut overflow = SemanticOverflowStats::default();
+        for index in 0..(SEMANTIC_TRANSCRIPT_EVENT_LIMIT + 300) {
+            buffer.append(
+                TranscriptEvent::ToolCall {
+                    method: "tool/run".to_owned(),
+                    name: Some(format!("tool-{index}")),
+                    params: serde_json::Value::Null,
+                    body: format!("event-{index}"),
+                    item_id: Some(format!("item-{index}")),
+                    command: None,
+                    status: None,
+                },
+                &mut overflow,
+                ".forgra/tasks/task/logs/transcript.log",
+            );
+        }
+        assert!(overflow.dropped_events >= 300);
+        assert!(semantic_overflow_marker_body(&buffer[0]).is_some());
+        assert_eq!(
+            semantic_visible_event_count(&buffer),
+            SEMANTIC_TRANSCRIPT_EVENT_LIMIT
+        );
+
+        let before_len = buffer.len();
+        buffer.insert(1, TranscriptEvent::agent("inserted".to_owned()));
+        assert_eq!(buffer.len(), before_len + 1);
+        assert_eq!(buffer[1].body(), "inserted");
+
+        buffer.update_at(1, |event| {
+            if let TranscriptEvent::Agent { body } = event {
+                body.push_str("-updated");
+            }
+        });
+        assert_eq!(buffer[1].body(), "inserted-updated");
+
+        buffer.retain(|event| event.body() != "inserted-updated");
+        assert_eq!(buffer.len(), before_len);
+
+        let expected = buffer.clone_vec();
+        let owned = buffer.into_vec();
+        assert_eq!(owned, expected);
     }
 }

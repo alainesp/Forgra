@@ -1,7 +1,7 @@
 use camino::Utf8Path;
 use serde_json::{Value, json};
 
-use crate::harness_catalog::load_tui_model_catalog;
+use crate::harness_catalog::load_tui_model_catalog_cached;
 use crate::log_redaction::redact_secrets;
 use crate::workflows::types::HarnessKind;
 
@@ -54,9 +54,8 @@ pub(crate) fn unsupported(
     effort: Option<&str>,
 ) -> Option<String> {
     let (model, effort) = (model?, effort?);
-    let efforts = load_tui_model_catalog(base)
-        .0
-        .efforts_for_model(HarnessKind::Codex, model)?;
+    let efforts =
+        load_tui_model_catalog_cached(base).efforts_for_model(HarnessKind::Codex, model)?;
     (!efforts.is_empty() && !efforts.iter().any(|e| e.eq_ignore_ascii_case(effort))).then(|| {
         let selection = selection(Some(model), effort);
         format!("Warning: {selection} is not advertised by this model. Sending unchanged.\n")

@@ -18,7 +18,246 @@ const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 const VT_INPUT_GAP: Duration = Duration::from_millis(50);
 
-pub(super) type TuiTerminal = Terminal<CrosstermBackend<io::Stdout>>;
+pub(super) type TuiTerminal = Terminal<CrosstermBackend<io::BufWriter<io::Stdout>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TerminalPollOutcome {
+    InputReady,
+    Woken,
+    Timeout,
+}
+
+impl std::ops::Not for TerminalPollOutcome {
+    type Output = bool;
+
+    fn not(self) -> bool {
+        !matches!(self, Self::InputReady)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct EventLoopWaker {
+    #[cfg(windows)]
+    event: std::sync::Arc<WindowsWakeEvent>,
+    #[cfg(unix)]
+    pipe: std::sync::Arc<UnixWakePipe>,
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct WindowsWakeEvent {
+    handle: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(windows)]
+impl WindowsWakeEvent {
+    fn raw_handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        use std::os::windows::io::AsRawHandle;
+        self.handle.as_raw_handle()
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct UnixWakePipe {
+    read_fd: libc::c_int,
+    write_fd: libc::c_int,
+}
+
+#[cfg(unix)]
+impl UnixWakePipe {
+    fn new() -> io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: fds has space for the two descriptors written by pipe(2).
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for fd in fds {
+            // SAFETY: fcntl operates on valid descriptors just returned by pipe.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                let error = io::Error::last_os_error();
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return Err(error);
+            }
+            // SAFETY: setting close-on-exec on a valid descriptor.
+            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if fd_flags >= 0 {
+                unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) };
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn wake(&self) {
+        let byte = [1_u8];
+        // SAFETY: write to the nonblocking wake pipe with a one-byte buffer.
+        unsafe {
+            let _ = libc::write(self.write_fd, byte.as_ptr().cast(), byte.len());
+        }
+    }
+
+    fn drain(&self) {
+        let mut buffer = [0_u8; 64];
+        loop {
+            // SAFETY: reading from the nonblocking wake pipe into a valid buffer.
+            let count =
+                unsafe { libc::read(self.read_fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if count <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixWakePipe {
+    fn drop(&mut self) {
+        // SAFETY: descriptors are owned uniquely by this pipe and not used again.
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+impl EventLoopWaker {
+    pub(in crate::tui) fn new() -> Result<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::FromRawHandle;
+            use windows_sys::Win32::System::Threading::CreateEventW;
+
+            // SAFETY: all optional arguments are null; the returned handle is owned below.
+            let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error()).context("creating terminal wake event");
+            }
+            Ok(Self {
+                event: std::sync::Arc::new(WindowsWakeEvent {
+                    handle: unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) },
+                }),
+            })
+        }
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                pipe: std::sync::Arc::new(
+                    UnixWakePipe::new().context("creating terminal wake pipe")?,
+                ),
+            })
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    pub(in crate::tui) fn wake(&self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::SetEvent;
+            // SAFETY: the event handle is owned by the Arc and valid.
+            unsafe {
+                SetEvent(self.event.raw_handle());
+            }
+        }
+        #[cfg(unix)]
+        {
+            self.pipe.wake();
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = self;
+        }
+    }
+
+    #[cfg(windows)]
+    fn raw_handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.event.raw_handle()
+    }
+
+    #[cfg(test)]
+    fn wait_for_wake_test(&self, timeout: Duration) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+            let millis = timeout.as_millis().min(u32::MAX as u128) as u32;
+            // SAFETY: event handle is owned by self and valid for the call.
+            unsafe { WaitForSingleObject(self.raw_handle(), millis) == WAIT_OBJECT_0 }
+        }
+        #[cfg(unix)]
+        {
+            let mut pfd = libc::pollfd {
+                fd: self.pipe.read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let millis = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+            // SAFETY: pfd points to one valid pollfd entry.
+            let ready =
+                unsafe { libc::poll(&mut pfd, 1, millis) } > 0 && (pfd.revents & libc::POLLIN) != 0;
+            if ready {
+                self.pipe.drain();
+            }
+            ready
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = timeout;
+            false
+        }
+    }
+}
+
+static ACTIVE_EVENT_LOOP_WAKER: std::sync::OnceLock<
+    std::sync::Mutex<Option<(u64, EventLoopWaker)>>,
+> = std::sync::OnceLock::new();
+static NEXT_EVENT_LOOP_WAKER_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+pub(in crate::tui) struct EventLoopWakerGuard {
+    id: u64,
+}
+
+impl Drop for EventLoopWakerGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = ACTIVE_EVENT_LOOP_WAKER.get() {
+            let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+pub(in crate::tui) fn register_event_loop_waker(waker: EventLoopWaker) -> EventLoopWakerGuard {
+    let id = NEXT_EVENT_LOOP_WAKER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let slot = ACTIVE_EVENT_LOOP_WAKER.get_or_init(|| std::sync::Mutex::new(None));
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((id, waker));
+    EventLoopWakerGuard { id }
+}
+
+pub(in crate::tui) fn wake_active_event_loop() {
+    let waker = ACTIVE_EVENT_LOOP_WAKER.get().and_then(|slot| {
+        slot.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|(_, waker)| waker.clone())
+    });
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
 
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy)]
@@ -913,8 +1152,8 @@ where
         if let Some(target) = app.cursor_target() {
             terminal.set_cursor_position(target)?;
             terminal.show_cursor()?;
-            terminal.backend_mut().flush()?;
         }
+        terminal.backend_mut().flush()?;
         Ok(())
     })()
 }
@@ -957,17 +1196,17 @@ pub(super) fn draw_console_frame<B: ratatui::backend::Backend<Error = io::Error>
                 .set_cursor_position(target)
                 .context("position console cursor")?;
             terminal.show_cursor().context("show console cursor")?;
-            terminal
-                .backend_mut()
-                .flush()
-                .context("flush console cursor")?;
         }
+        terminal
+            .backend_mut()
+            .flush()
+            .context("flush console frame")?;
         Ok(())
     })()
 }
 
 pub(super) trait TerminalEventSource {
-    fn poll(&mut self, timeout: Duration) -> Result<bool>;
+    fn poll(&mut self, timeout: Duration) -> Result<TerminalPollOutcome>;
     fn read_available(&mut self) -> Result<Vec<Event>>;
 }
 
@@ -978,9 +1217,9 @@ pub(super) struct TerminalEventReader {
 
 #[cfg(windows)]
 impl TerminalEventReader {
-    pub(super) fn new() -> Result<Self> {
+    pub(super) fn new_with_waker(waker: EventLoopWaker) -> Result<Self> {
         Ok(Self {
-            inner: windows_terminal_events::WindowsTerminalEventReader::new()?,
+            inner: windows_terminal_events::WindowsTerminalEventReader::new_with_waker(waker)?,
         })
     }
 
@@ -988,12 +1227,15 @@ impl TerminalEventReader {
         &mut self.inner.converter
     }
 
+    pub(super) fn repair_virtual_terminal_input(&mut self) -> Result<()> {
+        windows_terminal_mode::repair_virtual_terminal_input()
+    }
+
     pub(super) fn discard_unseen_input(&mut self) -> Result<()> {
         self.inner.discard_unseen_input()
     }
 
-    fn poll(&mut self, timeout: Duration) -> Result<bool> {
-        windows_terminal_mode::repair_virtual_terminal_input()?;
+    fn poll(&mut self, timeout: Duration) -> Result<TerminalPollOutcome> {
         self.inner.poll(timeout)
     }
 
@@ -1007,30 +1249,175 @@ pub(super) struct TerminalEventReader {
     pending: VecDeque<Event>,
     probed: Option<(WindowsVtInputConverter, Option<Instant>)>,
     size: Option<(u16, u16)>,
+    waker: EventLoopWaker,
+}
+
+#[cfg(unix)]
+enum UnixWaitOutcome {
+    Input,
+    Hangup,
+    Woken,
+    Timeout,
+    Interrupted,
+}
+
+#[cfg(unix)]
+fn poll_stdin_or_wake(pipe: &UnixWakePipe, timeout: Duration) -> io::Result<UnixWaitOutcome> {
+    let mut fds = [
+        libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: pipe.read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let millis = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+    // SAFETY: fds points to two valid pollfd entries for the duration of the call.
+    let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(UnixWaitOutcome::Interrupted);
+        }
+        return Err(error);
+    }
+    if result == 0 {
+        return Ok(UnixWaitOutcome::Timeout);
+    }
+    if fds[1].revents != 0 {
+        pipe.drain();
+    }
+    if fds[0].revents & libc::POLLIN != 0 {
+        return Ok(UnixWaitOutcome::Input);
+    }
+    if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Ok(UnixWaitOutcome::Hangup);
+    }
+    if fds[1].revents != 0 {
+        return Ok(UnixWaitOutcome::Woken);
+    }
+    Ok(UnixWaitOutcome::Timeout)
 }
 
 #[cfg(not(windows))]
 impl TerminalEventReader {
+    #[cfg(test)]
     pub(super) fn new() -> Result<Self> {
+        Self::new_with_waker(EventLoopWaker::new()?)
+    }
+
+    pub(super) fn new_with_waker(waker: EventLoopWaker) -> Result<Self> {
         Ok(Self {
             pending: VecDeque::new(),
             probed: None,
             size: None,
+            waker,
         })
     }
 
-    fn poll(&mut self, timeout: Duration) -> Result<bool> {
-        if !self.pending.is_empty() {
-            return Ok(true);
-        }
-        if self.probed.is_some() {
-            return self.poll_probed(timeout, graphics::unix_read, graphics::unix_size);
-        }
-        match event::poll(timeout) {
+    fn crossterm_has_event(&self) -> Result<bool> {
+        match event::poll(Duration::ZERO) {
             Ok(ready) => Ok(ready),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
             Err(error) => Err(error).context("poll terminal input"),
         }
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<TerminalPollOutcome> {
+        if !self.pending.is_empty() {
+            return Ok(TerminalPollOutcome::InputReady);
+        }
+        if self.probed.is_some() {
+            let wait = self.probed_deadline_wait(timeout);
+            #[cfg(unix)]
+            let outcome = match poll_stdin_or_wake(&self.waker.pipe, wait) {
+                Ok(UnixWaitOutcome::Woken) => TerminalPollOutcome::Woken,
+                Ok(UnixWaitOutcome::Interrupted) => {
+                    if self.crossterm_has_event()? {
+                        TerminalPollOutcome::InputReady
+                    } else {
+                        TerminalPollOutcome::Woken
+                    }
+                }
+                Ok(UnixWaitOutcome::Input) => TerminalPollOutcome::InputReady,
+                Ok(UnixWaitOutcome::Hangup) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "terminal input closed",
+                    ))
+                    .context("poll terminal input");
+                }
+                Ok(UnixWaitOutcome::Timeout) => TerminalPollOutcome::Timeout,
+                Err(error) => return Err(error).context("poll terminal input"),
+            };
+            #[cfg(not(unix))]
+            let outcome = {
+                let _ = wait;
+                TerminalPollOutcome::Timeout
+            };
+            let ready =
+                self.poll_probed(Duration::ZERO, graphics::unix_read, graphics::unix_size)?;
+            return Ok(match outcome {
+                TerminalPollOutcome::InputReady if ready => TerminalPollOutcome::InputReady,
+                TerminalPollOutcome::InputReady => TerminalPollOutcome::Timeout,
+                TerminalPollOutcome::Woken if ready => TerminalPollOutcome::InputReady,
+                other => other,
+            });
+        }
+        if self.crossterm_has_event()? {
+            return Ok(TerminalPollOutcome::InputReady);
+        }
+        #[cfg(unix)]
+        {
+            match poll_stdin_or_wake(&self.waker.pipe, timeout) {
+                Ok(UnixWaitOutcome::Input) => Ok(TerminalPollOutcome::InputReady),
+                Ok(UnixWaitOutcome::Hangup) => Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "terminal input closed",
+                ))
+                .context("poll terminal input"),
+                Ok(UnixWaitOutcome::Woken) => {
+                    if self.crossterm_has_event()? {
+                        Ok(TerminalPollOutcome::InputReady)
+                    } else {
+                        Ok(TerminalPollOutcome::Woken)
+                    }
+                }
+                Ok(UnixWaitOutcome::Interrupted) => {
+                    if self.crossterm_has_event()? {
+                        Ok(TerminalPollOutcome::InputReady)
+                    } else {
+                        Ok(TerminalPollOutcome::Woken)
+                    }
+                }
+                Ok(UnixWaitOutcome::Timeout) => {
+                    if self.crossterm_has_event()? {
+                        Ok(TerminalPollOutcome::InputReady)
+                    } else {
+                        Ok(TerminalPollOutcome::Timeout)
+                    }
+                }
+                Err(error) => Err(error).context("poll terminal input"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = timeout;
+            Ok(TerminalPollOutcome::Timeout)
+        }
+    }
+
+    fn probed_deadline_wait(&self, timeout: Duration) -> Duration {
+        self.probed
+            .as_ref()
+            .and_then(|(_, deadline)| *deadline)
+            .map_or(timeout, |deadline| {
+                timeout.min(deadline.saturating_duration_since(Instant::now()))
+            })
     }
 
     fn poll_probed(
@@ -1098,7 +1485,7 @@ impl TerminalEventReader {
 }
 
 impl TerminalEventSource for TerminalEventReader {
-    fn poll(&mut self, timeout: Duration) -> Result<bool> {
+    fn poll(&mut self, timeout: Duration) -> Result<TerminalPollOutcome> {
         TerminalEventReader::poll(self, timeout)
     }
 
@@ -1114,12 +1501,10 @@ mod windows_terminal_events {
     use std::mem::MaybeUninit;
 
     use winapi::shared::minwindef::{DWORD, FALSE};
-    use winapi::shared::winerror::WAIT_TIMEOUT;
     use winapi::um::consoleapi::{GetNumberOfConsoleInputEvents, ReadConsoleInputW};
     use winapi::um::handleapi::INVALID_HANDLE_VALUE;
     use winapi::um::processenv::GetStdHandle;
-    use winapi::um::synchapi::WaitForSingleObject;
-    use winapi::um::winbase::{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
+    use winapi::um::winbase::{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
     use winapi::um::wincon::{
         CONSOLE_SCREEN_BUFFER_INFO, DOUBLE_CLICK, FOCUS_EVENT, FROM_LEFT_1ST_BUTTON_PRESSED,
         FROM_LEFT_2ND_BUTTON_PRESSED, GetConsoleScreenBufferInfo, INPUT_RECORD, KEY_EVENT,
@@ -1132,6 +1517,7 @@ mod windows_terminal_events {
     pub(super) struct WindowsTerminalEventReader {
         input: HANDLE,
         output: HANDLE,
+        waker: EventLoopWaker,
         pub(super) converter: WindowsVtInputConverter,
         pub(super) flush_deadline: Option<Instant>,
         native_mouse: NativeMouseButtons,
@@ -1139,17 +1525,28 @@ mod windows_terminal_events {
     }
 
     impl WindowsTerminalEventReader {
-        pub(super) fn new() -> Result<Self> {
-            Ok(Self::with_handles(
+        pub(super) fn new_with_waker(waker: EventLoopWaker) -> Result<Self> {
+            Ok(Self::with_handles_and_waker(
                 console_handle(STD_INPUT_HANDLE).context("get console input handle")?,
                 console_handle(STD_OUTPUT_HANDLE).context("get console output handle")?,
+                waker,
             ))
         }
 
+        #[cfg(test)]
         fn with_handles(input: HANDLE, output: HANDLE) -> Self {
+            Self::with_handles_and_waker(
+                input,
+                output,
+                EventLoopWaker::new().expect("create terminal wake event"),
+            )
+        }
+
+        fn with_handles_and_waker(input: HANDLE, output: HANDLE, waker: EventLoopWaker) -> Self {
             Self {
                 input,
                 output,
+                waker,
                 converter: WindowsVtInputConverter::new(),
                 flush_deadline: None,
                 native_mouse: NativeMouseButtons::default(),
@@ -1210,9 +1607,19 @@ mod windows_terminal_events {
             }
         }
 
-        pub(super) fn poll(&mut self, timeout: Duration) -> Result<bool> {
+        pub(super) fn poll(&mut self, timeout: Duration) -> Result<TerminalPollOutcome> {
             if !self.pending.is_empty() {
-                return Ok(true);
+                return Ok(TerminalPollOutcome::InputReady);
+            }
+            if self
+                .flush_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                self.flush_deadline = None;
+                self.pending.extend(self.converter.flush());
+                if !self.pending.is_empty() {
+                    return Ok(TerminalPollOutcome::InputReady);
+                }
             }
 
             let start = Instant::now();
@@ -1221,12 +1628,53 @@ mod windows_terminal_events {
             });
             loop {
                 let remaining = timeout.saturating_sub(start.elapsed());
-                match unsafe { WaitForSingleObject(self.input, duration_to_wait_ms(remaining)) } {
-                    WAIT_OBJECT_0 => return Ok(true),
+                let handles = [self.input.cast(), self.waker.raw_handle()];
+                let mut input_only = false;
+                let mut result = unsafe {
+                    windows_sys::Win32::System::Threading::WaitForMultipleObjects(
+                        handles.len() as u32,
+                        handles.as_ptr(),
+                        0,
+                        duration_to_wait_ms(remaining),
+                    )
+                };
+                if result == windows_sys::Win32::Foundation::WAIT_FAILED
+                    && io::Error::last_os_error().raw_os_error() == Some(6)
+                {
+                    input_only = true;
+                    result = unsafe {
+                        windows_sys::Win32::System::Threading::WaitForSingleObject(
+                            self.input.cast(),
+                            duration_to_wait_ms(remaining),
+                        )
+                    };
+                }
+                match result {
+                    windows_sys::Win32::Foundation::WAIT_OBJECT_0 => {
+                        return Ok(TerminalPollOutcome::InputReady);
+                    }
+                    value
+                        if !input_only
+                            && value == windows_sys::Win32::Foundation::WAIT_OBJECT_0 + 1 =>
+                    {
+                        if self
+                            .flush_deadline
+                            .is_some_and(|deadline| Instant::now() >= deadline)
+                        {
+                            self.flush_deadline = None;
+                            self.pending.extend(self.converter.flush());
+                            if !self.pending.is_empty() {
+                                return Ok(TerminalPollOutcome::InputReady);
+                            }
+                        }
+                        return Ok(TerminalPollOutcome::Woken);
+                    }
                     // Windows can report a timeout before the monotonic deadline.
-                    WAIT_TIMEOUT if start.elapsed() < timeout => continue,
-                    WAIT_TIMEOUT => break,
-                    WAIT_FAILED => {
+                    windows_sys::Win32::Foundation::WAIT_TIMEOUT if start.elapsed() < timeout => {
+                        continue;
+                    }
+                    windows_sys::Win32::Foundation::WAIT_TIMEOUT => break,
+                    windows_sys::Win32::Foundation::WAIT_FAILED => {
                         return Err(io::Error::last_os_error()).context("poll console input");
                     }
                     other => bail!("unexpected console input wait status {other}"),
@@ -1239,7 +1687,11 @@ mod windows_terminal_events {
                 self.flush_deadline = None;
                 self.pending.extend(self.converter.flush());
             }
-            Ok(!self.pending.is_empty())
+            Ok(if self.pending.is_empty() {
+                TerminalPollOutcome::Timeout
+            } else {
+                TerminalPollOutcome::InputReady
+            })
         }
 
         pub(super) fn read_available(&mut self) -> Result<Vec<Event>> {
@@ -1900,11 +2352,13 @@ pub(super) fn setup_terminal() -> Result<(TuiTerminal, TerminalRestoreState)> {
                 .context("enable console virtual terminal input")?;
         }
         enable_terminal_mouse_capture(&mut stdout)?;
-        let backend = CrosstermBackend::new(stdout);
+        let buffered = io::BufWriter::with_capacity(64 * 1024, io::stdout());
+        let backend = CrosstermBackend::new(buffered);
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
         // Setting the title is the last setup step so earlier failures never leave it behind.
         let _ = write_terminal_title(terminal.backend_mut(), INITIAL_TERMINAL_TITLE);
+        terminal.backend_mut().flush()?;
         Ok(terminal)
     })();
 
@@ -1948,6 +2402,13 @@ pub(super) fn restore_terminal(
     record_restore_error(
         &mut first_error,
         terminal.show_cursor().context("show terminal cursor"),
+    );
+    record_restore_error(
+        &mut first_error,
+        terminal
+            .backend_mut()
+            .flush()
+            .context("flush terminal restore"),
     );
     record_restore_error(&mut first_error, restore_state.restore());
 
@@ -2593,5 +3054,26 @@ mod terminal_mode_tests {
         let mut pop = String::new();
         PopKeyboardEnhancementFlags.write_ansi(&mut pop).unwrap();
         assert_eq!(pop, "\x1b[<1u");
+    }
+
+    #[test]
+    fn event_loop_waker_wakes_immediately_and_guard_unregisters() {
+        let waker = EventLoopWaker::new().unwrap();
+        assert!(!waker.wait_for_wake_test(Duration::ZERO));
+
+        let guard = register_event_loop_waker(waker.clone());
+        let trigger = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(5));
+            wake_active_event_loop();
+        });
+        let started = Instant::now();
+        assert!(waker.wait_for_wake_test(Duration::from_secs(2)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        trigger.join().unwrap();
+
+        // Dropping the guard unregisters the waker so later wakes are a no-op.
+        drop(guard);
+        wake_active_event_loop();
+        assert!(!waker.wait_for_wake_test(Duration::ZERO));
     }
 }

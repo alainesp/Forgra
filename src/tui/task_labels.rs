@@ -17,11 +17,15 @@ pub(super) fn artifact_title(run: &RecentTask) -> Option<String> {
 
 impl TuiApp {
     pub(super) fn projected_task_display_name(&self, run: &RecentTask) -> String {
+        task_title_display(&self.projected_task_full_title(run))
+    }
+
+    pub(super) fn projected_task_full_title(&self, run: &RecentTask) -> String {
         let title = self
             .dashboard_task_projections
             .get(&run.metadata.id)
             .and_then(|projection| projection.artifact_title.as_deref());
-        task_title_display(&task_title_with_artifact(run, title))
+        task_title_with_artifact(run, title)
     }
 }
 

@@ -202,9 +202,48 @@ pub(in crate::tui::tasks) fn task_output_entries_cache_key(
 }
 
 fn metadata_hash(metadata: &TaskMetadata) -> u64 {
-    serde_json::to_vec(metadata)
-        .map(|bytes| hash_value(&bytes))
-        .unwrap_or_else(|_| hash_value(&metadata.id))
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    metadata.id.hash(&mut hasher);
+    metadata.updated_at.unix_timestamp_nanos().hash(&mut hasher);
+    metadata.created_at.unix_timestamp_nanos().hash(&mut hasher);
+    metadata.status.hash(&mut hasher);
+    metadata.workflow_id.hash(&mut hasher);
+    metadata.title.hash(&mut hasher);
+    metadata.prompt.hash(&mut hasher);
+    metadata.depends_on.hash(&mut hasher);
+    metadata.labels.hash(&mut hasher);
+    metadata.favorite.hash(&mut hasher);
+    metadata.steps.len().hash(&mut hasher);
+    for step in &metadata.steps {
+        step.id.hash(&mut hasher);
+        step.status.hash(&mut hasher);
+        step.attempts.hash(&mut hasher);
+        step.artifact.hash(&mut hasher);
+        step.patch.hash(&mut hasher);
+        step.pending_question.hash(&mut hasher);
+        step.error.hash(&mut hasher);
+        step.started_at
+            .map(|time| time.unix_timestamp_nanos())
+            .hash(&mut hasher);
+        step.completed_at
+            .map(|time| time.unix_timestamp_nanos())
+            .hash(&mut hasher);
+    }
+    metadata.step_executions.len().hash(&mut hasher);
+    for execution in &metadata.step_executions {
+        execution.sequence.hash(&mut hasher);
+        execution.step_id.hash(&mut hasher);
+        execution.attempt.hash(&mut hasher);
+        execution.execution_dir.hash(&mut hasher);
+        execution.transcripts.len().hash(&mut hasher);
+        for transcript in &execution.transcripts {
+            transcript.request.filename().hash(&mut hasher);
+            transcript.status.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }
 
 pub(in crate::tui::tasks) fn file_signature(path: &Utf8Path) -> FileSignature {
@@ -215,12 +254,6 @@ pub(in crate::tui::tasks) fn file_signature(path: &Utf8Path) -> FileSignature {
         },
         Err(error) => FileSignature::Unavailable(error.kind().to_string()),
     }
-}
-
-fn hash_value<T: Hash>(value: &T) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
 }
 
 pub(in crate::tui) fn task_output_entries(

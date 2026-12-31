@@ -1403,6 +1403,7 @@ fn submit_diff(job: DiffJob) {
                         break;
                     };
                     job();
+                    super::terminal::wake_active_event_loop();
                 }
             });
         }

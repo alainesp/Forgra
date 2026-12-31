@@ -186,7 +186,6 @@ impl LimitRelevance {
 
 struct ComposerGraph {
     workflow: String,
-    prompt: String,
     target: String,
     graph: Option<WorkflowGraph>,
 }
@@ -378,16 +377,11 @@ impl TuiApp {
             .limit_relevance
             .composer_graph
             .as_ref()
-            .is_none_or(|cache| {
-                cache.workflow != *id
-                    || cache.target != self.target_input
-                    || cache.prompt != self.composer.prompt
-            })
+            .is_none_or(|cache| cache.workflow != *id || cache.target != self.target_input)
         {
             self.limit_relevance.composer_graph = Some(ComposerGraph {
                 workflow: id.clone(),
                 target: self.target_input.clone(),
-                prompt: self.composer.prompt.clone(),
                 graph: self.workflow_graph_for_id(id).ok(),
             });
         }

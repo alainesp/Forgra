@@ -128,6 +128,200 @@ fn settings_model_questions_picker_persists_choice() {
 }
 
 #[test]
+fn settings_dashboard_tasks_picker_cycles_persists_and_renders() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+    let text = render_to_text(&mut app, 180, 40);
+    assert!(text.contains("Tasks"), "{text}");
+    assert!(text.contains("Dashboard tasks"), "{text}");
+    assert!(text.contains("[Compact"), "{text}");
+    assert!(text.contains("Open Agent Progress on click."), "{text}");
+
+    app.settings.selection = SettingsSelection::Action(SettingsAction::DashboardTasks);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::DashboardTasks { selected: 0 })
+    ));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::DashboardTasks { selected: 1 })
+    ));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert_eq!(app.dashboard_tasks_mode, DashboardTasksMode::Compact);
+    assert!(!tui_config_path(&root).exists());
+
+    // Up/Tab/BackTab wrap in the picker and Enter saves immediately.
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::DashboardTasks { selected: 0 })
+    ));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::DashboardTasks { selected: 1 })
+    ));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::DashboardTasks { selected: 0 })
+    ));
+    app.handle_settings_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert_eq!(
+        app.dashboard_tasks_mode,
+        DashboardTasksMode::ExpandedProgress
+    );
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("dashboard tasks set to Expanded progress")
+    );
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["tasks"]["dashboard_tasks"], "expanded_progress");
+    let text = render_to_text(&mut app, 180, 40);
+    assert!(text.contains("Expanded progress"), "{text}");
+    assert!(
+        text.contains("Show checklist and subagents inline."),
+        "{text}"
+    );
+
+    // Left/Right cycle without opening the picker.
+    app.settings.selection = SettingsSelection::Action(SettingsAction::DashboardTasks);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(app.dashboard_tasks_mode, DashboardTasksMode::Compact);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["tasks"]["dashboard_tasks"], "compact");
+    app.handle_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(
+        app.dashboard_tasks_mode,
+        DashboardTasksMode::ExpandedProgress
+    );
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE));
+    assert_eq!(app.dashboard_tasks_mode, DashboardTasksMode::Compact);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+    assert_eq!(
+        app.dashboard_tasks_mode,
+        DashboardTasksMode::ExpandedProgress
+    );
+
+    // Mouse click on the row opens the picker and clicking an option saves.
+    let hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::DashboardTasks)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::DashboardTasks { selected: 1 })
+    ));
+    let text = render_to_text(&mut app, 180, 40);
+    assert!(text.contains("Dashboard tasks"), "{text}");
+    assert!(text.contains("Expanded progress"), "{text}");
+    assert!(text.contains("Compact"), "{text}");
+    let option = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::DashboardTasksOption(0))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        option.area.x,
+        option.area.y,
+    ));
+    assert_eq!(app.dashboard_tasks_mode, DashboardTasksMode::Compact);
+    assert!(app.settings.popover.is_none());
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["tasks"]["dashboard_tasks"], "compact");
+}
+
+#[test]
+fn settings_dashboard_tasks_failure_and_passive_guard_preserve_value() {
+    let (_temp, root) = temp_root();
+    write_tui_config(&root, r#"{"tasks":{"dashboard_tasks":"compact"}}"#);
+    let mut app = test_app(root.clone());
+    assert_eq!(app.dashboard_tasks_mode, DashboardTasksMode::Compact);
+    let path = tui_config_path(&root);
+    let original = fs::read(&path).unwrap();
+    let fault_path = path.clone();
+    {
+        let _fault = set_before_persist_fault_hook(move |persist_path| {
+            if persist_path == fault_path.as_std_path() {
+                anyhow::bail!("injected TUI config failure");
+            }
+            Ok(())
+        });
+        app.settings.selection = SettingsSelection::Action(SettingsAction::DashboardTasks);
+        app.handle_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    }
+    assert_eq!(app.dashboard_tasks_mode, DashboardTasksMode::Compact);
+    assert_eq!(
+        app.dashboard_tasks_mode_config,
+        Some(DashboardTasksMode::Compact)
+    );
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("injected TUI config failure"))
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    // Passive windows cannot open the picker or cycle the value.
+    app.error_message = None;
+    app.workspace_owner = None;
+    app.settings.popover = None;
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| { message.contains("Passive TUI cannot update TUI settings") })
+    );
+    app.error_message = None;
+    app.handle_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.dashboard_tasks_mode, DashboardTasksMode::Compact);
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| { message.contains("Passive TUI cannot update TUI settings") })
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn settings_dashboard_tasks_narrow_layout_keeps_picker_brackets_and_arrow() {
+    let (_temp, root) = temp_root();
+    write_tui_config(
+        &root,
+        r#"{"tasks":{"dashboard_tasks":"expanded_progress"}}"#,
+    );
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::DashboardTasks);
+    for width in [64u16, 72, 90, 140] {
+        let text = render_to_text(&mut app, width, 40);
+        assert!(text.contains("Dashboard tasks"), "width {width}: {text}");
+        assert!(
+            text.contains("[Expanded progress ▾]"),
+            "width {width}: {text}"
+        );
+    }
+}
+
+#[test]
 fn settings_default_mode_approval_picker_persists_choice() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -484,7 +678,7 @@ fn settings_disabled_plan_classification_gates_subtasks_and_keeps_other_controls
         action: SettingsAction::MinimumAutoSubtaskDifficulty,
         selected: 1,
     });
-    let _ = render_to_buffer(&mut app, 180, 44);
+    let _ = render_to_buffer(&mut app, 180, 48);
     assert!(app.settings.popover.is_none());
     app.settings.popover = Some(SettingsPopover::MinimumDifficulty {
         action: SettingsAction::MinimumAutoSubtaskDifficulty,

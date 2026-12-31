@@ -1115,6 +1115,23 @@ impl TuiApp {
                     self.open_dashboard_progress_dialog(progress_hit);
                     return Ok(false);
                 }
+                if let Some(inline_hit) =
+                    self.dashboard_inline_progress_hit_at(mouse.column, mouse.row)
+                {
+                    if self.toggle_dashboard_inline_progress_agent(mouse.column, mouse.row)
+                        == Some(true)
+                    {
+                        return Ok(false);
+                    }
+                    self.activate_tab_by_id(inline_hit.tab_id);
+                    self.focus_pane(inline_hit.pane_id);
+                    self.dashboard_focus = DashboardFocus::Timeline;
+                    self.select_task_card_in_scope(
+                        TaskDetailHitScope::Dashboard,
+                        inline_hit.selection,
+                    );
+                    return Ok(false);
+                }
                 let hit = self
                     .layout
                     .progress_hits
@@ -2234,6 +2251,17 @@ impl TuiApp {
                 }
                 return;
             }
+            if let Some(hit) = self
+                .layout
+                .dashboard_inline_progress_hits
+                .iter()
+                .rev()
+                .find(|hit| hit.overflows && point_in_rect(column, row, hit.area))
+                .copied()
+            {
+                let _ = self.scroll_dashboard_inline_progress(hit.source, delta);
+                return;
+            }
             self.scroll_tab_by_id(tab_id, delta);
         }
     }
@@ -2554,6 +2582,10 @@ impl TuiApp {
             }
             PopoverHitKind::ModelQuestionsOption(index) => {
                 self.settings.popover = Some(SettingsPopover::ModelQuestions { selected: index });
+                self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            PopoverHitKind::DashboardTasksOption(index) => {
+                self.settings.popover = Some(SettingsPopover::DashboardTasks { selected: index });
                 self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
             PopoverHitKind::ChartPickerAction(action) => self.chart_picker_action(action),

@@ -8,7 +8,7 @@ use crate::runtime_config::tui_document::{
 };
 
 pub(super) use crate::runtime_config::{default_max_active_tasks, effective_max_active_tasks};
-pub(super) use tui_document::{GitConfig, ModelImages};
+pub(super) use tui_document::{DashboardTasksMode, GitConfig, ModelImages};
 
 pub(super) const DEFAULT_SIDE_PANEL_WIDTH: u16 = 32;
 pub(super) const MIN_SIDE_PANEL_WIDTH: u16 = 20;
@@ -129,6 +129,12 @@ pub(super) const FOOTER_FIELD_INFOS: &[FooterFieldInfo] = &[
 
 pub(super) fn effective_dashboard_max_age_hours(configured: Option<usize>) -> usize {
     configured.unwrap_or(DEFAULT_DASHBOARD_MAX_AGE_HOURS)
+}
+
+pub(super) fn effective_dashboard_tasks_mode(
+    configured: Option<DashboardTasksMode>,
+) -> DashboardTasksMode {
+    configured.unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,6 +329,7 @@ impl Default for PaneConfig {
 pub(super) struct TaskConfig {
     pub(super) max_active: Option<usize>,
     pub(super) dashboard_max_age_hours: Option<usize>,
+    pub(super) dashboard_tasks: Option<DashboardTasksMode>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1043,6 +1050,7 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
         tasks: TaskConfig {
             max_active: document.max_active_tasks,
             dashboard_max_age_hours: document.dashboard_max_age_hours,
+            dashboard_tasks: document.dashboard_tasks,
         },
         git: document.git,
         labels,
@@ -1321,6 +1329,9 @@ fn task_config_value(tasks: TaskConfig) -> serde_json::Value {
     }
     if let Some(max_age) = tasks.dashboard_max_age_hours {
         value.insert("dashboard_max_age_hours".to_owned(), max_age.into());
+    }
+    if let Some(mode) = tasks.dashboard_tasks {
+        value.insert("dashboard_tasks".to_owned(), serde_json::json!(mode));
     }
     serde_json::Value::Object(value)
 }

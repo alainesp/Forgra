@@ -636,6 +636,15 @@ impl TuiApp {
         self.dashboard_max_age_hours_config = config.tasks.dashboard_max_age_hours;
         self.dashboard_max_age_hours =
             effective_dashboard_max_age_hours(config.tasks.dashboard_max_age_hours);
+        let dashboard_tasks_mode = effective_dashboard_tasks_mode(config.tasks.dashboard_tasks);
+        if self.dashboard_tasks_mode != dashboard_tasks_mode {
+            self.dashboard_tasks_mode = dashboard_tasks_mode;
+            self.dashboard_frame_cache.clear();
+            if dashboard_tasks_mode == DashboardTasksMode::Compact {
+                self.dashboard_inline_progress_views.clear();
+            }
+        }
+        self.dashboard_tasks_mode_config = config.tasks.dashboard_tasks;
         self.label_definitions = config.labels;
         self.github_settings = config.github;
         let dashboard = self

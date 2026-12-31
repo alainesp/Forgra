@@ -21,6 +21,13 @@ pub(super) fn preference_column(width: u16) -> u16 {
                 .map(|mode| display_width(mode.display_label()) as u16 + 4)
                 .max()
                 .unwrap_or(4),
+        )
+        .max(
+            DashboardTasksMode::ALL
+                .iter()
+                .map(|mode| display_width(mode.display_label()) as u16 + 4)
+                .max()
+                .unwrap_or(4),
         );
     width
         .saturating_sub(reserved)
@@ -822,6 +829,11 @@ impl TuiApp {
                 self.dashboard_max_age_hours_config
                     .is_none()
                     .then_some("default".to_owned()),
+            ),
+            SettingsAction::DashboardTasks => (
+                PreferenceValue::Plain(self.dashboard_tasks_mode.display_label().to_owned()),
+                true,
+                Some(self.dashboard_tasks_mode.hint().to_owned()),
             ),
             SettingsAction::PlanClassification => {
                 let enabled = self.settings_classification_enabled();

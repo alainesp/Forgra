@@ -839,6 +839,7 @@ fn saving_run_config_preserves_existing_current_fields() {
         TaskConfig {
             max_active: Some(1),
             dashboard_max_age_hours: Some(0),
+            dashboard_tasks: None,
         },
     )
     .unwrap();
@@ -855,6 +856,7 @@ fn saving_run_config_preserves_existing_current_fields() {
         TaskConfig {
             max_active: None,
             dashboard_max_age_hours: None,
+            dashboard_tasks: None,
         },
     )
     .unwrap();

@@ -82,6 +82,35 @@ async fn failed_project_tests_completion_restores_config_before_skip() {
 }
 
 #[test]
+fn global_defaults_dashboard_tasks_mode_loads_in_fresh_project_and_local_overrides() {
+    let (_home, home) = temp_root();
+    let (_src, src) = temp_git_root();
+    let (_dst, dst) = temp_git_root();
+    write_forgra_config(&src, "{}");
+    write_tui_config(&src, r#"{"tasks":{"dashboard_tasks":"expanded_progress"}}"#);
+    let defaults_path = home.join(".forgra/defaults.json").into_std_path_buf();
+    assert!(crate::runtime_config::defaults::save(&src, &defaults_path, true).unwrap());
+    let app = TuiApp::new_with_defaults(dst.clone(), Some(defaults_path.clone())).unwrap();
+    assert_eq!(
+        app.dashboard_tasks_mode,
+        DashboardTasksMode::ExpandedProgress
+    );
+    assert_eq!(
+        app.dashboard_tasks_mode_config,
+        Some(DashboardTasksMode::ExpandedProgress)
+    );
+    assert_eq!(app.config_warning, None);
+
+    write_tui_config(&dst, r#"{"tasks":{"dashboard_tasks":"compact"}}"#);
+    let app = TuiApp::new_with_defaults(dst, Some(defaults_path)).unwrap();
+    assert_eq!(app.dashboard_tasks_mode, DashboardTasksMode::Compact);
+    assert_eq!(
+        app.dashboard_tasks_mode_config,
+        Some(DashboardTasksMode::Compact)
+    );
+}
+
+#[test]
 fn global_defaults_preserve_full_access_and_danger_sandbox() {
     let (_home, home) = temp_root();
     let (_src, src) = temp_git_root();

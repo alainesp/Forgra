@@ -2942,7 +2942,7 @@ fn anchored_popup_candidates(area: Rect, anchor: Rect, popup: Rect) -> Vec<Ancho
     candidates
 }
 
-pub(super) fn dialog_connector_rects(anchor: Rect, popup: Rect) -> Vec<Rect> {
+pub(in crate::tui) fn dialog_connector_rects(anchor: Rect, popup: Rect) -> Vec<Rect> {
     let anchor_right = rect_right(anchor);
     let anchor_bottom = rect_bottom(anchor);
     let popup_right = rect_right(popup);
@@ -3014,7 +3014,7 @@ pub(super) fn dialog_connector_rects(anchor: Rect, popup: Rect) -> Vec<Rect> {
     Vec::new()
 }
 
-pub(super) fn render_dialog_connector(
+pub(in crate::tui) fn render_dialog_connector(
     buffer: &mut Buffer,
     rects: &[Rect],
     anchor: &DialogAnchor,

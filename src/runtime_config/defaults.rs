@@ -777,6 +777,115 @@ mod tests {
     }
 
     #[test]
+    fn global_defaults_dashboard_tasks_export_initialize_precedence_and_legacy() {
+        use crate::runtime_config::tui_document::DashboardTasksMode;
+
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join("defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(harness::config_path(&base), "{}").unwrap();
+        write_atomic_text(
+            tui_document::tui_config_path(&base),
+            r#"{"tasks":{"dashboard_tasks":"expanded_progress"}}"#,
+        )
+        .unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["tui"]["tasks"]["dashboard_tasks"],
+            "expanded_progress"
+        );
+
+        // A fresh project seeded from the defaults receives the saved mode.
+        let (_fresh, fresh) = temp_utf8_dir();
+        assert!(initialize(&fresh, &path).unwrap());
+        let seeded: Value = serde_json::from_str(
+            &fs::read_to_string(tui_document::tui_config_path(&fresh)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(seeded["tasks"]["dashboard_tasks"], "expanded_progress");
+        assert_eq!(
+            tui_document::read_strict(&fresh)
+                .unwrap()
+                .unwrap()
+                .dashboard_tasks,
+            Some(DashboardTasksMode::ExpandedProgress)
+        );
+
+        // An existing project's own TUI config takes precedence.
+        let (_existing, existing) = temp_utf8_dir();
+        write_atomic_text(harness::config_path(&existing), "{}").unwrap();
+        let existing_raw = r#"{"tasks":{"dashboard_tasks":"compact"}}"#;
+        write_atomic_text(tui_document::tui_config_path(&existing), existing_raw).unwrap();
+        assert!(!initialize(&existing, &path).unwrap());
+        assert_eq!(
+            fs::read_to_string(tui_document::tui_config_path(&existing)).unwrap(),
+            existing_raw
+        );
+        assert_eq!(
+            tui_document::read_strict(&existing)
+                .unwrap()
+                .unwrap()
+                .dashboard_tasks,
+            Some(DashboardTasksMode::Compact)
+        );
+
+        // Compact also exports explicitly and round-trips.
+        write_atomic_text(
+            tui_document::tui_config_path(&base),
+            r#"{"tasks":{"dashboard_tasks":"compact"}}"#,
+        )
+        .unwrap();
+        assert!(save(&base, &path, true).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["tui"]["tasks"]["dashboard_tasks"], "compact");
+
+        // Older version-1 snapshots without dashboard_tasks resolve to Compact.
+        write_atomic_text(
+            &path,
+            &json!({"version": 1, "config": {}, "tui": {}}).to_string(),
+        )
+        .unwrap();
+        let (_legacy, legacy) = temp_utf8_dir();
+        assert!(initialize(&legacy, &path).unwrap());
+        assert_eq!(
+            tui_document::read_strict(&legacy)
+                .unwrap()
+                .unwrap()
+                .dashboard_tasks,
+            None
+        );
+
+        // Invalid project values are rejected before replacing defaults or
+        // seeding files.
+        let original = fs::read_to_string(&path).unwrap();
+        for invalid in [
+            r#"{"tasks":{"dashboard_tasks":"expanded"}}"#,
+            r#"{"tasks":{"dashboard_tasks":1}}"#,
+            r#"{"tasks":{"dashboard_tasks":true}}"#,
+            r#"{"tasks":{"dashboard_tasks":"compact","unknown":true}}"#,
+        ] {
+            write_atomic_text(tui_document::tui_config_path(&base), invalid).unwrap();
+            assert!(save(&base, &path, true).is_err(), "{invalid}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        let (_invalid, invalid_base) = temp_utf8_dir();
+        for invalid in [
+            json!({"version": 1, "config": {}, "tui": {"tasks": {"dashboard_tasks": "expanded"}}})
+                .to_string(),
+            json!({"version": 1, "config": {}, "tui": {"tasks": {"dashboard_tasks": 1}}})
+                .to_string(),
+            json!({"version": 1, "config": {}, "tui": {"tasks": {"dashboard_tasks": "compact", "unknown": true}}})
+                .to_string(),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(initialize(&invalid_base, &path).is_err());
+            assert!(!harness::config_path(&invalid_base).exists());
+            assert!(!tui_document::tui_config_path(&invalid_base).exists());
+        }
+    }
+
+    #[test]
     fn global_defaults_round_trip_model_question_auto_answer() {
         let (_home, home) = temp_utf8_dir();
         let path = home.join("defaults.json").into_std_path_buf();

@@ -42,6 +42,7 @@ pub(super) const PREFERENCES: &[PreferenceRow] = &[
     PreferenceRow::Heading("Tasks"),
     PreferenceRow::Control("Max active tasks", SettingsAction::MaxActiveTasks),
     PreferenceRow::Control("Dashboard task age", SettingsAction::DashboardTaskAge),
+    PreferenceRow::Control("Dashboard tasks", SettingsAction::DashboardTasks),
     PreferenceRow::Heading("Workflow"),
     PreferenceRow::Control("Plan classification", SettingsAction::PlanClassification),
     PreferenceRow::Control(

@@ -319,10 +319,36 @@ impl TuiApp {
         }
     }
 
+    pub(in crate::tui) fn set_dashboard_tasks_mode(&mut self, mode: DashboardTasksMode) {
+        if !self.ensure_workspace_owner("update TUI settings") {
+            return;
+        }
+        let mut tasks = self.current_task_config();
+        tasks.dashboard_tasks = Some(mode);
+        match save_tui_task_config(&self.state_dir, tasks) {
+            Ok(()) => {
+                self.dashboard_tasks_mode_config = Some(mode);
+                self.dashboard_tasks_mode = mode;
+                self.dashboard_frame_cache.clear();
+                if mode == DashboardTasksMode::Compact {
+                    self.dashboard_inline_progress_views.clear();
+                }
+                self.config_warning = None;
+                self.error_message = None;
+                self.status_message =
+                    Some(format!("dashboard tasks set to {}", mode.display_label()));
+            }
+            Err(error) => {
+                self.error_message = Some(format!("TUI config save failed: {error:#}"));
+            }
+        }
+    }
+
     fn current_task_config(&self) -> TaskConfig {
         TaskConfig {
             max_active: self.max_active_tasks_config,
             dashboard_max_age_hours: self.dashboard_max_age_hours_config,
+            dashboard_tasks: self.dashboard_tasks_mode_config,
         }
     }
 

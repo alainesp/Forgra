@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent_progress::{Context, Progress, Status};
+use crate::tui::dashboard::DashboardProgressSource;
 use std::collections::BTreeSet;
 
 const AGENT_PROGRESS_TITLE: &str = "Agent Progress";
@@ -54,9 +55,50 @@ impl Context {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct InlineProgressRenderOutcome {
+    pub(in crate::tui) overflows: bool,
+}
+
 impl Progress {
     pub(in crate::tui) fn has_dialog_content(&self) -> bool {
         self.notice.is_some() || !self.entries.is_empty() || !self.agents.is_empty()
+    }
+
+    pub(in crate::tui) fn has_inline_dashboard_content(&self) -> bool {
+        !self.entries.is_empty() || !self.agents.is_empty()
+    }
+
+    pub(in crate::tui) fn inline_preferred_width(
+        &self,
+        icons: IconMode,
+        palette: ThemePalette,
+    ) -> u16 {
+        let details = self.details(icons, palette);
+        let content_width = details.iter().map(|line| line.width()).max().unwrap_or(0);
+        let title_width = progress_title_min_width(self.count_label().as_deref());
+        content_width
+            .saturating_add(4)
+            .max(title_width)
+            .min(usize::from(u16::MAX)) as u16
+    }
+
+    pub(in crate::tui) fn inline_content_height(
+        &self,
+        width: u16,
+        icons: IconMode,
+        palette: ThemePalette,
+        expanded: &BTreeSet<String>,
+    ) -> u16 {
+        let text_width = width.saturating_sub(4);
+        let (visible_lines, _toggles) =
+            self.details_with_toggles(icons, palette, Some((expanded, usize::from(text_width))));
+        let model = wrap_progress_details(&visible_lines, text_width);
+        model
+            .lines
+            .len()
+            .saturating_add(2)
+            .min(usize::from(u16::MAX)) as u16
     }
 
     pub(in crate::tui) fn count_label(&self) -> Option<String> {
@@ -267,6 +309,102 @@ impl Progress {
         (lines, toggles)
     }
 
+    pub(in crate::tui) fn render_inline_dashboard_panel(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        icons: IconMode,
+        palette: ThemePalette,
+        state: &mut InlineProgressViewState,
+    ) -> InlineProgressRenderOutcome {
+        if area.width == 0 || area.height == 0 {
+            return InlineProgressRenderOutcome { overflows: false };
+        }
+        if state.view.generation != self.generation {
+            state.manual_scroll = false;
+            state.view.offset = 0;
+        }
+        state.view.reconcile(self);
+        let count_label = self.count_label();
+        let text_width = area.width.saturating_sub(4);
+        let (visible_lines, toggles) = self.details_with_toggles(
+            icons,
+            palette,
+            Some((&state.view.expanded, usize::from(text_width))),
+        );
+        let ProgressRows { lines, starts } = wrap_progress_details(&visible_lines, text_width);
+        let mut block =
+            panel_block(AGENT_PROGRESS_TITLE, palette).title_style(palette.text_style());
+        if let Some(right_title) = progress_right_title(count_label.as_deref(), area.width) {
+            block = block.title_top(
+                Line::from(Span::styled(
+                    right_title,
+                    Style::default().fg(palette.accent),
+                ))
+                .right_aligned(),
+            );
+        }
+        let content_area = inset_rect(block.inner(area), PROGRESS_DIALOG_HORIZONTAL_PADDING, 0);
+        let visible = usize::from(content_area.height);
+        let max_offset = lines.len().saturating_sub(visible);
+        state
+            .view
+            .rows
+            .refit(starts.clone(), &mut state.view.offset);
+        if max_offset > 0 && !state.manual_scroll {
+            let active_row = self
+                .entries
+                .iter()
+                .position(|entry| entry.status == Status::Active)
+                .map(|index| index.saturating_add(if self.notice.is_some() { 2 } else { 0 }));
+            let wrapped =
+                active_row.and_then(|row| starts.iter().position(|(logical, _)| *logical == row));
+            state.view.offset = wrapped
+                .filter(|wrapped| wrapped.saturating_add(1) >= visible)
+                .map_or(0, |wrapped| {
+                    wrapped
+                        .saturating_add(2)
+                        .saturating_sub(visible)
+                        .min(max_offset)
+                });
+        }
+        state.view.offset = state.view.offset.min(max_offset);
+        if max_offset > 0
+            && let Some(hint) =
+                progress_scroll_hint(icons, state.view.offset, max_offset, area.width)
+        {
+            block = block.title_bottom(
+                Line::from(Span::styled(hint, Style::default().fg(palette.accent))).right_aligned(),
+            );
+        }
+        state.view.rendered = Some(area);
+        state.view.toggles.clear();
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        if content_area.width == 0 || content_area.height == 0 {
+            return InlineProgressRenderOutcome {
+                overflows: max_offset > 0,
+            };
+        }
+        populate_progress_toggles(
+            content_area,
+            visible,
+            state.view.offset,
+            &starts,
+            toggles,
+            &mut state.view,
+        );
+        let rendered_lines: Vec<_> = lines
+            .into_iter()
+            .skip(state.view.offset)
+            .take(visible)
+            .collect();
+        frame.render_widget(Paragraph::new(rendered_lines), content_area);
+        InlineProgressRenderOutcome {
+            overflows: max_offset > 0,
+        }
+    }
+
     pub(in crate::tui) fn render_anchored_progress_dialog(
         &self,
         frame: &mut Frame<'_>,
@@ -370,6 +508,72 @@ struct TaskToggleRow {
     row: usize,
     col: usize,
     width: usize,
+}
+
+fn progress_scroll_hint(
+    icons: IconMode,
+    offset: usize,
+    max_offset: usize,
+    width: u16,
+) -> Option<&'static str> {
+    let ascii = icons == IconMode::Ascii;
+    let (full, arrows) = if offset == 0 {
+        if ascii {
+            ("v Scroll", "v")
+        } else {
+            ("↓ Scroll", "↓")
+        }
+    } else if offset >= max_offset {
+        if ascii {
+            ("^ Scroll", "^")
+        } else {
+            ("↑ Scroll", "↑")
+        }
+    } else if ascii {
+        ("^v Scroll", "^v")
+    } else {
+        ("↑↓ Scroll", "↑↓")
+    };
+    let available = usize::from(width.saturating_sub(2));
+    if display_width(full) <= available {
+        Some(full)
+    } else if display_width(arrows) <= available {
+        Some(arrows)
+    } else {
+        None
+    }
+}
+
+fn populate_progress_toggles(
+    content_area: Rect,
+    visible: usize,
+    offset: usize,
+    starts: &[(usize, usize)],
+    toggles: Vec<TaskToggleRow>,
+    view: &mut ProgressViewState,
+) {
+    // Translate logical toggle rows to screen rectangles from the final
+    // wrapped rows and scroll offset; off-screen controls get no target.
+    for toggle in toggles {
+        let Some(wrapped_row) = starts.iter().position(|(row, _)| *row == toggle.row) else {
+            continue;
+        };
+        if wrapped_row < offset || wrapped_row >= offset + visible {
+            continue;
+        }
+        let x = content_area
+            .x
+            .saturating_add(toggle.col.min(usize::from(u16::MAX)) as u16);
+        let y = content_area
+            .y
+            .saturating_add((wrapped_row - offset).min(usize::from(u16::MAX)) as u16);
+        let width = toggle.width.min(usize::from(content_area.width)) as u16;
+        if width == 0 || x.saturating_add(width) > content_area.right() {
+            continue;
+        }
+        view.toggles
+            .push((toggle.agent_id, Rect::new(x, y, width, 1)));
+    }
 }
 
 fn agent_task_expandable(progress: &Progress, agent_id: &str) -> bool {
@@ -817,28 +1021,7 @@ fn render_progress_popup(
     if content_area.width == 0 || content_area.height == 0 {
         return;
     }
-    // Translate logical toggle rows to screen rectangles from the final
-    // wrapped rows and scroll offset; off-screen controls get no target.
-    for toggle in toggles {
-        let Some(wrapped_row) = starts.iter().position(|(row, _)| *row == toggle.row) else {
-            continue;
-        };
-        if wrapped_row < view.offset || wrapped_row >= view.offset + visible {
-            continue;
-        }
-        let x = content_area
-            .x
-            .saturating_add(toggle.col.min(usize::from(u16::MAX)) as u16);
-        let y = content_area
-            .y
-            .saturating_add((wrapped_row - view.offset).min(usize::from(u16::MAX)) as u16);
-        let width = toggle.width.min(usize::from(content_area.width)) as u16;
-        if width == 0 || x.saturating_add(width) > content_area.right() {
-            continue;
-        }
-        view.toggles
-            .push((toggle.agent_id, Rect::new(x, y, width, 1)));
-    }
+    populate_progress_toggles(content_area, visible, view.offset, &starts, toggles, view);
     let lines: Vec<_> = lines.into_iter().skip(view.offset).take(visible).collect();
     frame.render_widget(Paragraph::new(lines), content_area);
 }
@@ -1066,6 +1249,117 @@ impl TuiApp {
             count_label.as_deref(),
         );
         self.progress_dialog = Some((id, view));
+    }
+
+    pub(in crate::tui) fn scroll_dashboard_inline_progress(
+        &mut self,
+        source: DashboardProgressSource,
+        delta: isize,
+    ) -> bool {
+        let Some(progress) = self.dashboard_progress_for_source(source) else {
+            return false;
+        };
+        if !progress.has_inline_dashboard_content() {
+            return false;
+        }
+        let Some(state) = self.dashboard_inline_progress_views.get(&source) else {
+            return false;
+        };
+        let Some(rendered) = state.view.rendered else {
+            return false;
+        };
+        let generation = progress.generation;
+        let view_generation = state.view.generation;
+        let expanded = state.view.expanded.clone();
+        let visible = usize::from(rendered.height.saturating_sub(2));
+        let text_width = rendered.width.saturating_sub(4);
+        let (lines, _toggles) = progress.details_with_toggles(
+            self.icon_mode,
+            self.palette,
+            Some((&expanded, usize::from(text_width))),
+        );
+        let model = wrap_progress_details(&lines, text_width);
+        let max_offset = model.lines.len().saturating_sub(visible);
+        let Some(state) = self.dashboard_inline_progress_views.get_mut(&source) else {
+            return false;
+        };
+        if view_generation != generation {
+            state.view.sync_lifecycle(generation);
+            state.view.offset = 0;
+            state.manual_scroll = false;
+            return true;
+        }
+        state.manual_scroll = true;
+        state.view.offset = state
+            .view
+            .offset
+            .saturating_add_signed(delta)
+            .min(max_offset);
+        true
+    }
+
+    pub(in crate::tui) fn toggle_dashboard_inline_progress_agent(
+        &mut self,
+        column: u16,
+        row: u16,
+    ) -> Option<bool> {
+        let source = self
+            .layout
+            .dashboard_inline_progress_hits
+            .iter()
+            .rev()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .map(|hit| hit.source)?;
+        let agent_id = {
+            let state = self.dashboard_inline_progress_views.get(&source)?;
+            state.view.toggle_at(column, row)?
+        };
+        let validation = self.dashboard_progress_for_source(source).map(|progress| {
+            (
+                progress.generation,
+                agent_task_expandable(progress, &agent_id),
+            )
+        });
+        let Some(state) = self.dashboard_inline_progress_views.get_mut(&source) else {
+            return Some(false);
+        };
+        let Some((generation, expandable)) = validation else {
+            state.view.toggles.clear();
+            return Some(false);
+        };
+        if state.view.generation != generation {
+            state.view.sync_lifecycle(generation);
+            state.view.offset = 0;
+            state.manual_scroll = false;
+            return Some(false);
+        }
+        if !expandable {
+            state.view.forget_agent(&agent_id);
+            return Some(false);
+        }
+        state.view.toggle_agent(&agent_id);
+        Some(true)
+    }
+
+    pub(in crate::tui) fn prune_dashboard_inline_progress_views(&mut self) {
+        let active_task_keys: BTreeSet<TaskKey> = self.active_tasks.keys().copied().collect();
+        let chat_session_ids: BTreeSet<Uuid> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.kind {
+                MainTabKind::CodexSession(chat) => Some(chat.session_id),
+                _ => None,
+            })
+            .collect();
+        self.dashboard_inline_progress_views
+            .retain(|source, _| match source {
+                DashboardProgressSource::ActiveTask(task_key) => {
+                    active_task_keys.contains(task_key)
+                }
+                DashboardProgressSource::ChatSession(session_id) => {
+                    chat_session_ids.contains(session_id)
+                }
+            });
     }
 
     fn fresh_dashboard_progress_hit(
@@ -4122,5 +4416,104 @@ mod tests {
         assert!(narrow_text.contains("Batch: 1/2"), "{narrow_text}");
         assert!(narrow_text.contains("Model: model-a"), "{narrow_text}");
         assert!(!narrow_text.contains("[ Show"), "{narrow_text}");
+    }
+
+    #[test]
+    fn inline_eligibility_and_scroll_hint_variants() {
+        let palette = ThemePalette::default();
+        assert!(!Progress::default().has_inline_dashboard_content());
+        assert!(
+            !Progress {
+                context: Some(Context {
+                    used: 10,
+                    capacity: Some(100),
+                }),
+                ..Default::default()
+            }
+            .has_inline_dashboard_content()
+        );
+        assert!(
+            !Progress {
+                notice: Some("Provider notice".into()),
+                ..Default::default()
+            }
+            .has_inline_dashboard_content()
+        );
+        let entries = Progress {
+            entries: vec![entry("Step", Status::Active)],
+            ..Default::default()
+        };
+        assert!(entries.has_inline_dashboard_content());
+        let mut agents_only = Progress::default();
+        agents_only.apply(
+            crate::agent_progress::acp_tool(
+                "call",
+                &serde_json::json!({
+                    "title": "launch_subagent",
+                    "rawInput": {"name": "Alpha", "role": "explore"},
+                }),
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(agents_only.entries.is_empty());
+        assert!(agents_only.has_inline_dashboard_content());
+
+        // Width measurement includes the full task text so collapsing or
+        // expanding never changes the preferred inline width.
+        let long_task = format!("{} hidden-tail", "word ".repeat(20));
+        let mut progress = Progress {
+            entries: vec![entry("Step", Status::Active)],
+            ..Default::default()
+        };
+        progress.apply(
+            crate::agent_progress::acp_tool(
+                "call",
+                &serde_json::json!({
+                    "title": "launch_subagent",
+                    "rawInput": {"name": "Alpha", "role": "explore", "prompt": long_task},
+                }),
+                false,
+            )
+            .unwrap(),
+        );
+        let width = progress.inline_preferred_width(IconMode::Unicode, palette);
+        let measure_width = width.min(80);
+        let mut expanded = BTreeSet::new();
+        let collapsed_height =
+            progress.inline_content_height(measure_width, IconMode::Unicode, palette, &expanded);
+        expanded.insert("call/0".to_owned());
+        let expanded_height =
+            progress.inline_content_height(measure_width, IconMode::Unicode, palette, &expanded);
+        assert!(expanded_height > collapsed_height);
+
+        assert_eq!(
+            progress_scroll_hint(IconMode::Unicode, 0, 5, 30),
+            Some("↓ Scroll")
+        );
+        assert_eq!(
+            progress_scroll_hint(IconMode::Unicode, 2, 5, 30),
+            Some("↑↓ Scroll")
+        );
+        assert_eq!(
+            progress_scroll_hint(IconMode::Unicode, 5, 5, 30),
+            Some("↑ Scroll")
+        );
+        assert_eq!(
+            progress_scroll_hint(IconMode::Ascii, 0, 5, 30),
+            Some("v Scroll")
+        );
+        assert_eq!(
+            progress_scroll_hint(IconMode::Ascii, 2, 5, 30),
+            Some("^v Scroll")
+        );
+        assert_eq!(
+            progress_scroll_hint(IconMode::Ascii, 5, 5, 30),
+            Some("^ Scroll")
+        );
+        assert_eq!(progress_scroll_hint(IconMode::Unicode, 2, 5, 6), Some("↑↓"));
+        assert_eq!(progress_scroll_hint(IconMode::Ascii, 0, 5, 4), Some("v"));
+        assert_eq!(progress_scroll_hint(IconMode::Unicode, 0, 5, 3), Some("↓"));
+        assert_eq!(progress_scroll_hint(IconMode::Unicode, 0, 5, 2), None);
     }
 }

@@ -413,6 +413,13 @@ impl TuiApp {
                     self.reset_dashboard_max_age_hours();
                 }
             }
+            SettingsAction::DashboardTasks => {
+                let selected = DashboardTasksMode::ALL
+                    .iter()
+                    .position(|&mode| mode == self.dashboard_tasks_mode)
+                    .unwrap_or(0);
+                self.settings.popover = Some(SettingsPopover::DashboardTasks { selected });
+            }
             SettingsAction::PlanClassification => {
                 let selected = usize::from(!self.forgra_config.classification.enabled);
                 self.settings.popover = Some(SettingsPopover::PlanClassification { selected });
@@ -517,6 +524,16 @@ impl TuiApp {
             SettingsAction::MaxActiveTasks => self.adjust_max_active_tasks(delta),
             SettingsAction::ModelImages => self.cycle_model_images(delta),
             SettingsAction::DashboardTaskAge => self.adjust_dashboard_max_age_hours(delta),
+            SettingsAction::DashboardTasks => {
+                let values = DashboardTasksMode::ALL;
+                let index = values
+                    .iter()
+                    .position(|&mode| mode == self.dashboard_tasks_mode)
+                    .unwrap_or(0);
+                let next =
+                    values[(index as isize + delta).rem_euclid(values.len() as isize) as usize];
+                self.set_dashboard_tasks_mode(next);
+            }
             SettingsAction::ModelQuestions => {
                 let values = crate::harness_config::ModelQuestionMode::ALL;
                 let current = self.forgra_config.questions.auto_answer;
@@ -841,6 +858,23 @@ impl TuiApp {
                     _ => {}
                 }
                 self.settings.popover = Some(SettingsPopover::ModelQuestions { selected });
+            }
+            SettingsPopover::DashboardTasks { mut selected } => {
+                let values = DashboardTasksMode::ALL;
+                let count = values.len();
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Up | KeyCode::BackTab => selected = (selected + count - 1) % count,
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % count,
+                    KeyCode::Enter => {
+                        if let Some(&mode) = values.get(selected) {
+                            self.set_dashboard_tasks_mode(mode);
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                self.settings.popover = Some(SettingsPopover::DashboardTasks { selected });
             }
             SettingsPopover::GitHubPicker { action, selected } => {
                 self.github_picker_key(action, selected, key.code)
@@ -1205,6 +1239,7 @@ fn settings_owner_action(
     match action {
         SettingsAction::DefaultModeApproval => Some("update TUI settings"),
         SettingsAction::ModelQuestions => Some("update settings"),
+        SettingsAction::DashboardTasks => Some("update TUI settings"),
         SettingsAction::PlanClassification
         | SettingsAction::AutoReviewReworks
         | SettingsAction::ReviewEffort
@@ -1228,9 +1263,9 @@ fn settings_owner_action(
 
 fn settings_adjust_owner_action(action: SettingsAction) -> Option<&'static str> {
     match action {
-        SettingsAction::MaxActiveTasks | SettingsAction::DashboardTaskAge => {
-            Some("update TUI settings")
-        }
+        SettingsAction::MaxActiveTasks
+        | SettingsAction::DashboardTaskAge
+        | SettingsAction::DashboardTasks => Some("update TUI settings"),
         SettingsAction::ModelQuestions => Some("update settings"),
         _ => None,
     }

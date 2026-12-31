@@ -26,6 +26,32 @@ pub(crate) enum ModelImages {
     Labels,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DashboardTasksMode {
+    #[default]
+    Compact,
+    ExpandedProgress,
+}
+
+impl DashboardTasksMode {
+    pub(crate) const ALL: [Self; 2] = [Self::Compact, Self::ExpandedProgress];
+
+    pub(crate) fn display_label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::ExpandedProgress => "Expanded progress",
+        }
+    }
+
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            Self::Compact => "Open Agent Progress on click.",
+            Self::ExpandedProgress => "Show checklist and subagents inline.",
+        }
+    }
+}
+
 const DEFAULT_MAX_AUTO_OPEN_PANES: usize = 6;
 const MIN_MAX_AUTO_OPEN_PANES: usize = 1;
 const MAX_MAX_AUTO_OPEN_PANES: usize = 12;
@@ -46,6 +72,7 @@ pub(crate) struct ValidatedTuiDocument {
     pub(crate) max_auto_open_panes: usize,
     pub(crate) max_active_tasks: Option<usize>,
     pub(crate) dashboard_max_age_hours: Option<usize>,
+    pub(crate) dashboard_tasks: Option<DashboardTasksMode>,
     pub(crate) git: GitConfig,
     pub(crate) labels: Option<Vec<ValidatedLabelDefinition>>,
     pub(crate) connectors: ConnectorConfigWire,
@@ -592,6 +619,7 @@ struct RawPaneConfig {
 struct RawTaskConfig {
     max_active: Option<usize>,
     dashboard_max_age_hours: Option<usize>,
+    dashboard_tasks: Option<DashboardTasksMode>,
 }
 
 // Only named settings in JSON objects may enable automatic push, including by
@@ -749,6 +777,7 @@ fn validate_raw_document(raw: RawTuiConfig) -> Result<ValidatedTuiDocument> {
         max_auto_open_panes,
         max_active_tasks: tasks.max_active,
         dashboard_max_age_hours: tasks.dashboard_max_age_hours,
+        dashboard_tasks: tasks.dashboard_tasks,
         git: raw.git,
         labels,
         connectors,
@@ -1385,6 +1414,46 @@ mod tests {
             .to_string(),
         );
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn dashboard_tasks_defaults_parses_and_rejects_invalid_values() {
+        for text in [
+            "{}",
+            r#"{"tasks":null}"#,
+            r#"{"tasks":{}}"#,
+            r#"{"tasks":{"dashboard_tasks":null}}"#,
+        ] {
+            let parsed = parse_and_validate_strict(text).unwrap();
+            assert_eq!(
+                parsed.dashboard_tasks.unwrap_or_default(),
+                DashboardTasksMode::Compact,
+                "{text}"
+            );
+        }
+        for (text, expected) in [
+            ("compact", DashboardTasksMode::Compact),
+            ("expanded_progress", DashboardTasksMode::ExpandedProgress),
+        ] {
+            let raw = json!({"tasks": {"dashboard_tasks": text}});
+            let parsed = parse_and_validate_strict(&raw.to_string()).unwrap();
+            assert_eq!(parsed.dashboard_tasks, Some(expected));
+            let serialized = serde_json::to_value(expected).unwrap();
+            assert_eq!(serialized, json!(text));
+        }
+        for invalid in [
+            json!({"tasks": {"dashboard_tasks": "expanded"}}),
+            json!({"tasks": {"dashboard_tasks": "ExpandedProgress"}}),
+            json!({"tasks": {"dashboard_tasks": true}}),
+            json!({"tasks": {"dashboard_tasks": 1}}),
+            json!({"tasks": {"dashboard_tasks": []}}),
+            json!({"tasks": {"dashboard_tasks": "compact", "unknown": true}}),
+        ] {
+            assert!(
+                parse_and_validate_strict(&invalid.to_string()).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

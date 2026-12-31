@@ -334,6 +334,26 @@ pub(in crate::tui) struct ProgressViewState {
     pub(in crate::tui) generation: u64,
 }
 
+// In-memory state for one inline Agent Progress panel in Expanded progress
+// mode. Expansion and manual scroll are independent per source and never
+// persisted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::tui) struct InlineProgressViewState {
+    pub(in crate::tui) view: ProgressViewState,
+    pub(in crate::tui) manual_scroll: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct DashboardInlineProgressHit {
+    pub(in crate::tui) pane_id: u64,
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) selection: TaskCardSelection,
+    pub(in crate::tui) task_id: Option<Uuid>,
+    pub(in crate::tui) source: crate::tui::dashboard::DashboardProgressSource,
+    pub(in crate::tui) area: Rect,
+    pub(in crate::tui) overflows: bool,
+}
+
 // Transient Dashboard progress dialog: the original progress target plus
 // its own view state. The target is matched against freshly generated
 // progress hits on every frame.
@@ -362,6 +382,7 @@ pub(in crate::tui) enum PopoverHitKind {
     SettingsApprovalEntry(usize),
     ChatDefaultApprovalOption(usize),
     ModelQuestionsOption(usize),
+    DashboardTasksOption(usize),
     ReviewImpactOption(usize),
     PlanClassificationOption(usize),
     ReviewEffortOption(usize),
@@ -1111,6 +1132,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) main_content_hits: Vec<MainContentHit>,
     pub(in crate::tui) dashboard_step_targets: Vec<crate::tui::dashboard::DashboardCardStepTargets>,
     pub(in crate::tui) dashboard_progress_hits: Vec<DashboardProgressHit>,
+    pub(in crate::tui) dashboard_inline_progress_hits: Vec<DashboardInlineProgressHit>,
     pub(in crate::tui) warning_close_hits: Vec<WarningCloseHit>,
     pub(in crate::tui) prompt_hits: Vec<PromptHit>,
     pub(in crate::tui) dashboard_card_text_body_hits: Vec<DashboardCardTextBodyHit>,

@@ -1,4 +1,4 @@
-use super::dashboard::DashboardFrameCache;
+use super::dashboard::{DashboardFrameCache, DashboardProgressSource};
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -98,6 +98,10 @@ pub struct TuiApp {
     pub(super) max_active_tasks: usize,
     pub(super) dashboard_max_age_hours_config: Option<usize>,
     pub(super) dashboard_max_age_hours: usize,
+    pub(super) dashboard_tasks_mode_config: Option<DashboardTasksMode>,
+    pub(super) dashboard_tasks_mode: DashboardTasksMode,
+    pub(super) dashboard_inline_progress_views:
+        BTreeMap<DashboardProgressSource, InlineProgressViewState>,
     pub(super) label_definitions: Vec<ConfiguredLabel<Color>>,
     pub(super) github_settings: GitHubSettings,
     pub(super) github_sync_pending: bool,
@@ -695,6 +699,9 @@ impl TuiApp {
             dashboard_max_age_hours: effective_dashboard_max_age_hours(
                 config.tasks.dashboard_max_age_hours,
             ),
+            dashboard_tasks_mode_config: config.tasks.dashboard_tasks,
+            dashboard_tasks_mode: effective_dashboard_tasks_mode(config.tasks.dashboard_tasks),
+            dashboard_inline_progress_views: BTreeMap::new(),
             label_definitions: config.labels,
             github_settings: config.github,
             github_sync_pending: false,

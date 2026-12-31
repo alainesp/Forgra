@@ -300,6 +300,23 @@ impl TuiApp {
                     },
                 );
             }
+            SettingsPopover::DashboardTasks { selected } => {
+                let entries = DashboardTasksMode::ALL
+                    .iter()
+                    .map(|mode| mode.display_label().to_owned())
+                    .collect::<Vec<_>>();
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Dashboard tasks",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::DashboardTasksOption,
+                        hint: None,
+                    },
+                );
+            }
             SettingsPopover::Approval { selected } => {
                 let entries = settings_approval_entries()
                     .iter()
@@ -450,6 +467,9 @@ impl TuiApp {
             }
             Some(SettingsPopover::ModelQuestions { .. }) => {
                 self.preference_action_anchor(SettingsAction::ModelQuestions)
+            }
+            Some(SettingsPopover::DashboardTasks { .. }) => {
+                self.preference_action_anchor(SettingsAction::DashboardTasks)
             }
             Some(SettingsPopover::AutoReviewReworks { .. }) => {
                 self.preference_action_anchor(SettingsAction::AutoReviewReworks)

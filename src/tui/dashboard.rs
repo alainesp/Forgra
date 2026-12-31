@@ -14,6 +14,10 @@ const DASHBOARD_CARD_MAX_WIDTH: u16 = 120;
 const DASHBOARD_CARD_MIN_WIDTH: u16 = 28;
 const DASHBOARD_CARD_MAX_STEP_LINES: usize = 6;
 const DASHBOARD_SECTION_HEADING_HEIGHT: u16 = 1;
+const DASHBOARD_INLINE_PROGRESS_GAP: u16 = 1;
+const DASHBOARD_INLINE_PROGRESS_MIN_SIDE_WIDTH: u16 = 32;
+const DASHBOARD_INLINE_PROGRESS_MAX_WIDTH: u16 = 80;
+const DASHBOARD_INLINE_PROGRESS_HEIGHT_CAP: u16 = 14;
 const DASHBOARD_ACTIVE_TASK_IDLE_VISIBLE_AFTER_SECS: u64 = 60;
 const DASHBOARD_ACTIVE_TASK_IDLE_WARNING_SECS: u64 = 180;
 const DASHBOARD_ACTIVE_TASK_IDLE_ERROR_SECS: u64 = 300;
@@ -138,7 +142,7 @@ impl DashboardTaskFeed {
 }
 
 /// Identifies the in-memory progress behind a card's progress readings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::tui) enum DashboardProgressSource {
     ActiveTask(TaskKey),
     ChatSession(Uuid),
@@ -197,6 +201,7 @@ struct DashboardFrameCacheKey {
     runtime_signature: u64,
     width: u16,
     icon_mode: IconMode,
+    dashboard_tasks_mode: DashboardTasksMode,
 }
 
 impl DashboardFrameCache {
@@ -592,10 +597,36 @@ impl DashboardSubtaskDetails {
 }
 
 #[derive(Debug, Clone)]
+struct DashboardInlineProgressSpec {
+    source: DashboardProgressSource,
+    preferred_width: u16,
+    progress: crate::agent_progress::Progress,
+    expanded: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DashboardInlineProgressOrientation {
+    Right,
+    Below,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DashboardInlineProgressPlacement {
+    source: DashboardProgressSource,
+    orientation: DashboardInlineProgressOrientation,
+    x_offset: u16,
+    y_offset_in_row: u16,
+    width: u16,
+    height: u16,
+}
+
+#[derive(Debug, Clone)]
 struct DashboardGridLayout {
     card_widths: Vec<u16>,
+    card_heights: Vec<u16>,
     card_rows: Vec<usize>,
     card_x_offsets: Vec<u16>,
+    inline_progress: Vec<Option<DashboardInlineProgressPlacement>>,
     row_heights: Vec<u16>,
     row_y_offsets: Vec<usize>,
     max_columns: usize,
@@ -609,12 +640,21 @@ struct DashboardGridHeadingRow {
 }
 
 impl DashboardGridLayout {
-    fn new(area: Rect, cards: &[DashboardCard], icon_mode: IconMode, group_sections: bool) -> Self {
+    fn new(
+        area: Rect,
+        cards: &[DashboardCard],
+        icon_mode: IconMode,
+        palette: ThemePalette,
+        group_sections: bool,
+        inline_specs: &[Option<DashboardInlineProgressSpec>],
+    ) -> Self {
         if area.width == 0 || cards.is_empty() {
             return Self {
                 card_widths: vec![0; cards.len()],
+                card_heights: vec![0; cards.len()],
                 card_rows: vec![0; cards.len()],
                 card_x_offsets: vec![0; cards.len()],
+                inline_progress: vec![None; cards.len()],
                 row_heights: Vec::new(),
                 row_y_offsets: vec![0],
                 max_columns: 1,
@@ -633,6 +673,7 @@ impl DashboardGridLayout {
             .collect::<Vec<_>>();
         let mut card_rows = Vec::with_capacity(cards.len());
         let mut card_x_offsets = Vec::with_capacity(cards.len());
+        let mut inline_progress = vec![None; cards.len()];
         let mut row_heights = Vec::new();
         let mut row = 0_usize;
         let mut row_width = 0_u16;
@@ -654,12 +695,88 @@ impl DashboardGridLayout {
                 row_heights.push(DASHBOARD_SECTION_HEADING_HEIGHT);
                 row = row.saturating_add(1);
             }
+            let card_height = card_heights[index];
+            let mut item_width = *width;
+            let mut item_height = card_height;
+            if let Some(spec) = inline_specs.get(index).and_then(Option::as_ref)
+                && *width > 0
+            {
+                let preferred_width = spec.preferred_width;
+                let remaining_side = area
+                    .width
+                    .saturating_sub(*width)
+                    .saturating_sub(DASHBOARD_INLINE_PROGRESS_GAP);
+                let min_side =
+                    DASHBOARD_INLINE_PROGRESS_MIN_SIDE_WIDTH.min(preferred_width.max(24));
+                if remaining_side >= min_side && remaining_side >= 24 {
+                    let inline_width = preferred_width
+                        .min(DASHBOARD_INLINE_PROGRESS_MAX_WIDTH)
+                        .min(remaining_side);
+                    let max_viewport_height = area.height.max(3);
+                    let max_inline_height = card_height
+                        .max(DASHBOARD_INLINE_PROGRESS_HEIGHT_CAP)
+                        .min(max_viewport_height);
+                    let measured = spec.progress.inline_content_height(
+                        inline_width,
+                        icon_mode,
+                        palette,
+                        &spec.expanded,
+                    );
+                    let inline_height = measured.clamp(3, max_inline_height);
+                    inline_progress[index] = Some(DashboardInlineProgressPlacement {
+                        source: spec.source,
+                        orientation: DashboardInlineProgressOrientation::Right,
+                        x_offset: width.saturating_add(DASHBOARD_INLINE_PROGRESS_GAP),
+                        y_offset_in_row: 0,
+                        width: inline_width,
+                        height: inline_height,
+                    });
+                    item_width = width
+                        .saturating_add(DASHBOARD_INLINE_PROGRESS_GAP)
+                        .saturating_add(inline_width);
+                    item_height = card_height.max(inline_height);
+                } else {
+                    let inline_width = preferred_width
+                        .max(*width)
+                        .min(DASHBOARD_CARD_MAX_WIDTH)
+                        .min(area.width);
+                    let available_below = area
+                        .height
+                        .saturating_sub(card_height)
+                        .saturating_sub(DASHBOARD_INLINE_PROGRESS_GAP);
+                    if available_below >= 3 {
+                        let max_inline_height = card_height
+                            .max(DASHBOARD_INLINE_PROGRESS_HEIGHT_CAP)
+                            .min(available_below);
+                        let measured = spec.progress.inline_content_height(
+                            inline_width,
+                            icon_mode,
+                            palette,
+                            &spec.expanded,
+                        );
+                        let inline_height = measured.clamp(3, max_inline_height);
+                        inline_progress[index] = Some(DashboardInlineProgressPlacement {
+                            source: spec.source,
+                            orientation: DashboardInlineProgressOrientation::Below,
+                            x_offset: 0,
+                            y_offset_in_row: card_height
+                                .saturating_add(DASHBOARD_INLINE_PROGRESS_GAP),
+                            width: inline_width,
+                            height: inline_height,
+                        });
+                        item_width = (*width).max(inline_width);
+                        item_height = card_height
+                            .saturating_add(DASHBOARD_INLINE_PROGRESS_GAP)
+                            .saturating_add(inline_height);
+                    }
+                }
+            }
             let next_width = if row_count == 0 {
-                *width
+                item_width
             } else {
                 row_width
                     .saturating_add(DASHBOARD_CARD_GAP)
-                    .saturating_add(*width)
+                    .saturating_add(item_width)
             };
             if row_count > 0 && next_width > area.width {
                 max_columns = max_columns.max(row_count);
@@ -676,8 +793,8 @@ impl DashboardGridLayout {
             };
             card_rows.push(row);
             card_x_offsets.push(x_offset);
-            row_width = x_offset.saturating_add(*width);
-            row_height = row_height.max(card_heights[index]);
+            row_width = x_offset.saturating_add(item_width);
+            row_height = row_height.max(item_height);
             row_count = row_count.saturating_add(1);
         }
         max_columns = max_columns.max(row_count).max(1);
@@ -687,8 +804,10 @@ impl DashboardGridLayout {
         let row_y_offsets = dashboard_row_y_offsets(&row_heights);
         Self {
             card_widths,
+            card_heights,
             card_rows,
             card_x_offsets,
+            inline_progress,
             row_heights,
             row_y_offsets,
             max_columns,
@@ -804,12 +923,67 @@ impl DashboardGridLayout {
         if y_offset >= area.height {
             return None;
         }
-        let row_height = *self.row_heights.get(row)?;
+        let height = *self.card_heights.get(index)?;
         Some(Rect {
             x: area.x.saturating_add(x_offset),
             y: area.y.saturating_add(y_offset),
             width: width.min(area.width.saturating_sub(x_offset)),
-            height: row_height.min(area.height.saturating_sub(y_offset)),
+            height: height.min(area.height.saturating_sub(y_offset)),
+        })
+    }
+
+    fn inline_progress_source(&self, index: usize) -> Option<DashboardProgressSource> {
+        self.inline_progress
+            .get(index)
+            .and_then(|placement| placement.as_ref())
+            .map(|placement| placement.source)
+    }
+
+    #[cfg(test)]
+    fn placement_orientation(&self, index: usize) -> Option<DashboardInlineProgressOrientation> {
+        self.inline_progress
+            .get(index)
+            .and_then(|placement| placement.map(|placement| placement.orientation))
+    }
+
+    fn inline_progress_area(&self, area: Rect, index: usize, start_row: usize) -> Option<Rect> {
+        let placement = self.inline_progress.get(index).copied().flatten()?;
+        let row = *self.card_rows.get(index)?;
+        if row < start_row {
+            return None;
+        }
+        let x_offset =
+            self.card_x_offsets
+                .get(index)?
+                .saturating_add(match placement.orientation {
+                    DashboardInlineProgressOrientation::Right => placement.x_offset,
+                    DashboardInlineProgressOrientation::Below => 0,
+                });
+        if x_offset >= area.width {
+            return None;
+        }
+        let y_offset =
+            self.row_y_offset(start_row, row)?
+                .saturating_add(match placement.orientation {
+                    DashboardInlineProgressOrientation::Right => 0,
+                    DashboardInlineProgressOrientation::Below => placement.y_offset_in_row,
+                });
+        if y_offset >= area.height {
+            return None;
+        }
+        let height = placement.height.min(area.height.saturating_sub(y_offset));
+        if height < 3 {
+            return None;
+        }
+        let width = placement.width.min(area.width.saturating_sub(x_offset));
+        if width == 0 {
+            return None;
+        }
+        Some(Rect {
+            x: area.x.saturating_add(x_offset),
+            y: area.y.saturating_add(y_offset),
+            width,
+            height,
         })
     }
 
@@ -908,6 +1082,7 @@ impl TuiApp {
         let scope = hit.scope;
         if scope == TaskDetailHitScope::Dashboard {
             self.dashboard_empty_wordmark_animating = false;
+            self.prune_dashboard_inline_progress_views();
         }
         self.dashboard_frame_cache.prepare(DashboardFrameCacheKey {
             pricing_period: PricingPeriod::current(),
@@ -916,6 +1091,7 @@ impl TuiApp {
             runtime_signature: self.dashboard_runtime_signature(Instant::now()),
             width: area.width,
             icon_mode: self.icon_mode,
+            dashboard_tasks_mode: self.dashboard_tasks_mode,
         });
         let cards = self.task_cards_for_scope_in_frame(scope);
         self.ensure_task_card_selection(scope, &cards);
@@ -941,6 +1117,13 @@ impl TuiApp {
         let inner = inner_panel_rect(area);
         let grid_area = dashboard_grid_area(inner);
         let group_sections = scope == TaskDetailHitScope::Dashboard;
+        let inline_specs = if scope == TaskDetailHitScope::Dashboard
+            && self.dashboard_tasks_mode == DashboardTasksMode::ExpandedProgress
+        {
+            self.dashboard_inline_progress_specs(&cards)
+        } else {
+            Vec::new()
+        };
         let cached_layout = match scope {
             TaskDetailHitScope::Dashboard => &mut self.dashboard_frame_cache.dashboard_layout,
             TaskDetailHitScope::ArchivedTasks => {
@@ -957,7 +1140,9 @@ impl TuiApp {
                     grid_area,
                     &cards,
                     self.icon_mode,
+                    self.palette,
                     group_sections,
+                    &inline_specs,
                 ));
                 *cached_layout = Some((grid_area, Arc::clone(&layout)));
                 layout
@@ -1196,6 +1381,59 @@ impl TuiApp {
                 card_inner,
                 render_parts.title_favorite.as_ref(),
             );
+            if scope == TaskDetailHitScope::Dashboard
+                && let Some(source) = grid.inline_progress_source(index)
+                && let Some(inline_area) = grid.inline_progress_area(content_area, index, scroll)
+            {
+                let icon_mode = self.icon_mode;
+                let palette = self.palette;
+                let connector_style = Style::default()
+                    .fg(frame.buffer_mut()[(card_area.x, card_area.y)].fg)
+                    .add_modifier(Modifier::BOLD);
+                let mut state = self
+                    .dashboard_inline_progress_views
+                    .remove(&source)
+                    .unwrap_or_default();
+                let mut rendered = false;
+                let mut overflows = false;
+                if let Some(progress) = self.dashboard_progress_for_source(source)
+                    && progress.has_inline_dashboard_content()
+                {
+                    let dialog_anchor = DialogAnchor {
+                        task_card: true,
+                        card_area,
+                        connector_style,
+                        ownership_arrow: true,
+                        subtask_indicator: None,
+                    };
+                    let rects = dialog_connector_rects(card_area, inline_area);
+                    render_dialog_connector(frame.buffer_mut(), &rects, &dialog_anchor, icon_mode);
+                    overflows = progress
+                        .render_inline_dashboard_panel(
+                            frame,
+                            inline_area,
+                            icon_mode,
+                            palette,
+                            &mut state,
+                        )
+                        .overflows;
+                    rendered = true;
+                }
+                if rendered {
+                    self.dashboard_inline_progress_views.insert(source, state);
+                    self.layout
+                        .dashboard_inline_progress_hits
+                        .push(DashboardInlineProgressHit {
+                            pane_id: hit.pane_id,
+                            tab_id: hit.tab_id,
+                            selection: card.selection,
+                            task_id: card.task_id,
+                            source,
+                            area: inline_area,
+                            overflows,
+                        });
+                }
+            }
         }
         if self
             .dashboard_card_text_selection
@@ -1281,6 +1519,7 @@ impl TuiApp {
         for (task_key, active) in &self.active_tasks {
             task_key.hash(&mut hasher);
             active.progress.hash(&mut hasher);
+            active.progress.generation.hash(&mut hasher);
             active.task_id.hash(&mut hasher);
             active.phase.hash(&mut hasher);
             active.live_answer_sender.is_some().hash(&mut hasher);
@@ -1341,6 +1580,7 @@ impl TuiApp {
             if let MainTabKind::CodexSession(chat) = &tab.kind {
                 chat.session_id.hash(&mut hasher);
                 chat.progress.hash(&mut hasher);
+                chat.progress.generation.hash(&mut hasher);
             }
         }
         self.modal_dialog_reveal_override.hash(&mut hasher);
@@ -1348,6 +1588,13 @@ impl TuiApp {
         self.dismissed_user_questions.hash(&mut hasher);
         self.restored_blocked_questions.hash(&mut hasher);
         self.protected_user_question_key.hash(&mut hasher);
+        if self.dashboard_tasks_mode == DashboardTasksMode::ExpandedProgress {
+            for (source, view) in &self.dashboard_inline_progress_views {
+                source.hash(&mut hasher);
+                view.view.expanded.hash(&mut hasher);
+                view.view.generation.hash(&mut hasher);
+            }
+        }
         hasher.finish()
     }
 
@@ -1531,6 +1778,89 @@ impl TuiApp {
             .rev()
             .find(|hit| point_in_rect(column, row, hit.area))
             .copied()
+    }
+
+    pub(in crate::tui) fn dashboard_inline_progress_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<DashboardInlineProgressHit> {
+        self.layout
+            .dashboard_inline_progress_hits
+            .iter()
+            .rev()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    pub(in crate::tui) fn dashboard_progress_for_source(
+        &self,
+        source: DashboardProgressSource,
+    ) -> Option<&crate::agent_progress::Progress> {
+        match source {
+            DashboardProgressSource::ActiveTask(task_key) => {
+                Some(&self.active_tasks.get(&task_key)?.progress)
+            }
+            DashboardProgressSource::ChatSession(session_id) => {
+                self.interactive_sessions
+                    .iter()
+                    .find(|record| record.id == session_id)?;
+                self.session_progress(session_id)
+            }
+        }
+    }
+
+    fn dashboard_inline_progress_specs(
+        &self,
+        cards: &[DashboardCard],
+    ) -> Vec<Option<DashboardInlineProgressSpec>> {
+        cards
+            .iter()
+            .map(|card| {
+                if !card.running || card.waiting_for_user {
+                    return None;
+                }
+                let source = card.aggregate_metadata.progress_source?;
+                let progress = match source {
+                    DashboardProgressSource::ActiveTask(task_key) => {
+                        let active = self.active_tasks.get(&task_key)?;
+                        if card
+                            .task_id
+                            .is_some_and(|task_id| active.task_id != Some(task_id))
+                        {
+                            return None;
+                        }
+                        &active.progress
+                    }
+                    DashboardProgressSource::ChatSession(session_id) => {
+                        let record = self
+                            .interactive_sessions
+                            .iter()
+                            .find(|record| record.id == session_id)?;
+                        let task_id = record.ask.as_ref().map_or(session_id, |ask| ask.key.task);
+                        if card.task_id != Some(task_id) {
+                            return None;
+                        }
+                        self.session_progress(session_id)?
+                    }
+                };
+                if !progress.has_inline_dashboard_content() {
+                    return None;
+                }
+                let expanded = self
+                    .dashboard_inline_progress_views
+                    .get(&source)
+                    .filter(|state| state.view.generation == progress.generation)
+                    .map(|state| state.view.expanded.clone())
+                    .unwrap_or_default();
+                Some(DashboardInlineProgressSpec {
+                    source,
+                    preferred_width: progress.inline_preferred_width(self.icon_mode, self.palette),
+                    progress: progress.clone(),
+                    expanded,
+                })
+            })
+            .collect()
     }
 
     /// Resolves a progress hit rebuilt on the latest frame back to the
@@ -9876,6 +10206,12 @@ mod tests {
         ));
     }
 
+    fn dashboard_buffer_row_text(buffer: &Buffer, y: u16, x: u16, width: u16) -> String {
+        (x..x.saturating_add(width))
+            .map(|column| buffer[(column, y)].symbol())
+            .collect()
+    }
+
     fn dashboard_buffer_text(buffer: &Buffer) -> String {
         let area = buffer.area;
         let mut text = String::new();
@@ -12648,6 +12984,851 @@ mod tests {
             assert_eq!(row.status, "Starting");
             assert_eq!(row.status_color, Some(app.palette.accent));
         }
+    }
+
+    fn dashboard_expanded_test_app(root: &Utf8Path, title: &str) -> (TuiApp, RecentTask, TaskKey) {
+        let mut app = TuiApp::new(root.to_path_buf()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        app.dashboard_tasks_mode = DashboardTasksMode::ExpandedProgress;
+        let run = dashboard_test_task(root, title, TaskStatus::Running);
+        let task_key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![run.clone()];
+        app.open_core_tab(MainView::Dashboard);
+        (app, run, task_key)
+    }
+
+    fn dashboard_card_hit_area(app: &TuiApp, selection: TaskCardSelection) -> Rect {
+        app.layout
+            .main_content_hits
+            .iter()
+            .find(|hit| {
+                matches!(hit.kind, MainContentHitKind::DashboardCard(card) if card == selection)
+            })
+            .map(|hit| hit.area)
+            .expect("dashboard card hit area")
+    }
+
+    fn dashboard_mouse_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        use crossterm::event::{KeyModifiers, MouseEvent};
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_eligibility_matrix_and_compact_unchanged() {
+        use crate::agent_progress::{Context, Entry, Status};
+        use crate::harness_adapters::HarnessQuestionKind;
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut app, run, task_key) = dashboard_expanded_test_app(&root, "expanded eligibility");
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.entries = vec![
+                Entry {
+                    text: "first step".into(),
+                    status: Status::Active,
+                },
+                Entry {
+                    text: "second step".into(),
+                    status: Status::Pending,
+                },
+            ];
+        }
+        let selection = TaskCardSelection::Active(task_key);
+        let source = DashboardProgressSource::ActiveTask(task_key);
+
+        // Compact mode keeps the existing layout with no inline panels.
+        app.dashboard_tasks_mode = DashboardTasksMode::Compact;
+        let buffer = render_dashboard_test_buffer(&mut app, 160, 50);
+        assert!(app.layout.dashboard_inline_progress_hits.is_empty());
+        assert!(!dashboard_buffer_text(&buffer).contains("Agent Progress"));
+
+        app.dashboard_tasks_mode = DashboardTasksMode::ExpandedProgress;
+        let buffer = render_dashboard_test_buffer(&mut app, 160, 50);
+        let hits = app.layout.dashboard_inline_progress_hits.clone();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].selection, selection);
+        assert_eq!(hits[0].source, source);
+        assert_eq!(hits[0].task_id, Some(run.metadata.id));
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("Agent Progress"), "{text}");
+        assert!(text.contains("Checklist 0/2"), "{text}");
+        assert!(text.contains("first step"), "{text}");
+        assert!(text.contains("second step"), "{text}");
+
+        // Context alone is not inline progress content.
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.entries.clear();
+            active.progress.agents.clear();
+            active.progress.context = Some(Context {
+                used: 10,
+                capacity: Some(100),
+            });
+        }
+        let _ = render_dashboard_test_buffer(&mut app, 160, 50);
+        assert!(app.layout.dashboard_inline_progress_hits.is_empty());
+
+        // Provider notice alone is not inline progress content.
+        app.active_tasks.get_mut(&task_key).unwrap().progress.notice =
+            Some("Provider notice".into());
+        let _ = render_dashboard_test_buffer(&mut app, 160, 50);
+        assert!(app.layout.dashboard_inline_progress_hits.is_empty());
+
+        // Subagents alone are enough; a provider notice renders alongside.
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.apply(
+                crate::agent_progress::acp_tool(
+                    "call",
+                    &serde_json::json!({
+                        "title":"launch_subagent",
+                        "rawInput":{"name":"Alpha","role":"explore"}
+                    }),
+                    false,
+                )
+                .unwrap(),
+            );
+        }
+        let buffer = render_dashboard_test_buffer(&mut app, 160, 50);
+        let hits = app.layout.dashboard_inline_progress_hits.clone();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("Subagents"), "{text}");
+        assert!(text.contains("Alpha"), "{text}");
+        assert!(text.contains("Provider notice"), "{text}");
+
+        // Waiting-for-user cards are excluded even while running.
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.notice = None;
+            active.progress.entries = vec![Entry {
+                text: "waiting step".into(),
+                status: Status::Active,
+            }];
+            active.pending_live_question = Some(LiveUserQuestion {
+                explain: None,
+                step_id: "implement".into(),
+                question: "Continue?".into(),
+                options: Vec::new(),
+                kind: HarnessQuestionKind::CodexAppServerUserInput,
+                restored_indices: Vec::new(),
+            });
+        }
+        let _ = render_dashboard_test_buffer(&mut app, 160, 50);
+        assert!(app.layout.dashboard_inline_progress_hits.is_empty());
+
+        // Non-running cards are excluded even with live progress content.
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.pending_live_question = None;
+        }
+        app.recent_tasks[0].metadata.status = TaskStatus::Completed;
+        let _ = render_dashboard_test_buffer(&mut app, 160, 50);
+        assert!(app.layout.dashboard_inline_progress_hits.is_empty());
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_includes_grouped_child_and_running_chat() {
+        use crate::artifacts::StepStatus;
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        app.dashboard_tasks_mode = DashboardTasksMode::ExpandedProgress;
+        let (mut parent, mut first, second) =
+            group_totals_test_group(&root, TaskStatus::Running, false);
+        let parent_id = parent.metadata.id;
+        let first_id = first.metadata.id;
+        parent.metadata.steps = vec![group_totals_test_step(
+            "plan",
+            Some(group_totals_at(0)),
+            Some(group_totals_at(120)),
+            StepStatus::Completed,
+        )];
+        first.metadata.status = TaskStatus::Running;
+        first.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(120)),
+            None,
+            StepStatus::Running,
+        )];
+        let task_key = insert_dashboard_test_active(&mut app, &first, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![parent, first, second];
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            let batch = serde_json::json!({
+                "title":"Run invoke_subagent","status":"in_progress",
+                "rawInput":{"Role":"Alpha","TypeName":"explore","Prompt":"grouped child task"}
+            });
+            active
+                .progress
+                .apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
+        }
+        app.open_core_tab(MainView::Dashboard);
+        let buffer = render_dashboard_test_buffer(&mut app, 140, 50);
+        let hits = app.layout.dashboard_inline_progress_hits.clone();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].selection, TaskCardSelection::Recent(parent_id));
+        assert_eq!(
+            hits[0].source,
+            DashboardProgressSource::ActiveTask(task_key)
+        );
+        assert_eq!(hits[0].task_id, Some(first_id));
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("Agent Progress"), "{text}");
+        assert!(text.contains("grouped child task"), "{text}");
+
+        // Running interactive chat cards get an inline panel too.
+        let mut chat_app = TuiApp::new(root.clone()).unwrap();
+        chat_app.onboarding = None;
+        chat_app.set_side_panel_visible(false);
+        chat_app.dashboard_tasks_mode = DashboardTasksMode::ExpandedProgress;
+        let record = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::Antigravity,
+            "Antigravity inline chat",
+            InteractiveSessionStatus::Running,
+        );
+        let session_id = record.id;
+        let mut tab = crate::tui::tests::codex_session_stub("Antigravity inline chat");
+        tab.session_id = session_id;
+        tab.harness = InteractiveHarness::Antigravity;
+        tab.progress.entries = vec![crate::agent_progress::Entry {
+            text: "chat step".into(),
+            status: crate::agent_progress::Status::Active,
+        }];
+        let tab_id = chat_app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+        chat_app.interactive_sessions = vec![record];
+        chat_app.open_core_tab(MainView::Dashboard);
+        let buffer = render_dashboard_test_buffer(&mut chat_app, 140, 50);
+        let hits = chat_app.layout.dashboard_inline_progress_hits.clone();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].selection, TaskCardSelection::Session(session_id));
+        assert_eq!(
+            hits[0].source,
+            DashboardProgressSource::ChatSession(session_id)
+        );
+        assert_eq!(hits[0].task_id, Some(session_id));
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("Agent Progress"), "{text}");
+        assert!(text.contains("chat step"), "{text}");
+        let _ = tab_id;
+
+        // Archived Tasks never render inline panels.
+        chat_app.interactive_sessions.clear();
+        chat_app.layout.dashboard_inline_progress_hits.clear();
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_places_right_and_below_with_one_cell_arrow() {
+        use crate::agent_progress::{Entry, Status};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut app, _run, task_key) = dashboard_expanded_test_app(&root, "inline placement");
+        app.active_tasks
+            .get_mut(&task_key)
+            .unwrap()
+            .progress
+            .entries = (0..24)
+            .map(|index| Entry {
+                text: format!("item {index:02}"),
+                status: if index == 0 {
+                    Status::Active
+                } else {
+                    Status::Pending
+                },
+            })
+            .collect();
+        let selection = TaskCardSelection::Active(task_key);
+
+        // Wide Dashboard: card and panel sit side by side with a 1-cell arrow.
+        let buffer = render_dashboard_test_buffer(&mut app, 160, 50);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        let card_area = dashboard_card_hit_area(&app, selection);
+        let card = app
+            .dashboard_cards()
+            .into_iter()
+            .find(|card| card.selection == selection)
+            .expect("running card");
+        let natural = dashboard_card_outer_height(&card, card_area.width, app.icon_mode);
+        assert_eq!(card_area.height, natural, "task card keeps natural height");
+        assert!(
+            hit.area.height > card_area.height,
+            "panel taller than card: panel {:?} card {:?}",
+            hit.area,
+            card_area
+        );
+        assert_eq!(hit.area.x, card_area.right() + 1);
+        assert_eq!(hit.area.y, card_area.y);
+        let arrow_y = (card_area.y + card_area.height / 2)
+            .clamp(hit.area.y, hit.area.bottom().saturating_sub(1));
+        assert_eq!(buffer[(card_area.right(), arrow_y)].symbol(), "←");
+        assert!(hit.overflows);
+
+        // ASCII icon mode uses `<` for the same placement.
+        app.icon_mode = IconMode::Ascii;
+        let buffer = render_dashboard_test_buffer(&mut app, 160, 50);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        let card_area = dashboard_card_hit_area(&app, selection);
+        assert_eq!(hit.area.x, card_area.right() + 1);
+        assert_eq!(hit.area.y, card_area.y);
+        let arrow_y = (card_area.y + card_area.height / 2)
+            .clamp(hit.area.y, hit.area.bottom().saturating_sub(1));
+        assert_eq!(buffer[(card_area.right(), arrow_y)].symbol(), "<");
+
+        // Narrow Dashboard: the panel stacks below with a 1-row arrow gap.
+        let buffer = render_dashboard_test_buffer(&mut app, 56, 50);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        let card_area = dashboard_card_hit_area(&app, selection);
+        assert_eq!(hit.area.y, card_area.bottom() + 1);
+        assert_eq!(hit.area.x, card_area.x);
+        let arrow_x = (card_area.x + card_area.width / 2)
+            .clamp(hit.area.x, hit.area.right().saturating_sub(1));
+        assert_eq!(buffer[(arrow_x, card_area.bottom())].symbol(), "^");
+
+        // Unicode below placement uses `↑`.
+        app.icon_mode = IconMode::Unicode;
+        let buffer = render_dashboard_test_buffer(&mut app, 56, 50);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        let card_area = dashboard_card_hit_area(&app, selection);
+        assert_eq!(hit.area.y, card_area.bottom() + 1);
+        let arrow_x = (card_area.x + card_area.width / 2)
+            .clamp(hit.area.x, hit.area.right().saturating_sub(1));
+        assert_eq!(buffer[(arrow_x, card_area.bottom())].symbol(), "↑");
+    }
+
+    #[test]
+    fn dashboard_inline_progress_grid_wraps_paired_items_atomically() {
+        use crate::agent_progress::{Entry, Progress, Status};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.recent_tasks = vec![dashboard_test_task(
+            &root,
+            "paired item card title",
+            TaskStatus::Running,
+        )];
+        let cards = app.dashboard_cards();
+        let mut two = vec![cards[0].clone(), cards[0].clone()];
+        two[1].selection = TaskCardSelection::Recent(Uuid::from_u128(42));
+        two[1].task_id = Some(Uuid::from_u128(42));
+        let progress = Progress {
+            entries: (0..3)
+                .map(|index| Entry {
+                    text: format!("long checklist entry description {index}"),
+                    status: if index == 0 {
+                        Status::Active
+                    } else {
+                        Status::Pending
+                    },
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let expanded = BTreeSet::new();
+        let preferred_width =
+            progress.inline_preferred_width(IconMode::Unicode, ThemePalette::default());
+        let specs = vec![
+            Some(DashboardInlineProgressSpec {
+                source: DashboardProgressSource::ActiveTask(1),
+                preferred_width,
+                progress: progress.clone(),
+                expanded: expanded.clone(),
+            }),
+            Some(DashboardInlineProgressSpec {
+                source: DashboardProgressSource::ActiveTask(2),
+                preferred_width,
+                progress,
+                expanded,
+            }),
+        ];
+        let palette = ThemePalette::default();
+        let card_width = dashboard_card_outer_width(&two[0], 1000, IconMode::Unicode);
+        let card_height = dashboard_card_outer_height(&two[0], card_width, IconMode::Unicode);
+        let paired_width = card_width
+            .saturating_add(DASHBOARD_INLINE_PROGRESS_GAP)
+            .saturating_add(preferred_width);
+
+        // Exactly one paired item fits per row: the second item wraps whole.
+        let area = Rect::new(0, 0, paired_width, 60);
+        let grid = DashboardGridLayout::new(area, &two, IconMode::Unicode, palette, false, &specs);
+        assert_eq!(grid.card_rows[0], 0);
+        assert_eq!(grid.card_rows[1], 1);
+        assert_eq!(
+            grid.placement_orientation(0),
+            Some(DashboardInlineProgressOrientation::Right)
+        );
+        assert_eq!(
+            grid.placement_orientation(1),
+            Some(DashboardInlineProgressOrientation::Right)
+        );
+        let card0 = grid.card_area(area, 0, 0).unwrap();
+        let inline0 = grid.inline_progress_area(area, 0, 0).unwrap();
+        let card1 = grid.card_area(area, 1, 0).unwrap();
+        let inline1 = grid.inline_progress_area(area, 1, 0).unwrap();
+        assert_eq!(card0.height, card_height);
+        assert_eq!(card1.height, card_height);
+        assert_eq!(inline0.x, card0.right() + 1);
+        assert_eq!(inline0.y, card0.y);
+        assert_eq!(inline1.x, card1.right() + 1);
+        assert_eq!(inline1.y, card1.y);
+        assert!(inline1.x + inline1.width <= area.right());
+        assert_eq!(
+            grid.inline_progress_source(0),
+            Some(DashboardProgressSource::ActiveTask(1))
+        );
+        assert_eq!(
+            grid.inline_progress_source(1),
+            Some(DashboardProgressSource::ActiveTask(2))
+        );
+
+        // Too narrow for side placement: stack below and omit when viewport
+        // has no room below the card.
+        let narrow = Rect::new(0, 0, card_width.saturating_add(20), 60);
+        let grid = DashboardGridLayout::new(
+            narrow,
+            &two[..1],
+            IconMode::Unicode,
+            palette,
+            false,
+            &specs[..1],
+        );
+        assert_eq!(
+            grid.placement_orientation(0),
+            Some(DashboardInlineProgressOrientation::Below)
+        );
+        let card = grid.card_area(narrow, 0, 0).unwrap();
+        let inline = grid.inline_progress_area(narrow, 0, 0).unwrap();
+        assert_eq!(inline.y, card.bottom() + 1);
+        assert_eq!(inline.x, card.x);
+
+        let tiny = Rect::new(0, 0, card_width.saturating_add(20), card_height);
+        let grid = DashboardGridLayout::new(
+            tiny,
+            &two[..1],
+            IconMode::Unicode,
+            palette,
+            false,
+            &specs[..1],
+        );
+        assert_eq!(grid.placement_orientation(0), None);
+        assert!(grid.inline_progress_area(tiny, 0, 0).is_none());
+
+        // Compact-style layout without specs matches existing card geometry.
+        let grid = DashboardGridLayout::new(area, &two, IconMode::Unicode, palette, false, &[]);
+        assert_eq!(grid.card_rows, vec![0, 0]);
+        assert_eq!(grid.inline_progress_source(0), None);
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_scrolls_auto_follows_and_resets() {
+        use crate::agent_progress::{Entry, Status, Update};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut app, _run, task_key) = dashboard_expanded_test_app(&root, "inline scrolling");
+        let entries = |active: usize| -> Vec<Entry> {
+            (0..24)
+                .map(|index| Entry {
+                    text: format!("checklist item {index:02} marker"),
+                    status: if index == active {
+                        Status::Active
+                    } else {
+                        Status::Pending
+                    },
+                })
+                .collect()
+        };
+        app.active_tasks
+            .get_mut(&task_key)
+            .unwrap()
+            .progress
+            .entries = entries(12);
+        let source = DashboardProgressSource::ActiveTask(task_key);
+
+        let buffer = render_dashboard_test_buffer(&mut app, 160, 60);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        assert_eq!(hit.area.height, 14);
+        let state = app.dashboard_inline_progress_views.get(&source).unwrap();
+        assert!(hit.overflows);
+        assert!(!state.manual_scroll);
+        assert_eq!(state.view.offset, 2, "auto-follow leaves upcoming context");
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("checklist item 12 marker"), "{text}");
+        assert!(!text.contains("checklist item 00 marker"), "{text}");
+        let bottom_row = dashboard_buffer_row_text(
+            &buffer,
+            hit.area.bottom().saturating_sub(1),
+            hit.area.x,
+            hit.area.width,
+        );
+        assert!(bottom_row.contains("↑↓ Scroll"), "{bottom_row}");
+
+        // Manual wheel scrolling over the overflowing panel is consumed by
+        // the panel and disables auto-follow.
+        app.handle_mouse_event(dashboard_mouse_event(
+            MouseEventKind::ScrollDown,
+            hit.area.x + 2,
+            hit.area.y + 1,
+        ));
+        let state = app.dashboard_inline_progress_views.get(&source).unwrap();
+        assert!(state.manual_scroll);
+        assert_eq!(state.view.offset, 3);
+
+        let _ = render_dashboard_test_buffer(&mut app, 160, 60);
+        let state = app.dashboard_inline_progress_views.get(&source).unwrap();
+        assert_eq!(state.view.offset, 3, "manual offset survives redraw");
+
+        // Scrolling to the end clamps and shows the upward hint.
+        for _ in 0..30 {
+            let hit = app.layout.dashboard_inline_progress_hits[0];
+            app.handle_mouse_event(dashboard_mouse_event(
+                MouseEventKind::ScrollDown,
+                hit.area.x + 2,
+                hit.area.y + 1,
+            ));
+        }
+        let buffer = render_dashboard_test_buffer(&mut app, 160, 60);
+        let state = app.dashboard_inline_progress_views.get(&source).unwrap();
+        assert!(state.manual_scroll);
+        assert!(state.view.offset > 3);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        let bottom_row = dashboard_buffer_row_text(
+            &buffer,
+            hit.area.bottom().saturating_sub(1),
+            hit.area.x,
+            hit.area.width,
+        );
+        assert!(bottom_row.contains("↑ Scroll"), "{bottom_row}");
+        assert!(!bottom_row.contains('↓'), "{bottom_row}");
+
+        // A progress lifecycle reset clears manual scroll and resumes
+        // auto-follow at the active item.
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.apply(Update::Reset);
+            active.progress.entries = entries(12);
+        }
+        let _ = render_dashboard_test_buffer(&mut app, 160, 60);
+        let state = app.dashboard_inline_progress_views.get(&source).unwrap();
+        assert!(!state.manual_scroll);
+        assert_eq!(state.view.offset, 2);
+
+        // ASCII mode formats the scroll hint with ASCII arrows.
+        app.icon_mode = IconMode::Ascii;
+        let buffer = render_dashboard_test_buffer(&mut app, 160, 60);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        let bottom_row = dashboard_buffer_row_text(
+            &buffer,
+            hit.area.bottom().saturating_sub(1),
+            hit.area.x,
+            hit.area.width,
+        );
+        assert!(bottom_row.contains("^v Scroll"), "{bottom_row}");
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_non_overflow_panel_falls_through_to_dashboard_scroll() {
+        use crate::agent_progress::{Entry, Status};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        app.dashboard_tasks_mode = DashboardTasksMode::ExpandedProgress;
+        let first = dashboard_test_task(&root, "first card", TaskStatus::Running);
+        let second = dashboard_test_task(&root, "second card", TaskStatus::Running);
+        let first_key = insert_dashboard_test_active(&mut app, &first, ActiveTaskPhase::Running);
+        let second_key = insert_dashboard_test_active(&mut app, &second, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![first, second];
+        for key in [first_key, second_key] {
+            app.active_tasks.get_mut(&key).unwrap().progress.entries = vec![
+                Entry {
+                    text: "one".into(),
+                    status: Status::Active,
+                },
+                Entry {
+                    text: "two".into(),
+                    status: Status::Pending,
+                },
+            ];
+        }
+        app.open_core_tab(MainView::Dashboard);
+        let _ = render_dashboard_test_buffer(&mut app, 120, 60);
+        let first_area = dashboard_card_hit_area(&app, TaskCardSelection::Active(first_key));
+        let second_area = dashboard_card_hit_area(&app, TaskCardSelection::Active(second_key));
+        let (top_key, bottom_key) = if first_area.y < second_area.y {
+            (first_key, second_key)
+        } else {
+            (second_key, first_key)
+        };
+        let top_selection = TaskCardSelection::Active(top_key);
+        app.selected_task_card = Some(top_selection);
+        let _ = render_dashboard_test_buffer(&mut app, 120, 60);
+        let hit = app
+            .layout
+            .dashboard_inline_progress_hits
+            .iter()
+            .find(|hit| hit.source == DashboardProgressSource::ActiveTask(top_key))
+            .copied()
+            .expect("short inline panel");
+        assert!(!hit.overflows);
+        app.handle_mouse_event(dashboard_mouse_event(
+            MouseEventKind::ScrollDown,
+            hit.area.x + 1,
+            hit.area.y + 1,
+        ));
+        let state = app
+            .dashboard_inline_progress_views
+            .get(&DashboardProgressSource::ActiveTask(top_key))
+            .unwrap();
+        assert!(!state.manual_scroll);
+        assert_eq!(state.view.offset, 0);
+        assert_eq!(
+            app.selected_task_card,
+            Some(TaskCardSelection::Active(bottom_key)),
+            "non-overflowing inline panel passes wheel to Dashboard scrolling"
+        );
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_inline_toggle_click_and_popup_coexist() {
+        use crate::agent_progress::{Entry, Status};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut app, _run, task_key) = dashboard_expanded_test_app(&root, "inline interactions");
+        let long_task = format!("{} hidden-tail-marker", "word ".repeat(20));
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.entries = vec![
+                Entry {
+                    text: "one".into(),
+                    status: Status::Completed,
+                },
+                Entry {
+                    text: "two".into(),
+                    status: Status::Active,
+                },
+            ];
+            let tool = serde_json::json!({
+                "title": "launch_subagent",
+                "rawInput": {
+                    "name": "Alpha",
+                    "role": "explore",
+                    "prompt": long_task,
+                    "model": "model-inline",
+                },
+            });
+            active
+                .progress
+                .apply(crate::agent_progress::acp_tool("call", &tool, false).unwrap());
+        }
+        let source = DashboardProgressSource::ActiveTask(task_key);
+        let selection = TaskCardSelection::Active(task_key);
+        let buffer = render_dashboard_test_buffer(&mut app, 140, 50);
+        let hit_before = app.layout.dashboard_inline_progress_hits[0];
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("[ Show more ]"), "{text}");
+        assert!(!text.contains("hidden-tail-marker"), "{text}");
+        let (agent_id, toggle) = {
+            let state = app.dashboard_inline_progress_views.get(&source).unwrap();
+            assert_eq!(state.view.toggles.len(), 1);
+            state.view.toggles[0].clone()
+        };
+        assert_eq!(agent_id, "call/0");
+
+        // Clicking the inline toggle expands the task without opening a popup
+        // or changing selection/width.
+        app.selected_task_card = Some(TaskCardSelection::Session(Uuid::nil()));
+        app.handle_mouse_event(dashboard_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            toggle.x,
+            toggle.y,
+        ));
+        assert!(app.dashboard_progress_dialog.is_none());
+        let buffer = render_dashboard_test_buffer(&mut app, 140, 50);
+        let hit_after = app.layout.dashboard_inline_progress_hits[0];
+        assert_eq!(hit_after.area.width, hit_before.area.width);
+        let state = app.dashboard_inline_progress_views.get(&source).unwrap();
+        assert!(state.view.expanded.contains("call/0"));
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("[ Show less ]"), "{text}");
+        assert!(text.contains("hidden-tail-marker"), "{text}");
+        let toggle = state.view.toggles[0].1;
+
+        // Clicking elsewhere inside the inline panel selects the parent card.
+        app.selected_task_card = Some(TaskCardSelection::Session(Uuid::new_v4()));
+        app.handle_mouse_event(dashboard_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            hit_after.area.x + 2,
+            hit_after.area.y + 2,
+        ));
+        assert_eq!(app.selected_task_card, Some(selection));
+        assert_eq!(app.focus_pane, FocusPane::Main);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Timeline);
+        assert!(app.dashboard_progress_dialog.is_none());
+
+        // Collapse back from the inline header button.
+        app.handle_mouse_event(dashboard_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            toggle.x,
+            toggle.y,
+        ));
+        let _ = render_dashboard_test_buffer(&mut app, 140, 50);
+        let state = app.dashboard_inline_progress_views.get(&source).unwrap();
+        assert!(state.view.expanded.is_empty());
+
+        // The card's border readings still open the anchored popup, which has
+        // its own independent view state.
+        let hits = app.layout.dashboard_progress_hits.clone();
+        let reading_hit = hits
+            .iter()
+            .find(|hit| hit.reading == DashboardProgressReading::Agents)
+            .or_else(|| {
+                hits.iter()
+                    .find(|hit| hit.reading == DashboardProgressReading::Checklist)
+            })
+            .copied()
+            .expect("card progress reading");
+        app.handle_mouse_event(dashboard_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            reading_hit.area.x,
+            reading_hit.area.y,
+        ));
+        let dialog = app
+            .dashboard_progress_dialog
+            .as_ref()
+            .expect("anchored popup opens");
+        assert!(dialog.view.expanded.is_empty());
+        assert_eq!(dialog.target.source, source);
+        assert_eq!(app.layout.dashboard_inline_progress_hits.len(), 1);
+        assert!(
+            app.dashboard_inline_progress_views
+                .get(&source)
+                .is_some_and(|state| state.view.expanded.is_empty())
+        );
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_keyboard_arrows_use_card_geometry() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        app.dashboard_tasks_mode = DashboardTasksMode::ExpandedProgress;
+        let first = dashboard_test_task(&root, "first card", TaskStatus::Running);
+        let second = dashboard_test_task(&root, "second card", TaskStatus::Running);
+        let first_key = insert_dashboard_test_active(&mut app, &first, ActiveTaskPhase::Running);
+        let second_key = insert_dashboard_test_active(&mut app, &second, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![first, second];
+        for key in [first_key, second_key] {
+            app.active_tasks.get_mut(&key).unwrap().progress.entries =
+                vec![crate::agent_progress::Entry {
+                    text: "step".into(),
+                    status: crate::agent_progress::Status::Active,
+                }];
+        }
+        app.open_core_tab(MainView::Dashboard);
+        let (app_tx, log_tx) = (mpsc::unbounded_channel().0, mpsc::unbounded_channel().0);
+        let _ = render_dashboard_test_buffer(&mut app, 70, 80);
+        assert_eq!(app.layout.dashboard_inline_progress_hits.len(), 2);
+        // The two paired items wrap onto separate rows at this width.
+        let first_card = dashboard_card_hit_area(&app, TaskCardSelection::Active(first_key));
+        let second_card = dashboard_card_hit_area(&app, TaskCardSelection::Active(second_key));
+        assert_ne!(first_card.y, second_card.y);
+        let (top_key, bottom_key) = if first_card.y < second_card.y {
+            (first_key, second_key)
+        } else {
+            (second_key, first_key)
+        };
+        app.selected_task_card = Some(TaskCardSelection::Active(top_key));
+
+        app.handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert_eq!(
+            app.selected_task_card,
+            Some(TaskCardSelection::Active(bottom_key))
+        );
+        app.handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert_eq!(
+            app.selected_task_card,
+            Some(TaskCardSelection::Active(top_key))
+        );
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_repaint_is_disk_free() {
+        use crate::agent_progress::{Entry, Status};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut app, _run, task_key) = dashboard_expanded_test_app(&root, "disk free inline");
+        let long_task = format!("{} hidden-tail-marker", "word ".repeat(20));
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.entries = (0..24)
+                .map(|index| Entry {
+                    text: format!("item {index:02}"),
+                    status: if index == 12 {
+                        Status::Active
+                    } else {
+                        Status::Pending
+                    },
+                })
+                .collect();
+            let tool = serde_json::json!({
+                "title": "launch_subagent",
+                "rawInput": {
+                    "name": "Alpha",
+                    "role": "explore",
+                    "prompt": long_task,
+                },
+            });
+            active
+                .progress
+                .apply(crate::agent_progress::acp_tool("call", &tool, false).unwrap());
+        }
+        let source = DashboardProgressSource::ActiveTask(task_key);
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let _cold = render_dashboard_test_buffer(&mut app, 140, 50);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        app.handle_mouse_event(dashboard_mouse_event(
+            MouseEventKind::ScrollDown,
+            hit.area.x + 2,
+            hit.area.y + 1,
+        ));
+        let _warm = render_dashboard_test_buffer(&mut app, 140, 50);
+        // Toggle a visible subagent task inline if its button is on screen.
+        if let Some((_, toggle)) = app
+            .dashboard_inline_progress_views
+            .get(&source)
+            .and_then(|state| state.view.toggles.first())
+            .cloned()
+        {
+            app.handle_mouse_event(dashboard_mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                toggle.x,
+                toggle.y,
+            ));
+        }
+        let _toggled = render_dashboard_test_buffer(&mut app, 140, 50);
+        drop(_guard);
     }
 
     #[test]

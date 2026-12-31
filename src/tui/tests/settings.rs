@@ -1,5 +1,41 @@
 use super::*;
 
+const DEFAULT_MODE_APPROVAL_AUTO_HINT: &str = "Uses provider or local checks; asks when undecided.";
+const DEFAULT_MODE_APPROVAL_FULL_ACCESS_HINT: &str =
+    "Approves tool and command requests automatically.";
+const MODEL_QUESTIONS_WAIT_HINT: &str = "Asks you to answer every model question.";
+const MODEL_QUESTIONS_RECOMMENDED_HINT: &str =
+    "Auto-answers explicit recommendations; other prompts wait.";
+
+fn preference_row(buffer: &Buffer, label: &str, content: &str) -> String {
+    (0..buffer.area.height)
+        .map(|y| buffer_row_text(buffer, y, 0, buffer.area.width))
+        .find(|row| row.contains(label) && row.contains(content))
+        .unwrap_or_else(|| panic!("preference row for {label:?} containing {content:?} not found"))
+}
+
+fn assert_preference_hint(app: &TuiApp, buffer: &Buffer, label: &str, hint: &str) {
+    let row = preference_row(buffer, label, hint);
+    let (fg, modifier) = buffer_fragment_style(buffer, &row, hint);
+    assert_eq!(fg, app.palette.muted, "hint {hint:?} color on {row:?}");
+    assert_eq!(
+        modifier,
+        Modifier::empty(),
+        "hint {hint:?} modifier on {row:?}"
+    );
+}
+
+fn assert_preference_hint_hidden(buffer: &Buffer, label: &str, value: &str, hint: &str) {
+    let token = format!("[{value} ▾]");
+    let row = preference_row(buffer, label, &token);
+    assert!(!row.contains(hint), "hint {hint:?} shown in row {row:?}");
+    let after = row.split_once(&token).expect("value token").1;
+    assert!(
+        after.chars().all(|ch| ch == ' ' || ch == '│'),
+        "unexpected text after {token:?} in row {row:?}"
+    );
+}
+
 #[test]
 fn form_and_settings_focus_cycle_in_declared_order() {
     assert_eq!(SettingsColumn::Harness.next(), SettingsColumn::Model);
@@ -60,11 +96,15 @@ fn settings_model_questions_picker_persists_choice() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     app.open_core_tab(MainView::Settings);
-    let text = render_to_text(&mut app, 180, 40);
+    let buffer = render_to_buffer(&mut app, 180, 40);
+    let text = buffer_to_text(&buffer);
     assert!(text.contains("Questions"), "{text}");
     assert!(text.contains("Model questions"), "{text}");
     assert!(text.contains("Wait for user"), "{text}");
+    assert!(text.contains(MODEL_QUESTIONS_WAIT_HINT), "{text}");
+    assert_preference_hint(&app, &buffer, "Model questions", MODEL_QUESTIONS_WAIT_HINT);
 
+    // Browsing keeps the saved value and hint until a choice is committed.
     app.settings.selection = SettingsSelection::Action(SettingsAction::ModelQuestions);
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
@@ -75,6 +115,27 @@ fn settings_model_questions_picker_persists_choice() {
         "{:?}",
         app.settings.popover
     );
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::ModelQuestions { selected: 1 })
+    ));
+    let buffer = render_to_buffer(&mut app, 180, 40);
+    let row = preference_row(&buffer, "Model questions", MODEL_QUESTIONS_WAIT_HINT);
+    assert!(row.contains("[Wait for user ▾]"), "{row}");
+    assert_preference_hint(&app, &buffer, "Model questions", MODEL_QUESTIONS_WAIT_HINT);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert_eq!(
+        app.forgra_config.questions.auto_answer,
+        crate::harness_config::ModelQuestionMode::WaitForUser
+    );
+    let buffer = render_to_buffer(&mut app, 180, 40);
+    assert_preference_hint(&app, &buffer, "Model questions", MODEL_QUESTIONS_WAIT_HINT);
+
+    // Committing Use recommended updates the row and its hint.
+    app.settings.selection = SettingsSelection::Action(SettingsAction::ModelQuestions);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(
@@ -91,6 +152,13 @@ fn settings_model_questions_picker_persists_choice() {
     )
     .unwrap();
     assert_eq!(saved["questions"]["auto_answer"], "recommended");
+    let buffer = render_to_buffer(&mut app, 180, 40);
+    assert_preference_hint(
+        &app,
+        &buffer,
+        "Model questions",
+        MODEL_QUESTIONS_RECOMMENDED_HINT,
+    );
 
     // Mouse click selects the other option.
     let hit = main_hit(&app, |kind| {
@@ -125,6 +193,30 @@ fn settings_model_questions_picker_persists_choice() {
         app.status_message.as_deref(),
         Some("model questions set to Wait for user")
     );
+    let buffer = render_to_buffer(&mut app, 180, 40);
+    assert_preference_hint(&app, &buffer, "Model questions", MODEL_QUESTIONS_WAIT_HINT);
+
+    // Left/Right cycles the value and updates the hint immediately.
+    app.settings.selection = SettingsSelection::Action(SettingsAction::ModelQuestions);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(
+        app.forgra_config.questions.auto_answer,
+        crate::harness_config::ModelQuestionMode::Recommended
+    );
+    let buffer = render_to_buffer(&mut app, 180, 40);
+    assert_preference_hint(
+        &app,
+        &buffer,
+        "Model questions",
+        MODEL_QUESTIONS_RECOMMENDED_HINT,
+    );
+    app.handle_settings_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(
+        app.forgra_config.questions.auto_answer,
+        crate::harness_config::ModelQuestionMode::WaitForUser
+    );
+    let buffer = render_to_buffer(&mut app, 180, 40);
+    assert_preference_hint(&app, &buffer, "Model questions", MODEL_QUESTIONS_WAIT_HINT);
 }
 
 #[test]
@@ -326,11 +418,23 @@ fn settings_default_mode_approval_picker_persists_choice() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     app.open_core_tab(MainView::Settings);
-    let text = render_to_text(&mut app, 180, 36);
+    let buffer = render_to_buffer(&mut app, 180, 36);
+    let text = buffer_to_text(&buffer);
     assert!(text.contains("Chats"), "{text}");
     assert!(text.contains("Default mode approval"), "{text}");
     assert!(text.contains("Full Access"), "{text}");
+    assert!(
+        text.contains(DEFAULT_MODE_APPROVAL_FULL_ACCESS_HINT),
+        "{text}"
+    );
+    assert_preference_hint(
+        &app,
+        &buffer,
+        "Default mode approval",
+        DEFAULT_MODE_APPROVAL_FULL_ACCESS_HINT,
+    );
 
+    // Browsing Auto keeps the saved Full Access value and hint until committed.
     app.settings.selection = SettingsSelection::Action(SettingsAction::DefaultModeApproval);
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
@@ -342,23 +446,78 @@ fn settings_default_mode_approval_picker_persists_choice() {
         app.settings.popover
     );
     app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::ChatDefaultApproval { selected: 0 })
+    ));
+    let buffer = render_to_buffer(&mut app, 180, 36);
+    let row = preference_row(
+        &buffer,
+        "Default mode approval",
+        DEFAULT_MODE_APPROVAL_FULL_ACCESS_HINT,
+    );
+    assert!(row.contains("[Full Access ▾]"), "{row}");
+    assert_preference_hint(
+        &app,
+        &buffer,
+        "Default mode approval",
+        DEFAULT_MODE_APPROVAL_FULL_ACCESS_HINT,
+    );
+    app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert_eq!(app.chat_default_mode_approval, ApprovalPolicy::FullAccess);
+    let buffer = render_to_buffer(&mut app, 180, 36);
+    assert_preference_hint(
+        &app,
+        &buffer,
+        "Default mode approval",
+        DEFAULT_MODE_APPROVAL_FULL_ACCESS_HINT,
+    );
+
+    // Committing Auto updates the row and its hint.
+    app.settings.selection = SettingsSelection::Action(SettingsAction::DefaultModeApproval);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.chat_default_mode_approval, ApprovalPolicy::Auto);
     assert!(app.settings.popover.is_none());
     let saved: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
     assert_eq!(saved["chats"]["default_mode_approval"], "auto");
+    let buffer = render_to_buffer(&mut app, 180, 36);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains(DEFAULT_MODE_APPROVAL_AUTO_HINT), "{text}");
+    assert_preference_hint(
+        &app,
+        &buffer,
+        "Default mode approval",
+        DEFAULT_MODE_APPROVAL_AUTO_HINT,
+    );
 
     // Esc cancels without writing.
     app.settings.selection = SettingsSelection::Action(SettingsAction::DefaultModeApproval);
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let buffer = render_to_buffer(&mut app, 180, 36);
+    let row = preference_row(
+        &buffer,
+        "Default mode approval",
+        DEFAULT_MODE_APPROVAL_AUTO_HINT,
+    );
+    assert!(row.contains("[Auto ▾]"), "{row}");
     app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(app.chat_default_mode_approval, ApprovalPolicy::Auto);
     assert!(app.settings.popover.is_none());
     let saved: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
     assert_eq!(saved["chats"]["default_mode_approval"], "auto");
+    let buffer = render_to_buffer(&mut app, 180, 36);
+    assert_preference_hint(
+        &app,
+        &buffer,
+        "Default mode approval",
+        DEFAULT_MODE_APPROVAL_AUTO_HINT,
+    );
 
     // Reopening highlights the saved value and Enter saves the new choice.
     app.settings.selection = SettingsSelection::Action(SettingsAction::DefaultModeApproval);
@@ -373,6 +532,13 @@ fn settings_default_mode_approval_picker_persists_choice() {
     let saved: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
     assert_eq!(saved["chats"]["default_mode_approval"], "full_access");
+    let buffer = render_to_buffer(&mut app, 180, 36);
+    assert_preference_hint(
+        &app,
+        &buffer,
+        "Default mode approval",
+        DEFAULT_MODE_APPROVAL_FULL_ACCESS_HINT,
+    );
 }
 
 #[test]
@@ -456,6 +622,110 @@ fn settings_default_mode_approval_failure_preserves_value_and_disk() {
             .is_some_and(|message| message.contains("injected TUI config failure"))
     );
     assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn settings_chat_and_question_hints_hide_when_row_is_narrow() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+
+    let approval_cases = [
+        (
+            ApprovalPolicy::Auto,
+            "Auto",
+            DEFAULT_MODE_APPROVAL_AUTO_HINT,
+            102u16,
+        ),
+        (
+            ApprovalPolicy::FullAccess,
+            "Full Access",
+            DEFAULT_MODE_APPROVAL_FULL_ACCESS_HINT,
+            107,
+        ),
+    ];
+    for (policy, value, hint, threshold) in approval_cases {
+        app.chat_default_mode_approval = policy;
+        app.settings.selection = SettingsSelection::Action(SettingsAction::DefaultModeApproval);
+        for width in [64, threshold - 1] {
+            let buffer = render_to_buffer(&mut app, width, 44);
+            assert_preference_hint_hidden(&buffer, "Default mode approval", value, hint);
+        }
+        let buffer = render_to_buffer(&mut app, threshold, 44);
+        let row = preference_row(&buffer, "Default mode approval", hint);
+        assert!(row.contains(&format!("[{value} ▾]")), "{row}");
+        assert_preference_hint(&app, &buffer, "Default mode approval", hint);
+        let buffer = render_to_buffer(&mut app, threshold + 1, 44);
+        assert_preference_hint(&app, &buffer, "Default mode approval", hint);
+    }
+
+    let question_cases = [
+        (
+            crate::harness_config::ModelQuestionMode::WaitForUser,
+            "Wait for user",
+            MODEL_QUESTIONS_WAIT_HINT,
+            100u16,
+        ),
+        (
+            crate::harness_config::ModelQuestionMode::Recommended,
+            "Use recommended",
+            MODEL_QUESTIONS_RECOMMENDED_HINT,
+            120,
+        ),
+    ];
+    for (mode, value, hint, threshold) in question_cases {
+        app.forgra_config.questions.auto_answer = mode;
+        app.settings.selection = SettingsSelection::Action(SettingsAction::ModelQuestions);
+        for width in [64, threshold - 1] {
+            let buffer = render_to_buffer(&mut app, width, 44);
+            assert_preference_hint_hidden(&buffer, "Model questions", value, hint);
+        }
+        let buffer = render_to_buffer(&mut app, threshold, 44);
+        let row = preference_row(&buffer, "Model questions", hint);
+        assert!(row.contains(&format!("[{value} ▾]")), "{row}");
+        assert_preference_hint(&app, &buffer, "Model questions", hint);
+        let buffer = render_to_buffer(&mut app, threshold + 1, 44);
+        assert_preference_hint(&app, &buffer, "Model questions", hint);
+    }
+}
+
+#[test]
+fn settings_chat_and_question_hints_render_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for (approval_index, policy) in ApprovalPolicy::ALL.into_iter().enumerate() {
+            for (question_index, mode) in crate::harness_config::ModelQuestionMode::ALL
+                .into_iter()
+                .enumerate()
+            {
+                app.chat_default_mode_approval = policy;
+                app.forgra_config.questions.auto_answer = mode;
+                for width in [64u16, 180] {
+                    let _cold = render_to_buffer(&mut app, width, 44);
+                    let _warm = render_to_buffer(&mut app, width, 44);
+                }
+                app.settings.selection =
+                    SettingsSelection::Action(SettingsAction::DefaultModeApproval);
+                app.settings.popover = Some(SettingsPopover::ChatDefaultApproval {
+                    selected: approval_index,
+                });
+                let _wide = render_to_buffer(&mut app, 180, 44);
+                let _narrow = render_to_buffer(&mut app, 64, 44);
+                app.settings.selection = SettingsSelection::Action(SettingsAction::ModelQuestions);
+                app.settings.popover = Some(SettingsPopover::ModelQuestions {
+                    selected: question_index,
+                });
+                let _wide = render_to_buffer(&mut app, 180, 44);
+                let _narrow = render_to_buffer(&mut app, 64, 44);
+                app.settings.popover = None;
+            }
+        }
+    }
 }
 
 #[test]

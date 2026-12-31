@@ -799,7 +799,7 @@ impl TuiApp {
             SettingsAction::DefaultModeApproval => (
                 PreferenceValue::Plain(self.chat_default_mode_approval.display_label().to_owned()),
                 true,
-                None,
+                Some(default_mode_approval_hint(self.chat_default_mode_approval).to_owned()),
             ),
             SettingsAction::ModelQuestions => (
                 PreferenceValue::Plain(
@@ -810,7 +810,7 @@ impl TuiApp {
                         .to_owned(),
                 ),
                 true,
-                None,
+                Some(model_questions_hint(self.forgra_config.questions.auto_answer).to_owned()),
             ),
             SettingsAction::MaxActiveTasks => (
                 PreferenceValue::Plain(

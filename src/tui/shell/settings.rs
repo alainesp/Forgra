@@ -14,6 +14,26 @@ pub(in crate::tui) fn plan_classification_hint(enabled: bool) -> &'static str {
     }
 }
 
+pub(in crate::tui) fn default_mode_approval_hint(policy: ApprovalPolicy) -> &'static str {
+    match policy {
+        ApprovalPolicy::Auto => "Uses provider or local checks; asks when undecided.",
+        ApprovalPolicy::FullAccess => "Approves tool and command requests automatically.",
+    }
+}
+
+pub(in crate::tui) fn model_questions_hint(
+    mode: crate::harness_config::ModelQuestionMode,
+) -> &'static str {
+    match mode {
+        crate::harness_config::ModelQuestionMode::WaitForUser => {
+            "Asks you to answer every model question."
+        }
+        crate::harness_config::ModelQuestionMode::Recommended => {
+            "Auto-answers explicit recommendations; other prompts wait."
+        }
+    }
+}
+
 pub(in crate::tui) const MINIMUM_DIFFICULTIES: [RefactorMinimum; 5] = [
     RefactorMinimum::Low,
     RefactorMinimum::Medium,

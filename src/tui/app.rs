@@ -27,6 +27,9 @@ pub struct TuiApp {
     pub(super) chat_drafts: BTreeMap<Uuid, ComposerState>,
     pub(super) permission_previews: permissions::Cache,
     pub(super) review_picker: Option<ReviewPicker>,
+    pub(super) ui_preview_jobs:
+        std::collections::HashMap<Uuid, super::ui_preview::UiPreviewJobHandle>,
+    pub(super) ui_preview_picker: Option<super::ui_preview::UiPreviewPicker>,
     pub(super) workflow_steering: composer::steering::State,
     pub(super) recovery_picker: Option<(Uuid, usize)>,
     pub(super) interactive_sessions: Vec<InteractiveSessionRecord>,
@@ -628,6 +631,8 @@ impl TuiApp {
             chat_drafts: BTreeMap::new(),
             permission_previews: Default::default(),
             review_picker: None,
+            ui_preview_jobs: std::collections::HashMap::new(),
+            ui_preview_picker: None,
             workflow_steering: Default::default(),
             recovery_picker: None,
             tree,

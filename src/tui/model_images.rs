@@ -217,6 +217,13 @@ impl Images {
             width: area.width,
             height: area.height,
             ascii: self.ascii,
+            fill: false,
+        }
+    }
+    fn fill_format(&self, area: Rect) -> Format {
+        Format {
+            fill: true,
+            ..self.format(area)
         }
     }
     pub fn start_pending(
@@ -277,11 +284,14 @@ impl Images {
         }
         self.epoch += 1;
     }
-    pub fn retry_failed_preview(&mut self, source: &OriginalRef) {
+    pub fn retry_failed_preview(&mut self, source: &OriginalRef) -> bool {
         let before = self.failures.len();
         self.failures.retain(|key, _| &key.source != source);
         if self.failures.len() != before {
             self.epoch += 1;
+            true
+        } else {
+            false
         }
     }
     pub fn invalidate(&mut self) {

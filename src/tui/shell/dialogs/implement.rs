@@ -78,39 +78,21 @@ impl TuiApp {
         }
     }
 
-    pub(super) fn open_implement_file(
-        &mut self,
-        file: SavedDiff,
-        target: DialogBodySelectionTarget,
-    ) {
-        let Some(tab) = self.active_tab_id() else {
-            return;
-        };
-        let owner = self.visible_task_card_dialog_owner();
-        let owner_task = owner.and_then(|owner| match owner.selection {
+    fn build_implement_return(
+        &self,
+        owner: Option<TaskCardDialogOwner>,
+        reading_target: Option<&DialogBodySelectionTarget>,
+        dialog: ImplementDialog,
+    ) -> Option<ImplementReturn> {
+        let tab = self.active_tab_id()?;
+        let owner_task = owner.as_ref().and_then(|owner| match owner.selection {
             TaskCardSelection::Active(key) => self.active_tasks.get(&key)?.task_id,
             TaskCardSelection::Recent(id) => Some(id),
             TaskCardSelection::Session(_) => None,
         });
-        let reading = self
-            .dialog_reading
-            .clone()
-            .filter(|(key, _)| *key == target);
-        let dialog = if matches!(target, DialogBodySelectionTarget::Approval { .. }) {
-            let Some(q) = self.pending_user_question_dialog() else {
-                return;
-            };
-            let draft = self.ensure_user_question_state(&q).draft.clone();
-            self.dismiss_user_question_dialog(&q);
-            ImplementDialog::Approval(Box::new(q), file.sequence, Box::new(draft))
-        } else {
-            let Some(d) = self.pending_completion_result_dialog().cloned() else {
-                return;
-            };
-            self.dismiss_completion_result_dialog();
-            ImplementDialog::Preview(Box::new(d))
-        };
-        let dest = ImplementReturn {
+        let reading = reading_target
+            .and_then(|target| self.dialog_reading.clone().filter(|(key, _)| key == target));
+        Some(ImplementReturn {
             opened: Instant::now(),
             pane: self.active_pane_id,
             tab,
@@ -118,15 +100,91 @@ impl TuiApp {
             owner_task,
             reading,
             dialog,
+        })
+    }
+
+    pub(super) fn open_implement_file(
+        &mut self,
+        file: SavedDiff,
+        target: DialogBodySelectionTarget,
+    ) {
+        let owner = self.visible_task_card_dialog_owner();
+        let dialog = if matches!(target, DialogBodySelectionTarget::Approval { .. }) {
+            let Some(q) = self.pending_user_question_dialog() else {
+                return;
+            };
+            let draft = self.ensure_user_question_state(&q).draft.clone();
+            let Some(dest) = self.build_implement_return(
+                owner,
+                Some(&target),
+                ImplementDialog::Approval(Box::new(q.clone()), file.sequence, Box::new(draft)),
+            ) else {
+                return;
+            };
+            self.dismiss_user_question_dialog(&q);
+            dest
+        } else {
+            let Some(d) = self.pending_completion_result_dialog().cloned() else {
+                return;
+            };
+            let Some(dest) = self.build_implement_return(
+                owner,
+                Some(&target),
+                ImplementDialog::Preview(Box::new(d)),
+            ) else {
+                return;
+            };
+            self.dismiss_completion_result_dialog();
+            dest
         };
         let id = self.open_implement_diff(GitDiffTarget::Saved(Box::new(file)));
         if let Some(diff) = self.git_diff_tab_mut(id) {
-            diff.destination = Some(Box::new(dest));
+            diff.destination = Some(Box::new(dialog));
             diff.retry_unavailable_approval();
         }
         self.refresh_git_diff_tab_titles();
         self.activate_tab_by_id(id);
         self.focus_pane = FocusPane::Main;
+    }
+
+    pub(in crate::tui) fn capture_completion_preview_return(
+        &mut self,
+        dialog: &CompletionResultDialog,
+    ) -> Option<ImplementReturn> {
+        let owner = self.visible_task_card_dialog_owner().or(dialog.origin);
+        let target = DialogBodySelectionTarget::CompletionResult {
+            task_id: dialog.task_id,
+            step_id: dialog.step_id.clone(),
+        };
+        self.build_implement_return(
+            owner,
+            Some(&target),
+            ImplementDialog::Preview(Box::new(dialog.clone())),
+        )
+    }
+
+    pub(in crate::tui) fn capture_approval_preview_return(
+        &mut self,
+        question: &UserQuestionDialog,
+    ) -> Option<ImplementReturn> {
+        let draft = self.ensure_user_question_state(question).draft.clone();
+        let seq = match &question.presentation {
+            UserQuestionPresentation::Checkpoint { step } => self
+                .recent_task(question.task_id)
+                .and_then(|run| run.metadata.latest_step_execution(step))
+                .map_or(0, |execution| execution.sequence),
+            _ => 0,
+        };
+        let owner = self.visible_task_card_dialog_owner();
+        let target = DialogBodySelectionTarget::Approval {
+            task_id: question.task_id,
+            step_id: question.step_id.clone(),
+        };
+        self.build_implement_return(
+            owner,
+            Some(&target),
+            ImplementDialog::Approval(Box::new(question.clone()), seq, Box::new(draft)),
+        )
     }
 
     pub(in crate::tui) fn restore_implement(&mut self, mut dest: ImplementReturn) {
@@ -152,22 +210,27 @@ impl TuiApp {
                 let Some(run) = self.recent_task(q.task_id) else {
                     return;
                 };
-                let UserQuestionPresentation::Checkpoint { step } = &q.presentation else {
-                    return;
+                let persisted_matches = self
+                    .persisted_user_question_dialog(run, &q.step_id)
+                    .is_some_and(|current| {
+                        current.key == q.key
+                            && current.presentation == q.presentation
+                            && current.options == q.options
+                            && current.question == q.question
+                            && current.checkpoint_body == q.checkpoint_body
+                            && current.question_path == q.question_path
+                    });
+                let valid = match &q.presentation {
+                    UserQuestionPresentation::Checkpoint { step } => {
+                        !((q.question_path.is_none() && run.metadata.status != TaskStatus::Blocked)
+                            || run.metadata.latest_step_execution(step).map(|e| e.sequence)
+                                != Some(*seq)
+                            || !persisted_matches)
+                    }
+                    UserQuestionPresentation::ReviewApproval { .. } => persisted_matches,
+                    _ => false,
                 };
-                if (q.question_path.is_none() && run.metadata.status != TaskStatus::Blocked)
-                    || run.metadata.latest_step_execution(step).map(|e| e.sequence) != Some(*seq)
-                    || !self
-                        .persisted_user_question_dialog(run, &q.step_id)
-                        .is_some_and(|current| {
-                            current.key == q.key
-                                && current.presentation == q.presentation
-                                && current.options == q.options
-                                && current.question == q.question
-                                && current.checkpoint_body == q.checkpoint_body
-                                && current.question_path == q.question_path
-                        })
-                {
+                if !valid {
                     return;
                 }
             }

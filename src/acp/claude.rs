@@ -11,6 +11,7 @@ pub(crate) fn writable_role(role: HarnessRole) -> bool {
             | ImplementXHigh
             | Refactor
             | ConflictResolution
+            | UiPreview
     )
 }
 

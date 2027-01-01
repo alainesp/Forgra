@@ -144,36 +144,21 @@ impl ReviewTarget {
         Ok(true)
     }
 }
-fn valid_hash(s: &str) -> bool {
+pub(super) fn valid_hash(s: &str) -> bool {
     (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Page {
-    Main,
-    Branch,
-    Recovered,
-    Commit,
+pub(super) fn load_git_commit_rows(dir: &Utf8Path) -> Result<Vec<(String, String)>> {
+    Ok(git(dir, &["log", "-50", "--format=%H %s"])?
+        .lines()
+        .filter_map(|line| {
+            let (id, title) = line.split_once(' ').unwrap_or((line, ""));
+            valid_hash(id).then(|| (format!("{} {title}", &id[..12.min(id.len())]), id.into()))
+        })
+        .collect())
 }
-#[derive(Clone)]
-pub(super) struct ReviewRow(String, ReviewTarget, bool);
 
-fn load_rows(dir: &Utf8Path, page: Page) -> Result<Vec<ReviewRow>> {
-    if page == Page::Commit {
-        return Ok(git(dir, &["log", "-50", "--format=%H %s"])?
-            .lines()
-            .filter_map(|line| {
-                let (id, title) = line.split_once(' ').unwrap_or((line, ""));
-                valid_hash(id).then(|| {
-                    ReviewRow(
-                        format!("{} {title}", &id[..12.min(id.len())]),
-                        ReviewTarget::Commit(id.into()),
-                        false,
-                    )
-                })
-            })
-            .collect());
-    }
+pub(super) fn load_git_branch_rows(dir: &Utf8Path) -> Result<Vec<(String, String, bool)>> {
     let refs = git(
         dir,
         &[
@@ -206,13 +191,32 @@ fn load_rows(dir: &Utf8Path, page: Page) -> Result<Vec<ReviewRow>> {
             continue;
         };
         let preferred = default.map_or_else(|| short == "main" || short == "master", |d| name == d);
-        rows.push(ReviewRow(
-            format!("{kind}  {short}"),
-            ReviewTarget::Base(name.into()),
-            preferred,
-        ));
+        rows.push((format!("{kind}  {short}"), name.into(), preferred));
     }
     Ok(rows)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Main,
+    Branch,
+    Recovered,
+    Commit,
+}
+#[derive(Clone)]
+pub(super) struct ReviewRow(String, ReviewTarget, bool);
+
+fn load_rows(dir: &Utf8Path, page: Page) -> Result<Vec<ReviewRow>> {
+    if page == Page::Commit {
+        return Ok(load_git_commit_rows(dir)?
+            .into_iter()
+            .map(|(label, id)| ReviewRow(label, ReviewTarget::Commit(id), false))
+            .collect());
+    }
+    Ok(load_git_branch_rows(dir)?
+        .into_iter()
+        .map(|(label, name, preferred)| ReviewRow(label, ReviewTarget::Base(name), preferred))
+        .collect())
 }
 
 pub(super) struct ReviewPicker {

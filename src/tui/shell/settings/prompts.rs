@@ -78,6 +78,7 @@ const TUI_PROMPT_ORDER: &[&str] = &[
     "tui.git.commit_generation",
     "tui.question.explain",
     "tui.for_each.item",
+    "tui.ui_preview",
 ];
 
 #[derive(PartialEq, Eq)]

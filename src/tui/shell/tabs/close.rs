@@ -91,9 +91,19 @@ impl TuiApp {
             ));
             return;
         }
+        if let MainTabKind::UiPreview(tab) = &self.tabs[index].kind {
+            let loading = matches!(tab.status, UiPreviewTabStatus::Loading { .. });
+            self.cancel_ui_preview_for_tab(tab_id);
+            if loading {
+                self.status_message = Some("UI preview cancelled".into());
+            }
+        }
         let destination = match &self.tabs[index].kind {
             MainTabKind::GitDiff(diff) if self.active_tab_id() == Some(tab_id) => {
                 diff.destination.clone()
+            }
+            MainTabKind::UiPreview(tab) if self.active_tab_id() == Some(tab_id) => {
+                tab.destination.clone()
             }
             _ => None,
         };

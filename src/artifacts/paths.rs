@@ -6,6 +6,7 @@ pub(super) const TASKS_DIR: &str = "tasks";
 pub(super) const WORKTREES_DIR: &str = "worktrees";
 pub(super) const ATTACHMENTS_DIR: &str = "attachments";
 pub(super) const HISTORY_DIR: &str = "history";
+pub const UI_PREVIEWS_DIR: &str = "ui-previews";
 pub(super) const TASK_METADATA_FILE: &str = "task.json";
 pub(super) const FINAL_PATCH_FILE: &str = "final.patch";
 pub(super) const RETRY_PREFLIGHT_PATCH: &str = "retry-preflight.patch";
@@ -19,6 +20,14 @@ pub(super) fn is_execution_retry_file(path: &std::path::Path) -> bool {
         .ancestors()
         .nth(3)
         .is_some_and(|dir| dir.ends_with(".forgra/tasks"))
+}
+
+pub fn ui_previews_root(base: &Utf8Path) -> Utf8PathBuf {
+    forgra_root(base).join(UI_PREVIEWS_DIR)
+}
+
+pub fn ui_preview_dir(base: &Utf8Path, preview_id: Uuid) -> Utf8PathBuf {
+    ui_previews_root(base).join(preview_id.to_string())
 }
 
 pub fn task_root(base: &Utf8Path, task_id: Uuid) -> Utf8PathBuf {

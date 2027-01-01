@@ -234,6 +234,13 @@ impl CompletionResultDialog {
             step_id: step_id.to_owned(),
             execution: execution.map(|e| e.sequence),
             origin,
+            preview_available: run
+                .metadata
+                .steps
+                .iter()
+                .any(|step| step.worktree.is_some() || step.patch.is_some())
+                || run.metadata.git_commit.is_some()
+                || !run.metadata.previous_deliveries.is_empty(),
             title,
             difficulty: None,
             result,

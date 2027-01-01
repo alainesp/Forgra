@@ -35,6 +35,139 @@ pub(super) enum MainTabKind {
     ActiveTask(ActiveTaskTab),
     CodexSession(Box<CodexSessionTab>),
     Process(Box<ProcessTab>),
+    UiPreview(Box<UiPreviewTab>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UiPreviewFocus {
+    List,
+    Sources,
+    Images,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum UiPreviewZoom {
+    #[default]
+    SideBySide,
+    BeforeOnly,
+    AfterOnly,
+}
+
+impl UiPreviewZoom {
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::SideBySide => "side_by_side",
+            Self::BeforeOnly => "before",
+            Self::AfterOnly => "after",
+        }
+    }
+    pub(super) fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "side_by_side" => Some(Self::SideBySide),
+            "before" => Some(Self::BeforeOnly),
+            "after" => Some(Self::AfterOnly),
+            _ => None,
+        }
+    }
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::SideBySide => Self::BeforeOnly,
+            Self::BeforeOnly => Self::AfterOnly,
+            Self::AfterOnly => Self::SideBySide,
+        }
+    }
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::SideBySide => "Side-by-side",
+            Self::BeforeOnly => "Before only",
+            Self::AfterOnly => "After only",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum UiPreviewTabStatus {
+    Loading {
+        started_at: Instant,
+        progress: String,
+    },
+    Restoring,
+    Ready(std::sync::Arc<crate::ui_preview_store::UiPreviewRecord>),
+    Failed {
+        message: String,
+    },
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct UiPreviewTab {
+    pub(super) preview_id: Uuid,
+    pub(super) title: String,
+    pub(super) target_label: String,
+    pub(super) source: crate::ui_preview_store::UiPreviewSourceSpec,
+    pub(super) status: UiPreviewTabStatus,
+    pub(super) selected_change: usize,
+    pub(super) selected_source: usize,
+    pub(super) list_scroll: usize,
+    pub(super) detail_scroll: usize,
+    pub(super) focus: UiPreviewFocus,
+    pub(super) zoom: UiPreviewZoom,
+    pub(super) show_sidebar: bool,
+    pub(super) destination: Option<Box<ImplementReturn>>,
+    pub(super) list_hits: Vec<(Rect, usize)>,
+    pub(super) source_hits: Vec<(Rect, usize)>,
+    pub(super) list_area: Option<Rect>,
+    pub(super) meta_area: Option<Rect>,
+    pub(super) zoom_rect: Option<Rect>,
+    pub(super) rerun_rect: Option<Rect>,
+    pub(super) cancel_rect: Option<Rect>,
+    pub(super) close_rect: Option<Rect>,
+    pub(super) last_width: u16,
+}
+
+impl UiPreviewTab {
+    pub(super) fn new(
+        preview_id: Uuid,
+        target_label: String,
+        source: crate::ui_preview_store::UiPreviewSourceSpec,
+        destination: Option<Box<ImplementReturn>>,
+    ) -> Self {
+        let title = format!("UI Preview: {target_label}");
+        Self {
+            preview_id,
+            title,
+            target_label,
+            source,
+            status: UiPreviewTabStatus::Loading {
+                started_at: Instant::now(),
+                progress: "Preparing isolated worktrees…".into(),
+            },
+            selected_change: 0,
+            selected_source: 0,
+            list_scroll: 0,
+            detail_scroll: 0,
+            focus: UiPreviewFocus::List,
+            zoom: UiPreviewZoom::SideBySide,
+            show_sidebar: true,
+            destination,
+            list_hits: Vec::new(),
+            source_hits: Vec::new(),
+            list_area: None,
+            meta_area: None,
+            zoom_rect: None,
+            rerun_rect: None,
+            cancel_rect: None,
+            close_rect: None,
+            last_width: 0,
+        }
+    }
+
+    pub(super) fn record(&self) -> Option<&crate::ui_preview_store::UiPreviewRecord> {
+        match &self.status {
+            UiPreviewTabStatus::Ready(record) => Some(record),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +293,7 @@ impl MainTab {
             ),
             MainTabKind::CodexSession(tab) => tab.title.clone(),
             MainTabKind::Process(tab) => tab.title.clone(),
+            MainTabKind::UiPreview(tab) => tab.title.clone(),
         }
     }
 }

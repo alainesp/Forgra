@@ -170,6 +170,10 @@ impl TuiApp {
             self.review_key(key, app_tx)?;
             return Ok(false);
         }
+        if self.ui_preview_picker.is_some() {
+            self.ui_preview_key(key, app_tx)?;
+            return Ok(false);
+        }
         if self.branch_picker.is_some() {
             self.handle_branch_picker_key(key, app_tx);
             return Ok(false);
@@ -318,6 +322,10 @@ impl TuiApp {
         }
         if let Some(p) = &mut self.review_picker {
             p.filter(text);
+            return Ok(());
+        }
+        if let Some(p) = &mut self.ui_preview_picker {
+            p.filter(&normalize_single_line_paste(text));
             return Ok(());
         }
         if let Some(p) = &mut self.branch_picker {
@@ -790,6 +798,7 @@ impl TuiApp {
             }
             Some(MainTabKind::CodexSession(_)) => self.handle_codex_session_tab_key(key),
             Some(MainTabKind::Process(_)) => self.handle_process_tab_key(key),
+            Some(MainTabKind::UiPreview(_)) => self.handle_ui_preview_tab_key(key, app_tx),
             None => {}
         }
         Ok(())
@@ -812,6 +821,7 @@ impl TuiApp {
                 | MainTabKind::GitDiff(_)
                 | MainTabKind::Task(_)
                 | MainTabKind::ActiveTask(_)
+                | MainTabKind::UiPreview(_)
                 | MainTabKind::CodexSession(_),
             )
             | None => {}
@@ -1056,6 +1066,10 @@ impl TuiApp {
         }
         if self.review_picker.is_some() && self.select_visible_modal_dialog().is_none() {
             self.review_mouse(mouse, app_tx)?;
+            return Ok(false);
+        }
+        if self.ui_preview_picker.is_some() && self.select_visible_modal_dialog().is_none() {
+            self.ui_preview_mouse(mouse, app_tx)?;
             return Ok(false);
         }
         if self.recovery_picker.is_some() && self.select_visible_modal_dialog().is_none() {
@@ -1427,6 +1441,10 @@ impl TuiApp {
         }
 
         if self.handle_tab_strip_mouse_down(column, row) {
+            return Ok(false);
+        }
+
+        if self.handle_ui_preview_mouse_down(column, row, app_tx) {
             return Ok(false);
         }
 
@@ -2264,6 +2282,9 @@ impl TuiApp {
                 let _ = self.scroll_dashboard_inline_progress(hit.source, delta);
                 return;
             }
+            if self.scroll_ui_preview_tab_at(tab_id, column, row, delta) {
+                return;
+            }
             self.scroll_tab_by_id(tab_id, delta);
         }
     }
@@ -2756,6 +2777,7 @@ impl TuiApp {
                             scope: hit.scope,
                             selection,
                         }),
+                        preview_available: false,
                         result: CompletionResult::Difficulty(
                             reason,
                             model_execution::Forecast::new(

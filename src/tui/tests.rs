@@ -63,6 +63,7 @@ mod task_fixtures;
 mod task_output;
 mod terminal_input;
 mod transcripts;
+mod ui_preview;
 mod ui_util;
 mod workflow_editor;
 mod workflow_fixtures;

@@ -131,6 +131,7 @@ mod app;
 mod ask_chat;
 mod backlog;
 mod review;
+mod ui_preview;
 use review::*;
 mod branch_picker;
 mod charts;

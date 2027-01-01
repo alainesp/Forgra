@@ -143,6 +143,7 @@ impl ImageStore {
                 resolve::ImageScope::Ask(*key, self.checked_session(legacy)?.cwd)
             }
             Owner::Inherited { .. } => bail!("No current source for fork history"),
+            Owner::UiPreview { .. } => bail!("UI preview images have no local source"),
         };
         resolve::read_image(&self.base, owner, dest, access == Access::Current)
     }

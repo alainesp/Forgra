@@ -22,6 +22,7 @@ impl TuiApp {
             || self.layouts_loading()
             || self.dashboard_composer_busy()
             || self.explanations.values().any(explain::Panel::loading)
+            || !self.ui_preview_jobs.is_empty()
             || self.has_running_dashboard_animation()
             || (self.dashboard_empty_wordmark_animating && self.dashboard_pane_visible())
         {
@@ -1357,6 +1358,7 @@ async fn run_loop(
     app.start_full_doctor(&app_tx);
     app.runtime_tx = Some(app_tx.clone());
     app.start_restored_histories();
+    app.start_restored_ui_previews(&app_tx);
     app.start_project_registration(&app_tx);
     app.start_onboarding_git_check(&app_tx);
     if app.owns_workspace() {

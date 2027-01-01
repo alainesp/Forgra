@@ -64,6 +64,7 @@ impl Policy {
                         | ImplementXHigh
                         | ConflictResolution
                         | Refactor
+                        | UiPreview
                 )
             );
         let requested = req.options.approval_policy;

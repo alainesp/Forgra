@@ -948,7 +948,7 @@ fn settings_disabled_plan_classification_gates_subtasks_and_keeps_other_controls
         action: SettingsAction::MinimumAutoSubtaskDifficulty,
         selected: 1,
     });
-    let _ = render_to_buffer(&mut app, 180, 48);
+    let _ = render_to_buffer(&mut app, 180, 60);
     assert!(app.settings.popover.is_none());
     app.settings.popover = Some(SettingsPopover::MinimumDifficulty {
         action: SettingsAction::MinimumAutoSubtaskDifficulty,

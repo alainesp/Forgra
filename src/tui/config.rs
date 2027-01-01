@@ -818,6 +818,13 @@ pub(super) enum WorkspaceTabKindState {
         #[serde(default)]
         scroll: usize,
     },
+    UiPreview {
+        preview_id: Uuid,
+        #[serde(default)]
+        selected_change: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zoom: Option<String>,
+    },
     GitDiff {
         target: WorkspaceGitDiffTargetState,
         layout_mode: String,

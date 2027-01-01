@@ -42,6 +42,7 @@ pub(in crate::tui) enum SlashCommandKind {
     AuditCodebase,
     Backlog,
     SuggestFeatures,
+    PreviewUiChanges,
     Git,
     Serial,
     Terminal,
@@ -115,6 +116,11 @@ pub(in crate::tui) const SLASH_COMMANDS: &[StaticSlashCommandMetadata] = &[
         name: "/suggest-features",
         description: "Suggest ranked feature backlog items",
         kind: SlashCommandKind::SuggestFeatures,
+    },
+    StaticSlashCommandMetadata {
+        name: "/preview-ui-changes",
+        description: "Preview visual UI changes from code changes",
+        kind: SlashCommandKind::PreviewUiChanges,
     },
     StaticSlashCommandMetadata {
         name: "/terminal",
@@ -313,6 +319,7 @@ fn slash_command_generic_hint(command: &SlashCommandMetadata) -> Option<&'static
         SlashCommandKind::Git => Some("[--queue-commit] <git args>; commit [--stage-all]"),
         SlashCommandKind::Serial => Some("[--depends-on <task>] <task>"),
         SlashCommandKind::SuggestFeatures => Some("[focus]"),
+        SlashCommandKind::PreviewUiChanges => Some("[custom focus instructions]"),
         SlashCommandKind::Terminal => Some("[command]"),
         SlashCommandKind::WorkflowSelector { .. }
         | SlashCommandKind::InteractiveSelector { .. }
@@ -447,6 +454,7 @@ fn slash_history_scan_mode(kind: &SlashCommandKind) -> SlashHistoryScanMode {
         | SlashCommandKind::ForEachTemplate { .. }
         | SlashCommandKind::Backlog
         | SlashCommandKind::SuggestFeatures
+        | SlashCommandKind::PreviewUiChanges
         | SlashCommandKind::Serial
         | SlashCommandKind::Terminal
         | SlashCommandKind::Skill { .. } => SlashHistoryScanMode::LeadingFlags,
@@ -483,6 +491,7 @@ fn slash_history_flag_value(kind: &SlashCommandKind, flag: &str) -> Option<Slash
         | SlashCommandKind::Acp
         | SlashCommandKind::Exit
         | SlashCommandKind::SuggestFeatures
+        | SlashCommandKind::PreviewUiChanges
         | SlashCommandKind::Terminal
         | SlashCommandKind::Skill { .. } => None,
     }
@@ -673,6 +682,9 @@ pub(in crate::tui) fn slash_command_spec(prompt: &str) -> Result<Option<ProcessC
         SlashCommandKind::Serial => bail!("serial is handled by the composer"),
         SlashCommandKind::SuggestFeatures => {
             bail!("suggest-features is handled by the composer")
+        }
+        SlashCommandKind::PreviewUiChanges => {
+            bail!("preview-ui-changes is handled by the composer")
         }
         SlashCommandKind::Git => git_command_spec(parse_git_args(rest)?),
         SlashCommandKind::Terminal => {
@@ -1934,7 +1946,12 @@ pub(in crate::tui) fn split_slash_command_line(line: &str) -> (&str, &str) {
 pub(in crate::tui) fn slash_command_rejects_image_attachments(token: &str) -> bool {
     matches!(
         token,
-        "/audit-codebase" | "/for-each" | "/git" | "/suggest-features" | "/terminal"
+        "/audit-codebase"
+            | "/for-each"
+            | "/git"
+            | "/preview-ui-changes"
+            | "/suggest-features"
+            | "/terminal"
     )
 }
 

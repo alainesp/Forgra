@@ -114,6 +114,13 @@ fn validate_workspace_tab_state(tab: &WorkspaceTabState) -> Result<()> {
                 }
             }
         }
+        WorkspaceTabKindState::UiPreview { zoom, .. } => {
+            if let Some(zoom) = zoom
+                && UiPreviewZoom::from_id(zoom).is_none()
+            {
+                bail!("unknown TUI workspace UI preview zoom '{zoom}'");
+            }
+        }
         WorkspaceTabKindState::Task { output_focus, .. } => {
             validate_optional_id(
                 output_focus.as_deref(),

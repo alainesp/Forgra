@@ -116,6 +116,16 @@ pub(super) fn workspace_tab_state(tab: &MainTab, app: &TuiApp) -> Option<Workspa
                 }
             }
         }
+        MainTabKind::UiPreview(tab) => {
+            if !matches!(tab.status, UiPreviewTabStatus::Ready(_)) {
+                return None;
+            }
+            WorkspaceTabKindState::UiPreview {
+                preview_id: tab.preview_id,
+                selected_change: tab.selected_change,
+                zoom: Some(tab.zoom.id().to_owned()),
+            }
+        }
         MainTabKind::ActiveTask(_) | MainTabKind::Process(_) => {
             return None;
         }
@@ -156,6 +166,27 @@ pub(super) fn main_tab_from_state(
                 scroll: *scroll,
                 markdown_preview_cache: None,
             })
+        }
+        WorkspaceTabKindState::UiPreview {
+            preview_id,
+            selected_change,
+            zoom,
+        } => {
+            let mut tab = UiPreviewTab::new(
+                *preview_id,
+                "Restoring".to_owned(),
+                crate::ui_preview_store::UiPreviewSourceSpec::CurrentChanges {
+                    repo_root: context.git_base_dir.to_owned(),
+                    custom_instructions: None,
+                },
+                None,
+            );
+            tab.selected_change = *selected_change;
+            if let Some(zoom) = zoom.as_deref().and_then(UiPreviewZoom::from_id) {
+                tab.zoom = zoom;
+            }
+            tab.status = UiPreviewTabStatus::Restoring;
+            MainTabKind::UiPreview(Box::new(tab))
         }
         WorkspaceTabKindState::GitDiff {
             target,

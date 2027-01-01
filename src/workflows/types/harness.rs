@@ -129,6 +129,7 @@ pub enum HarnessRole {
     #[serde(rename = "ask")]
     WorkflowAsk,
     Explain,
+    UiPreview,
     #[serde(rename = "plan")]
     WorkflowPlan,
     Classification,
@@ -327,6 +328,20 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<HarnessRole>(json!("ask")).unwrap(),
             HarnessRole::WorkflowAsk
+        );
+        assert_eq!(
+            serde_json::to_value(HarnessRole::UiPreview).unwrap(),
+            json!("ui_preview")
+        );
+        assert_eq!(
+            serde_json::from_value::<HarnessRole>(json!("ui_preview")).unwrap(),
+            HarnessRole::UiPreview
+        );
+        assert!(!HarnessRole::UiPreview.read_only_role());
+        assert!(!HarnessRole::UiPreview.is_review());
+        assert_eq!(
+            HarnessRole::UiPreview.manual_profile(),
+            HarnessRole::UiPreview
         );
     }
 

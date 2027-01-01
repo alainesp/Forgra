@@ -219,6 +219,7 @@ fn profile_label(s: &ModelSelection) -> String {
         Some(Git) => "Git",
         Some(WorkflowAsk) => "Ask",
         Some(Explain) => "Explain",
+        Some(UiPreview) => "UI Preview",
         Some(Replan) => "Replan",
         Some(WorkflowPlan) => "Plan",
         _ => "Workflow",

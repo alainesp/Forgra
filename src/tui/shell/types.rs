@@ -459,6 +459,7 @@ pub(in crate::tui) enum CompletionResultDialogButton {
     TryAgain,
     OpenQueue,
     OpenRun,
+    PreviewUi,
     Continue,
     Close,
 }
@@ -536,6 +537,9 @@ pub(in crate::tui) struct CompletionResultDialog {
     pub(in crate::tui) difficulty: Option<(crate::artifacts::Difficulty, Option<u8>)>,
     pub(in crate::tui) execution: Option<u32>,
     pub(in crate::tui) origin: Option<TaskCardDialogOwner>,
+    /// A retained worktree or saved patch exists for this step (computed from
+    /// in-memory metadata at construction so rendering stays disk-free).
+    pub(in crate::tui) preview_available: bool,
     pub(in crate::tui) result: CompletionResult,
     pub(in crate::tui) plan_reading: PlanReading,
     pub(in crate::tui) body_scroll: usize,
@@ -745,6 +749,7 @@ pub(in crate::tui) enum ApprovalButton {
     RunSubtasks,
     Continue,
     ViewDiffs,
+    PreviewUi,
     Retry,
     Block,
 }

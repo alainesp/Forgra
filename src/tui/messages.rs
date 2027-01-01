@@ -49,6 +49,20 @@ pub(super) enum TuiMessage {
     TranscriptCopy(Uuid, u64, Result<String, String>),
     PermissionPreview(Box<permissions::PreviewResult>),
     ReviewRows(Uuid, Result<Vec<ReviewRow>, String>),
+    UiPreviewPickerRows(Uuid, Result<Vec<ui_preview::UiPreviewPickerRow>, String>),
+    UiPreviewProgress {
+        preview_id: Uuid,
+        detail: String,
+    },
+    UiPreviewFinished {
+        preview_id: Uuid,
+        outcome: ui_preview::UiPreviewRunOutcome,
+    },
+    UiPreviewLoaded {
+        tab_id: u64,
+        preview_id: Uuid,
+        result: Result<Box<crate::ui_preview_store::UiPreviewRecord>, String>,
+    },
     DoctorFinished(DoctorReport),
     MuseRecheckFinished {
         id: u64,
@@ -389,8 +403,22 @@ impl TuiMessage {
             | Self::TranscriptCopy(..)
             | Self::PermissionPreview(..)
             | Self::ReviewRows(..)
+            | Self::UiPreviewPickerRows(..)
+            | Self::UiPreviewProgress { .. }
+            | Self::UiPreviewLoaded { .. }
             | Self::MuseFreshReady { .. }
             | Self::Onboarding(_) => TuiMessageEffects::redraw(),
+            Self::UiPreviewFinished {
+                outcome: ui_preview::UiPreviewRunOutcome::Completed(_),
+                ..
+            } => TuiMessageEffects {
+                redraw: true,
+                deferred_redraw: false,
+                check_work_queues: false,
+                persist_state: true,
+                session_output_only: false,
+            },
+            Self::UiPreviewFinished { .. } => TuiMessageEffects::redraw(),
         }
     }
 }
@@ -495,6 +523,21 @@ impl TuiApp {
         app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
     ) {
         match message {
+            TuiMessage::UiPreviewPickerRows(id, result) => {
+                self.publish_ui_preview_picker_rows(id, result)
+            }
+            TuiMessage::UiPreviewProgress { preview_id, detail } => {
+                self.ui_preview_progress(preview_id, detail)
+            }
+            TuiMessage::UiPreviewFinished {
+                preview_id,
+                outcome,
+            } => self.ui_preview_finished(preview_id, outcome),
+            TuiMessage::UiPreviewLoaded {
+                tab_id,
+                preview_id,
+                result,
+            } => self.ui_preview_loaded(tab_id, preview_id, result),
             TuiMessage::OpenCode(id, result) => self.opencode_result(id, *result),
             TuiMessage::PromptSettings(message) => self.handle_prompt_settings_message(message),
             TuiMessage::Efforts(model, result) => {
@@ -790,6 +833,7 @@ impl TuiApp {
                             difficulty: None,
                             execution: None,
                             origin: None,
+                            preview_available: false,
                             result: CompletionResult::Markdown(review.markdown),
                             plan_reading: Default::default(),
                             body_scroll: 0,

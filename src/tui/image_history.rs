@@ -116,6 +116,9 @@ pub(super) enum Owner {
         session: Uuid,
         group: Uuid,
     },
+    UiPreview {
+        preview_id: Uuid,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -198,6 +201,38 @@ enum Outcome {
     Saved(Original),
     Unavailable(String),
 }
+#[derive(Debug, Clone)]
+pub(crate) struct ValidatedImage {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) filename: String,
+    pub(crate) digest: String,
+    pub(crate) extension: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) size: u64,
+    pub(crate) preview: bool,
+}
+
+/// Read an image strictly contained under `root` through `source::read`
+/// (rejecting symlinks, reparse points, hard links, and files > 20 MiB) and
+/// decode/validate it through `codec::decode` (enforcing WebP/JPEG/GIF
+/// memory and dimension guards).
+pub(crate) fn read_and_validate_image(root: &Utf8Path, path: &Utf8Path) -> Result<ValidatedImage> {
+    let bytes = source::read(root, path)?;
+    let (meta, _) = codec::decode(&bytes)?;
+    let filename = meta.filename()?;
+    Ok(ValidatedImage {
+        bytes,
+        filename,
+        digest: meta.digest,
+        extension: meta.extension,
+        width: meta.width,
+        height: meta.height,
+        size: meta.size,
+        preview: meta.preview,
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Original {
     digest: String,
@@ -416,6 +451,9 @@ impl ImageStore {
             Owner::Inherited { session, group } => interactive_session_dir(base, *session)
                 .join("images")
                 .join(group.to_string()),
+            Owner::UiPreview { preview_id } => {
+                crate::ui_preview_store::preview_images_dir(base, *preview_id)
+            }
         };
         direct(base, &dir)?;
         Ok(dir)

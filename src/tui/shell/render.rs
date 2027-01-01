@@ -757,6 +757,10 @@ impl TuiApp {
             self.set_cursor_target(None);
             self.render_review(frame, root);
         }
+        if self.ui_preview_picker.is_some() {
+            self.set_cursor_target(None);
+            self.render_ui_preview_picker(frame, root);
+        }
         if self.branch_picker.is_some() {
             self.set_cursor_target(None);
             self.render_branch_picker(frame, root);
@@ -833,6 +837,7 @@ impl TuiApp {
             || self.command_palette.is_some()
             || self.task_label_editor.is_some()
             || self.review_picker.is_some()
+            || self.ui_preview_picker.is_some()
             || self.branch_picker.is_some()
             || self.project_picker.is_some()
             || self.settings.popover.is_some()
@@ -851,6 +856,7 @@ impl TuiApp {
             || self.command_palette.is_some()
             || self.task_label_editor.is_some()
             || self.review_picker.is_some()
+            || self.ui_preview_picker.is_some()
             || self.branch_picker.is_some()
             || self.settings.popover.is_some()
             || self.charts.picker.is_some()
@@ -1702,6 +1708,9 @@ impl TuiApp {
                 self.render_codex_session_tab(frame, area, tab_id, pane_focused)
             }
             MainTabKind::Process(_) => self.render_process_tab(frame, area, tab_id, pane_focused),
+            MainTabKind::UiPreview(_) => {
+                self.render_ui_preview_tab(frame, area, tab_id, pane_focused)
+            }
         }
     }
 
@@ -3105,6 +3114,7 @@ impl TuiApp {
             Some(MainTabKind::File(_)) => "File",
             Some(MainTabKind::BacklogDetail(_)) => "Backlog item",
             Some(MainTabKind::GitDiff(_)) => "Git change",
+            Some(MainTabKind::UiPreview(_)) => "UI Preview",
             None if self.tabs.is_empty() => "Welcome",
             None => "Empty pane",
         }

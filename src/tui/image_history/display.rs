@@ -7,6 +7,7 @@ pub(in crate::tui) enum Scope {
     Session(Uuid, Option<AskKey>),
     Step(Uuid, String, Option<u32>),
     Artifact(Utf8PathBuf),
+    UiPreview(Uuid),
 }
 
 #[derive(Default, Debug)]
@@ -120,6 +121,7 @@ impl Scope {
                     execution.sequence,
                 )?)?;
             }
+            Self::UiPreview(_) => {}
         }
         Ok(catalog)
     }
@@ -199,6 +201,7 @@ impl Catalog {
 enum Reference {
     Current(String),
     Saved(Uuid, usize, Option<String>),
+    UiPreviewFile { filename: String, digest: String },
 }
 
 // Preview keys need the immutable read identity only. The store's shared
@@ -234,6 +237,33 @@ impl OriginalRef {
         }
     }
 
+    /// Content-addressed UI preview image under
+    /// `.forgra/ui-previews/<preview_id>/images/<filename>`. Reads go through
+    /// `source::read`, enforcing containment, symlink/reparse rejection,
+    /// no hard links, size caps, and the SHA-256 digest recorded at ingest.
+    pub(in crate::tui) fn ui_preview(
+        base: &Utf8Path,
+        preview_id: Uuid,
+        filename: &str,
+        digest: &str,
+    ) -> Self {
+        Self {
+            base: base.to_owned(),
+            owner: Owner::UiPreview { preview_id },
+            source: Reference::UiPreviewFile {
+                filename: filename.to_owned(),
+                digest: digest.to_owned(),
+            },
+        }
+    }
+
+    pub(in crate::tui) fn preview_scope(&self) -> Scope {
+        match self.owner {
+            Owner::UiPreview { preview_id } => Scope::UiPreview(preview_id),
+            _ => Scope::UiPreview(Uuid::nil()),
+        }
+    }
+
     pub(in crate::tui) fn external(&self, path: &Utf8Path) -> bool {
         path.is_absolute()
             && !path.starts_with(&self.base)
@@ -255,6 +285,29 @@ impl OriginalRef {
             last: Default::default(),
         };
         match &self.source {
+            Reference::UiPreviewFile { filename, digest } => {
+                let Owner::UiPreview { preview_id } = self.owner else {
+                    bail!("Invalid UI preview image owner");
+                };
+                ensure!(
+                    digest.len() == 64
+                        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                        && filename
+                            .split_once('.')
+                            .is_some_and(|(stem, ext)| stem == digest.as_str()
+                                && matches!(ext, "png" | "jpg" | "bmp" | "gif" | "webp")),
+                    "Invalid UI preview image reference"
+                );
+                let path = crate::ui_preview_store::preview_images_dir(&self.base, preview_id)
+                    .join(filename.as_str());
+                let bytes = source::read(&self.base, &path)?;
+                ensure!(sha256_hex(&bytes) == *digest, "UI preview image changed");
+                Ok(Resolved {
+                    path,
+                    bytes,
+                    provenance: Provenance::Saved,
+                })
+            }
             Reference::Current(path) => store.current_file(path),
             Reference::Saved(id, revision, digest) => {
                 if let Owner::Inherited { session, .. } = store.owner {

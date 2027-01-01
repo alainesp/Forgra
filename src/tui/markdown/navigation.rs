@@ -255,6 +255,58 @@ impl TuiApp {
         }
     }
 
+    pub(in crate::tui) fn open_registered_image(
+        &mut self,
+        source: image_history::display::OriginalRef,
+        expected: Option<String>,
+    ) {
+        #[cfg(test)]
+        if let Some(tx) = self.images.test_viewer.clone() {
+            self.open_registered_image_with(source, expected, move |request| {
+                tx.send(request.clone())?;
+                Ok(())
+            });
+            return;
+        }
+        self.open_registered_image_with(source, expected, launch::system);
+    }
+
+    fn open_registered_image_with(
+        &mut self,
+        source: image_history::display::OriginalRef,
+        expected: Option<String>,
+        open: impl Fn(&Request) -> Result<()> + Send + 'static,
+    ) {
+        let retried_failure = self.images.retry_failed_preview(&source);
+        if retried_failure && !source.current_file() && expected.is_none() {
+            // Clicking a failed UI preview image retries decoding in place
+            // instead of launching the OS viewer on an unreadable image.
+            return;
+        }
+        let tx = self.runtime_tx.clone();
+        let started = std::thread::Builder::new()
+            .name("forgra-image-viewer".into())
+            .spawn(move || {
+                let message = match source.viewer_path(expected.as_deref()) {
+                    Ok(Some(path)) => match open(&Request::Registered(path)) {
+                        Ok(()) => return,
+                        Err(error) => TuiMessage::LinkError(format!("Cannot open image: {error}")),
+                    },
+                    Ok(None) => TuiMessage::CurrentImageChanged(None),
+                    Err(error) if source.current_file() => {
+                        TuiMessage::CurrentImageChanged(Some(error.to_string()))
+                    }
+                    Err(error) => TuiMessage::LinkStatus(format!("Image unavailable: {error}")),
+                };
+                if let Some(tx) = tx {
+                    let _ = tx.send(message);
+                }
+            });
+        if let Err(error) = started {
+            self.error_message = Some(format!("Cannot open image: {error}"));
+        }
+    }
+
     pub(in crate::tui) fn activate_document_link(&mut self, x: u16, y: u16) -> bool {
         #[cfg(test)]
         if let Some(tx) = self.images.test_viewer.clone() {
@@ -278,35 +330,7 @@ impl TuiApp {
             use model_images::Action as ImageAction;
             match action {
                 ImageAction::Open(source, expected) => {
-                    if source.current_file() {
-                        self.images.retry_failed_preview(&source);
-                    }
-                    let tx = self.runtime_tx.clone();
-                    let started = std::thread::Builder::new()
-                        .name("forgra-image-viewer".into())
-                        .spawn(move || {
-                            let message = match source.viewer_path(expected.as_deref()) {
-                                Ok(Some(path)) => match open(&Request::Registered(path)) {
-                                    Ok(()) => return,
-                                    Err(error) => {
-                                        TuiMessage::LinkError(format!("Cannot open image: {error}"))
-                                    }
-                                },
-                                Ok(None) => TuiMessage::CurrentImageChanged(None),
-                                Err(error) if source.current_file() => {
-                                    TuiMessage::CurrentImageChanged(Some(error.to_string()))
-                                }
-                                Err(error) => {
-                                    TuiMessage::LinkStatus(format!("Image unavailable: {error}"))
-                                }
-                            };
-                            if let Some(tx) = tx {
-                                let _ = tx.send(message);
-                            }
-                        });
-                    if let Err(error) = started {
-                        self.error_message = Some(format!("Cannot open image: {error}"));
-                    }
+                    self.open_registered_image_with(source, expected, open);
                 }
                 ImageAction::Notice(reason) => {
                     self.status_message = Some(format!("Image unavailable: {reason}"));
@@ -315,6 +339,7 @@ impl TuiApp {
                     let task = match &scope {
                         ImageScope::Session(_, ask) => ask.map(|key| (key.task, "ask".to_owned())),
                         ImageScope::Step(id, step, _) => Some((*id, step.clone())),
+                        ImageScope::UiPreview(_) => None,
                         ImageScope::Artifact(path) => self.recent_tasks.iter().find_map(|r| {
                             let e = r.metadata.step_executions.iter().find(|e| {
                                 Some(r.task_dir.join(&e.execution_dir).as_path()) == path.parent()

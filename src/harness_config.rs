@@ -28,7 +28,7 @@ pub(crate) const MUSE_DEFAULT_MODEL: &str = "muse-ember-1.1";
 pub(crate) const MUSE_DEFAULT_EFFORT: &str = "max";
 pub const DEFAULT_QUEUE_TEST_TIMEOUT_SECONDS: u64 = 60 * 30;
 
-pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 16] = [
+pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 17] = [
     HarnessRoleInfo {
         role: HarnessRole::Git,
         id: "git",
@@ -47,6 +47,11 @@ pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 16] = [
     HarnessRoleInfo {
         role: HarnessRole::Explain,
         id: "explain",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
+    HarnessRoleInfo {
+        role: HarnessRole::UiPreview,
+        id: "ui_preview",
         default_harness: DEFAULT_ROLE_HARNESS,
     },
     HarnessRoleInfo {
@@ -1199,6 +1204,7 @@ fn normalized_preset_role(role: HarnessRole) -> Option<HarnessRole> {
     match role.manual_profile() {
         Fast => None,
         Explain => Some(WorkflowAsk),
+        UiPreview => Some(ImplementMedium),
         role => Some(role),
     }
 }
@@ -1207,7 +1213,7 @@ fn preset_category(role: HarnessRole) -> usize {
     use HarnessRole::*;
     match role {
         Git | ImplementLow | ReviewLow => 0,
-        WorkflowAsk | ImplementMedium | ReviewMedium => 1,
+        WorkflowAsk | ImplementMedium | ReviewMedium | UiPreview => 1,
         ImplementHigh | ReviewHigh => 2,
         ConflictResolution | WorkflowPlan | Classification | Replan | Refactor | ImplementXHigh
         | ReviewXHigh => 3,
@@ -1870,6 +1876,7 @@ pub fn profile_name_for_role_or_default(config: &ForgraConfig, role: HarnessRole
 pub fn profile_for_role_or_default(config: &ForgraConfig, role: HarnessRole) -> HarnessProfile {
     let source = match role {
         HarnessRole::Explain if !config.roles.contains_key(&role) => HarnessRole::WorkflowAsk,
+        HarnessRole::UiPreview if !config.roles.contains_key(&role) => HarnessRole::ImplementMedium,
         // Parsed projects already have an independent copy. In-memory callers
         // can also build a project directly from ForgraConfig::default().
         HarnessRole::Classification if !config.roles.contains_key(&role) => {
@@ -2011,7 +2018,9 @@ pub fn codex_default_effort_for_role(role: HarnessRole) -> &'static str {
         | HarnessRole::WorkflowPlan
         | HarnessRole::Classification
         | HarnessRole::Replan => CODEX_WORKFLOW_DEEP_REASONING_EFFORT,
-        HarnessRole::WorkflowImplement | HarnessRole::ImplementMedium => "medium",
+        HarnessRole::WorkflowImplement | HarnessRole::ImplementMedium | HarnessRole::UiPreview => {
+            "medium"
+        }
         HarnessRole::ConflictResolution => GIT_CONFLICT_REASONING_EFFORT,
         _ => "high",
     }
@@ -3120,15 +3129,20 @@ mod tests {
         let flash_high = ("opencode-go/deepseek-v4.1-flash", "high");
         let flash_max = ("opencode-go/deepseek-v4.1-flash", "max");
         let roles: Vec<HarnessRole> = onboarding_roles().map(|info| info.role).collect();
-        assert_eq!(roles.len(), 16);
+        assert_eq!(roles.len(), 17);
         let roles: Vec<_> = roles.into_iter().filter(|r| *r != Classification).collect();
-        assert!(roles.contains(&Explain) && roles.contains(&Replan) && roles.contains(&Refactor));
+        assert!(
+            roles.contains(&Explain)
+                && roles.contains(&UiPreview)
+                && roles.contains(&Replan)
+                && roles.contains(&Refactor)
+        );
         let cases = [
             (
                 HarnessKind::Codex,
                 Quality,
                 [
-                    astra, astra_high, astra, astra, astra_high, astra_high, astra_high,
+                    astra, astra_high, astra, astra, astra, astra_high, astra_high, astra_high,
                     astra_high, astra_high, astra, astra, astra_high, astra_high, astra, astra,
                 ],
             ),
@@ -3140,6 +3154,7 @@ mod tests {
                     astra_high,
                     astra_low,
                     astra_low,
+                    astra_low,
                     astra_high,
                     astra_high,
                     astra_high,
@@ -3157,9 +3172,9 @@ mod tests {
                 HarnessKind::Codex,
                 Cheap,
                 [
-                    luna_high, astra_low, luna_high, luna_high, astra_low, astra_low, astra_low,
-                    astra_low, astra_low, luna_high, luna_high, astra_low, astra_low, luna_high,
-                    luna_high,
+                    luna_high, astra_low, luna_high, luna_high, luna_high, astra_low, astra_low,
+                    astra_low, astra_low, astra_low, luna_high, luna_high, astra_low, astra_low,
+                    luna_high, luna_high,
                 ],
             ),
             (
@@ -3170,6 +3185,7 @@ mod tests {
                     neon_xhigh,
                     hydrogen_high,
                     hydrogen_high,
+                    hydrogen_high,
                     neon_xhigh,
                     neon_xhigh,
                     neon_xhigh,
@@ -3189,6 +3205,7 @@ mod tests {
                 [
                     helium_medium,
                     neon_xhigh,
+                    helium_high,
                     helium_high,
                     helium_high,
                     neon_xhigh,
@@ -3212,6 +3229,7 @@ mod tests {
                     hydrogen_high,
                     helium_medium,
                     helium_medium,
+                    helium_medium,
                     hydrogen_high,
                     hydrogen_high,
                     hydrogen_high,
@@ -3225,21 +3243,21 @@ mod tests {
                     helium_low,
                 ],
             ),
-            (HarnessKind::OpenCode, Quality, [flash_max; 15]),
+            (HarnessKind::OpenCode, Quality, [flash_max; 16]),
             (
                 HarnessKind::OpenCode,
                 Balance,
                 [
-                    flash_high, flash_max, flash_high, flash_high, flash_max, flash_max, flash_max,
-                    flash_max, flash_high, flash_high, flash_high, flash_max, flash_high,
-                    flash_high, flash_high,
+                    flash_high, flash_max, flash_high, flash_high, flash_high, flash_max,
+                    flash_max, flash_max, flash_max, flash_high, flash_high, flash_high, flash_max,
+                    flash_high, flash_high, flash_high,
                 ],
             ),
             (
                 HarnessKind::OpenCode,
                 Cheap,
                 [
-                    flash_low, flash_high, flash_low, flash_low, flash_high, flash_high,
+                    flash_low, flash_high, flash_low, flash_low, flash_low, flash_high, flash_high,
                     flash_high, flash_high, flash_high, flash_low, flash_low, flash_high,
                     flash_high, flash_low, flash_low,
                 ],
@@ -3251,7 +3269,7 @@ mod tests {
                 .iter()
                 .map(|(_, _, expected)| expected.len())
                 .sum::<usize>(),
-            135
+            144
         );
         let (_temp, root) = temp_utf8_dir();
         for (harness, preset, expected) in cases {
@@ -3548,7 +3566,7 @@ mod tests {
                 assert!(profile.opencode_agent.is_none(), "Explain custom agent");
             }
         }
-        assert_eq!(all_profile_names.len(), 16);
+        assert_eq!(all_profile_names.len(), 17);
     }
 
     #[test]
@@ -3971,7 +3989,7 @@ mod tests {
             let names: BTreeSet<_> = onboarding_roles()
                 .map(|info| config.roles[&info.role].clone())
                 .collect();
-            assert_eq!(names.len(), 16, "{primary:?}");
+            assert_eq!(names.len(), 17, "{primary:?}");
             follow_ask(&root).unwrap();
             let after = load_validated_forgra_config(&root).unwrap();
             assert!(!after.roles.contains_key(&Explain), "{primary:?}");
@@ -4067,7 +4085,7 @@ mod tests {
             let names: BTreeSet<_> = onboarding_roles()
                 .map(|info| config.roles[&info.role].clone())
                 .collect();
-            assert_eq!(names.len(), 16, "{other:?}");
+            assert_eq!(names.len(), 17, "{other:?}");
             let classification = profile_for_role(&config, Classification).unwrap();
             let plan = profile_for_role(&config, WorkflowPlan).unwrap();
             assert_eq!(classification.model, plan.model, "{other:?}");
@@ -4121,7 +4139,7 @@ mod tests {
             let names: BTreeSet<_> = onboarding_roles()
                 .map(|info| config.roles[&info.role].clone())
                 .collect();
-            assert_eq!(names.len(), 16);
+            assert_eq!(names.len(), 17);
         }
     }
 
@@ -4285,6 +4303,7 @@ mod tests {
                 "git_conflict_resolution",
                 "ask",
                 "explain",
+                "ui_preview",
                 "plan",
                 "classification",
                 "replan",

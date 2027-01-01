@@ -13,6 +13,7 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 | Repository isolation | One task worktree, patch capture, refresh/replay, pooling, queued delivery and retained failure state | [Worktrees](worktrees.md) |
 | Harness integration | Codex app-server, Antigravity ACP, OpenCode ACP, [Copilot ACP](copilot.md), Muse native MSP, and deterministic fakes | [Workflows](workflows.md), [Codex workflow harness](codex-workflow-harness.md), [Muse Code](muse.md) |
 | Terminal workspace | Restorable panes and tabs, bounded task scheduling, composer workflows, repository views, Backlog, and Charts | [TUI](tui.md) |
+| Visual UI preview | `/preview-ui-changes` and `[ Preview UI ]` dialog buttons run a standalone `ui_preview` role job in disposable before/after worktrees and open side-by-side screenshot/mockup comparisons with clickable `file:line` sources | [TUI](tui.md#previewing-visual-ui-changes) |
 | Interactive chats | In-memory drafts, live steering, queued follow-ups, grouped tool activity and interactive continuations of completed Ask answers | [Composer](tui.md#composer-workflows), [Steering](tui.md#steering-and-recovering-chat-messages) |
 | Live progress | Turn-scoped checklist and context readings on cards and in open tabs | [Agent Progress](tui.md#agent-progress) |
 | Provider usage | Quota windows, live workflow estimates, recorded token costs and limits of the offline tables | [TUI costs](tui.md#api-equivalent-cost-estimates), [Pricing audit](model-pricing.md) |

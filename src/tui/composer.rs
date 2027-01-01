@@ -5343,6 +5343,7 @@ impl TuiApp {
             | SlashCommandKind::ForEachTemplate { .. }
             | SlashCommandKind::Backlog
             | SlashCommandKind::SuggestFeatures
+            | SlashCommandKind::PreviewUiChanges
             | SlashCommandKind::Git
             | SlashCommandKind::Serial
             | SlashCommandKind::Terminal
@@ -5757,6 +5758,7 @@ impl TuiApp {
                         ChatPicker::Approval | ChatPicker::Effort | ChatPicker::Model
                     )
                     | SlashCommandKind::Skill { .. }
+                    | SlashCommandKind::PreviewUiChanges
                     | SlashCommandKind::Acp
             );
         }
@@ -5765,6 +5767,7 @@ impl TuiApp {
                 chat.is_draft || chat.harness == harness
             }
             SlashCommandKind::ChatPicker(_)
+            | SlashCommandKind::PreviewUiChanges
             | SlashCommandKind::ChatMode(_)
             | SlashCommandKind::Skill { .. }
             | SlashCommandKind::Exit
@@ -7964,7 +7967,12 @@ impl TuiApp {
             } else {
                 let allowed = matches!(
                     token,
-                    "/default" | "/plan" | "/model" | "/effort" | "/approval"
+                    "/default"
+                        | "/plan"
+                        | "/model"
+                        | "/effort"
+                        | "/approval"
+                        | "/preview-ui-changes"
                 ) || (token == "/attach" && harness.supports_text_files())
                     || (token == "/agent" && harness == InteractiveHarness::OpenCode)
                     || (token == "/provider" && harness.supports_text_files())
@@ -8153,6 +8161,33 @@ impl TuiApp {
                 if let Err(error) = self.submit_suggest_features_command(rest.trim_start(), app_tx)
                 {
                     self.error_message = Some(format!("{error:#}"));
+                }
+                return Ok(false);
+            }
+            if token == "/preview-ui-changes" {
+                let instructions = rest.trim().to_owned();
+                if instructions.is_empty() {
+                    self.open_ui_preview_picker();
+                } else {
+                    match self.chat_launch_cwd() {
+                        Ok(repo_root) => {
+                            self.record_composer_prompt_history();
+                            self.composer.clear_prompt();
+                            self.reset_file_mention_candidate_refresh_session();
+                            self.composer.file_completion = None;
+                            self.composer.slash_completion = None;
+                            let _ = self.launch_ui_preview(
+                                crate::ui_preview_store::UiPreviewSourceSpec::CurrentChanges {
+                                    repo_root,
+                                    custom_instructions: Some(instructions),
+                                },
+                                None,
+                                false,
+                                app_tx,
+                            );
+                        }
+                        Err(error) => self.error_message = Some(format!("{error:#}")),
+                    }
                 }
                 return Ok(false);
             }

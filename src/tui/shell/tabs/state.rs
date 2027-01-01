@@ -163,6 +163,7 @@ impl TuiApp {
             | MainTabKind::Process(_)
             | MainTabKind::File(_)
             | MainTabKind::BacklogDetail(_)
+            | MainTabKind::UiPreview(_)
             | MainTabKind::GitDiff(_) => ActiveTabContext::Main,
         });
         match context {

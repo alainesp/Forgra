@@ -20,6 +20,9 @@ pub(in crate::tui) struct Format {
     pub width: u16,
     pub height: u16,
     pub ascii: bool,
+    /// Fit to the full bounding rect instead of the inline-document
+    /// `height * 2 / 5` budget. Used by boxed side-by-side previews.
+    pub fill: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +35,11 @@ impl Format {
     pub(super) fn fit(self, (w, h): (u32, u32)) -> Option<Fit> {
         let (cw, ch) = (u32::from(self.cell.0), u32::from(self.cell.1));
         let max_w = u32::from(self.width) * cw;
-        let max_h = (u32::from(self.height) * 2 / 5) * ch;
+        let max_h = if self.fill {
+            u32::from(self.height) * ch
+        } else {
+            (u32::from(self.height) * 2 / 5) * ch
+        };
         if self.mode == ModelImages::Labels || w == 0 || h == 0 || max_w == 0 || max_h == 0 {
             return None;
         }

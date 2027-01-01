@@ -136,7 +136,7 @@ fn codex_sandbox_policy(request: &HarnessRequest, sandbox: CodexSandboxMode) -> 
         }),
         CodexSandboxMode::WorkspaceWrite => json!({
             "type": "workspaceWrite",
-            "writableRoots": [codex_workspace_root(request).as_str()],
+            "writableRoots": codex_writable_roots(request),
             "networkAccess": false,
             "excludeTmpdirEnvVar": false,
             "excludeSlashTmp": false
@@ -149,6 +149,19 @@ fn codex_sandbox_policy(request: &HarnessRequest, sandbox: CodexSandboxMode) -> 
 
 pub(in crate::harness_adapters) fn codex_strict_output_schema(schema: &Value) -> Value {
     schema.clone()
+}
+
+fn codex_writable_roots(request: &HarnessRequest) -> Vec<String> {
+    let root = codex_workspace_root(request);
+    let mut roots = vec![root.as_str().to_owned()];
+    for extra in &request.execution.workspace.extra_writable_roots {
+        // Roots already covered by the primary writable root need no entry;
+        // keeping the list to the verified root preserves approval checks.
+        if !extra.starts_with(root) && !roots.contains(&extra.as_str().to_owned()) {
+            roots.push(extra.as_str().to_owned());
+        }
+    }
+    roots
 }
 
 pub(super) fn codex_workspace_root(request: &HarnessRequest) -> &Utf8Path {

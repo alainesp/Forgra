@@ -52,6 +52,8 @@ pub(crate) mod task_titles;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod tui;
+pub mod ui_preview_store;
+pub mod ui_preview_types;
 pub(crate) mod user_questions;
 mod workflow_steering;
 pub mod workflows;

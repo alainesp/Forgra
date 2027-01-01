@@ -145,3 +145,50 @@ fn global_defaults_preserve_full_access_and_danger_sandbox() {
     );
     assert_eq!(app.chat_default_mode_approval, ApprovalPolicy::FullAccess);
 }
+
+#[test]
+fn global_defaults_round_trip_ui_preview_role_and_inherit_implement_medium() {
+    let (_home, home) = temp_root();
+    let (_src, src) = temp_git_root();
+    let (_dst, dst) = temp_git_root();
+    write_forgra_config(
+        &src,
+        &json!({
+            "harness_profiles": {
+                "preview-profile": {"harness": "codex", "model": "gpt-preview", "effort": "high"}
+            },
+            "roles": {"ui_preview": "preview-profile"}
+        })
+        .to_string(),
+    );
+    let defaults_path = home.join(".forgra/defaults.json").into_std_path_buf();
+    assert!(crate::runtime_config::defaults::save(&src, &defaults_path, true).unwrap());
+    let text = fs::read_to_string(&defaults_path).unwrap();
+    assert!(text.contains("\"ui_preview\""), "{text}");
+
+    let app = TuiApp::new_with_defaults(dst.clone(), Some(defaults_path)).unwrap();
+    let profile = app.effective_role_profile(HarnessRole::UiPreview);
+    assert_eq!(profile.model.as_deref(), Some("gpt-preview"));
+    assert_eq!(profile.effort.as_deref(), Some("high"));
+
+    // Without persisted defaults, UI Preview inherits Implement (Medium).
+    let (_home2, home2) = temp_root();
+    let (_dst2, dst2) = temp_git_root();
+    write_forgra_config(
+        &dst2,
+        &json!({
+            "harness_profiles": {
+                "impl-profile": {"harness": "codex", "model": "gpt-impl", "effort": "medium"}
+            },
+            "roles": {"implement_medium": "impl-profile"}
+        })
+        .to_string(),
+    );
+    let app = TuiApp::new_with_defaults(
+        dst2,
+        Some(home2.join(".forgra/defaults.json").into_std_path_buf()),
+    )
+    .unwrap();
+    let inherited = app.effective_role_profile(HarnessRole::UiPreview);
+    assert_eq!(inherited.model.as_deref(), Some("gpt-impl"));
+}

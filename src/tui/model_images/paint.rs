@@ -194,6 +194,121 @@ impl Images {
         }
     }
 
+    /// Paint one image fitted into `area` (UI preview before/after panels).
+    /// Cache misses enqueue background work and render a placeholder; the UI
+    /// thread never touches disk. Clicks resolve through `hit()`/`press()`
+    /// to `Action::Open`, launching the external viewer off-thread.
+    pub fn paint_box(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        source: OriginalRef,
+        label: &str,
+    ) {
+        if area.is_empty() || frame.area().intersection(area) != area {
+            return;
+        }
+        let format = self.fill_format(area);
+        let key = Preview {
+            source: source.clone(),
+            format,
+        };
+        let index = Index {
+            scope: source.preview_scope(),
+            revision: 0,
+        };
+        let centered_text = |frame: &mut Frame<'_>, text: &str| {
+            let y = area.y + area.height / 2;
+            let row = Rect::new(area.x, y, area.width, 1);
+            let line = Line::from(text.to_owned());
+            let w = (line.width() as u16).min(area.width);
+            frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), row);
+            Rect::new(area.x + area.width.saturating_sub(w) / 2, y, w, 1)
+        };
+        let register_hit = |images: &mut Images,
+                            frame: &mut Frame<'_>,
+                            rect: Rect,
+                            action: Action,
+                            native: Option<(Preview, Arc<Prepared>)>| {
+            if rect.is_empty() {
+                return;
+            }
+            let buffer = frame.buffer_mut();
+            let cells = coordinates(rect).map(|pos| buffer[pos].clone()).collect();
+            images.graphics.hits.push(Hit {
+                target: Press {
+                    rect,
+                    area,
+                    top: 0,
+                    index: index.clone(),
+                    format,
+                    id: LabelId::Embedded(usize::MAX),
+                    action,
+                    dialog: false,
+                },
+                cells,
+                native,
+            });
+        };
+        if self.mode == ModelImages::Labels {
+            let text = format!("[ Open image in viewer ] {label}");
+            let rect = centered_text(frame, &text);
+            register_hit(self, frame, rect, Action::Open(source, None), None);
+            return;
+        }
+        self.queue.wanted.insert(Job::Preview(key.clone()));
+        if let Some(reason) = self.failures.get(&key).cloned() {
+            let text = format!("Image unavailable: {reason} (click to retry)");
+            let rect = centered_text(frame, &text);
+            register_hit(self, frame, rect, Action::Open(source, None), None);
+            return;
+        }
+        let Some(image) = self.cache.get(&key) else {
+            self.queue.request(Job::Preview(key.clone()), true);
+            let rect = centered_text(frame, "Loading image…");
+            register_hit(self, frame, rect, Action::Open(source, None), None);
+            return;
+        };
+        let Some(fit) = format.fit(image.dimensions) else {
+            let rect = centered_text(frame, "Loading image…");
+            register_hit(self, frame, rect, Action::Open(source, None), None);
+            return;
+        };
+        let fitted_w = fit.size.width.min(area.width);
+        let fitted_h = fit.size.height.min(area.height);
+        if fitted_w == 0 || fitted_h == 0 {
+            return;
+        }
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(fitted_w) / 2,
+            area.y + area.height.saturating_sub(fitted_h) / 2,
+            fitted_w,
+            fitted_h,
+        );
+        let cols = usize::from(fit.size.width);
+        let buffer = frame.buffer_mut();
+        for (x, y) in coordinates(rect) {
+            let offset = usize::from(y - rect.y) * cols + usize::from(x - rect.x);
+            if let Some(&([r, g, b], [br, bg, bb])) = image.blocks.get(offset) {
+                buffer[(x, y)]
+                    .set_char(if format.ascii { ' ' } else { '▀' })
+                    .set_fg(Color::Rgb(r, g, b))
+                    .set_bg(Color::Rgb(br, bg, bb));
+            }
+        }
+        let native =
+            (fitted_w == fit.size.width && fitted_h == fit.size.height && image.native.is_some())
+                .then(|| (key.clone(), Arc::clone(&image)));
+        let digest = image.digest.clone();
+        register_hit(
+            self,
+            frame,
+            rect,
+            Action::Open(source, Some(digest)),
+            native,
+        );
+    }
+
     // Draw blocks first. The final buffer tells us which cells an overlay,
     // pinned header or floating control actually covered, including split panes.
     pub fn finish(&mut self, frame: &mut Frame<'_>) {

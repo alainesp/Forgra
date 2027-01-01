@@ -347,6 +347,9 @@ pub struct HarnessExecutionWorkspace {
     pub acp_recovery: Option<crate::harness_adapters::AcpRecovery>,
     pub codex_process_owner: Option<Arc<CodexProcessOwner>>,
     pub workspace_writable_root: Option<Utf8PathBuf>,
+    /// Additional roots (e.g. a preview `images/` directory sibling to the
+    /// execution cwd) that must be writable alongside `workspace_writable_root`.
+    pub extra_writable_roots: Vec<Utf8PathBuf>,
     pub project_environment: ProjectCommandEnvironment,
     pub prompt_snapshot: Option<Box<PromptSnapshot>>,
 }
@@ -368,6 +371,7 @@ impl HarnessExecutionWorkspace {
             acp_recovery: None,
             codex_process_owner,
             workspace_writable_root,
+            extra_writable_roots: Vec::new(),
             project_environment,
             prompt_snapshot: None,
         }

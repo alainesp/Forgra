@@ -88,6 +88,12 @@ const STEP_PREVIEW_BUTTONS: [CompletionResultDialogButton; 2] = [
     CompletionResultDialogButton::OpenRun,
     CompletionResultDialogButton::Close,
 ];
+const STEP_PREVIEW_BUTTONS_WITH_PREVIEW: [CompletionResultDialogButton; 3] = [
+    CompletionResultDialogButton::OpenRun,
+    CompletionResultDialogButton::PreviewUi,
+    CompletionResultDialogButton::Close,
+];
+const STEP_PREVIEW_UI_LABEL: &str = "[ Preview UI ]";
 const ASK_RESULT_BUTTONS: [CompletionResultDialogButton; 3] = [
     CompletionResultDialogButton::OpenRun,
     CompletionResultDialogButton::Continue,
@@ -115,6 +121,31 @@ const APPROVAL_BUTTONS_WITH_VIEW_DIFFS_AND_RETRY: [ApprovalButton; 4] = [
 const APPROVAL_BUTTONS_WITH_VIEW_DIFFS: [ApprovalButton; 3] = [
     ApprovalButton::Continue,
     ApprovalButton::ViewDiffs,
+    ApprovalButton::Block,
+];
+const APPROVAL_PREVIEW_UI_LABEL: &str = "[ Preview UI ]";
+const APPROVAL_BUTTONS_WITH_PREVIEW_AND_RETRY: [ApprovalButton; 4] = [
+    ApprovalButton::Continue,
+    ApprovalButton::PreviewUi,
+    ApprovalButton::Retry,
+    ApprovalButton::Block,
+];
+const APPROVAL_BUTTONS_WITH_PREVIEW: [ApprovalButton; 3] = [
+    ApprovalButton::Continue,
+    ApprovalButton::PreviewUi,
+    ApprovalButton::Block,
+];
+const APPROVAL_BUTTONS_WITH_VIEW_DIFFS_PREVIEW_AND_RETRY: [ApprovalButton; 5] = [
+    ApprovalButton::Continue,
+    ApprovalButton::ViewDiffs,
+    ApprovalButton::PreviewUi,
+    ApprovalButton::Retry,
+    ApprovalButton::Block,
+];
+const APPROVAL_BUTTONS_WITH_VIEW_DIFFS_AND_PREVIEW: [ApprovalButton; 4] = [
+    ApprovalButton::Continue,
+    ApprovalButton::ViewDiffs,
+    ApprovalButton::PreviewUi,
     ApprovalButton::Block,
 ];
 
@@ -150,6 +181,7 @@ enum TaskStepDialogButtonAction {
     OpenQueue,
     Continue,
     OpenRun,
+    PreviewUi,
     Dismiss,
 }
 
@@ -206,11 +238,22 @@ impl TaskStepDialogKind {
 }
 
 impl CompletionResultDialog {
+    pub(in crate::tui) fn supports_preview_ui(&self) -> bool {
+        self.preview_available
+            && match &self.result {
+                CompletionResult::Implementation(result, _) => {
+                    !implementation_changed_files(result).is_empty()
+                }
+                CompletionResult::Review(..) => true,
+                _ => false,
+            }
+    }
+
     pub(super) fn queue_fix_origin(&self) -> Option<crate::diagnostic::Origin> {
         self.fix_origin.filter(|origin| origin.item.is_some())
     }
 
-    fn buttons(&self) -> &'static [CompletionResultDialogButton] {
+    pub(in crate::tui) fn buttons(&self) -> &'static [CompletionResultDialogButton] {
         use CompletionResultDialogButton::*;
         if self.fix_approval.is_some() {
             &[Close, ApproveFix]
@@ -220,6 +263,8 @@ impl CompletionResultDialog {
             &[Continue, Close]
         } else if self.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION {
             &[CompletionResultDialogButton::Close]
+        } else if self.origin.is_some() && self.supports_preview_ui() {
+            &STEP_PREVIEW_BUTTONS_WITH_PREVIEW
         } else if self.origin.is_some() {
             &STEP_PREVIEW_BUTTONS
         } else {
@@ -286,6 +331,7 @@ impl CompletionResultDialogButton {
     fn action(self) -> TaskStepDialogButtonAction {
         match self {
             Self::OpenRun => TaskStepDialogButtonAction::OpenRun,
+            Self::PreviewUi => TaskStepDialogButtonAction::PreviewUi,
             Self::ApproveFix => TaskStepDialogButtonAction::ApproveFix,
             Self::TryAgain => TaskStepDialogButtonAction::TryAgain,
             Self::OpenQueue => TaskStepDialogButtonAction::OpenQueue,
@@ -1113,6 +1159,15 @@ pub(in crate::tui) fn render_completion_result_dialog(
         _ if dialog.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION => {
             (&[COMPLETION_RESULT_CLOSE_LABEL], 0)
         }
+        47.. if preview && dialog.supports_preview_ui() => (
+            &[
+                STEP_PREVIEW_OPEN_LABEL,
+                STEP_PREVIEW_UI_LABEL,
+                COMPLETION_RESULT_CLOSE_LABEL,
+            ],
+            COMPLETION_RESULT_BUTTON_GAP.len() as u16,
+        ),
+        _ if preview && dialog.supports_preview_ui() => (&["Artifacts", "Preview", "Close"], 1),
         _ if preview => (
             &[STEP_PREVIEW_OPEN_LABEL, COMPLETION_RESULT_CLOSE_LABEL],
             COMPLETION_RESULT_BUTTON_GAP.len() as u16,
@@ -1163,6 +1218,11 @@ pub(in crate::tui) fn render_completion_result_dialog(
         |w| {
             let body_width = w.saturating_sub(2 + 2 * padding).max(1);
             let stacked = preview && body_width < row_width;
+            let extra_button_rows = if stacked {
+                labels.len().saturating_sub(1) as u16
+            } else {
+                0
+            };
             let body = completion_body(dialog, body_width, palette, icon_mode);
             let extra = images.as_ref().map_or(0, |images| {
                 images.result_space(
@@ -1175,11 +1235,11 @@ pub(in crate::tui) fn render_completion_result_dialog(
             });
             let layout = Reading {
                 rows: body.row_count() + extra,
-                chrome: 6 + u16::from(stacked),
+                chrome: 6 + extra_button_rows,
                 baseline: completion_result_popup_rect(
                     area,
                     w,
-                    body.row_count() + usize::from(stacked),
+                    body.row_count() + usize::from(extra_button_rows),
                     compact,
                 )
                 .height,
@@ -1198,10 +1258,15 @@ pub(in crate::tui) fn render_completion_result_dialog(
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     clear_surface(frame, popup, palette);
     let mut selection = selection;
+    let extra_button_rows = if stacked {
+        labels.len().saturating_sub(1) as u16
+    } else {
+        0
+    };
     let popup = if let CompletionResult::Plan(plan) = &dialog.result {
         let Some(lower) = plan.split(
             frame,
-            (popup, 7 + u16::from(stacked)),
+            (popup, 7 + extra_button_rows),
             &mut dialog.plan_reading,
             &mut selection,
             (palette, icon_mode),
@@ -1226,7 +1291,10 @@ pub(in crate::tui) fn render_completion_result_dialog(
     let button_y = if hide_buttons {
         inner.bottom()
     } else {
-        inner.bottom() - 1 - u16::from(stacked)
+        inner
+            .bottom()
+            .saturating_sub(1 + extra_button_rows)
+            .max(inner.y)
     };
     let body_height = if hide_buttons {
         inner.height
@@ -6599,6 +6667,17 @@ fn approval_question_supports_view_diffs(question: &UserQuestionDialog) -> bool 
     )
 }
 
+pub(super) fn approval_question_supports_preview_ui(question: &UserQuestionDialog) -> bool {
+    match (&question.presentation, question.checkpoint_body.as_ref()) {
+        (
+            UserQuestionPresentation::Checkpoint { .. },
+            Some(CheckpointBody::Implementation(result, _)),
+        ) => !implementation_changed_files(result).is_empty(),
+        (UserQuestionPresentation::ReviewApproval { .. }, Some(CheckpointBody::Review(_))) => true,
+        _ => false,
+    }
+}
+
 fn implementation_changed_files(result: &ImplementationResult) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut paths = Vec::new();
@@ -6645,6 +6724,7 @@ fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) 
         ApprovalButton::Continue if question.finish_without_patch => "[ Finish without patch ]",
         ApprovalButton::Continue => APPROVAL_CONTINUE_LABEL,
         ApprovalButton::ViewDiffs => APPROVAL_VIEW_DIFFS_LABEL,
+        ApprovalButton::PreviewUi => APPROVAL_PREVIEW_UI_LABEL,
         ApprovalButton::Retry if review_checklist(question).is_some() => "[ Rework ]",
         ApprovalButton::Block if review_checklist(question).is_some() => "[ Block ]",
         ApprovalButton::Retry => APPROVAL_RETRY_LABEL,
@@ -6666,7 +6746,7 @@ fn approval_question_display_text(question: &str) -> std::borrow::Cow<'_, str> {
 fn approval_button_base_style(button: ApprovalButton, palette: ThemePalette) -> Style {
     match button {
         ApprovalButton::Continue => primary_dialog_button_style(palette),
-        ApprovalButton::RunSubtasks | ApprovalButton::ViewDiffs => {
+        ApprovalButton::RunSubtasks | ApprovalButton::ViewDiffs | ApprovalButton::PreviewUi => {
             Style::default().fg(palette.accent)
         }
         ApprovalButton::Retry => Style::default().fg(palette.warning),
@@ -6948,6 +7028,8 @@ fn wrapped_approval_buttons(
         let label = approval_button_label(question, button);
         let label = if button == ApprovalButton::RunSubtasks && width < 48 {
             "Run subtasks"
+        } else if button == ApprovalButton::PreviewUi && width < 48 {
+            "Preview UI"
         } else {
             label
         };
@@ -8405,12 +8487,17 @@ fn approval_dialog_buttons_for_question(
     }
     match (
         approval_question_supports_view_diffs(question),
+        approval_question_supports_preview_ui(question),
         approval_presentation_supports_retry(&question.presentation),
     ) {
-        (true, true) => Some(&APPROVAL_BUTTONS_WITH_VIEW_DIFFS_AND_RETRY),
-        (true, false) => Some(&APPROVAL_BUTTONS_WITH_VIEW_DIFFS),
-        (false, true) => Some(&APPROVAL_BUTTONS_WITH_RETRY),
-        (false, false) => Some(&APPROVAL_BUTTONS_WITHOUT_RETRY),
+        (true, true, true) => Some(&APPROVAL_BUTTONS_WITH_VIEW_DIFFS_PREVIEW_AND_RETRY),
+        (true, true, false) => Some(&APPROVAL_BUTTONS_WITH_VIEW_DIFFS_AND_PREVIEW),
+        (true, false, true) => Some(&APPROVAL_BUTTONS_WITH_VIEW_DIFFS_AND_RETRY),
+        (true, false, false) => Some(&APPROVAL_BUTTONS_WITH_VIEW_DIFFS),
+        (false, true, true) => Some(&APPROVAL_BUTTONS_WITH_PREVIEW_AND_RETRY),
+        (false, true, false) => Some(&APPROVAL_BUTTONS_WITH_PREVIEW),
+        (false, false, true) => Some(&APPROVAL_BUTTONS_WITH_RETRY),
+        (false, false, false) => Some(&APPROVAL_BUTTONS_WITHOUT_RETRY),
     }
 }
 
@@ -9368,6 +9455,7 @@ impl TuiApp {
             (TaskStepDialogKind::StepFailure, TaskStepDialogButtonAction::Dismiss) => {
                 self.dismiss_step_failure_dialog();
             }
+            (TaskStepDialogKind::StepFailure, TaskStepDialogButtonAction::PreviewUi) => {}
             (_, TaskStepDialogButtonAction::ApproveFix) => {
                 if self.ensure_workspace_owner("approve Fix changes")
                     && let Some(sender) = self
@@ -9408,6 +9496,23 @@ impl TuiApp {
             }
             (TaskStepDialogKind::CompletionResult, TaskStepDialogButtonAction::OpenRun) => {
                 self.open_completion_result_dialog_run();
+            }
+            (TaskStepDialogKind::CompletionResult, TaskStepDialogButtonAction::PreviewUi) => {
+                if let Some(dialog) = self.pending_completion_result_dialog().cloned()
+                    && dialog.supports_preview_ui()
+                    && let Some(tx) = self.runtime_tx.clone()
+                    && let Some(destination) = self.capture_completion_preview_return(&dialog)
+                {
+                    let source = crate::ui_preview_store::UiPreviewSourceSpec::TaskStep {
+                        task_id: dialog.task_id,
+                        step_id: dialog.step_id.clone(),
+                        execution_sequence: dialog.execution,
+                        title_hint: dialog.step_id.clone(),
+                    };
+                    if self.launch_ui_preview(source, Some(Box::new(destination)), false, &tx) {
+                        self.dismiss_completion_result_dialog();
+                    }
+                }
             }
             (TaskStepDialogKind::CompletionResult, TaskStepDialogButtonAction::Dismiss) => {
                 self.dismiss_completion_result_dialog();
@@ -11776,6 +11881,7 @@ impl TuiApp {
         self.progress_dialog = None;
         self.command_palette = None;
         self.review_picker = None;
+        self.ui_preview_picker = None;
         self.branch_picker = None;
         self.project_picker = None;
         self.settings.popover = None;
@@ -13185,11 +13291,15 @@ impl TuiApp {
             return Ok(());
         }
         if button != ApprovalButton::ViewDiffs
+            && button != ApprovalButton::PreviewUi
             && !self.ensure_workspace_owner("answer task questions")
         {
             return Ok(());
         }
-        if button != ApprovalButton::ViewDiffs && !self.saved_question_is_current(question)? {
+        if button != ApprovalButton::ViewDiffs
+            && button != ApprovalButton::PreviewUi
+            && !self.saved_question_is_current(question)?
+        {
             return Ok(());
         }
         let key_id = user_question_key(question);
@@ -13290,6 +13400,34 @@ impl TuiApp {
                     Err(error) => {
                         self.error_message = Some(format!("{error:#}"));
                     }
+                }
+            }
+            ApprovalButton::PreviewUi => {
+                if !approval_question_supports_preview_ui(question) {
+                    self.status_message = Some("no UI changes are available to preview".to_owned());
+                    return Ok(());
+                }
+                let Some(destination) = self.capture_approval_preview_return(question) else {
+                    self.error_message = Some("UI preview is unavailable for this dialog".into());
+                    return Ok(());
+                };
+                let task_id = question.task_id;
+                let step_id = match &question.presentation {
+                    UserQuestionPresentation::Checkpoint { step } => step.clone(),
+                    _ => question.step_id.clone(),
+                };
+                let execution_sequence = self
+                    .recent_task(task_id)
+                    .and_then(|run| run.metadata.latest_step_execution(&step_id))
+                    .map(|exec| exec.sequence);
+                let source = crate::ui_preview_store::UiPreviewSourceSpec::TaskStep {
+                    task_id,
+                    step_id: step_id.clone(),
+                    execution_sequence,
+                    title_hint: step_id,
+                };
+                if self.launch_ui_preview(source, Some(Box::new(destination)), false, app_tx) {
+                    self.dismiss_user_question_dialog(question);
                 }
             }
             ApprovalButton::Retry => {

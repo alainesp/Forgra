@@ -49,6 +49,8 @@ Use these entrypoints to find the owner of a change.
 | User questions and launch manifests | `src/user_questions.rs`, `src/launch_manifest.rs` |
 | Test and review rework | `src/task_tests.rs` owns test-failure recovery and the queue calls it directly. `src/task_runner.rs` owns review rework. Both use `src/artifacts/rework.rs` through the artifacts facade to reset the implementation step and its descendants. |
 | Artifacts and delivery state | `src/artifacts.rs`, `src/artifacts/records.rs` for numbered histories, `src/artifacts/store.rs` for execution paths and handoffs, `src/task_delivery.rs`. `src/task_runner/blocked_worktree.rs` coordinates capture and restore through `src/git/recovery.rs`. |
+| UI preview store and types | `src/ui_preview_store.rs` owns isolated `before/`/`after/` worktree preparation, image ingestion, cache lookup, and bounded retention under `.forgra/ui-previews/`; `src/ui_preview_types.rs` defines the `tui.ui_preview` structured-output contract. |
+| UI preview TUI | `src/tui/ui_preview.rs` owns the standalone background preview job, the `/preview-ui-changes` picker, and the `UiPreview` master-detail tab. |
 | Git isolation and queue delivery | `src/git.rs` exposes the working-directory mapping in `src/git/task_cwd.rs` for both task execution and queue rehearsals. `src/queue.rs` owns delivery. |
 | Trackers and GitHub code hosting | `src/connectors.rs`, `src/connectors/`, `src/github.rs` |
 | Automation operator and trigger placeholders | `src/automation.rs` exposes the operator. `src/automation/operator.rs` drives cycles and `src/automation/launch.rs` checks new and recovered launches. `src/automation/types.rs` defines the trigger placeholders used by the prompt catalog. |

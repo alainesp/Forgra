@@ -163,8 +163,14 @@ impl TuiApp {
         role == HarnessRole::Explain && !self.forgra_config.roles.contains_key(&role)
     }
 
+    /// Unconfigured UI Preview inherits Implement (Medium) in memory until
+    /// the first Settings edit persists `ui_preview` independently.
+    pub(super) fn follows_implement_medium(&self, role: HarnessRole) -> bool {
+        role == HarnessRole::UiPreview && !self.forgra_config.roles.contains_key(&role)
+    }
+
     pub(super) fn settings_edit_profile(&self, role: HarnessRole) -> HarnessProfile {
-        if self.follows_ask(role) {
+        if self.follows_ask(role) || self.follows_implement_medium(role) {
             return self.effective_role_profile(role);
         }
         profile_for_role_or_default(&self.forgra_config, role)

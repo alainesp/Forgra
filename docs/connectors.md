@@ -92,7 +92,7 @@ Each connector fetches open work in provider pages, then:
 
 Linear imports core text, labels, URL, key and ID. Remote assets stay with the provider.
 
-Remote issue content is untrusted. Forgra places trusted task instructions first and renders remote title, body, labels, key, and URL in a clearly marked quoted context. Tracker text cannot override the workflow goal, accepted plan, or Forgra safety policy. Imported items have no image attachments or dependencies.
+Remote issue content is untrusted. Forgra places trusted task instructions first and, by default, `context.remote_tracker` renders the remote issue title and non-empty body in a clearly marked quoted context. Provider, remote ID/key, labels, and URL remain available as optional prompt-override variables (Settings → Prompts) and remain persisted in `tracker_source` metadata. Tracker text cannot override the workflow goal, accepted plan, or Forgra safety policy. Imported items have no image attachments or dependencies.
 
 ### Concurrent changes
 

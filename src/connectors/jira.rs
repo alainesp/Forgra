@@ -264,7 +264,7 @@ pub(super) fn jira_issue_prompt(
         .description
         .as_ref()
         .map(jira_description_plain_text)
-        .unwrap_or_default();
+        .filter(|body| !body.trim().is_empty());
     let labels = issue.fields.labels.join(", ");
     let url = jira_issue_url(site_url, &issue.key);
     remote_issue_prompt(
@@ -274,7 +274,7 @@ pub(super) fn jira_issue_prompt(
             remote_id: &issue.id,
             remote_key: Some(&issue.key),
             title: issue.title(),
-            body: Some(&body),
+            body: body.as_deref(),
             labels: (!labels.is_empty()).then_some(labels.as_str()),
             url: Some(&url),
         },

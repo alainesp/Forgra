@@ -1,3 +1,5 @@
+use crate::tui::app::TrackerSyncFeedback;
+
 use super::*;
 use SettingsAction::{
     GitHubAutoStartLabel, GitHubCreateLabels, GitHubDefaultWorkflow, GitHubEnabled, GitHubPrBase,
@@ -274,6 +276,39 @@ impl TuiApp {
             lines.extend(soft_wrap_line(&Line::from(value), area.width));
         }
         lines.extend(soft_wrap_line(&Line::from(control.help), area.width));
+        let sync_alert = match (&self.github_sync_warning, &self.github_sync_feedback) {
+            (Some(warning), Some(TrackerSyncFeedback::Failed(_))) => Some((warning.as_str(), true)),
+            (Some(warning), _) => Some((warning.as_str(), false)),
+            (None, Some(TrackerSyncFeedback::Failed(text))) => Some((text.as_str(), true)),
+            (None, Some(TrackerSyncFeedback::Warning(text))) => Some((text.as_str(), false)),
+            _ => None,
+        };
+        if let Some((text, failed)) = sync_alert {
+            let (prefix, color) = if failed {
+                ("Sync error:", self.palette.error)
+            } else {
+                ("Sync warning:", self.palette.warning)
+            };
+            let labelled = if text.starts_with(prefix) {
+                text.to_owned()
+            } else {
+                format!("{prefix} {text}")
+            };
+            lines.extend(soft_wrap_line(
+                &Line::styled(labelled, Style::default().fg(color)),
+                area.width,
+            ));
+        } else if control.action == GitHubSyncNow
+            && let Some(TrackerSyncFeedback::Success(summary)) = &self.github_sync_feedback
+        {
+            lines.extend(soft_wrap_line(
+                &Line::styled(
+                    format!("Last sync: {summary}"),
+                    Style::default().fg(self.palette.success),
+                ),
+                area.width,
+            ));
+        }
         // Reserve a hint row and give the list any space left after wrapping.
         let visible = height.saturating_sub(lines.len() + 1).clamp(1, rows.len());
         // Keep the group title in view when returning to its first control.

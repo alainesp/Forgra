@@ -1,4 +1,4 @@
-use super::app::PendingFinish;
+use super::app::{PendingFinish, TrackerSyncFeedback};
 use super::*;
 
 pub(super) struct ChatHistoryResult {
@@ -250,8 +250,51 @@ pub(super) enum TuiRefreshMessage {
 
 pub(super) enum TuiBacklogMessage {
     GitHubSync {
+        manual: bool,
         result: Result<crate::connectors::ConnectorsSyncReport, String>,
     },
+}
+
+fn normalize_sync_message(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn join_normalized_messages(items: &[String]) -> Option<String> {
+    let parts: Vec<String> = items
+        .iter()
+        .map(|item| normalize_sync_message(item))
+        .filter(|item| !item.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+fn tracker_sync_failure_detail(report: &crate::connectors::ConnectorsSyncReport) -> String {
+    if let Some(warnings) = join_normalized_messages(&report.warnings) {
+        return warnings;
+    }
+    let parts: Vec<String> = report
+        .reports
+        .iter()
+        .filter(|entry| entry.enabled && entry.status == "failed")
+        .map(|entry| {
+            let error = entry
+                .error
+                .as_deref()
+                .map(normalize_sync_message)
+                .filter(|error| !error.is_empty())
+                .unwrap_or_else(|| "unknown error".to_owned());
+            format!(
+                "connector '{}' ({}) failed: {error}",
+                entry.connector_id,
+                entry.provider.id()
+            )
+        })
+        .collect();
+    if parts.is_empty() {
+        "unknown error".to_owned()
+    } else {
+        parts.join("; ")
+    }
 }
 
 pub(super) enum TuiOnboardingMessage {
@@ -1507,30 +1550,104 @@ impl TuiApp {
 
     fn handle_backlog_message(&mut self, message: TuiBacklogMessage) {
         match message {
-            TuiBacklogMessage::GitHubSync { result } => {
+            TuiBacklogMessage::GitHubSync { manual, result } => {
                 self.github_sync_pending = false;
+                if manual {
+                    self.dismissed_warnings.remove(&WarningSource::TrackerSync);
+                }
                 match result {
                     Ok(report) => {
-                        self.enqueue_connector_auto_started_tasks(&report.auto_started_tasks());
                         let totals = report.totals();
-                        self.github_sync_warning = if report.warnings.is_empty() {
-                            None
-                        } else {
-                            Some(report.warnings.join("; "))
-                        };
-                        self.status_message = Some(format!(
-                            "tracker sync: {} imported, {} updated, {} auto-started, {} failed",
-                            totals.imported, totals.updated, totals.auto_started, totals.failed
-                        ));
+                        let enabled_count =
+                            report.reports.iter().filter(|entry| entry.enabled).count();
+                        let succeeded = enabled_count.saturating_sub(totals.failed);
+                        let all_enabled_failed =
+                            enabled_count > 0 && totals.failed >= enabled_count;
+                        let total_failure = report.status == "failed" || all_enabled_failed;
+                        if !total_failure {
+                            self.enqueue_connector_auto_started_tasks(&report.auto_started_tasks());
+                        }
                         self.request_workflow_refresh(true);
+                        let summary = format!(
+                            "{} imported, {} updated, {} auto-started",
+                            totals.imported, totals.updated, totals.auto_started
+                        );
+                        if total_failure {
+                            let detail = tracker_sync_failure_detail(&report);
+                            self.set_tracker_sync_failure(
+                                manual,
+                                format!("tracker sync failed: {detail}"),
+                            );
+                        } else if totals.failed > 0 {
+                            let detail = tracker_sync_failure_detail(&report);
+                            self.set_tracker_sync_failure(
+                                manual,
+                                format!(
+                                    "tracker sync: {succeeded} ok ({summary}), {} failed: {detail}",
+                                    totals.failed
+                                ),
+                            );
+                        } else if let Some(warnings) = join_normalized_messages(&report.warnings) {
+                            let detail =
+                                format!("tracker sync ({summary}) with warnings: {warnings}");
+                            self.github_sync_warning = Some(detail.clone());
+                            self.github_sync_feedback = Some(TrackerSyncFeedback::Warning(detail));
+                            self.clear_stale_tracker_sync_error();
+                            self.clear_stale_tracker_sync_status(manual);
+                        } else {
+                            self.github_sync_warning = None;
+                            self.clear_stale_tracker_sync_error();
+                            self.github_sync_feedback =
+                                Some(TrackerSyncFeedback::Success(summary.clone()));
+                            let status = format!("tracker sync: {summary}");
+                            self.status_message = Some(status.clone());
+                            self.last_tracker_sync_status = Some(status);
+                        }
                     }
                     Err(error) => {
-                        self.github_sync_warning = Some(error.clone());
-                        self.error_message = Some(format!("tracker sync failed: {error}"));
+                        let detail = normalize_sync_message(&error);
+                        let detail = if detail.is_empty() {
+                            "unknown error"
+                        } else {
+                            detail.as_str()
+                        };
+                        self.set_tracker_sync_failure(
+                            manual,
+                            format!("tracker sync failed: {detail}"),
+                        );
                     }
                 }
             }
         }
+    }
+
+    fn set_tracker_sync_failure(&mut self, manual: bool, message: String) {
+        self.github_sync_warning = Some(message.clone());
+        self.github_sync_feedback = Some(TrackerSyncFeedback::Failed(message.clone()));
+        self.error_message = Some(message.clone());
+        self.error_message_deadline = None;
+        self.last_tracker_sync_error = Some(message);
+        self.clear_stale_tracker_sync_status(manual);
+    }
+
+    fn clear_stale_tracker_sync_error(&mut self) {
+        if self.last_tracker_sync_error.is_some() {
+            if self.error_message == self.last_tracker_sync_error {
+                self.error_message = None;
+                self.error_message_deadline = None;
+            }
+            self.last_tracker_sync_error = None;
+        }
+    }
+
+    fn clear_stale_tracker_sync_status(&mut self, manual: bool) {
+        if manual
+            || (self.last_tracker_sync_status.is_some()
+                && self.status_message == self.last_tracker_sync_status)
+        {
+            self.status_message = None;
+        }
+        self.last_tracker_sync_status = None;
     }
 
     fn handle_onboarding_message(&mut self, message: TuiOnboardingMessage) {

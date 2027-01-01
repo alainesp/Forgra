@@ -858,6 +858,10 @@ impl TuiApp {
         {
             return false;
         }
+        let manual = connector_ids.is_none();
+        if manual {
+            self.dismissed_warnings.remove(&WarningSource::TrackerSync);
+        }
         self.github_sync_pending = true;
         let base = self.state_dir.clone();
         let tx = app_tx.clone();
@@ -882,6 +886,7 @@ impl TuiApp {
             .map_err(|error| format!("{error:#}"))
             .and_then(|result| result);
             let _ = tx.send(TuiMessage::Backlog(TuiBacklogMessage::GitHubSync {
+                manual,
                 result,
             }));
         });

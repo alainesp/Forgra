@@ -1,6 +1,6 @@
 use std::fmt;
 use std::future;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process::{Child as StdChild, Command as StdCommand, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -17,6 +17,7 @@ pub(crate) const VSWHERE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const VSDEVCMD_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const REMOTE_GIT_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const GITHUB_CLI_TIMEOUT: Duration = Duration::from_secs(60);
 const KILLED_BLOCKING_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const KILLED_PROCESS_GROUP_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -99,6 +100,57 @@ pub(crate) fn run_blocking_command_with_stdin(
     wait_for_blocking_output(child, process_tree, label, options)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoundedCommandOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stderr_truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutputLimits {
+    pub max_stdout_bytes: usize,
+    pub max_stderr_bytes: usize,
+}
+
+/// Run a command with optional piped stdin bytes and bounded stdout/stderr
+/// collection. Stdout beyond `max_stdout_bytes` is drained but reported as an
+/// error; stderr beyond `max_stderr_bytes` is drained and truncated.
+pub(crate) fn run_blocking_command_with_input(
+    mut command: StdCommand,
+    label: impl Into<String>,
+    options: ProcessOptions<StdInstant>,
+    stdin_bytes: Option<&[u8]>,
+    limits: OutputLimits,
+) -> Result<BoundedCommandOutput> {
+    let label = label.into();
+    let stdin_stdio = if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    configure_blocking_command(&mut command, options.termination, stdin_stdio);
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("running {label}"))?;
+    let process_tree = BlockingProcessTree::attach(&child, &label, options.termination);
+    if let Some(bytes) = stdin_bytes
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let bytes = bytes.to_vec();
+        thread::spawn(move || {
+            if let Err(error) = stdin.write_all(&bytes)
+                && error.kind() != io::ErrorKind::BrokenPipe
+            {
+                tracing::debug!(error = %error, "writing child stdin failed");
+            }
+            drop(stdin);
+        });
+    }
+    wait_for_blocking_output_inner(child, process_tree, label, options, Some(limits))
+}
+
 /// Keep the pipe exchange off the waiting thread so blocked reads and writes
 /// share the process tree's deadline. A nonzero exit lets callers fall back
 /// when the installed executable doesn't support the requested protocol.
@@ -141,12 +193,28 @@ pub(crate) fn run_interactive<T: Send + 'static>(
 }
 
 fn wait_for_blocking_output(
+    child: StdChild,
+    process_tree: BlockingProcessTree,
+    label: String,
+    options: ProcessOptions<StdInstant>,
+) -> Result<Output> {
+    let output = wait_for_blocking_output_inner(child, process_tree, label, options, None)?;
+    Ok(Output {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
+}
+
+fn wait_for_blocking_output_inner(
     mut child: StdChild,
     mut process_tree: BlockingProcessTree,
     label: String,
     options: ProcessOptions<StdInstant>,
-) -> Result<Output> {
-    let mut readers = BlockingOutputReaders::spawn(child.stdout.take(), child.stderr.take());
+    limits: Option<OutputLimits>,
+) -> Result<BoundedCommandOutput> {
+    let mut readers =
+        BlockingOutputReaders::spawn(child.stdout.take(), child.stderr.take(), limits);
     let mut backoff = Duration::from_micros(250);
 
     let status = loop {
@@ -173,11 +241,13 @@ fn wait_for_blocking_output(
             .with_context(|| format!("waiting for {label}"))?;
     };
 
-    let (stdout, stderr) = readers.read_after_exit(&label, options.deadline, options.timeout)?;
-    Ok(Output {
+    let (stdout, stderr, stderr_truncated) =
+        readers.read_after_exit(&label, options.deadline, options.timeout, limits)?;
+    Ok(BoundedCommandOutput {
         status,
         stdout,
         stderr,
+        stderr_truncated,
     })
 }
 
@@ -339,20 +409,32 @@ pub(crate) fn configure_async_process_group(
 ) {
 }
 
+#[derive(Default)]
+struct StreamOutput {
+    data: Vec<u8>,
+    truncated: bool,
+}
+
 struct BlockingOutputReaders {
-    stdout: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
-    stderr: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    stdout: Option<mpsc::Receiver<io::Result<StreamOutput>>>,
+    stderr: Option<mpsc::Receiver<io::Result<StreamOutput>>>,
 }
 
 impl BlockingOutputReaders {
-    fn spawn<Stdout, Stderr>(stdout: Option<Stdout>, stderr: Option<Stderr>) -> Self
+    fn spawn<Stdout, Stderr>(
+        stdout: Option<Stdout>,
+        stderr: Option<Stderr>,
+        limits: Option<OutputLimits>,
+    ) -> Self
     where
         Stdout: Read + Send + 'static,
         Stderr: Read + Send + 'static,
     {
         Self {
-            stdout: stdout.map(spawn_blocking_reader),
-            stderr: stderr.map(spawn_blocking_reader),
+            stdout: stdout
+                .map(|reader| spawn_blocking_reader(reader, limits.map(|l| l.max_stdout_bytes))),
+            stderr: stderr
+                .map(|reader| spawn_blocking_reader(reader, limits.map(|l| l.max_stderr_bytes))),
         }
     }
 
@@ -361,7 +443,8 @@ impl BlockingOutputReaders {
         label: &str,
         deadline: StdInstant,
         timeout: Duration,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        limits: Option<OutputLimits>,
+    ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
         let stdout = read_blocking_stream(
             self.stdout.take(),
             &mut self.stderr,
@@ -369,6 +452,14 @@ impl BlockingOutputReaders {
             deadline,
             timeout,
         )?;
+        if let Some(limits) = limits
+            && stdout.truncated
+        {
+            return Err(anyhow!(
+                "reading {label} stdout exceeded {} byte limit",
+                limits.max_stdout_bytes
+            ));
+        }
         let mut no_rx = None;
         let stderr =
             match read_blocking_stream(self.stderr.take(), &mut no_rx, label, deadline, timeout) {
@@ -378,52 +469,86 @@ impl BlockingOutputReaders {
                     return Err(BoundedProcessTimeout::new(
                         timeout_error.label,
                         timeout_error.timeout,
-                        stdout,
+                        stdout.data,
                         timeout_error.stderr,
                     )
                     .into());
                 }
             };
-        Ok((stdout, stderr))
+        Ok((stdout.data, stderr.data, stderr.truncated))
     }
 
     fn collect_after_termination(&mut self, termination: ProcessTermination) -> (Vec<u8>, Vec<u8>) {
         if termination.should_wait_for_output_after_termination() {
             (
-                collect_killed_blocking_stream(&self.stdout),
-                collect_killed_blocking_stream(&self.stderr),
+                collect_killed_blocking_stream(&self.stdout).data,
+                collect_killed_blocking_stream(&self.stderr).data,
             )
         } else {
             (
-                try_collect_blocking_stream(&self.stdout),
-                try_collect_blocking_stream(&self.stderr),
+                try_collect_blocking_stream(&self.stdout).data,
+                try_collect_blocking_stream(&self.stderr).data,
             )
         }
     }
 }
 
-fn spawn_blocking_reader<R>(mut reader: R) -> mpsc::Receiver<io::Result<Vec<u8>>>
+fn spawn_blocking_reader<R>(
+    mut reader: R,
+    max_bytes: Option<usize>,
+) -> mpsc::Receiver<io::Result<StreamOutput>>
 where
     R: Read + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut output = Vec::new();
-        let result = reader.read_to_end(&mut output).map(|_| output);
+        let result = match max_bytes {
+            None => {
+                let mut data = Vec::new();
+                reader.read_to_end(&mut data).map(|_| StreamOutput {
+                    data,
+                    truncated: false,
+                })
+            }
+            Some(max_bytes) => {
+                let mut data = Vec::new();
+                let mut truncated = false;
+                let mut buffer = [0_u8; 8192];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break Ok(StreamOutput { data, truncated }),
+                        Ok(read) => {
+                            let chunk = &buffer[..read];
+                            if data.len() < max_bytes {
+                                let take = (max_bytes - data.len()).min(chunk.len());
+                                data.extend_from_slice(&chunk[..take]);
+                                if take < chunk.len() {
+                                    truncated = true;
+                                }
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => break Err(error),
+                    }
+                }
+            }
+        };
         let _ = tx.send(result);
     });
     rx
 }
 
 fn read_blocking_stream(
-    rx: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
-    other_rx: &mut Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    rx: Option<mpsc::Receiver<io::Result<StreamOutput>>>,
+    other_rx: &mut Option<mpsc::Receiver<io::Result<StreamOutput>>>,
     label: &str,
     deadline: StdInstant,
     timeout: Duration,
-) -> Result<Vec<u8>> {
+) -> Result<StreamOutput> {
     let Some(rx) = rx else {
-        return Ok(Vec::new());
+        return Ok(StreamOutput::default());
     };
     let remaining = deadline.saturating_duration_since(StdInstant::now());
     match rx.recv_timeout(remaining) {
@@ -431,26 +556,30 @@ fn read_blocking_stream(
         Ok(Err(error)) => Err(error).with_context(|| format!("reading {label} output")),
         Err(mpsc::RecvTimeoutError::Timeout) => {
             let stderr = try_collect_blocking_stream(other_rx);
-            Err(BoundedProcessTimeout::new(label, timeout, Vec::new(), stderr).into())
+            Err(BoundedProcessTimeout::new(label, timeout, Vec::new(), stderr.data).into())
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!("reading {label} output failed")),
     }
 }
 
-fn try_collect_blocking_stream(rx: &Option<mpsc::Receiver<io::Result<Vec<u8>>>>) -> Vec<u8> {
+fn try_collect_blocking_stream(
+    rx: &Option<mpsc::Receiver<io::Result<StreamOutput>>>,
+) -> StreamOutput {
     match rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
         Some(Ok(output)) => output,
-        _ => Vec::new(),
+        _ => StreamOutput::default(),
     }
 }
 
-fn collect_killed_blocking_stream(rx: &Option<mpsc::Receiver<io::Result<Vec<u8>>>>) -> Vec<u8> {
+fn collect_killed_blocking_stream(
+    rx: &Option<mpsc::Receiver<io::Result<StreamOutput>>>,
+) -> StreamOutput {
     match rx
         .as_ref()
         .and_then(|rx| rx.recv_timeout(KILLED_BLOCKING_OUTPUT_DRAIN_TIMEOUT).ok())
     {
         Some(Ok(output)) => output,
-        _ => Vec::new(),
+        _ => StreamOutput::default(),
     }
 }
 
@@ -1271,7 +1400,7 @@ mod tests {
         let mut child = command.spawn().expect("spawn parent helper");
         let tree = BlockingProcessTree::attach(&child, label, termination);
         // The descendant inherits stdout. Its write handle keeps the pipe open while it lives.
-        let stdout = spawn_blocking_reader(child.stdout.take().unwrap());
+        let stdout = spawn_blocking_reader(child.stdout.take().unwrap(), None);
         wait_for_path(&ready_path);
 
         let error = wait_for_blocking_output(
@@ -1460,6 +1589,147 @@ mod tests {
             },
         );
         assert!(result.unwrap_err().is::<BoundedProcessTimeout>());
+    }
+
+    fn bounded_input_options(timeout: Duration) -> ProcessOptions<StdInstant> {
+        ProcessOptions {
+            deadline: StdInstant::now() + timeout,
+            timeout,
+            termination: ProcessTermination::ProcessTree,
+        }
+    }
+
+    fn fake_gh_bounded_command(
+        script: serde_json::Value,
+    ) -> (
+        crate::test_support::TestTempDir,
+        std::path::PathBuf,
+        StdCommand,
+    ) {
+        let (temp, exe) = crate::test_support::gh_fixture().unwrap();
+        std::fs::write(
+            crate::test_support::gh_script_path(&exe),
+            serde_json::to_string_pretty(&script).unwrap(),
+        )
+        .unwrap();
+        let command = StdCommand::new(&exe);
+        (temp, exe, command)
+    }
+
+    #[test]
+    fn input_pipes_stdin_bytes_to_child() {
+        let (_temp, exe, command) = fake_gh_bounded_command(serde_json::json!({
+            "responses": [{"status": 0, "stdout": "ok", "stderr": ""}]
+        }));
+
+        let output = run_blocking_command_with_input(
+            command,
+            "stdin pipe test",
+            bounded_input_options(Duration::from_secs(5)),
+            Some(b"hello bounded stdin"),
+            OutputLimits {
+                max_stdout_bytes: 1024 * 1024,
+                max_stderr_bytes: 8 * 1024,
+            },
+        )
+        .expect("command should succeed");
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ok");
+        let requests = std::fs::read_to_string(crate::test_support::gh_requests_path(&exe))
+            .expect("fake child should record its invocation");
+        let request: serde_json::Value =
+            serde_json::from_str(requests.lines().next().unwrap()).unwrap();
+        assert_eq!(request["stdin"], serde_json::json!("hello bounded stdin"));
+    }
+
+    #[test]
+    fn input_early_child_exit_ignores_broken_pipe() {
+        let output = run_blocking_command_with_input(
+            blocking_shell_command(output_script()),
+            "early exit stdin test",
+            bounded_input_options(Duration::from_secs(5)),
+            Some(&vec![b'x'; 2 * 1024 * 1024]),
+            OutputLimits {
+                max_stdout_bytes: 1024 * 1024,
+                max_stderr_bytes: 8 * 1024,
+            },
+        )
+        .expect("early child exit should not fail stdin writing");
+
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(STDOUT_MARKER));
+    }
+
+    #[test]
+    fn input_stdout_limit_is_an_error() {
+        let (_temp, _exe, command) = fake_gh_bounded_command(serde_json::json!({
+            "responses": [{
+                "status": 0,
+                "stdout": "x".repeat(10_000),
+                "stderr": "",
+            }]
+        }));
+
+        let error = run_blocking_command_with_input(
+            command,
+            "stdout limit test",
+            bounded_input_options(Duration::from_secs(5)),
+            None,
+            OutputLimits {
+                max_stdout_bytes: 1024,
+                max_stderr_bytes: 8 * 1024,
+            },
+        )
+        .expect_err("oversized stdout should fail");
+
+        let message = format!("{error:#}");
+        assert!(message.contains("exceeded 1024 byte limit"), "{message}");
+    }
+
+    #[test]
+    fn input_stderr_is_truncated_without_blocking() {
+        let (_temp, _exe, command) = fake_gh_bounded_command(serde_json::json!({
+            "responses": [{
+                "status": 0,
+                "stdout": "done",
+                "stderr": "y".repeat(10_000),
+            }]
+        }));
+
+        let output = run_blocking_command_with_input(
+            command,
+            "stderr truncation test",
+            bounded_input_options(Duration::from_secs(5)),
+            None,
+            OutputLimits {
+                max_stdout_bytes: 1024 * 1024,
+                max_stderr_bytes: 1024,
+            },
+        )
+        .expect("command should succeed despite oversized stderr");
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"done");
+        assert_eq!(output.stderr.len(), 1024);
+        assert!(output.stderr_truncated);
+    }
+
+    #[test]
+    fn input_timeout_terminates_child() {
+        let error = run_blocking_command_with_input(
+            blocking_shell_command(wait_script()),
+            "bounded input timeout test",
+            bounded_input_options(Duration::from_millis(200)),
+            None,
+            OutputLimits {
+                max_stdout_bytes: 1024,
+                max_stderr_bytes: 1024,
+            },
+        )
+        .expect_err("command should time out");
+
+        assert!(error.is::<BoundedProcessTimeout>(), "error was {error:#}");
     }
 
     fn blocking_shell_command(script: &str) -> StdCommand {

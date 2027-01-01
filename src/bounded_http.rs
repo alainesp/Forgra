@@ -51,11 +51,6 @@ impl Default for BoundedHttpConfig {
     }
 }
 
-pub(crate) struct BoundedHttpResponse {
-    pub text: String,
-    pub headers: HeaderMap,
-}
-
 pub(crate) fn blocking_client_builder() -> ClientBuilder {
     blocking_client_builder_with_config(BoundedHttpConfig::default())
 }
@@ -66,6 +61,7 @@ fn blocking_client_builder_with_config(config: BoundedHttpConfig) -> ClientBuild
         .timeout(config.request_timeout)
 }
 
+#[cfg(test)]
 pub(crate) fn send_json<T, F>(
     build_request: F,
     label: &str,
@@ -96,7 +92,7 @@ where
 }
 
 fn send_text_with_config<F>(
-    build_request: F,
+    mut build_request: F,
     label: &str,
     retry_policy: HttpRetryPolicy,
     config: BoundedHttpConfig,
@@ -104,40 +100,11 @@ fn send_text_with_config<F>(
 where
     F: FnMut() -> RequestBuilder,
 {
-    send_response_with_config(build_request, label, retry_policy, config)
-        .map(|response| response.text)
-}
-
-pub(crate) fn send_response<F>(
-    build_request: F,
-    label: &str,
-    retry_policy: HttpRetryPolicy,
-) -> Result<BoundedHttpResponse>
-where
-    F: FnMut() -> RequestBuilder,
-{
-    send_response_with_config(
-        build_request,
-        label,
-        retry_policy,
-        BoundedHttpConfig::default(),
-    )
-}
-
-fn send_response_with_config<F>(
-    mut build_request: F,
-    label: &str,
-    retry_policy: HttpRetryPolicy,
-    config: BoundedHttpConfig,
-) -> Result<BoundedHttpResponse>
-where
-    F: FnMut() -> RequestBuilder,
-{
     let attempts = config.attempts.max(1);
     let mut backoff = config.initial_backoff;
     for attempt in 1..=attempts {
-        match send_response_once(build_request(), label, config) {
-            Ok(response) => return Ok(response),
+        match send_text_once(build_request(), label, config) {
+            Ok(text) => return Ok(text),
             Err(error) => {
                 if retry_policy != HttpRetryPolicy::Idempotent || attempt == attempts {
                     return Err(error);
@@ -152,11 +119,11 @@ where
     unreachable!("attempt loop always returns")
 }
 
-fn send_response_once(
+fn send_text_once(
     request: RequestBuilder,
     label: &str,
     config: BoundedHttpConfig,
-) -> Result<BoundedHttpResponse> {
+) -> Result<String> {
     let deadline = Instant::now() + config.request_timeout;
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_label = label.to_owned();
@@ -212,10 +179,7 @@ fn send_response_once(
                 .and_then(|value| parse_retry_after(value, config.max_retry_after)),
         });
     }
-    Ok(BoundedHttpResponse {
-        text,
-        headers: response_head.headers,
-    })
+    Ok(text)
 }
 
 enum HttpAttemptEvent {

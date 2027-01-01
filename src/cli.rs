@@ -23,7 +23,7 @@ use crate::git::{
     GitRepo, PooledWorktreeSlotInventory, WorktreeInventory, WorktreePruneReport,
     WorktreeSlotStatus, discover_forgra_state_root,
 };
-use crate::github::{RestGitHubClient, create_issue_from_backlog_item, sync_issues};
+use crate::github::{create_issue_from_backlog_item, real_github_api, sync_issues};
 use crate::harness_adapters::HarnessAdapterMap;
 use crate::labels::{
     add_labels, clear_labels, display_labels, normalize_labels, remove_labels, set_labels,
@@ -688,8 +688,8 @@ fn run_github_command(command: GithubCommand) -> Result<()> {
         }
         GithubCommand::Issue { command } => match command {
             GithubIssueCommand::Create(args) => {
-                let client = RestGitHubClient::from_env()?;
-                let link = create_issue_from_backlog_item(&base, args.backlog_id, &client)?;
+                let api = real_github_api()?;
+                let link = create_issue_from_backlog_item(&base, args.backlog_id, api.as_ref())?;
                 print_value_or_text(args.json, &link, || {
                     format!(
                         "created GitHub issue #{} {}",

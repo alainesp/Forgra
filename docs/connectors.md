@@ -43,10 +43,10 @@ Common tracker fields are `enabled`, `provider`, `sync_interval_minutes`, `defau
 
 | Provider | Locator and provider fields | Authentication |
 | --- | --- | --- |
-| GitHub tracker | Optional `repo: "owner/name"`; otherwise infer common SSH/HTTPS GitHub `origin` URLs. Issue creation uses `default_issue_create_labels`. | `FORGRA_GITHUB_TOKEN`, then `GITHUB_TOKEN`. |
+| GitHub tracker | Optional `repo: "owner/name"`; otherwise infer common SSH/HTTPS GitHub `origin` URLs. Issue creation uses `default_issue_create_labels`. | GitHub CLI (`gh`) authenticated with `gh auth login`; Forgra runs it non-interactively with `GH_PROMPT_DISABLED=1`. |
 | Linear tracker | `team` key/name or `team_id`; creation labels use `default_create_labels`. | `FORGRA_LINEAR_TOKEN`, then `LINEAR_API_KEY`. |
 | Jira tracker | Enabled connectors require `site_url` and `project_key`; optional `sync_jql`, `issue_type`, `default_create_labels`, and `create_fields`. | Both `FORGRA_JIRA_EMAIL` and `FORGRA_JIRA_API_TOKEN`. |
-| GitHub code host | Optional `repo`, `pr_mode` (defaults to `direct_apply`), and `base_branch`. The example opts into `pull_request` delivery. | GitHub token variables above. |
+| GitHub code host | Optional `repo`, `pr_mode` (defaults to `direct_apply`), and `base_branch`. The example opts into `pull_request` delivery. | GitHub CLI (`gh`) authenticated with `gh auth login`, as for the tracker. |
 
 When Jira `sync_jql` is absent, the default is `project = <KEY> AND statusCategory != Done ORDER BY updated DESC`; `issue_type` defaults to `Task`. `create_fields` is merged first, then Forgra writes core project, type, summary, description, and label fields, so custom values cannot replace those fields.
 
@@ -55,7 +55,7 @@ Jira `site_url` must be HTTPS with no userinfo, query, or fragment; HTTPS base p
 Open [Settings → Git & GitHub](tui.md#git--github-settings) with `h` from General or the Prompts list. Use `g` for General and `p` for Prompts. Click a label for help or activate its value with a click, Enter or Space. Enter or clicking a picker option saves the choice. Esc cancels an edit.
 
 - **Delivery defaults** sets Destination, Push current branch and PR base branch. Pull requests always push a separate branch. A blank base uses the repository default. Saved workflow delivery choices override the destination.
-- **GitHub issues** sets Repository (`owner/repo`, blank to infer from origin) and GitHub integration. The switch controls the GitHub issue tracker and code host together. **Sync all trackers now** runs asynchronously across all enabled trackers, even when only Linear or Jira is enabled. While a sync is pending or no trackers are enabled, the action shows its status instead of a button.
+- **GitHub issues** sets Repository (`owner/repo`, blank to infer from origin) and GitHub integration. The switch controls the GitHub issue tracker and code host together. **Sync all trackers now** runs asynchronously across all enabled trackers, even when only Linear or Jira is enabled. While a sync is pending or no trackers are enabled, the action shows its status instead of a button. TUI sync failures and warnings surface in the dismissible Warnings banner, the footer, and inline on this page regardless of the selected row; see [Git & GitHub settings](tui.md#git--github-settings).
 - **Issue automation** sets Auto-start label, Default workflow and Labels for new issues. Choose a label only trusted people can apply, or leave it blank to disable automatic launches. The workflow picker uses the composer’s public list. Opening it preserves unlisted IDs. Enter comma-separated issue labels. Forgra trims them, skips empty entries and removes case-insensitive duplicates.
 
 GitHub fields remain editable with integration off. Configure Linear and Jira directly in `.forgra/tui.json`.
@@ -72,13 +72,15 @@ Tracker launches pause when an unsupported record prevents checking ownership or
 
 ## HTTP bounds
 
-Provider clients use shared bounded HTTP defaults: 10-second connect timeout, 30-second read budget, 60-second total request attempt, 10 MiB maximum response body, and 8 KiB retained error body. Idempotent reads receive up to three attempts with exponential backoff starting at 250 ms, honoring bounded `Retry-After` up to 30 seconds. Connect/timeout failures and HTTP `408`, `429`, and `5xx` are retryable.
+Linear and Jira clients use shared bounded HTTP defaults: 10-second connect timeout, 30-second read budget, 60-second total request attempt, 10 MiB maximum response body, and 8 KiB retained error body. Idempotent reads receive up to three attempts with exponential backoff starting at 250 ms, honoring bounded `Retry-After` up to 30 seconds. Connect/timeout failures and HTTP `408`, `429`, and `5xx` are retryable.
 
 Create and update mutations are not retried. This prevents duplicate issues or pull requests when a provider accepted a request but its response was lost.
 
+GitHub instead uses bounded, non-interactive GitHub CLI (`gh api`) subprocesses: a 60-second timeout per call with process-tree termination, single-attempt execution (no retries), a 10 MiB stdout cap, and 8 KiB of redacted error output. Issue listing is capped at 20 pages of 100 items (2,000 items). Forgra inherits the process environment (honoring standard `gh` config and host selection, defaulting to `github.com`) and sets only `GH_PROMPT_DISABLED=1`, so authentication comes from `gh auth login` or the standard `gh` environment overrides.
+
 ## Synchronization
 
-`forgra github sync` operates only on the configured GitHub tracker. TUI manual and periodic sync operate on every enabled tracker and continue after a connector failure, preserving per-connector reports and warnings.
+`forgra github sync` operates only on the configured GitHub tracker. TUI manual and periodic sync operate on every enabled tracker and continue after a connector failure, preserving per-connector reports and warnings. In the TUI, sync failures and warnings surface in the dismissible Warnings banner, in the footer (without being masked by a green success status), and inline on **Settings → Git & GitHub**; see [Git & GitHub settings](tui.md#git--github-settings).
 
 Each connector fetches open work in provider pages, then:
 

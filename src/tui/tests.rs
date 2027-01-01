@@ -348,6 +348,47 @@ fn clear_panel_warnings(app: &mut TuiApp) {
     app.interactive_session_warning = None;
     app.crash_warning = None;
     app.worktree_warning = None;
+    app.github_sync_warning = None;
+    app.github_sync_feedback = None;
+    app.last_tracker_sync_error = None;
+    app.last_tracker_sync_status = None;
+}
+
+pub(super) fn connector_sync_entry(
+    connector_id: &str,
+    provider: crate::connectors::TrackerProvider,
+    status: &str,
+    error: Option<&str>,
+    warnings: &[&str],
+    imported: usize,
+    updated: usize,
+) -> crate::connectors::ConnectorSyncReport {
+    crate::connectors::ConnectorSyncReport {
+        connector_id: connector_id.to_owned(),
+        provider,
+        enabled: true,
+        error: error.map(str::to_owned),
+        imported,
+        updated,
+        removed: 0,
+        ignored: 0,
+        auto_started: 0,
+        auto_start_failed: 0,
+        auto_started_tasks: Vec::new(),
+        warnings: warnings.iter().map(|warning| warning.to_string()).collect(),
+        status: status.to_owned(),
+    }
+}
+
+pub(super) fn send_tracker_sync(
+    app: &mut TuiApp,
+    manual: bool,
+    result: Result<crate::connectors::ConnectorsSyncReport, String>,
+) {
+    app.handle_tui_message(TuiMessage::Backlog(TuiBacklogMessage::GitHubSync {
+        manual,
+        result,
+    }));
 }
 
 async fn assert_codex_prompt(options: InteractiveLaunchOptions, method: &str) {

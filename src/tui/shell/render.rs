@@ -2485,6 +2485,14 @@ impl TuiApp {
             &mut warnings,
             panel_warning(Source::Worktree, self.worktree_warning.as_deref(), Plain),
         );
+        push_panel_warning(
+            &mut warnings,
+            panel_warning(
+                Source::TrackerSync,
+                self.github_sync_warning.as_deref(),
+                Plain,
+            ),
+        );
         warnings.retain(|warning| {
             warning.provider_check.is_some()
                 || self
@@ -3090,6 +3098,9 @@ impl TuiApp {
                 .as_ref()
                 .map(|text| (text, FooterTone::Warning)),
             self.backlog_warning
+                .as_ref()
+                .map(|text| (text, FooterTone::Warning)),
+            self.github_sync_warning
                 .as_ref()
                 .map(|text| (text, FooterTone::Warning)),
         ]

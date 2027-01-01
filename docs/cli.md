@@ -173,8 +173,8 @@ Queue execution is intentionally not exposed as a general manual drain command. 
 
 | Command | Purpose and class | Safety or recovery semantics |
 | --- | --- | --- |
-| `forgra github sync` | Syncs the configured GitHub tracker connector. **Inspect / Local / Prepare.** | A missing or disabled connector returns a disabled report without reading a token. Enabled sync can update Backlog state and prepare auto-start tasks. TUI sync covers all enabled tracker providers. |
-| `forgra github issue create --backlog-id <id>` | Creates or returns a GitHub issue for a local Backlog item. **Remote mutation / Local.** | The CLI constructs the authenticated client even for an existing GitHub link. It reuses that link and refuses a different provider’s link. See [concurrent creation](connectors.md#concurrent-changes). |
+| `forgra github sync` | Syncs the configured GitHub tracker connector through the GitHub CLI (`gh`, authenticated with `gh auth login`). **Inspect / Local / Prepare.** | A missing or disabled connector returns a disabled report without resolving or invoking `gh`. Enabled sync can update Backlog state and prepare auto-start tasks. TUI sync covers all enabled tracker providers. |
+| `forgra github issue create --backlog-id <id>` | Creates or returns a GitHub issue for a local Backlog item through the GitHub CLI (`gh`, authenticated with `gh auth login`). **Remote mutation / Local.** | The CLI resolves `gh` up front even for an existing GitHub link. It reuses that link and refuses a different provider’s link. See [concurrent creation](connectors.md#concurrent-changes). |
 
 Configuration, authentication, untrusted issue handling, and publication are canonical in [Connectors](connectors.md).
 

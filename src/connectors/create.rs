@@ -38,13 +38,13 @@ pub fn create_tracker_item_from_backlog_item(
     }
     match tracker.config.provider {
         TrackerProvider::GitHub => {
-            let client = crate::github::RestGitHubClient::from_env()?;
+            let api = crate::github::real_github_api()?;
             let link = crate::github::create_issue_from_backlog_item_with_tracker(
                 base,
                 backlog_id,
                 &tracker.id,
                 &tracker.config,
-                &client,
+                api.as_ref(),
             )?;
             Ok(TrackerIssueLink {
                 provider: TrackerProvider::GitHub,

@@ -199,6 +199,31 @@ pub(crate) fn fixture_exe(dir: &Path) -> PathBuf {
     exe
 }
 
+/// Deterministic fake `gh` executable for GitHub client tests. The script
+/// lives at `fake-gh-script.json` next to the executable and each invocation
+/// is appended to `fake-gh-requests.jsonl` in the same directory.
+pub(crate) fn gh_fixture() -> std::io::Result<(TestTempDir, PathBuf)> {
+    let tmp = TestTempDir::new()?;
+    let exe = tmp
+        .path()
+        .join(format!("fake-gh{}", env::consts::EXE_SUFFIX));
+    fs::write(&exe, fixtures::FAKE_HARNESS)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok((tmp, exe))
+}
+
+pub(crate) fn gh_script_path(exe: &Path) -> PathBuf {
+    exe.parent().unwrap().join("fake-gh-script.json")
+}
+
+pub(crate) fn gh_requests_path(exe: &Path) -> PathBuf {
+    exe.parent().unwrap().join("fake-gh-requests.jsonl")
+}
+
 // Never fall through to the installed launcher in unit or TUI tests.
 pub(crate) fn muse_fixture() -> std::io::Result<(TestTempDir, PathBuf)> {
     let tmp = TestTempDir::new()?;

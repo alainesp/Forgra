@@ -177,6 +177,7 @@ pub(in crate::tui) enum WarningSource {
     Crash,
     Worktree,
     ProviderHealth,
+    TrackerSync,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

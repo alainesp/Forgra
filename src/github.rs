@@ -1,24 +1,28 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::env;
 #[cfg(test)]
 use std::fs;
+use std::path::PathBuf;
+use std::process::Command as StdCommand;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use camino::Utf8Path;
-use reqwest::blocking::{Client as HttpClient, RequestBuilder};
-use reqwest::header::{
-    ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, LINK, USER_AGENT,
-};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use url::form_urlencoded;
 use uuid::Uuid;
 
 use crate::artifacts::TaskDeliveryOptions;
 #[cfg(test)]
 use crate::artifacts::forgra_root;
-use crate::bounded_http::{self, HttpRetryPolicy};
+use crate::bounded_process::{
+    BoundedProcessTimeout, GITHUB_CLI_TIMEOUT, OutputLimits, ProcessOptions, ProcessTermination,
+    run_blocking_command_with_input,
+};
 use crate::connectors::{
     CodeHostConnectorConfig, CodeHostProvider, CodeHostPullRequestLink, ConnectorConfig,
     ConnectorSyncReport, DEFAULT_GITHUB_CONNECTOR_ID, RemoteTrackerIssue, TrackerConnectorConfig,
@@ -274,113 +278,283 @@ pub trait GitHubApi: Send + Sync {
     ) -> Result<GitHubPullRequest>;
 }
 
-#[derive(Clone)]
-pub struct RestGitHubClient {
-    client: HttpClient,
-    base_url: String,
+const GH_NOT_FOUND_MESSAGE: &str = "GitHub CLI ('gh') was not found on PATH. \
+Install GitHub CLI (gh) and authenticate with `gh auth login`.";
+const GH_MAX_STDOUT_BYTES: usize = 10 * 1024 * 1024;
+const GH_MAX_ERROR_BYTES: usize = 8 * 1024;
+const PATH_SEGMENT_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'@')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}')
+    .add(b'/');
+
+fn encode_path_segment(segment: &str) -> String {
+    utf8_percent_encode(segment, PATH_SEGMENT_SET).to_string()
 }
 
-impl RestGitHubClient {
-    pub fn from_env() -> Result<Self> {
-        let token = github_token_from_env().ok_or_else(|| {
-            anyhow!("FORGRA_GITHUB_TOKEN or GITHUB_TOKEN is required for GitHub API access")
-        })?;
-        Self::new(token)
-    }
+fn repo_endpoint(repo: &GitHubRepo) -> String {
+    format!(
+        "repos/{}/{}",
+        encode_path_segment(&repo.owner),
+        encode_path_segment(&repo.name)
+    )
+}
 
-    pub fn new(token: String) -> Result<Self> {
-        let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static(GITHUB_ACCEPT));
-        headers.insert(USER_AGENT, HeaderValue::from_static("forgra"));
-        headers.insert(
-            HeaderName::from_static("x-github-api-version"),
-            HeaderValue::from_static(GITHUB_API_VERSION),
-        );
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {token}"))
-                .context("building GitHub authorization header")?,
-        );
-        let client = bounded_http::blocking_client_builder()
-            .default_headers(headers)
-            .build()
-            .context("building GitHub REST client")?;
+/// GitHub API client backed by the bounded, non-interactive GitHub CLI.
+/// Every call is a single attempt under `GITHUB_CLI_TIMEOUT` with inherited
+/// environment (plus `GH_PROMPT_DISABLED=1`) and the standard `gh` host
+/// selection; no `--hostname` is passed.
+pub struct GhGitHubClient {
+    executable: PathBuf,
+    timeout: Duration,
+}
+
+impl GhGitHubClient {
+    pub fn new() -> Result<Self> {
+        let executable = crate::commands::resolve_command("gh")
+            .map_err(|_| anyhow!(GH_NOT_FOUND_MESSAGE.to_owned()))?;
         Ok(Self {
-            client,
-            base_url: "https://api.github.com".to_owned(),
+            executable,
+            timeout: GITHUB_CLI_TIMEOUT,
         })
     }
 
-    fn endpoint(&self, path: &str) -> String {
-        format!("{}{}", self.base_url.trim_end_matches('/'), path)
+    #[cfg(test)]
+    pub(crate) fn with_executable(executable: PathBuf) -> Self {
+        Self {
+            executable,
+            timeout: GITHUB_CLI_TIMEOUT,
+        }
     }
 
-    fn get(&self, path: &str) -> RequestBuilder {
-        self.client.get(self.endpoint(path))
+    #[cfg(test)]
+    fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
-    fn post(&self, path: &str) -> RequestBuilder {
-        self.client.post(self.endpoint(path))
-    }
-
-    fn patch(&self, path: &str) -> RequestBuilder {
-        self.client.patch(self.endpoint(path))
-    }
-
-    fn send_json<T, F>(
+    fn run_gh_api(
         &self,
-        build_request: F,
         label: &str,
-        retry_policy: HttpRetryPolicy,
-    ) -> Result<T>
-    where
-        T: for<'de> Deserialize<'de>,
-        F: FnMut() -> RequestBuilder,
-    {
-        bounded_http::send_json(build_request, label, retry_policy)
-            .with_context(|| format!("calling {label}"))
-    }
-
-    fn send_response<F>(
-        &self,
-        build_request: F,
-        label: &str,
-        retry_policy: HttpRetryPolicy,
-    ) -> Result<bounded_http::BoundedHttpResponse>
-    where
-        F: FnMut() -> RequestBuilder,
-    {
-        bounded_http::send_response(build_request, label, retry_policy)
-            .with_context(|| format!("calling {label}"))
+        method: &str,
+        endpoint: &str,
+        include: bool,
+        payload: Option<&Value>,
+    ) -> Result<Vec<u8>> {
+        let mut command = StdCommand::new(&self.executable);
+        command.env("GH_PROMPT_DISABLED", "1");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        command
+            .arg("api")
+            .arg("-H")
+            .arg(format!("Accept: {GITHUB_ACCEPT}"))
+            .arg("-H")
+            .arg(format!("X-GitHub-Api-Version: {GITHUB_API_VERSION}"))
+            .arg("-X")
+            .arg(method);
+        if include {
+            command.arg("--include");
+        }
+        let payload_bytes = match payload {
+            Some(value) => {
+                command.arg("--input").arg("-");
+                Some(
+                    serde_json::to_vec(value)
+                        .with_context(|| format!("serializing {label} request"))?,
+                )
+            }
+            None => None,
+        };
+        command.arg(endpoint);
+        let output = run_blocking_command_with_input(
+            command,
+            label,
+            ProcessOptions {
+                deadline: std::time::Instant::now() + self.timeout,
+                timeout: self.timeout,
+                termination: ProcessTermination::ProcessTree,
+            },
+            payload_bytes.as_deref(),
+            OutputLimits {
+                max_stdout_bytes: GH_MAX_STDOUT_BYTES,
+                max_stderr_bytes: GH_MAX_ERROR_BYTES,
+            },
+        );
+        match output {
+            Ok(output) if output.status.success() => Ok(output.stdout),
+            Ok(output) => Err(gh_command_error(label, &output)),
+            Err(error) => {
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
+                }) {
+                    bail!(GH_NOT_FOUND_MESSAGE.to_owned());
+                }
+                if let Some(timeout) = error.downcast_ref::<BoundedProcessTimeout>() {
+                    let detail = bounded_redacted_detail(&timeout.stderr, false);
+                    if detail.is_empty() {
+                        bail!("{timeout}");
+                    }
+                    bail!("{timeout}: {detail}");
+                }
+                Err(error)
+            }
+        }
     }
 }
 
-impl GitHubApi for RestGitHubClient {
+fn bounded_redacted_detail(bytes: &[u8], truncated: bool) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let redacted = crate::log_redaction::redact_secrets(text.trim());
+    if redacted.len() <= GH_MAX_ERROR_BYTES {
+        return if truncated && !redacted.is_empty() {
+            format!("{redacted}… [truncated]")
+        } else {
+            redacted
+        };
+    }
+    let mut end = GH_MAX_ERROR_BYTES;
+    while end > 0 && !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [truncated]", &redacted[..end])
+}
+
+fn gh_command_error(
+    label: &str,
+    output: &crate::bounded_process::BoundedCommandOutput,
+) -> anyhow::Error {
+    let stderr_detail = bounded_redacted_detail(&output.stderr, output.stderr_truncated);
+    let detail = if stderr_detail.is_empty() {
+        bounded_redacted_detail(&output.stdout, false)
+    } else {
+        stderr_detail
+    };
+    let code = output.status.code();
+    let lowered = detail.to_ascii_lowercase();
+    let authentication_failure = code == Some(4)
+        || [
+            "gh auth login",
+            "not logged into",
+            "authentication",
+            "bad credentials",
+            "http 401",
+            "requires authentication",
+        ]
+        .iter()
+        .any(|pattern| lowered.contains(pattern));
+    let code_text = code
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    if authentication_failure {
+        if detail.is_empty() {
+            anyhow!(
+                "{label} failed (gh exit {code_text}); run `gh auth login` to authenticate with GitHub CLI"
+            )
+        } else {
+            anyhow!(
+                "{label} failed (gh exit {code_text}): {detail}; run `gh auth login` to authenticate with GitHub CLI"
+            )
+        }
+    } else if detail.is_empty() {
+        anyhow!("{label} failed (gh exit {code_text})")
+    } else {
+        anyhow!("{label} failed (gh exit {code_text}): {detail}")
+    }
+}
+
+fn parse_gh_json<T>(bytes: &[u8], label: &str) -> Result<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    serde_json::from_slice(bytes).with_context(|| format!("parsing {label} response"))
+}
+
+fn split_include_output(output: &[u8]) -> (Cow<'_, str>, &[u8]) {
+    let mut rest = output;
+    loop {
+        let crlf = find_subslice(rest, b"\r\n\r\n").map(|index| (index, 4));
+        let lf = find_subslice(rest, b"\n\n").map(|index| (index, 2));
+        let (index, separator_len) = match (crlf, lf) {
+            (Some(crlf), Some(lf)) => {
+                if crlf.0 <= lf.0 {
+                    crlf
+                } else {
+                    lf
+                }
+            }
+            (Some(found), None) | (None, Some(found)) => found,
+            (None, None) => return (Cow::Borrowed(""), rest),
+        };
+        let headers = String::from_utf8_lossy(&rest[..index]);
+        let status_code = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|token| token.parse::<u16>().ok());
+        if status_code.is_some_and(|code| (100..200).contains(&code)) {
+            rest = &rest[index + separator_len..];
+            continue;
+        }
+        return (headers, &rest[index + separator_len..]);
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn link_header_has_next_page(headers: &str) -> bool {
+    headers.lines().any(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("link") && github_link_value_has_next_page(value.trim())
+    })
+}
+
+impl GitHubApi for GhGitHubClient {
     fn list_open_issues(&self, repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
         let mut issues = Vec::new();
+        let mut raw_items = 0_usize;
         for page_number in 1..=GITHUB_ISSUE_MAX_PAGES {
-            let path = format!("/repos/{}/{}/issues", repo.owner, repo.name);
-            let page = page_number.to_string();
-            let per_page = GITHUB_ISSUE_PAGE_SIZE.to_string();
-            let response = self.send_response(
-                || {
-                    self.get(&path).query(&[
-                        ("state", "open"),
-                        ("per_page", per_page.as_str()),
-                        ("page", page.as_str()),
-                    ])
-                },
-                "list GitHub issues",
-                HttpRetryPolicy::Idempotent,
-            )?;
-            let has_next_page = github_link_has_next_page(&response.headers);
-            let batch: Vec<GitHubIssue> = serde_json::from_str(&response.text)
-                .context("parsing list GitHub issues response")?;
-            let count = batch.len();
-            if issues.len().saturating_add(count) > GITHUB_ISSUE_MAX_ITEMS {
+            let endpoint = format!(
+                "{}/issues?state=open&per_page={GITHUB_ISSUE_PAGE_SIZE}&page={page_number}",
+                repo_endpoint(repo)
+            );
+            let output = self.run_gh_api("list GitHub issues", "GET", &endpoint, true, None)?;
+            let (headers, body) = split_include_output(&output);
+            let has_next_page = link_header_has_next_page(&headers);
+            let batch: Vec<GitHubIssue> = parse_gh_json(body, "list GitHub issues")?;
+            if raw_items.saturating_add(batch.len()) > GITHUB_ISSUE_MAX_ITEMS {
                 bail!("GitHub issue listing exceeded {GITHUB_ISSUE_MAX_ITEMS} item limit");
             }
-            issues.extend(batch);
+            raw_items += batch.len();
+            issues.extend(
+                batch
+                    .into_iter()
+                    .filter(|issue| issue.pull_request.is_none()),
+            );
             if !has_next_page {
                 break;
             }
@@ -396,7 +570,6 @@ impl GitHubApi for RestGitHubClient {
         repo: &GitHubRepo,
         request: &CreateGitHubIssueRequest,
     ) -> Result<GitHubIssue> {
-        let path = format!("/repos/{}/{}/issues", repo.owner, repo.name);
         let mut body = json!({
             "title": request.title,
             "body": request.body,
@@ -404,20 +577,16 @@ impl GitHubApi for RestGitHubClient {
         if !request.labels.is_empty() {
             body["labels"] = json!(request.labels);
         }
-        self.send_json(
-            || self.post(&path).json(&body),
-            "create GitHub issue",
-            HttpRetryPolicy::Mutation,
-        )
+        let endpoint = format!("{}/issues", repo_endpoint(repo));
+        let output =
+            self.run_gh_api("create GitHub issue", "POST", &endpoint, false, Some(&body))?;
+        parse_gh_json(&output, "create GitHub issue")
     }
 
     fn repository(&self, repo: &GitHubRepo) -> Result<GitHubRepository> {
-        let path = format!("/repos/{}/{}", repo.owner, repo.name);
-        self.send_json(
-            || self.get(&path),
-            "get GitHub repository",
-            HttpRetryPolicy::Idempotent,
-        )
+        let endpoint = repo_endpoint(repo);
+        let output = self.run_gh_api("get GitHub repository", "GET", &endpoint, false, None)?;
+        parse_gh_json(&output, "get GitHub repository")
     }
 
     fn list_open_pull_requests_for_branch(
@@ -425,16 +594,14 @@ impl GitHubApi for RestGitHubClient {
         repo: &GitHubRepo,
         branch: &str,
     ) -> Result<Vec<GitHubPullRequest>> {
-        let path = format!("/repos/{}/{}/pulls", repo.owner, repo.name);
         let head = format!("{}:{branch}", repo.owner);
-        self.send_json(
-            || {
-                self.get(&path)
-                    .query(&[("state", "open"), ("head", head.as_str())])
-            },
-            "list GitHub pull requests",
-            HttpRetryPolicy::Idempotent,
-        )
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("state", "open")
+            .append_pair("head", &head)
+            .finish();
+        let endpoint = format!("{}/pulls?{query}", repo_endpoint(repo));
+        let output = self.run_gh_api("list GitHub pull requests", "GET", &endpoint, false, None)?;
+        parse_gh_json(&output, "list GitHub pull requests")
     }
 
     fn create_pull_request(
@@ -442,19 +609,21 @@ impl GitHubApi for RestGitHubClient {
         repo: &GitHubRepo,
         request: &CreateGitHubPullRequestRequest,
     ) -> Result<GitHubPullRequest> {
-        let path = format!("/repos/{}/{}/pulls", repo.owner, repo.name);
-        self.send_json(
-            || {
-                self.post(&path).json(&json!({
-                    "title": request.title,
-                    "body": request.body,
-                    "head": request.head,
-                    "base": request.base,
-                }))
-            },
+        let endpoint = format!("{}/pulls", repo_endpoint(repo));
+        let body = json!({
+            "title": request.title,
+            "body": request.body,
+            "head": request.head,
+            "base": request.base,
+        });
+        let output = self.run_gh_api(
             "create GitHub pull request",
-            HttpRetryPolicy::Mutation,
-        )
+            "POST",
+            &endpoint,
+            false,
+            Some(&body),
+        )?;
+        parse_gh_json(&output, "create GitHub pull request")
     }
 
     fn update_pull_request(
@@ -463,27 +632,21 @@ impl GitHubApi for RestGitHubClient {
         number: u64,
         request: &CreateGitHubPullRequestRequest,
     ) -> Result<GitHubPullRequest> {
-        let path = format!("/repos/{}/{}/pulls/{number}", repo.owner, repo.name);
-        self.send_json(
-            || {
-                self.patch(&path).json(&json!({
-                    "title": request.title,
-                    "body": request.body,
-                    "base": request.base,
-                }))
-            },
+        let endpoint = format!("{}/pulls/{number}", repo_endpoint(repo));
+        let body = json!({
+            "title": request.title,
+            "body": request.body,
+            "base": request.base,
+        });
+        let output = self.run_gh_api(
             "update GitHub pull request",
-            HttpRetryPolicy::Mutation,
-        )
+            "PATCH",
+            &endpoint,
+            false,
+            Some(&body),
+        )?;
+        parse_gh_json(&output, "update GitHub pull request")
     }
-}
-
-fn github_link_has_next_page(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(LINK)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .any(github_link_value_has_next_page)
 }
 
 fn github_link_value_has_next_page(value: &str) -> bool {
@@ -726,17 +889,6 @@ pub fn read_tui_max_active_tasks(base: &Utf8Path) -> Result<Option<usize>> {
     crate::runtime_config::tui_document::read_tui_max_active_tasks(base)
 }
 
-pub fn github_token_from_env() -> Option<String> {
-    env::var("FORGRA_GITHUB_TOKEN")
-        .ok()
-        .filter(|token| !token.trim().is_empty())
-        .or_else(|| {
-            env::var("GITHUB_TOKEN")
-                .ok()
-                .filter(|token| !token.trim().is_empty())
-        })
-}
-
 pub fn infer_repo_from_origin(base: &Utf8Path) -> Result<GitHubRepo> {
     let remote =
         run_git_at(base, ["remote", "get-url", "origin"]).context("reading origin remote")?;
@@ -914,8 +1066,8 @@ pub fn sync_issues(base: &Utf8Path) -> Result<ConnectorSyncReport> {
     if !tracker.enabled {
         return Ok(github_disabled_sync_report(connector_id));
     }
-    let client = RestGitHubClient::from_env()?;
-    sync_github_tracker(base, connector_id, tracker, &client)
+    let api = real_github_api()?;
+    sync_github_tracker(base, connector_id, tracker, api.as_ref())
 }
 
 pub fn sync_github_tracker(
@@ -1015,7 +1167,7 @@ pub fn create_or_update_pull_request(
 pub type SharedGitHubApi = Arc<dyn GitHubApi>;
 
 pub fn real_github_api() -> Result<SharedGitHubApi> {
-    Ok(Arc::new(RestGitHubClient::from_env()?))
+    Ok(Arc::new(GhGitHubClient::new()?))
 }
 
 #[cfg(test)]
@@ -1031,10 +1183,8 @@ mod tests {
         ConnectorBacklogItem, load_backlog_for_sync, load_connector_state, seed_backlog,
     };
     use crate::test_support::{ENV_LOCK, temp_git_repo, temp_utf8_dir};
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::env;
     use std::sync::Mutex;
-    use std::thread;
 
     #[derive(Default)]
     pub(super) struct FakeGitHubApi {
@@ -1114,48 +1264,44 @@ mod tests {
         }
     }
 
-    fn test_github_client(base_url: String) -> RestGitHubClient {
-        RestGitHubClient {
-            client: bounded_http::blocking_client_builder().build().unwrap(),
-            base_url,
-        }
+    fn gh_client_with_script(
+        script: Value,
+    ) -> (crate::test_support::TestTempDir, PathBuf, GhGitHubClient) {
+        let (temp, exe) = crate::test_support::gh_fixture().unwrap();
+        fs::write(
+            crate::test_support::gh_script_path(&exe),
+            serde_json::to_string_pretty(&script).unwrap(),
+        )
+        .unwrap();
+        let client = GhGitHubClient::with_executable(exe.clone());
+        (temp, exe, client)
     }
 
-    fn spawn_json_responses_with_headers(
-        responses: Vec<(Value, Vec<(&'static str, String)>)>,
-    ) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        thread::spawn(move || {
-            for (response, headers) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                read_http_request(&mut stream);
-                let body = serde_json::to_vec(&response).unwrap();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    body.len()
-                )
-                .unwrap();
-                for (name, value) in headers {
-                    write!(stream, "{name}: {value}\r\n").unwrap();
-                }
-                stream.write_all(b"\r\n").unwrap();
-                stream.write_all(&body).unwrap();
-            }
-        });
-        url
+    fn gh_requests(exe: &std::path::Path) -> Vec<Value> {
+        let text = fs::read_to_string(crate::test_support::gh_requests_path(exe)).unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 
-    fn read_http_request(stream: &mut std::net::TcpStream) {
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 1];
-        while !request.ends_with(b"\r\n\r\n") {
-            if stream.read(&mut buffer).unwrap() == 0 {
-                break;
-            }
-            request.push(buffer[0]);
-        }
+    fn gh_args(request: &Value) -> Vec<String> {
+        request["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn gh_response(status: i32, stdout: String, stderr: &str) -> Value {
+        json!({"status": status, "stdout": stdout, "stderr": stderr})
+    }
+
+    fn gh_include_output(headers: &str, body: &Value) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\n{headers}\r\n{}",
+            serde_json::to_string(body).unwrap()
+        )
     }
 
     fn github_issue_value(id: u64) -> Value {
@@ -1171,70 +1317,360 @@ mod tests {
     }
 
     #[test]
-    fn github_rest_issue_page_cap_fails() {
-        let mut next_id = 1_u64;
-        let responses = (0..GITHUB_ISSUE_MAX_PAGES)
-            .map(|page_index| {
-                let page = (0..GITHUB_ISSUE_PAGE_SIZE)
-                    .map(|_| {
-                        let issue = github_issue_value(next_id);
-                        next_id += 1;
-                        issue
-                    })
-                    .collect::<Vec<_>>();
-                (
-                    Value::Array(page),
-                    vec![(
-                        "Link",
-                        format!(
-                            "<https://api.github.test/issues?page={}>; rel=\"next\"",
-                            page_index + 2
-                        ),
-                    )],
-                )
-            })
-            .collect::<Vec<_>>();
-        let client = test_github_client(spawn_json_responses_with_headers(responses));
+    fn gh_list_open_issues_paginates_filters_pull_requests_and_preserves_ids() {
+        let large_id = 9_007_199_254_740_993_u64;
+        let mut pr_issue = github_issue_value(2);
+        pr_issue["pull_request"] = json!({});
+        let page_one = gh_include_output(
+            "Link: <https://api.github.com/repos/owner/repo/issues?page=2>; rel=\"next\", <https://api.github.com/repos/owner/repo/issues?page=2>; rel=\"last\"\r\nContent-Type: application/json\r\n",
+            &json!([github_issue_value(large_id), pr_issue]),
+        );
+        let page_two = gh_include_output("", &json!([github_issue_value(3)]));
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(0, page_one, ""),
+                gh_response(0, page_two, ""),
+            ]
+        }));
         let repo = GitHubRepo::parse("owner/repo").unwrap();
 
-        let error = client.list_open_issues(&repo).unwrap_err();
-        let error = format!("{error:#}");
+        let issues = client.list_open_issues(&repo).unwrap();
 
-        assert!(error.contains("page limit"), "{error}");
+        assert_eq!(
+            issues.iter().map(|issue| issue.id).collect::<Vec<_>>(),
+            vec![large_id, 3]
+        );
+        let requests = gh_requests(&exe);
+        assert_eq!(requests.len(), 2);
+        for (index, request) in requests.iter().enumerate() {
+            let args = gh_args(request);
+            assert_eq!(args[0], "api");
+            assert!(args.contains(&"--include".to_owned()), "{args:?}");
+            assert!(args.contains(&"GET".to_owned()), "{args:?}");
+            assert!(
+                args.contains(&"Accept: application/vnd.github+json".to_owned()),
+                "{args:?}"
+            );
+            assert!(
+                args.contains(&"X-GitHub-Api-Version: 2026-03-10".to_owned()),
+                "{args:?}"
+            );
+            assert!(!args.contains(&"--hostname".to_owned()), "{args:?}");
+            let endpoint = args.last().unwrap();
+            assert!(
+                endpoint.contains(&format!("page={}", index + 1)),
+                "{endpoint}"
+            );
+            assert!(endpoint.contains("per_page=100"), "{endpoint}");
+            assert_eq!(request["gh_prompt_disabled"], json!(true));
+            assert_eq!(request["stdin"], json!(""));
+        }
     }
 
     #[test]
-    fn github_rest_issue_exact_cap_without_next_link_succeeds() {
-        let mut next_id = 1_u64;
-        let responses = (0..GITHUB_ISSUE_MAX_PAGES)
-            .map(|page_index| {
-                let page = (0..GITHUB_ISSUE_PAGE_SIZE)
-                    .map(|_| {
-                        let issue = github_issue_value(next_id);
-                        next_id += 1;
-                        issue
-                    })
-                    .collect::<Vec<_>>();
-                let headers = if page_index + 1 == GITHUB_ISSUE_MAX_PAGES {
-                    Vec::new()
-                } else {
-                    vec![(
-                        "Link",
-                        format!(
-                            "<https://api.github.test/issues?page={}>; rel=\"next\"",
-                            page_index + 2
-                        ),
-                    )]
-                };
-                (Value::Array(page), headers)
-            })
-            .collect::<Vec<_>>();
-        let client = test_github_client(spawn_json_responses_with_headers(responses));
+    fn gh_issue_listing_exact_page_cap_without_next_link_succeeds() {
+        let (_temp, _exe, client) = gh_client_with_script(json!({
+            "generated_issues": {
+                "pages": GITHUB_ISSUE_MAX_PAGES,
+                "per_page": GITHUB_ISSUE_PAGE_SIZE,
+                "next_link_on_last_page": false,
+            }
+        }));
         let repo = GitHubRepo::parse("owner/repo").unwrap();
 
         let issues = client.list_open_issues(&repo).unwrap();
 
         assert_eq!(issues.len(), GITHUB_ISSUE_MAX_ITEMS);
+        assert_eq!(issues.first().unwrap().id, 1);
+        assert_eq!(issues.last().unwrap().id, GITHUB_ISSUE_MAX_ITEMS as u64);
+    }
+
+    #[test]
+    fn gh_issue_listing_page_cap_with_next_link_on_last_page_fails() {
+        let (_temp, _exe, client) = gh_client_with_script(json!({
+            "generated_issues": {
+                "pages": GITHUB_ISSUE_MAX_PAGES,
+                "per_page": GITHUB_ISSUE_PAGE_SIZE,
+                "next_link_on_last_page": true,
+            }
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let error = format!("{:#}", client.list_open_issues(&repo).unwrap_err());
+
+        assert!(error.contains("page limit"), "{error}");
+    }
+
+    #[test]
+    fn gh_create_issue_sends_payload_over_stdin_without_labels_when_empty() {
+        let created = github_issue_value(99);
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [gh_response(0, serde_json::to_string(&created).unwrap(), "")]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let issue = client
+            .create_issue(
+                &repo,
+                &CreateGitHubIssueRequest {
+                    title: "Fix \"quoted\" <thing>".to_owned(),
+                    body: "line one\nline two & symbols".to_owned(),
+                    labels: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(issue.id, 99);
+        let requests = gh_requests(&exe);
+        assert_eq!(requests.len(), 1);
+        let args = gh_args(&requests[0]);
+        assert!(args.contains(&"POST".to_owned()), "{args:?}");
+        assert!(args.contains(&"--input".to_owned()), "{args:?}");
+        assert!(args.contains(&"-".to_owned()), "{args:?}");
+        assert_eq!(args.last().unwrap(), "repos/owner/repo/issues");
+        let stdin: Value = serde_json::from_str(requests[0]["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(stdin["title"], json!("Fix \"quoted\" <thing>"));
+        assert_eq!(stdin["body"], json!("line one\nline two & symbols"));
+        assert!(stdin.get("labels").is_none(), "{stdin}");
+    }
+
+    #[test]
+    fn gh_create_issue_serializes_labels_when_non_empty() {
+        let created = github_issue_value(100);
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [gh_response(0, serde_json::to_string(&created).unwrap(), "")]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        client
+            .create_issue(
+                &repo,
+                &CreateGitHubIssueRequest {
+                    title: "Triage me".to_owned(),
+                    body: "Body".to_owned(),
+                    labels: vec!["triage".to_owned(), "help wanted".to_owned()],
+                },
+            )
+            .unwrap();
+
+        let requests = gh_requests(&exe);
+        let stdin: Value = serde_json::from_str(requests[0]["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(stdin["labels"], json!(["triage", "help wanted"]));
+    }
+
+    #[test]
+    fn gh_repository_reads_default_branch() {
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [gh_response(0, r#"{"default_branch":"main"}"#.to_owned(), "")]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let repository = client.repository(&repo).unwrap();
+
+        assert_eq!(repository.default_branch, "main");
+        let requests = gh_requests(&exe);
+        let args = gh_args(&requests[0]);
+        assert!(args.contains(&"GET".to_owned()), "{args:?}");
+        assert_eq!(args.last().unwrap(), "repos/owner/repo");
+    }
+
+    #[test]
+    fn gh_list_pull_requests_encodes_owner_colon_branch_head() {
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [gh_response(
+                0,
+                r#"[{"number":7,"html_url":"https://github.com/owner/repo/pull/7"}]"#.to_owned(),
+                "",
+            )]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let prs = client
+            .list_open_pull_requests_for_branch(&repo, "feature/foo")
+            .unwrap();
+
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].number, 7);
+        let requests = gh_requests(&exe);
+        let endpoint = gh_args(&requests[0]).last().unwrap().clone();
+        assert!(endpoint.contains("pulls?"), "{endpoint}");
+        assert!(
+            endpoint.contains("head=owner%3Afeature%2Ffoo"),
+            "{endpoint}"
+        );
+    }
+
+    #[test]
+    fn gh_create_and_update_pull_request_send_payloads_over_stdin() {
+        let created = json!({"number": 7, "html_url": "https://github.com/owner/repo/pull/7"});
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(0, serde_json::to_string(&created).unwrap(), ""),
+                gh_response(0, serde_json::to_string(&created).unwrap(), ""),
+            ]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+        let request = CreateGitHubPullRequestRequest {
+            title: "Ship it".to_owned(),
+            body: "Body".to_owned(),
+            head: "feature/foo".to_owned(),
+            base: "main".to_owned(),
+        };
+
+        let pr = client.create_pull_request(&repo, &request).unwrap();
+        assert_eq!(pr.number, 7);
+        let updated = client.update_pull_request(&repo, 7, &request).unwrap();
+        assert_eq!(updated.number, 7);
+
+        let requests = gh_requests(&exe);
+        assert_eq!(requests.len(), 2);
+        let create_args = gh_args(&requests[0]);
+        assert!(create_args.contains(&"POST".to_owned()), "{create_args:?}");
+        assert_eq!(create_args.last().unwrap(), "repos/owner/repo/pulls");
+        let create_stdin: Value =
+            serde_json::from_str(requests[0]["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(create_stdin["head"], json!("feature/foo"));
+        assert_eq!(create_stdin["base"], json!("main"));
+        let update_args = gh_args(&requests[1]);
+        assert!(update_args.contains(&"PATCH".to_owned()), "{update_args:?}");
+        assert_eq!(update_args.last().unwrap(), "repos/owner/repo/pulls/7");
+        let update_stdin: Value =
+            serde_json::from_str(requests[1]["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(update_stdin["title"], json!("Ship it"));
+        assert_eq!(update_stdin["base"], json!("main"));
+        assert!(update_stdin.get("head").is_none(), "{update_stdin}");
+    }
+
+    #[test]
+    fn gh_missing_executable_reports_install_and_auth_action() {
+        let temp = tempfile::tempdir().unwrap();
+        let client = GhGitHubClient::with_executable(
+            temp.path()
+                .join(format!("gh{}", std::env::consts::EXE_SUFFIX)),
+        );
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let error = format!("{:#}", client.repository(&repo).unwrap_err());
+
+        assert!(error.contains("was not found on PATH"), "{error}");
+        assert!(error.contains("gh auth login"), "{error}");
+        assert!(error.contains("Install GitHub CLI"), "{error}");
+    }
+
+    #[test]
+    fn gh_unauthenticated_errors_preserve_stderr_and_mention_auth_login() {
+        let (_temp, _exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(4, String::new(), "You are not logged into any GitHub hosts."),
+                gh_response(1, String::new(), "gh: Bad credentials (HTTP 401)"),
+            ]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let first = format!("{:#}", client.repository(&repo).unwrap_err());
+        assert!(first.contains("not logged into"), "{first}");
+        assert!(first.contains("gh auth login"), "{first}");
+        let second = format!("{:#}", client.repository(&repo).unwrap_err());
+        assert!(second.contains("Bad credentials"), "{second}");
+        assert!(second.contains("gh auth login"), "{second}");
+    }
+
+    #[test]
+    fn gh_nonzero_exit_bounds_and_redacts_stderr() {
+        let stderr = format!("failure GITHUB_TOKEN=supersecretvalue {}", "x".repeat(9000));
+        let (_temp, _exe, client) = gh_client_with_script(json!({
+            "responses": [gh_response(1, String::new(), &stderr)]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let error = format!("{:#}", client.repository(&repo).unwrap_err());
+
+        assert!(error.contains("failed (gh exit 1)"), "{error}");
+        assert!(error.contains("[REDACTED]"), "{error}");
+        assert!(!error.contains("supersecretvalue"), "{error}");
+        assert!(error.contains("truncated"), "{error}");
+        assert!(error.len() < 9000, "error was {} bytes", error.len());
+    }
+
+    #[test]
+    fn gh_command_timeout_is_reported() {
+        let (_temp, _exe, client) = gh_client_with_script(json!({
+            "responses": [{
+                "status": 0,
+                "stdout": "{}",
+                "stderr": "",
+                "delay_ms": 5000,
+            }]
+        }));
+        let client = client.with_timeout(Duration::from_millis(150));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let error = format!("{:#}", client.repository(&repo).unwrap_err());
+
+        assert!(error.contains("timed out after"), "{error}");
+    }
+
+    #[test]
+    fn gh_malformed_json_response_is_reported() {
+        let (_temp, _exe, client) = gh_client_with_script(json!({
+            "responses": [gh_response(0, "not json".to_owned(), "")]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let error = format!("{:#}", client.repository(&repo).unwrap_err());
+
+        assert!(error.contains("parsing"), "{error}");
+    }
+
+    #[test]
+    fn gh_whitespace_stderr_falls_back_to_stdout_and_detects_auth_error() {
+        let stdout = r#"{"message":"Bad credentials","status":"401"}"#;
+        let (_temp, _exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(1, stdout.to_owned(), "   \r\n"),
+                gh_response(0, r#"{"default_branch":"main"}"#.to_owned(), ""),
+            ]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let error = format!("{:#}", client.repository(&repo).unwrap_err());
+        assert!(error.contains("Bad credentials"), "{error}");
+        assert!(error.contains("gh auth login"), "{error}");
+
+        // Verify a second scripted response still parses cleanly when the first
+        // response's stdout contained `"status"` and braces.
+        assert_eq!(client.repository(&repo).unwrap().default_branch, "main");
+    }
+
+    #[test]
+    fn gh_issue_listing_item_limit_is_enforced() {
+        let (_temp, _exe, client) = gh_client_with_script(json!({
+            "generated_issues": {
+                "pages": GITHUB_ISSUE_MAX_PAGES,
+                "per_page": GITHUB_ISSUE_PAGE_SIZE + 1,
+                "next_link_on_last_page": false,
+            }
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let error = format!("{:#}", client.list_open_issues(&repo).unwrap_err());
+
+        assert!(error.contains("item limit"), "{error}");
+    }
+
+    #[test]
+    fn split_include_output_handles_informational_status_and_line_endings() {
+        let (headers, body) = split_include_output(
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2.0 200 OK\r\nLink: <https://api.github.com/next>; rel=\"next\"\r\n\r\n[{\"body\":\"a\\n\\nb\"}]",
+        );
+        assert!(link_header_has_next_page(&headers), "{headers}");
+        assert_eq!(body, br#"[{"body":"a\n\nb"}]"#);
+
+        let (lf_headers, lf_body) = split_include_output(
+            b"HTTP/2.0 200 OK\nlink: <https://api.github.com/next>; rel=next\n\n[]",
+        );
+        assert!(link_header_has_next_page(&lf_headers), "{lf_headers}");
+        assert_eq!(lf_body, b"[]");
     }
 
     fn local_backlog_item(
@@ -1307,43 +1743,34 @@ mod tests {
     }
 
     #[test]
-    fn token_lookup_prefers_forgra_specific_env() {
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        unsafe {
-            env::remove_var("FORGRA_GITHUB_TOKEN");
-            env::remove_var("GITHUB_TOKEN");
-            env::set_var("GITHUB_TOKEN", "generic");
+    fn sync_issues_returns_disabled_without_gh_when_absent_or_disabled() {
+        struct PathRestoreGuard(Option<std::ffi::OsString>);
+        impl Drop for PathRestoreGuard {
+            fn drop(&mut self) {
+                // SAFETY: caller holds ENV_LOCK for the lifetime of this guard.
+                unsafe {
+                    match self.0.take() {
+                        Some(value) => env::set_var("PATH", value),
+                        None => env::remove_var("PATH"),
+                    }
+                }
+            }
         }
-        assert_eq!(github_token_from_env().as_deref(), Some("generic"));
-        unsafe {
-            env::set_var("FORGRA_GITHUB_TOKEN", "specific");
-        }
-        assert_eq!(github_token_from_env().as_deref(), Some("specific"));
-        unsafe {
-            env::remove_var("FORGRA_GITHUB_TOKEN");
-            env::remove_var("GITHUB_TOKEN");
-        }
-    }
 
-    #[test]
-    fn sync_issues_returns_disabled_without_token_when_absent_or_disabled() {
         let _guard = ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        unsafe {
-            env::remove_var("FORGRA_GITHUB_TOKEN");
-            env::remove_var("GITHUB_TOKEN");
-        }
         let (_temp, root) = temp_utf8_dir();
 
+        // With no `gh` resolvable on PATH, absent and disabled connectors
+        // must still return a disabled report without invoking `gh`.
+        let empty_path = tempfile::tempdir().unwrap();
+        let _restore_path = PathRestoreGuard(env::var_os("PATH"));
+        // SAFETY: ENV_LOCK serializes process environment mutations in tests.
+        unsafe {
+            env::set_var("PATH", empty_path.path().as_os_str());
+        }
         let absent = sync_issues(&root).unwrap();
-        assert_eq!(absent.connector_id, DEFAULT_GITHUB_CONNECTOR_ID);
-        assert_eq!(absent.provider, TrackerProvider::GitHub);
-        assert!(!absent.enabled);
-        assert_eq!(absent.status, "disabled");
-
         fs::create_dir_all(forgra_root(&root)).unwrap();
         fs::write(
             forgra_root(&root).join(TUI_CONFIG_FILE),
@@ -1362,8 +1789,14 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-
         let disabled = sync_issues(&root).unwrap();
+        drop(_restore_path);
+
+        assert_eq!(absent.connector_id, DEFAULT_GITHUB_CONNECTOR_ID);
+        assert_eq!(absent.provider, TrackerProvider::GitHub);
+        assert!(!absent.enabled);
+        assert_eq!(absent.status, "disabled");
+
         assert_eq!(disabled.connector_id, "github-work");
         assert_eq!(disabled.provider, TrackerProvider::GitHub);
         assert!(!disabled.enabled);

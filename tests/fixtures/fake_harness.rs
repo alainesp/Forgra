@@ -2137,8 +2137,339 @@ fn version_probe() {
     thread::sleep(Duration::from_secs(30));
 }
 
+fn json_skip_ws(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    index
+}
+
+fn json_decode_string(text: &str, start: usize) -> Option<(String, usize)> {
+    if text.as_bytes().get(start) != Some(&b'"') {
+        return None;
+    }
+    let body = &text[start + 1..];
+    let mut out = String::new();
+    let mut chars = body.char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, start + 1 + offset + 1)),
+            '\\' => match chars.next()?.1 {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    if (0xd800..0xdc00).contains(&code) {
+                        let mut lookahead = chars.clone();
+                        if lookahead.next().map(|(_, c)| c) == Some('\\')
+                            && lookahead.next().map(|(_, c)| c) == Some('u')
+                        {
+                            let low_hex: String =
+                                lookahead.by_ref().take(4).map(|(_, c)| c).collect();
+                            if let Ok(low) = u32::from_str_radix(&low_hex, 16)
+                                && (0xdc00..0xe000).contains(&low)
+                            {
+                                chars = lookahead;
+                                let combined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                                out.push(char::from_u32(combined).unwrap_or('\u{fffd}'));
+                                continue;
+                            }
+                        }
+                        out.push('\u{fffd}');
+                    } else {
+                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                    }
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn json_skip_value(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = json_skip_ws(bytes, start);
+    let first = *bytes.get(index)?;
+    match first {
+        b'"' => {
+            index += 1;
+            while index < bytes.len() {
+                match bytes[index] {
+                    b'\\' => index = index.checked_add(2)?,
+                    b'"' => return Some(index + 1),
+                    _ => index += 1,
+                }
+            }
+            None
+        }
+        b'{' | b'[' => {
+            let mut depth = 0_usize;
+            while index < bytes.len() {
+                match bytes[index] {
+                    b'"' => index = json_skip_value(text, index)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        index += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        index += 1;
+                        if depth == 0 {
+                            return Some(index);
+                        }
+                    }
+                    _ => index += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            while index < bytes.len()
+                && !matches!(bytes[index], b',' | b'}' | b']')
+                && !bytes[index].is_ascii_whitespace()
+            {
+                index += 1;
+            }
+            Some(index)
+        }
+    }
+}
+
+fn json_object_field_raw<'a>(object: &'a str, target_key: &str) -> Option<&'a str> {
+    let bytes = object.as_bytes();
+    let mut index = json_skip_ws(bytes, 0);
+    if bytes.get(index) != Some(&b'{') {
+        return None;
+    }
+    index += 1;
+    loop {
+        index = json_skip_ws(bytes, index);
+        if bytes.get(index) == Some(&b'}') {
+            return None;
+        }
+        let (key, next) = json_decode_string(object, index)?;
+        index = json_skip_ws(bytes, next);
+        if bytes.get(index) != Some(&b':') {
+            return None;
+        }
+        let value_start = json_skip_ws(bytes, index + 1);
+        let value_end = json_skip_value(object, value_start)?;
+        if key == target_key {
+            return Some(&object[value_start..value_end]);
+        }
+        index = json_skip_ws(bytes, value_end);
+        match bytes.get(index) {
+            Some(&b',') => index += 1,
+            _ => return None,
+        }
+    }
+}
+
+fn json_array_elements(array: &str) -> Vec<&str> {
+    let bytes = array.as_bytes();
+    let mut index = json_skip_ws(bytes, 0);
+    if bytes.get(index) != Some(&b'[') {
+        return Vec::new();
+    }
+    index += 1;
+    let mut elements = Vec::new();
+    loop {
+        index = json_skip_ws(bytes, index);
+        if bytes.get(index).is_none_or(|&byte| byte == b']') {
+            break;
+        }
+        let Some(end) = json_skip_value(array, index) else {
+            break;
+        };
+        elements.push(&array[index..end]);
+        index = json_skip_ws(bytes, end);
+        if bytes.get(index) == Some(&b',') {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    elements
+}
+
+fn fake_gh_string_field(object: &str, field: &str) -> Option<String> {
+    let raw = json_object_field_raw(object, field)?;
+    json_decode_string(raw, 0).map(|(value, _)| value)
+}
+
+fn fake_gh_int_field(object: &str, field: &str) -> Option<i64> {
+    json_object_field_raw(object, field)?.parse().ok()
+}
+
+fn fake_gh_bool_field(object: &str, field: &str) -> bool {
+    json_object_field_raw(object, field) == Some("true")
+}
+
+struct FakeGhResponse {
+    status: i32,
+    stdout: String,
+    stderr: String,
+    delay_ms: u64,
+}
+
+fn fake_gh_responses(script: &str) -> Vec<FakeGhResponse> {
+    let Some(raw_responses) = json_object_field_raw(script, "responses") else {
+        return Vec::new();
+    };
+    json_array_elements(raw_responses)
+        .into_iter()
+        .map(|segment| FakeGhResponse {
+            status: fake_gh_int_field(segment, "status").unwrap_or(0) as i32,
+            stdout: fake_gh_string_field(segment, "stdout").unwrap_or_default(),
+            stderr: fake_gh_string_field(segment, "stderr").unwrap_or_default(),
+            delay_ms: fake_gh_int_field(segment, "delay_ms").unwrap_or(0).max(0) as u64,
+        })
+        .collect()
+}
+
+fn fake_gh_generated_issues(script: &str, args: &[String]) -> Option<String> {
+    let config = json_object_field_raw(script, "generated_issues")?;
+    let pages = fake_gh_int_field(config, "pages").unwrap_or(1).max(1) as u64;
+    let per_page = fake_gh_int_field(config, "per_page").unwrap_or(100).max(1) as u64;
+    let next_on_last = fake_gh_bool_field(config, "next_link_on_last_page");
+    let include_pr = fake_gh_bool_field(config, "include_pull_request");
+    let joined = args.join(" ");
+    let page = joined
+        .rsplit("page=")
+        .next()
+        .and_then(|rest| {
+            rest.chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap_or(1)
+        .max(1);
+    let first_id = (page - 1) * per_page + 1;
+    let mut body = String::from("[");
+    for offset in 0..per_page {
+        let id = first_id + offset;
+        if offset > 0 {
+            body.push(',');
+        }
+        let pull_request = if include_pr && offset == 0 {
+            ",\"pull_request\":{}"
+        } else {
+            ",\"pull_request\":null"
+        };
+        body.push_str(&format!(
+            "{{\"id\":{id},\"number\":{id},\"title\":\"Issue {id}\",\"body\":null,\"html_url\":{},\"labels\":[]{pull_request}}}",
+            json_string(&format!("https://github.com/owner/repo/issues/{id}"))
+        ));
+    }
+    body.push(']');
+    let has_next = page < pages || (page == pages && next_on_last);
+    let mut out = String::from("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n");
+    if has_next {
+        out.push_str(&format!(
+            "Link: <https://api.github.com/repos/owner/repo/issues?page={}>; rel=\"next\"\r\n",
+            page + 1
+        ));
+    }
+    out.push_str("\r\n");
+    out.push_str(&body);
+    Some(out)
+}
+
+fn run_fake_gh() {
+    let exe_dir = env::current_exe()
+        .expect("current exe")
+        .parent()
+        .expect("exe parent")
+        .to_path_buf();
+    let script_path = exe_dir.join("fake-gh-script.json");
+    let requests_path = exe_dir.join("fake-gh-requests.jsonl");
+    let mut stdin_bytes = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut stdin_bytes);
+    let stdin_text = String::from_utf8_lossy(&stdin_bytes).into_owned();
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    let index = fs_line_count(&requests_path);
+    let args_json = args
+        .iter()
+        .map(|arg| json_string(arg))
+        .collect::<Vec<_>>()
+        .join(",");
+    let prompt_disabled = env::var("GH_PROMPT_DISABLED").is_ok_and(|value| value == "1");
+    let line = format!(
+        "{{\"args\":[{}],\"stdin\":{},\"gh_prompt_disabled\":{}}}\n",
+        args_json,
+        json_string(&stdin_text),
+        prompt_disabled
+    );
+    let mut requests = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&requests_path)
+        .expect("open fake-gh requests");
+    requests
+        .write_all(line.as_bytes())
+        .expect("write fake-gh request");
+    drop(requests);
+
+    let script = match std::fs::read_to_string(&script_path) {
+        Ok(script) => script,
+        Err(error) => {
+            eprintln!("fake-gh: reading {} failed: {error}", script_path.display());
+            std::process::exit(99);
+        }
+    };
+    if let Some(stdout) = fake_gh_generated_issues(&script, &args) {
+        print!("{stdout}");
+        let _ = std::io::stdout().flush();
+        return;
+    }
+    let responses = fake_gh_responses(&script);
+    let Some(response) = responses.get(index) else {
+        eprintln!(
+            "fake-gh: no scripted response for invocation {index} ({} available)",
+            responses.len()
+        );
+        std::process::exit(99);
+    };
+    if response.delay_ms > 0 {
+        thread::sleep(Duration::from_millis(response.delay_ms));
+    }
+    if !response.stderr.is_empty() {
+        eprint!("{}", response.stderr);
+        let _ = std::io::stderr().flush();
+    }
+    if !response.stdout.is_empty() {
+        print!("{}", response.stdout);
+        let _ = std::io::stdout().flush();
+    }
+    if response.status != 0 {
+        std::process::exit(response.status);
+    }
+}
+
+fn fs_line_count(path: &Path) -> usize {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.lines().count(),
+        Err(_) => 0,
+    }
+}
+
 fn main() {
     let harness = harness_name();
+    if harness == "fake-gh" || harness == "gh" {
+        run_fake_gh();
+        return;
+    }
     if harness == "muse-chat" {
         return muse_chat();
     }

@@ -4,6 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) type ClearChatDone = Box<dyn FnOnce(&mut TuiApp) + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TrackerSyncFeedback {
+    Success(String),
+    Warning(String),
+    Failed(String),
+}
+
 pub struct TuiApp {
     pub(super) tree: chat_tree::Switcher,
     pub(super) notifications: notifications::Notifications,
@@ -112,6 +119,9 @@ pub struct TuiApp {
     pub(super) github_settings: GitHubSettings,
     pub(super) github_sync_pending: bool,
     pub(super) github_sync_warning: Option<String>,
+    pub(super) github_sync_feedback: Option<TrackerSyncFeedback>,
+    pub(super) last_tracker_sync_error: Option<String>,
+    pub(super) last_tracker_sync_status: Option<String>,
     pub(super) side_panel_visible: bool,
     pub(super) side_panel_drag_reveal: bool,
     pub(super) side_panel_override: Option<bool>,
@@ -717,6 +727,9 @@ impl TuiApp {
             github_settings: config.github,
             github_sync_pending: false,
             github_sync_warning: None,
+            github_sync_feedback: None,
+            last_tracker_sync_error: None,
+            last_tracker_sync_status: None,
             side_panel_visible: false,
             side_panel_drag_reveal: false,
             side_panel_override: ui_state.side_panel_override.or_else(|| {
@@ -998,6 +1011,7 @@ impl TuiApp {
             WarningSource::InteractiveSession => self.interactive_session_warning.as_deref(),
             WarningSource::Crash => self.crash_warning.as_deref(),
             WarningSource::Worktree => self.worktree_warning.as_deref(),
+            WarningSource::TrackerSync => self.github_sync_warning.as_deref(),
         }
     }
 

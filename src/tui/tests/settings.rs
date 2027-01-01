@@ -1693,3 +1693,294 @@ async fn removed_settings_shortcuts_do_not_trigger_actions() {
         assert_eq!(app.error_message, None, "{code:?}");
     }
 }
+
+const GITHUB_SYNC_ROW: usize = 5;
+
+fn open_github_settings_page(app: &mut TuiApp) {
+    app.open_core_tab(MainView::Settings);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+}
+
+fn failed_tracker_sync_report() -> crate::connectors::ConnectorsSyncReport {
+    crate::connectors::ConnectorsSyncReport::from_reports(vec![connector_sync_entry(
+        "github",
+        crate::connectors::TrackerProvider::GitHub,
+        "failed",
+        Some("gh-unavailable"),
+        &[],
+        0,
+        0,
+    )])
+}
+
+fn warning_tracker_sync_report() -> crate::connectors::ConnectorsSyncReport {
+    crate::connectors::ConnectorsSyncReport::from_reports(vec![connector_sync_entry(
+        "github",
+        crate::connectors::TrackerProvider::GitHub,
+        "ok",
+        None,
+        &["deferred-backlog-import"],
+        2,
+        0,
+    )])
+}
+
+fn clean_tracker_sync_report() -> crate::connectors::ConnectorsSyncReport {
+    crate::connectors::ConnectorsSyncReport::from_reports(vec![connector_sync_entry(
+        "github",
+        crate::connectors::TrackerProvider::GitHub,
+        "ok",
+        None,
+        &[],
+        3,
+        1,
+    )])
+}
+
+#[test]
+fn tracker_sync_total_failure_surfaces_in_footer_banner_and_github_page() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_panel_warnings(&mut app);
+    let stale_status = "tracker sync: 9 imported, 0 updated, 0 auto-started".to_owned();
+    app.status_message = Some(stale_status.clone());
+    app.last_tracker_sync_status = Some(stale_status);
+    send_tracker_sync(&mut app, true, Ok(failed_tracker_sync_report()));
+
+    assert!(!app.github_sync_pending);
+    let error = app.error_message.clone().expect("failure error");
+    assert!(error.contains("tracker sync failed"), "{error}");
+    assert!(error.contains("gh-unavailable"), "{error}");
+    assert!(
+        app.status_message.is_none(),
+        "green status must not shadow failure"
+    );
+    assert_eq!(app.github_sync_warning.as_deref(), Some(error.as_str()));
+    assert!(matches!(
+        &app.github_sync_feedback,
+        Some(crate::tui::app::TrackerSyncFeedback::Failed(text)) if text == &error
+    ));
+    assert_eq!(
+        app.footer_message(),
+        Some((error.clone(), FooterTone::Error))
+    );
+
+    app.error_message = None;
+    assert_eq!(
+        app.footer_message(),
+        Some((error.clone(), FooterTone::Warning))
+    );
+
+    open_github_settings_page(&mut app);
+    app.select_github_index(GITHUB_SYNC_ROW);
+    for width in [180_u16, 64] {
+        let buffer = render_to_buffer(&mut app, width, 44);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("Sync error:"), "width {width}: {text}");
+        assert!(text.contains("gh-unavailable"), "width {width}: {text}");
+    }
+    let buffer = render_to_buffer(&mut app, 180, 44);
+    let text = buffer_to_text(&buffer);
+    let row = text
+        .lines()
+        .find(|line| line.contains("Sync error:"))
+        .expect("sync error row")
+        .to_owned();
+    assert_eq!(
+        buffer_fragment_style(&buffer, &row, "Sync error:").0,
+        app.palette.error
+    );
+
+    app.select_github_index(0);
+    let text = render_to_text(&mut app, 180, 44);
+    assert!(text.contains("Sync error:"), "{text}");
+    assert!(text.contains("gh-unavailable"), "{text}");
+
+    app.open_core_tab(MainView::Dashboard);
+    let text = render_to_text(&mut app, 180, 30);
+    assert!(text.contains("gh-unavailable"), "{text}");
+}
+
+#[test]
+fn tracker_sync_error_result_normalizes_message_and_suppresses_status() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_panel_warnings(&mut app);
+    let stale_status = "tracker sync: 1 imported, 0 updated, 0 auto-started".to_owned();
+    app.status_message = Some(stale_status.clone());
+    app.last_tracker_sync_status = Some(stale_status);
+    send_tracker_sync(&mut app, false, Err("gh auth\nlogin required".to_owned()));
+
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some("tracker sync failed: gh auth login required")
+    );
+    assert!(app.status_message.is_none());
+    assert_eq!(
+        app.footer_message(),
+        Some((
+            "tracker sync failed: gh auth login required".to_owned(),
+            FooterTone::Error
+        ))
+    );
+    app.error_message = None;
+    assert_eq!(
+        app.footer_message(),
+        Some((
+            "tracker sync failed: gh auth login required".to_owned(),
+            FooterTone::Warning
+        ))
+    );
+}
+
+#[test]
+fn tracker_sync_clean_sync_clears_stale_failure_and_shows_last_sync_summary() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_panel_warnings(&mut app);
+    send_tracker_sync(&mut app, true, Err("gh-unavailable".to_owned()));
+    assert!(app.error_message.is_some());
+
+    send_tracker_sync(&mut app, false, Ok(clean_tracker_sync_report()));
+
+    assert!(app.github_sync_warning.is_none());
+    assert!(app.error_message.is_none(), "stale sync error must clear");
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("tracker sync: 3 imported, 1 updated, 0 auto-started")
+    );
+    assert_eq!(
+        app.footer_message(),
+        Some((
+            "tracker sync: 3 imported, 1 updated, 0 auto-started".to_owned(),
+            FooterTone::Success
+        ))
+    );
+    assert!(matches!(
+        &app.github_sync_feedback,
+        Some(crate::tui::app::TrackerSyncFeedback::Success(text))
+            if text == "3 imported, 1 updated, 0 auto-started"
+    ));
+
+    open_github_settings_page(&mut app);
+    app.select_github_index(GITHUB_SYNC_ROW);
+    let buffer = render_to_buffer(&mut app, 180, 44);
+    let text = buffer_to_text(&buffer);
+    assert!(
+        text.contains("Last sync: 3 imported, 1 updated, 0 auto-started"),
+        "{text}"
+    );
+    let row = text
+        .lines()
+        .find(|line| line.contains("Last sync:"))
+        .expect("last sync row")
+        .to_owned();
+    assert_eq!(
+        buffer_fragment_style(&buffer, &row, "Last sync:").0,
+        app.palette.success
+    );
+
+    app.select_github_index(0);
+    let text = render_to_text(&mut app, 180, 44);
+    assert!(!text.contains("Last sync:"), "{text}");
+
+    // A clean sync must preserve an unrelated error message.
+    app.error_message = Some("unrelated git error".to_owned());
+    send_tracker_sync(&mut app, false, Ok(clean_tracker_sync_report()));
+    assert_eq!(app.error_message.as_deref(), Some("unrelated git error"));
+}
+
+#[test]
+fn tracker_sync_warning_renders_inline_on_github_page_for_any_row() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_panel_warnings(&mut app);
+    send_tracker_sync(&mut app, true, Ok(warning_tracker_sync_report()));
+
+    open_github_settings_page(&mut app);
+    for row_index in [GITHUB_SYNC_ROW, 0] {
+        app.select_github_index(row_index);
+        let buffer = render_to_buffer(&mut app, 180, 44);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("Sync warning:"), "row {row_index}: {text}");
+        assert!(
+            text.contains("deferred-backlog-import"),
+            "row {row_index}: {text}"
+        );
+        let line = text
+            .lines()
+            .find(|line| line.contains("Sync warning:"))
+            .expect("sync warning row")
+            .to_owned();
+        assert_eq!(
+            buffer_fragment_style(&buffer, &line, "Sync warning:").0,
+            app.palette.warning
+        );
+    }
+}
+
+#[test]
+fn tracker_sync_dismissal_is_respected_by_periodic_sync_and_reset_by_manual_sync() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_panel_warnings(&mut app);
+    send_tracker_sync(&mut app, false, Err("gh-unavailable".to_owned()));
+    let message = app.github_sync_warning.clone().expect("sync warning");
+    app.dismiss_warnings(&[WarningIdentity {
+        source: WarningSource::TrackerSync,
+        message: message.clone(),
+        provider_check: None,
+    }]);
+    assert_eq!(
+        app.dismissed_warnings
+            .get(&WarningSource::TrackerSync)
+            .map(String::as_str),
+        Some(message.as_str())
+    );
+
+    send_tracker_sync(&mut app, false, Err("gh-unavailable".to_owned()));
+    assert_eq!(
+        app.dismissed_warnings
+            .get(&WarningSource::TrackerSync)
+            .map(String::as_str),
+        Some(message.as_str()),
+        "periodic sync with the same message must stay dismissed"
+    );
+
+    send_tracker_sync(&mut app, true, Err("gh-unavailable".to_owned()));
+    assert!(
+        !app.dismissed_warnings
+            .contains_key(&WarningSource::TrackerSync),
+        "manual sync must re-surface the warning"
+    );
+    assert_eq!(app.github_sync_warning.as_deref(), Some(message.as_str()));
+}
+
+#[test]
+fn tracker_sync_github_settings_render_without_io() {
+    for scenario in ["none", "failure", "warning", "clean"] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root);
+        clear_panel_warnings(&mut app);
+        match scenario {
+            "failure" => send_tracker_sync(&mut app, true, Ok(failed_tracker_sync_report())),
+            "warning" => send_tracker_sync(&mut app, true, Ok(warning_tracker_sync_report())),
+            "clean" => send_tracker_sync(&mut app, false, Ok(clean_tracker_sync_report())),
+            _ => {}
+        }
+        open_github_settings_page(&mut app);
+        app.select_github_index(GITHUB_SYNC_ROW);
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            for width in [180_u16, 64] {
+                let _cold = render_to_buffer(&mut app, width, 44);
+                let _warm = render_to_buffer(&mut app, width, 44);
+            }
+            app.select_github_index(0);
+            for width in [180_u16, 64] {
+                let _cold = render_to_buffer(&mut app, width, 44);
+                let _warm = render_to_buffer(&mut app, width, 44);
+            }
+        }
+    }
+}

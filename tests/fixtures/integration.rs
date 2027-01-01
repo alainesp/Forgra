@@ -312,6 +312,11 @@ fn is_plan_difficulty_prompt(prompt: &str) -> bool {
         && prompt.contains("Do not include extra keys or schema metadata")
 }
 
+fn is_plan_labeling_prompt(prompt: &str) -> bool {
+    prompt.contains("Include only `labels`, an array of zero or more label names")
+        && prompt.contains("Do not include extra keys or schema metadata")
+}
+
 fn fixture_schema_title(prompt: &str) -> Option<String> {
     schema_title(prompt)
         .or_else(|| {
@@ -326,6 +331,7 @@ fn fixture_schema_title(prompt: &str) -> Option<String> {
             })
         })
         .or_else(|| is_plan_difficulty_prompt(prompt).then(|| "PlanDifficulty".to_owned()))
+        .or_else(|| is_plan_labeling_prompt(prompt).then(|| "PlanLabeling".to_owned()))
 }
 
 fn response(root: &Path, schema: Option<&str>, plan: bool) -> Result<String> {
@@ -984,6 +990,7 @@ fn fake_json_value_for_schema(schema_title: Option<&str>) -> Value {
             "difficulty": "low",
             "reason": "The plan describes a local edit. Its output can be checked directly."
         }),
+        Some("PlanLabeling") => json!({"labels": []}),
         Some("ImplementationResult") => json!({
             "summary": "fake fixture implementation completed",
             "validation_summary": "fake fixture implementation did not run external tests",
@@ -1079,6 +1086,17 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. Inc
         let value = fake_json_value_for_schema(fixture_schema_title(prompt).as_deref());
         assert_eq!(value["difficulty"], "low");
         assert!(value["reason"].as_str().is_some());
+
+        let labeling_prompt = "Select labels.\n\n## Output Contract\nReturn exactly one JSON object with no Markdown fences or surrounding prose. Include only `labels`, an array of zero or more label names from the configured list. Do not include extra keys or schema metadata such as `title`, `type`, `properties`.";
+        assert!(is_plan_labeling_prompt(labeling_prompt));
+        assert_eq!(
+            fixture_schema_title(labeling_prompt).as_deref(),
+            Some("PlanLabeling")
+        );
+        assert_eq!(
+            fake_json_value_for_schema(Some("PlanLabeling")),
+            json!({"labels": []})
+        );
 
         for plain in [
             "ImplementationResult implement commit review",

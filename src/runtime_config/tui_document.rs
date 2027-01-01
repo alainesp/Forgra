@@ -360,6 +360,27 @@ pub(crate) struct ValidatedLabelDefinition {
     pub(crate) color: ColorValue,
 }
 
+pub(crate) const DEFAULT_LABEL_DEFINITIONS: [(&str, ColorValue); 8] = [
+    ("bug", ColorValue::Red),
+    ("feature", ColorValue::Green),
+    ("refactor", ColorValue::Blue),
+    ("docs", ColorValue::Cyan),
+    ("tests", ColorValue::Yellow),
+    ("chore", ColorValue::Gray),
+    ("research", ColorValue::Magenta),
+    ("review", ColorValue::LightYellow),
+];
+
+pub(crate) fn effective_label_names(doc: Option<&ValidatedTuiDocument>) -> Vec<String> {
+    match doc.and_then(|doc| doc.labels.as_deref()) {
+        Some(labels) => labels.iter().map(|label| label.name.clone()).collect(),
+        None => DEFAULT_LABEL_DEFINITIONS
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect(),
+    }
+}
+
 pub(crate) type ValidatedWorkflowOverrides =
     BTreeMap<String, BTreeMap<String, ValidatedWorkflowNodeOverride>>;
 
@@ -1850,7 +1871,7 @@ mod tests {
                 json!(automation_spelling(resolved))
             );
             let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
-            let (_, launch) = crate::runtime_config::read_launch_config(&root).unwrap();
+            let (_, launch, _) = crate::runtime_config::read_launch_config(&root).unwrap();
             assert_eq!(launch[workflow]["replan"].automation, Some(resolved));
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
 

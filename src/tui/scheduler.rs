@@ -1556,9 +1556,10 @@ fn load_task_cost_forecast_input(
     if !matches!(metadata.kind, TaskKind::Workflow) {
         return Ok(None);
     }
-    let (options, harness_config, model_catalog) =
-        crate::task_runner::prospective_models(&base, &metadata)?;
-    let mut input = TaskCostForecastInput::new(metadata, options, harness_config, model_catalog);
+    let models = crate::task_runner::prospective_models(&base, &metadata)?;
+    let mut input =
+        TaskCostForecastInput::new(metadata, models.options, models.config, models.catalog)
+            .with_label_definitions_configured(models.has_label_definitions);
     input.load_prior_calls(&store);
     Ok(Some(input))
 }

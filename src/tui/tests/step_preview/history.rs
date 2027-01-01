@@ -29,6 +29,31 @@ fn interactive_proposal_history_uses_classifier_model_and_tokens_without_io() {
         assert_eq!(cells.tokens_out, "8");
         assert_eq!(cells.cached, "0");
     }
+
+    // Adding an auxiliary labeling request keeps Classification as the primary
+    // row on an imported Plan while still counting Labeling in selection details.
+    let mut labeler = recorded_request();
+    labeler.index = 2;
+    labeler.selection.step = crate::harness_adapters::PLAN_LABELING_INVOCATION.into();
+    labeler.selection.role = Some(HarnessRole::Labeling);
+    labeler.selection.model = Some("gpt-5.3-luna".into());
+    labeler.evidence.as_mut().unwrap().model = Some("gpt-5.3-luna".into());
+    run.metadata.step_executions[0]
+        .requests
+        .push(labeler.clone());
+    let rows = model_execution::history_with_usage(&run.metadata, false, &usage);
+    assert_eq!(rows[0].settings.len(), 1);
+    assert!(rows[0].settings[0].model.contains("Astra"));
+    let details =
+        model_execution::selection_details(&run.metadata, &run.metadata.step_executions[0]);
+    assert!(details.contains("Labeling: 1"), "{details}");
+
+    // When classification is disabled, Labeling is the sole workflow request
+    // and provides the imported Plan row.
+    run.metadata.step_executions[0].requests = vec![labeler];
+    let rows = model_execution::history_with_usage(&run.metadata, false, &usage);
+    assert_eq!(rows[0].settings.len(), 1);
+    assert!(rows[0].settings[0].model.contains("Luna"));
 }
 
 #[test]

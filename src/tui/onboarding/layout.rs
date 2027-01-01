@@ -146,7 +146,7 @@ impl Row {
 const PROFILE_INDENT: usize = 2;
 const PROFILE_GAP: usize = 2;
 const ROLE_PROFILE_HEADERS: [&str; 2] = ["Role", "Model / Effort"];
-const ROLE_PROFILE_ROLES: [(HarnessRole, &str); 9] = [
+const ROLE_PROFILE_ROLES: [(HarnessRole, &str); 10] = [
     (HarnessRole::Git, "Git"),
     (HarnessRole::ConflictResolution, "Conflict resolution"),
     (HarnessRole::WorkflowAsk, "Ask"),
@@ -154,6 +154,7 @@ const ROLE_PROFILE_ROLES: [(HarnessRole, &str); 9] = [
     (HarnessRole::UiPreview, "UI Preview"),
     (HarnessRole::WorkflowPlan, "Plan"),
     (HarnessRole::Classification, "Classification"),
+    (HarnessRole::Labeling, "Labeling"),
     (HarnessRole::Replan, "Replan"),
     (HarnessRole::Refactor, "Refactor"),
 ];

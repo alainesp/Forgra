@@ -1067,9 +1067,16 @@ pub enum TranscriptRequest {
         #[serde(default, skip_serializing_if = "ClassificationFilename::is_legacy")]
         filename: ClassificationFilename,
     },
+    Labeling {
+        invocation: u32,
+    },
 }
 
 impl TranscriptRequest {
+    pub fn labeling(invocation: u32) -> Self {
+        Self::Labeling { invocation }
+    }
+
     pub fn classification(invocation: u32) -> Self {
         Self::Classification {
             invocation,
@@ -1081,6 +1088,7 @@ impl TranscriptRequest {
         match self {
             Self::Explain { number, .. } => format!("explain-{number:02}-transcript.md"),
             Self::Classification { filename, .. } => filename.filename().to_owned(),
+            Self::Labeling { .. } => "labeling.md".to_owned(),
         }
     }
 }
@@ -1132,6 +1140,8 @@ pub struct StepExecutionRecord {
     pub review_effort: Option<Box<ReviewEffortDecision>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub difficulty: Option<PlanClassification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labeling: Option<super::PlanLabeling>,
     pub sequence: u32,
     pub step_id: String,
     pub attempt: u32,
@@ -1625,6 +1635,7 @@ impl TaskMetadata {
             review_effort: None,
             invocation: None,
             difficulty: None,
+            labeling: None,
             sequence,
             step_id: step_id.to_owned(),
             attempt,
@@ -1652,6 +1663,9 @@ impl TaskMetadata {
                         number > 0 && explanations.insert(request_id)
                     }
                     TranscriptRequest::Classification { invocation, .. } => {
+                        record.step_id == "plan" && invocation > 0 && invocations.insert(invocation)
+                    }
+                    TranscriptRequest::Labeling { invocation } => {
                         record.step_id == "plan" && invocation > 0 && invocations.insert(invocation)
                     }
                 };
@@ -2171,6 +2185,7 @@ mod tests {
                     review_effort: None,
                     invocation: None,
                     difficulty: None,
+                    labeling: None,
                     sequence: 1,
                     step_id: "plan".to_owned(),
                     attempt: 1,
@@ -2192,6 +2207,7 @@ mod tests {
                     review_effort: None,
                     invocation: None,
                     difficulty: None,
+                    labeling: None,
                     sequence: 2,
                     step_id: "review".to_owned(),
                     attempt: 2,

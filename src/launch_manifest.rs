@@ -860,4 +860,40 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn plan_labeling_round_trips_through_start_and_resume_manifests() {
+        let mut options = TaskOptions::default();
+        options.plan_labeling_enabled = false;
+        for manifest in [
+            TuiLaunchManifest::start_workflow(
+                "plan_implement_review".to_owned(),
+                sample_workflow_input("Plan"),
+                1,
+                options.clone(),
+            ),
+            TuiLaunchManifest::resume_workflow(options.clone()),
+        ] {
+            let value = serde_json::to_value(&manifest).unwrap();
+            assert_eq!(value["options"]["plan_labeling_enabled"], false);
+            let restored: TuiLaunchManifest = serde_json::from_value(value.clone()).unwrap();
+            assert!(!restored.workflow_options().unwrap().plan_labeling_enabled);
+            let mut legacy = value.clone();
+            legacy["options"]
+                .as_object_mut()
+                .unwrap()
+                .remove("plan_labeling_enabled");
+            let restored: TuiLaunchManifest = serde_json::from_value(legacy).unwrap();
+            assert!(restored.workflow_options().unwrap().plan_labeling_enabled);
+            for invalid in [
+                serde_json::json!("bogus"),
+                serde_json::json!(1),
+                serde_json::Value::Null,
+            ] {
+                let mut bogus = value.clone();
+                bogus["options"]["plan_labeling_enabled"] = invalid;
+                assert!(serde_json::from_value::<TuiLaunchManifest>(bogus).is_err());
+            }
+        }
+    }
 }

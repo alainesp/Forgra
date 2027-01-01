@@ -342,3 +342,51 @@ fn workflow_header_omits_profile_controls_and_ellipsizes_when_narrow() {
             .any(|hit| hit.control == ComposerChip::Target && hit.y == header_y)
     );
 }
+
+#[test]
+fn labeling_preview_and_limit_relevance_track_enabled_setting_and_configured_labels() {
+    let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": {
+                "label_claude": {"harness": "claude", "model": "claude-haiku-4-5"}
+            },
+            "roles": {
+                "labeling": "label_claude"
+            }
+        }"#,
+    );
+    let mut app = profile_workflow_app(root.clone(), IconMode::Unicode);
+    let graph = app.workflow_graph_for_id(PROFILE_WORKFLOW).unwrap();
+
+    // Enabled with default labels: Labeling profile is active and Claude is relevant.
+    assert!(
+        app.workflow_preview_profiles(PROFILE_WORKFLOW)
+            .labeling(PROFILE_WORKFLOW, &graph)
+            .is_some_and(|profile| profile.harness == HarnessKind::Claude)
+    );
+    app.sync_limit_relevance();
+    assert!(app.limit_relevance.provider_relevant(HarnessKind::Claude));
+
+    // Explicit empty configured labels omit Labeling from preview and footer relevance.
+    app.label_definitions.clear();
+    assert!(
+        app.workflow_preview_profiles(PROFILE_WORKFLOW)
+            .labeling(PROFILE_WORKFLOW, &graph)
+            .is_none()
+    );
+    app.sync_limit_relevance();
+    assert!(!app.limit_relevance.provider_relevant(HarnessKind::Claude));
+
+    // Restore labels, then disable labeling.enabled: Labeling is omitted again.
+    app.label_definitions = crate::tui::config::default_label_definitions();
+    app.forgra_config.labeling.enabled = false;
+    assert!(
+        app.workflow_preview_profiles(PROFILE_WORKFLOW)
+            .labeling(PROFILE_WORKFLOW, &graph)
+            .is_none()
+    );
+    app.sync_limit_relevance();
+    assert!(!app.limit_relevance.provider_relevant(HarnessKind::Claude));
+}

@@ -364,12 +364,15 @@ fn execution_visible_files(
     };
     let mut auxiliary = Vec::new();
     for record in &execution.transcripts {
-        let (classification, mut label) = match record.request {
+        let (order, mut label) = match record.request {
             crate::artifacts::TranscriptRequest::Explain { number, .. } => {
-                (false, format!("Explain {number:02}"))
+                (0u8, format!("Explain {number:02}"))
             }
             crate::artifacts::TranscriptRequest::Classification { .. } => {
-                (true, record.request.filename())
+                (1u8, record.request.filename())
+            }
+            crate::artifacts::TranscriptRequest::Labeling { .. } => {
+                (2u8, record.request.filename())
             }
         };
         if let Some(notice) = record.status.notice() {
@@ -381,10 +384,10 @@ fn execution_visible_files(
             .is_ok()
             && seen.insert(relative.clone())
         {
-            auxiliary.push((classification, label, relative));
+            auxiliary.push((order, label, relative));
         }
     }
-    auxiliary.sort_by_key(|(classification, _, _)| *classification);
+    auxiliary.sort_by_key(|(order, _, _)| *order);
     let index = files
         .iter()
         .take_while(|(name, _)| matches!(name.as_str(), "prompt.md" | "transcript.md"))

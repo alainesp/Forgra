@@ -568,6 +568,10 @@ async fn run_disabled_classification_workflow(
             vec![FakeAction::text("Original plan".into())],
         ),
         (
+            "plan_labeling".into(),
+            vec![FakeAction::json(json!({"labels": []}))],
+        ),
+        (
             "replan".into(),
             vec![FakeAction::text("Revised plan".into())],
         ),
@@ -612,6 +616,10 @@ async fn classification_disabled_imported_plan_skips_classifier_and_finalizes() 
     update_refactor_minimum(&target, RefactorMinimum::Disabled)?;
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         (
+            "plan_labeling".into(),
+            vec![FakeAction::json(json!({"labels": ["feature"]}))],
+        ),
+        (
             "implement".into(),
             vec![implementation_edit("new.txt", "added")],
         ),
@@ -655,6 +663,11 @@ async fn classification_disabled_imported_plan_skips_classifier_and_finalizes() 
         execution.difficulty.is_none(),
         "imported Plan must not schedule classification when disabled"
     );
+    assert_eq!(
+        execution.labeling,
+        Some(crate::artifacts::PlanLabeling::Pending),
+        "imported Plan schedules labeling independently of classification"
+    );
     let outcome = runner
         .start_prepared(&target, id, TaskControl::default())
         .await?;
@@ -692,6 +705,7 @@ async fn classification_disabled_imported_plan_skips_classifier_and_finalizes() 
             .difficulty
             .is_none()
     );
+    assert_eq!(metadata.labels, vec!["feature".to_owned()]);
     Ok(())
 }
 
@@ -735,7 +749,25 @@ async fn classification_disabled_runs_fallback_roles_and_replan_refactor() -> Re
         .latest_step_execution("plan")
         .expect("plan execution");
     assert!(plan.difficulty.is_none());
-    assert!(plan.transcripts.is_empty(), "no classification transcript");
+    assert!(
+        plan.transcripts.iter().all(|t| matches!(
+            t.request,
+            crate::artifacts::TranscriptRequest::Labeling { .. }
+        )),
+        "no classification transcript; labeling runs independently: {:?}",
+        plan.transcripts
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.step_id == "plan_labeling"
+                && request.harness_role == Some(HarnessRole::Labeling)),
+        "labeling runs while classification is disabled: {requests:?}"
+    );
+    assert_eq!(
+        plan.labeling,
+        Some(crate::artifacts::PlanLabeling::Labeled { labels: Vec::new() })
+    );
     assert!(metadata.step("plan").unwrap().warnings.is_empty());
     let forecast = &plan.forecast;
     let implement_row = forecast
@@ -1044,4 +1076,833 @@ fn resolve_refactor_after_subtask_invalidation_advances_attempts_and_preserves_g
         fs::read_to_string(&gen1_transcript).unwrap(),
         "gen1 refactor transcript\n"
     );
+}
+
+#[tokio::test]
+async fn plan_labeling_applies_canonical_labels_preserves_plan_invocation_and_runs_for_manual_steps()
+-> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_refactor_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )?;
+    fs::create_dir_all(forgra_root(&target))?;
+    fs::write(
+        crate::runtime_config::tui_document::tui_config_path(&target),
+        r#"{"labels":[{"name":"Bug","color":"red"},{"name":"Feature","color":"green"},{"name":"Docs","color":"cyan"}]}"#,
+    )?;
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text(
+                "# Fix parser\n\nRepair bug and add feature.".into(),
+            )],
+        ),
+        (
+            "plan_labeling".into(),
+            vec![FakeAction::json(
+                json!({"labels": ["#bug", "FEATURE", "Bug", "invented"]}),
+            )],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    // Manual implement/review skips classification, yet labeling still runs.
+    let options = TaskOptions::with_step_harness_overrides([
+        (
+            "implement".into(),
+            crate::task_options::StepHarnessOverride {
+                role_selection: Some(crate::task_options::RoleSelection::Manual),
+                ..Default::default()
+            },
+        ),
+        (
+            "review".into(),
+            crate::task_options::StepHarnessOverride {
+                role_selection: Some(crate::task_options::RoleSelection::Manual),
+                ..Default::default()
+            },
+        ),
+    ])
+    .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]);
+    let outcome = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "fix parser"),
+            1,
+            TaskControl::default(),
+            options,
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    let store = ArtifactStore::open(&target, outcome.task_id)?;
+    let metadata = store.read_metadata()?;
+    let requests = fake.requests();
+    assert!(
+        !requests.iter().any(|r| r.step_id == "plan_difficulty"),
+        "classification skipped for Manual steps"
+    );
+    let plan_req = requests
+        .iter()
+        .find(|r| r.step_id == "plan")
+        .expect("plan request");
+    let label_req = requests
+        .iter()
+        .find(|r| r.step_id == "plan_labeling")
+        .expect("plan_labeling request");
+    assert_eq!(label_req.harness_role, Some(HarnessRole::Labeling));
+    assert_eq!(label_req.permission, PermissionPosture::ReadOnly);
+    assert!(label_req.skill.is_none());
+    assert!(label_req.image_attachments.is_empty());
+    assert_ne!(label_req.cwd, plan_req.cwd);
+    assert!(label_req.prompt.contains("Bug, Feature, Docs"));
+    assert!(label_req.prompt.contains("Repair bug and add feature."));
+
+    assert_eq!(metadata.labels, vec!["Bug", "Feature"]);
+    let plan_step = metadata.step("plan").unwrap();
+    assert!(plan_step.warnings.is_empty(), "{:?}", plan_step.warnings);
+    assert_eq!(
+        plan_step
+            .latest_harness_invocation
+            .as_ref()
+            .map(|inv| inv.step_id.as_str()),
+        Some("plan"),
+        "plan_labeling must not overwrite Plan's latest_harness_invocation"
+    );
+    let exec = metadata.latest_step_execution("plan").unwrap();
+    assert_eq!(
+        exec.labeling,
+        Some(crate::artifacts::PlanLabeling::Labeled {
+            labels: vec!["Bug".into(), "Feature".into()],
+        })
+    );
+    let transcript_rec = exec
+        .transcripts
+        .iter()
+        .find(|t| {
+            matches!(
+                t.request,
+                crate::artifacts::TranscriptRequest::Labeling { .. }
+            )
+        })
+        .expect("labeling transcript record");
+    assert_eq!(
+        transcript_rec.status,
+        crate::artifacts::TranscriptStatus::Completed
+    );
+    let raw = fs::read_to_string(store.latest_execution("plan")?.root().join("labeling.md"))?;
+    let visible = crate::artifacts::visible_transcript_text(&raw);
+    assert!(
+        visible.contains("Labels applied: Bug, Feature."),
+        "{visible}"
+    );
+    assert!(
+        visible.contains("Dropped unrecognized labels: invented"),
+        "{visible}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_labeling_skips_tracker_github_prelabeled_disabled_empty_settings_and_legacy()
+-> Result<()> {
+    enum Case {
+        Tracker,
+        GitHub,
+        PreLabeled,
+        Disabled,
+        EmptySettingsLabels,
+        LegacySnapshot,
+    }
+    for case in [
+        Case::Tracker,
+        Case::GitHub,
+        Case::PreLabeled,
+        Case::Disabled,
+        Case::EmptySettingsLabels,
+        Case::LegacySnapshot,
+    ] {
+        let (_temp, target) = temp_git_repo();
+        if matches!(case, Case::Disabled) {
+            crate::harness_config::update_labeling_enabled(&target, false)?;
+        }
+        if matches!(case, Case::EmptySettingsLabels) {
+            fs::create_dir_all(forgra_root(&target))?;
+            fs::write(
+                crate::runtime_config::tui_document::tui_config_path(&target),
+                r#"{"labels":[]}"#,
+            )?;
+        }
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("# Plan".into())]),
+            (
+                "plan_difficulty".into(),
+                vec![FakeAction::json(json!({
+                    "difficulty": 2,
+                    "architectural_interactions": 0,
+                    "implementation_complexity": 1,
+                    "defect_risk": 0,
+                    "verification_difficulty": 1,
+                    "material_risks": [],
+                    "reason": "Small change. Direct verification."
+                }))],
+            ),
+            (
+                "plan_labeling".into(),
+                vec![FakeAction::json(json!({"labels": ["bug"]}))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone());
+        let mut options = TaskOptions::default()
+            .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]);
+        match case {
+            Case::Tracker => {
+                options = options.with_tracker_source(crate::connectors::TrackerItemSource {
+                    provider: crate::connectors::TrackerProvider::Linear,
+                    connector_id: Some("lin".into()),
+                    remote_id: "id-1".into(),
+                    remote_key: "ENG-1".into(),
+                    url: "https://linear.app/team/issue/ENG-1".into(),
+                    original_labels: Vec::new(),
+                    labels: Vec::new(),
+                    label_colors: Default::default(),
+                });
+            }
+            Case::GitHub => {
+                options = options.with_github_source(crate::github::GitHubTaskSource {
+                    repo: crate::github::GitHubRepo {
+                        owner: "owner".into(),
+                        name: "repo".into(),
+                    },
+                    issue_id: 700,
+                    issue_number: 7,
+                    issue_url: "https://github.com/owner/repo/issues/7".into(),
+                    original_labels: Vec::new(),
+                    labels: Vec::new(),
+                    label_colors: Default::default(),
+                });
+            }
+            Case::PreLabeled => {
+                options = options.with_labels(vec!["chore".into()]);
+            }
+            _ => {}
+        }
+        let prepared = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "task"),
+            1,
+            options,
+        )?;
+        let store = ArtifactStore::open(&target, prepared.task_id)?;
+        if matches!(case, Case::LegacySnapshot) {
+            let mut meta = store.read_metadata()?;
+            meta.prompt_snapshot
+                .as_mut()
+                .unwrap()
+                .templates
+                .remove("workflow.plan_implement_review.labeling");
+            store.replace_metadata(&meta)?;
+        }
+        let outcome = runner
+            .start_prepared(&target, prepared.task_id, TaskControl::default())
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        assert!(
+            !fake.calls().iter().any(|call| call == "plan_labeling"),
+            "unexpected labeling call: {:?}",
+            fake.calls()
+        );
+        let meta = store.read_metadata()?;
+        if matches!(case, Case::PreLabeled) {
+            assert_eq!(meta.labels, vec!["chore"]);
+        } else {
+            assert!(meta.labels.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_labeling_preserves_concurrent_user_labels_and_handles_retry_and_replan() -> Result<()>
+{
+    struct ConcurrentLabelAdapter {
+        target: Utf8PathBuf,
+        task_id: std::sync::Mutex<Option<Uuid>>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for ConcurrentLabelAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            self.calls.lock().unwrap().push(request.step_id.clone());
+            if request.step_id == "plan_labeling" {
+                let id = self.task_id.lock().unwrap().unwrap();
+                let store = ArtifactStore::open(&self.target, id)?;
+                store.update_labels(|labels| {
+                    labels.push("urgent".into());
+                    Ok(())
+                })?;
+                return FakeHarnessAdapter::with_actions([(
+                    "plan_labeling".into(),
+                    vec![FakeAction::json(json!({"labels": ["bug"]}))],
+                )])
+                .execute(request)
+                .await;
+            }
+            let action = match request.step_id.as_str() {
+                "plan" => FakeAction::text("# Plan".into()),
+                _ => anyhow::bail!("unexpected {}", request.step_id),
+            };
+            FakeHarnessAdapter::with_actions([(request.step_id.clone(), vec![action])])
+                .execute(request)
+                .await
+        }
+    }
+
+    // 1. Concurrent user edit while plan_labeling is in flight wins.
+    let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_classification_enabled(&target, false)?;
+    let adapter = Arc::new(ConcurrentLabelAdapter {
+        target: target.clone(),
+        task_id: std::sync::Mutex::new(None),
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, adapter.clone());
+    adapters.insert(HarnessKind::Antigravity, adapter.clone());
+    let runner = TaskRunner::new(
+        WorkflowRegistry::new(crate::workflows::built_in_workflows())?,
+        adapters,
+    );
+    let prepared = runner.prepare_start_with_options(
+        "plan_implement_review",
+        workflow_input(&target, "concurrent"),
+        1,
+        TaskOptions::default()
+            .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+    )?;
+    *adapter.task_id.lock().unwrap() = Some(prepared.task_id);
+    let outcome = runner
+        .start_prepared(&target, prepared.task_id, TaskControl::default())
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    let store = ArtifactStore::open(&target, prepared.task_id)?;
+    let meta = store.read_metadata()?;
+    assert_eq!(meta.labels, vec!["urgent"]);
+    assert_eq!(
+        meta.latest_step_execution("plan").unwrap().labeling,
+        Some(crate::artifacts::PlanLabeling::Skipped { warning: None })
+    );
+    assert!(meta.step("plan").unwrap().warnings.is_empty());
+
+    // 2. Plan retry: attempt 1 returns [] -> attempt 2 labels ["bug"] ->
+    // attempt 3 skips labeling because labels are now set; Replan never labels.
+    let (_temp2, target2) = temp_git_repo();
+    crate::harness_config::update_classification_enabled(&target2, false)?;
+    crate::harness_config::update_replan_minimum(
+        &target2,
+        crate::harness_config::RefactorMinimum::Low,
+    )?;
+    crate::harness_config::update_refactor_minimum(
+        &target2,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )?;
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![
+                FakeAction::text("# Plan 1".into()),
+                FakeAction::text("# Plan 2".into()),
+                FakeAction::text("# Plan 3".into()),
+            ],
+        ),
+        (
+            "plan_labeling".into(),
+            vec![
+                FakeAction::json(json!({"labels": []})),
+                FakeAction::json(json!({"labels": ["bug"]})),
+            ],
+        ),
+        ("replan".into(), vec![FakeAction::text("# Revised".into())]),
+        ("implement".into(), vec![implementation_edit("a.txt", "ok")]),
+        (
+            "review".into(),
+            vec![FakeAction::json(json!({"blockers": []}))],
+        ),
+        (
+            "git".into(),
+            vec![FakeAction::json(commit_message_value("Fix bug"))],
+        ),
+    ]));
+    let runner2 = fake_builtin_runner(fake.clone());
+    let outcome = runner2
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target2, "retry flow"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Manual),
+                ("replan".into(), StepAutomationMode::Automatic),
+                ("implement".into(), StepAutomationMode::Automatic),
+                ("review".into(), StepAutomationMode::Automatic),
+                ("git".into(), StepAutomationMode::Automatic),
+            ]),
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    let store2 = ArtifactStore::open(&target2, outcome.task_id)?;
+    assert!(store2.read_metadata()?.labels.is_empty());
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|c| c.as_str() == "plan_labeling")
+            .count(),
+        1
+    );
+
+    // Retry plan (attempt 2): task is still unlabeled, so labeling runs and applies "bug".
+    let outcome = runner2
+        .retry_step(&target2, outcome.task_id, "plan")
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    assert_eq!(store2.read_metadata()?.labels, vec!["bug"]);
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|c| c.as_str() == "plan_labeling")
+            .count(),
+        2
+    );
+
+    // Retry plan (attempt 3): task already carries "bug", so labeling is skipped.
+    let outcome = runner2
+        .retry_step(&target2, outcome.task_id, "plan")
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    assert_eq!(store2.read_metadata()?.labels, vec!["bug"]);
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|c| c.as_str() == "plan_labeling")
+            .count(),
+        2
+    );
+
+    // Approve plan and run replan -> replan never runs labeling.
+    accept_plan_approval(&target2, outcome.task_id, "plan")?;
+    let outcome = runner2.resume(&target2, outcome.task_id).await?;
+    assert_eq!(outcome.status, TaskStatus::Completed);
+    assert!(fake.calls().iter().any(|c| c == "replan"));
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|c| c.as_str() == "plan_labeling")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_labeling_single_attempt_failures_and_interrupted_resume_do_not_block_plan()
+-> Result<()> {
+    struct TimeoutAdapter(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for TimeoutAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            self.0.lock().unwrap().push(request.step_id.clone());
+            if request.step_id == "plan_labeling" {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out").into());
+            }
+            FakeHarnessAdapter::with_actions([(
+                "plan".into(),
+                vec![FakeAction::text("# Plan".into())],
+            )])
+            .execute(request)
+            .await
+        }
+    }
+
+    for (name, action, expected_status, expected_fragment) in [
+        (
+            "malformed_json",
+            FakeAction::invalid_json("not json".into()),
+            crate::artifacts::TranscriptStatus::Failed,
+            "non-JSON output",
+        ),
+        (
+            "missing_labels_array",
+            FakeAction::json(json!({"other": 1})),
+            crate::artifacts::TranscriptStatus::Failed,
+            "labels must be an array of strings",
+        ),
+        (
+            "unexpected_question",
+            FakeAction::ask_user(crate::harness_adapters::HarnessUserQuestion {
+                explain: None,
+                question: "Which label?".into(),
+                options: Vec::new(),
+                kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+                restored_indices: Vec::new(),
+            }),
+            crate::artifacts::TranscriptStatus::Failed,
+            "unexpected question",
+        ),
+        (
+            "provider_failure",
+            FakeAction::fail("provider exploded".into()),
+            crate::artifacts::TranscriptStatus::Failed,
+            "labeling request failed",
+        ),
+    ] {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_classification_enabled(&target, false)?;
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("# Plan".into())]),
+            ("plan_labeling".into(), vec![action]),
+        ]));
+        let runner = fake_builtin_runner(fake.clone());
+        let outcome = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, name),
+                1,
+                TaskControl::default(),
+                TaskOptions::default()
+                    .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+            )
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser, "{name}");
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|c| c.as_str() == "plan_labeling")
+                .count(),
+            1,
+            "{name} must not retry"
+        );
+        let store = ArtifactStore::open(&target, outcome.task_id)?;
+        let meta = store.read_metadata()?;
+        assert!(meta.labels.is_empty(), "{name}");
+        let warnings = &meta.step("plan").unwrap().warnings;
+        assert!(
+            warnings.iter().any(|w| w.contains(expected_fragment)),
+            "{name}: {warnings:?}"
+        );
+        let exec = meta.latest_step_execution("plan").unwrap();
+        assert!(
+            matches!(
+                exec.labeling,
+                Some(crate::artifacts::PlanLabeling::Skipped { warning: Some(_) })
+            ),
+            "{name}: {:?}",
+            exec.labeling
+        );
+        let rec = exec
+            .transcripts
+            .iter()
+            .find(|t| {
+                matches!(
+                    t.request,
+                    crate::artifacts::TranscriptRequest::Labeling { .. }
+                )
+            })
+            .expect("labeling transcript");
+        assert_eq!(rec.status, expected_status, "{name}");
+    }
+
+    // Timeout marks transcript TimedOut and completes without blocking.
+    let (_temp_t, target_t) = temp_git_repo();
+    crate::harness_config::update_classification_enabled(&target_t, false)?;
+    let timeout_adapter = Arc::new(TimeoutAdapter(std::sync::Mutex::new(Vec::new())));
+    let mut timeout_adapters = HarnessAdapterMap::new();
+    timeout_adapters.insert(HarnessKind::Codex, timeout_adapter.clone());
+    timeout_adapters.insert(HarnessKind::Antigravity, timeout_adapter.clone());
+    let runner_t = TaskRunner::new(
+        WorkflowRegistry::new(crate::workflows::built_in_workflows())?,
+        timeout_adapters,
+    );
+    let outcome = runner_t
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target_t, "timeout"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    assert_eq!(
+        timeout_adapter
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.as_str() == "plan_labeling")
+            .count(),
+        1
+    );
+    let store_t = ArtifactStore::open(&target_t, outcome.task_id)?;
+    let meta_t = store_t.read_metadata()?;
+    assert!(
+        meta_t
+            .step("plan")
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("timed out"))
+    );
+    let rec_t = meta_t
+        .latest_step_execution("plan")
+        .unwrap()
+        .transcripts
+        .iter()
+        .find(|t| {
+            matches!(
+                t.request,
+                crate::artifacts::TranscriptRequest::Labeling { .. }
+            )
+        })
+        .unwrap();
+    assert_eq!(rec_t.status, crate::artifacts::TranscriptStatus::TimedOut);
+
+    // Interrupted Submitted recovery skips without resending.
+    let (_temp_i, target_i) = temp_git_repo();
+    crate::harness_config::update_classification_enabled(&target_i, false)?;
+    let fake_i = Arc::new(FakeHarnessAdapter::with_actions([
+        ("plan".into(), vec![FakeAction::text("# Saved plan".into())]),
+        (
+            "plan_labeling".into(),
+            vec![FakeAction::json(json!({"labels": ["bug"]}))],
+        ),
+    ]));
+    let runner_i = fake_builtin_runner(fake_i.clone());
+    let prepared = runner_i.prepare_start_with_options(
+        "plan_implement_review",
+        workflow_input(&target_i, "interrupted"),
+        1,
+        TaskOptions::default()
+            .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+    )?;
+    let store_i = ArtifactStore::open(&target_i, prepared.task_id)?;
+    let mut meta_i = store_i.read_metadata()?;
+    meta_i.status = TaskStatus::Stopped;
+    meta_i.step_mut("plan")?.status = StepStatus::Blocked;
+    meta_i.step_mut("plan")?.attempts = 1;
+    meta_i.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+    let artifact = store_i.write_markdown_artifact("plan", "# Saved plan")?;
+    meta_i.step_mut("plan")?.artifact = Some(artifact);
+    meta_i.step_executions[0].labeling = Some(crate::artifacts::PlanLabeling::Submitted);
+    let req = crate::artifacts::TranscriptRequest::labeling(2);
+    meta_i.step_executions[0]
+        .transcripts
+        .push(crate::artifacts::AuxiliaryTranscript {
+            request: req,
+            status: crate::artifacts::TranscriptStatus::Running,
+        });
+    store_i.append_auxiliary_event(
+        &meta_i.step_executions[0],
+        req,
+        &crate::artifacts::TranscriptEvent::agent("Label task from plan.md\n"),
+    )?;
+    store_i.replace_metadata(&meta_i)?;
+    let resumed = runner_i.resume(&target_i, prepared.task_id).await?;
+    assert_eq!(resumed.status, TaskStatus::WaitingForUser);
+    assert!(
+        fake_i.calls().is_empty(),
+        "resumed Submitted labeling must not resend: {:?}",
+        fake_i.calls()
+    );
+    let after = store_i.read_metadata()?;
+    assert!(
+        after
+            .step("plan")
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("interrupted"))
+    );
+    let exec_i = after.latest_step_execution("plan").unwrap();
+    assert!(matches!(
+        exec_i.labeling,
+        Some(crate::artifacts::PlanLabeling::Skipped { warning: Some(_) })
+    ));
+    assert_eq!(
+        exec_i.transcripts[0].status,
+        crate::artifacts::TranscriptStatus::Interrupted
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtask_children_inherit_parent_labels_skip_child_labeling_and_reconcile_after_parent_edit()
+-> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_subtasks_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Low,
+    )?;
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![
+                FakeAction::text("# Parent plan\n\nTwo independent deliverables.".into()),
+                FakeAction::text("# Child 1 plan".into()),
+            ],
+        ),
+        (
+            "plan_difficulty".into(),
+            vec![
+                FakeAction::json(json!({
+                    "difficulty": 8,
+                    "architectural_interactions": 2,
+                    "implementation_complexity": 2,
+                    "defect_risk": 1,
+                    "verification_difficulty": 2,
+                    "material_risks": [],
+                    "reason": "Two parts. Split cleanly.",
+                    "no_split_reason": null,
+                    "subtasks": [
+                        {
+                            "id": "part_1",
+                            "title": "Part 1",
+                            "scope": "Deliver part 1",
+                            "verification": "Test part 1",
+                            "complexity": "low",
+                            "depends_on": []
+                        },
+                        {
+                            "id": "part_2",
+                            "title": "Part 2",
+                            "scope": "Deliver part 2",
+                            "verification": "Test part 2",
+                            "complexity": "low",
+                            "depends_on": [{"id": "part_1", "reason": "Uses part 1"}]
+                        }
+                    ]
+                })),
+                FakeAction::json(json!({
+                    "difficulty": 3,
+                    "architectural_interactions": 0,
+                    "implementation_complexity": 1,
+                    "defect_risk": 0,
+                    "verification_difficulty": 1,
+                    "material_risks": [],
+                    "reason": "Single part. Simple verification."
+                })),
+            ],
+        ),
+        (
+            "plan_labeling".into(),
+            vec![FakeAction::json(json!({"labels": ["feature", "tests"]}))],
+        ),
+        (
+            "implement".into(),
+            vec![implementation_edit("part1.txt", "part 1")],
+        ),
+        (
+            "review".into(),
+            vec![FakeAction::json(json!({"blockers": []}))],
+        ),
+        (
+            "git".into(),
+            vec![FakeAction::json(commit_message_value("Deliver part 1"))],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let control = TaskControl {
+        tui_owned: true,
+        ..Default::default()
+    };
+    let outcome = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "parent subtask labeling"),
+            1,
+            control,
+            TaskOptions::default()
+                .with_automation(TaskAutomationMode::Automatic)
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Automatic)]),
+        )
+        .await?;
+    let store = ArtifactStore::open(&target, outcome.task_id)?;
+    let parent = store.read_metadata()?;
+    assert_eq!(parent.labels, vec!["feature", "tests"]);
+    plan_subtasks::reconcile(&target, outcome.task_id)?;
+    let parent = store.read_metadata()?;
+    assert_eq!(parent.status, TaskStatus::WaitingForDependencies);
+    let children = &parent.subtasks.as_ref().expect("subtasks created").children;
+    assert_eq!(children.len(), 2);
+    for child_ref in children {
+        let child_meta = ArtifactStore::open(&target, child_ref.task_id)?.read_metadata()?;
+        assert_eq!(child_meta.labels, vec!["feature", "tests"]);
+    }
+
+    // Editing parent labels after child publication must not break subtask
+    // reconciliation when re-verifying already-published child manifests.
+    store.update_labels(|labels| {
+        labels.push("docs".into());
+        Ok(())
+    })?;
+    let mut recovering = store.read_metadata()?;
+    let group = recovering
+        .subtasks
+        .as_mut()
+        .unwrap()
+        .workflow
+        .as_mut()
+        .unwrap();
+    group.phase = crate::artifacts::GroupPhase::Preparing;
+    group.prepared = 0;
+    store.replace_metadata(&recovering)?;
+    plan_subtasks::reconcile(&target, outcome.task_id)?;
+    let after_reconcile = store.read_metadata()?;
+    assert_eq!(after_reconcile.status, TaskStatus::WaitingForDependencies);
+    assert_eq!(
+        after_reconcile.plan_group().unwrap().phase,
+        crate::artifacts::GroupPhase::Executing
+    );
+    assert!(after_reconcile.plan_group().unwrap().pause.is_none());
+
+    // Running child 1's plan must skip auto-labeling even if child's labels are cleared.
+    let child1_id = children[0].task_id;
+    let child1_store = ArtifactStore::open(&target, child1_id)?;
+    let mut child1_meta = child1_store.update_labels(|labels| {
+        labels.clear();
+        Ok(())
+    })?;
+    child1_store.set_task_status(&mut child1_meta, TaskStatus::Queued)?;
+    let child_control = TaskControl {
+        tui_owned: true,
+        ..Default::default()
+    };
+    let child_outcome = runner
+        .start_prepared(&target, child1_id, child_control)
+        .await?;
+    assert!(
+        matches!(
+            child_outcome.status,
+            TaskStatus::Completed
+                | TaskStatus::CompletedPendingDelivery
+                | TaskStatus::WaitingForUser
+        ),
+        "unexpected child status: {:?}",
+        child_outcome.status
+    );
+    assert_eq!(
+        fake.calls().iter().filter(|c| c.as_str() == "plan").count(),
+        2,
+        "child 1 must execute its own plan step"
+    );
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|c| c.as_str() == "plan_labeling")
+            .count(),
+        1,
+        "child task must never run auto-labeling"
+    );
+    Ok(())
 }

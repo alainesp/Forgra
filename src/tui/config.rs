@@ -192,22 +192,13 @@ fn default_icon_info() -> &'static IconModeInfo {
 }
 
 pub(super) fn default_label_definitions() -> Vec<ConfiguredLabel<Color>> {
-    [
-        ("bug", Color::Red),
-        ("feature", Color::Green),
-        ("refactor", Color::Blue),
-        ("docs", Color::Cyan),
-        ("tests", Color::Yellow),
-        ("chore", Color::Gray),
-        ("research", Color::Magenta),
-        ("review", Color::LightYellow),
-    ]
-    .into_iter()
-    .map(|(name, color)| ConfiguredLabel {
-        name: name.to_owned(),
-        color,
-    })
-    .collect()
+    tui_document::DEFAULT_LABEL_DEFINITIONS
+        .into_iter()
+        .map(|(name, color)| ConfiguredLabel {
+            name: name.to_owned(),
+            color: color_from_value(color),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

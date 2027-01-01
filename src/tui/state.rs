@@ -211,6 +211,7 @@ pub(super) struct CachedWorkflowTargetSettings {
     pub(super) root: Utf8PathBuf,
     pub(super) config: crate::harness_config::ForgraConfig,
     pub(super) catalog: crate::harness_catalog::HarnessCatalog,
+    pub(super) has_label_definitions: bool,
 }
 
 pub(super) struct ProjectRefreshSnapshot {

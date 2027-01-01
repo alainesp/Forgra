@@ -2347,3 +2347,42 @@ fn artifact_preview_expands_tabs_and_preserves_workflow_offsets() {
         "tab-indented tokens should keep syntax colors"
     );
 }
+
+#[test]
+fn task_output_lists_labeling_transcript_after_classification_with_status_notice() {
+    use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
+    let (_temp, root) = temp_root();
+    let mut run = transcript_header_task(&root, "plan_implement_review", "plan", false, 1, &[]);
+    let exec = &mut run.metadata.step_executions[0];
+    exec.transcripts.push(AuxiliaryTranscript {
+        request: TranscriptRequest::labeling(3),
+        status: TranscriptStatus::TimedOut,
+    });
+    let dir = run.task_dir.join(&exec.execution_dir);
+    fs::write(dir.join("labeling.md"), "# Labeling\n\nLABELING BODY\n").unwrap();
+    let expanded = BTreeSet::from([format!("exec:{}", exec.sequence)]);
+    let entries = crate::tui::task_output_entries(&run, &expanded);
+    let file_labels: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TaskOutputEntry::File { label, .. } => Some(label.as_str()),
+            _ => None,
+        })
+        .collect();
+    let explain_idx = file_labels
+        .iter()
+        .position(|label| *label == "Explain 01")
+        .expect("explain entry");
+    let class_idx = file_labels
+        .iter()
+        .position(|label| *label == "classification-transcript.md")
+        .expect("classification entry");
+    let label_idx = file_labels
+        .iter()
+        .position(|label| *label == "labeling.md (timed out)")
+        .expect("labeling entry");
+    assert!(
+        explain_idx < class_idx && class_idx < label_idx,
+        "{file_labels:?}"
+    );
+}

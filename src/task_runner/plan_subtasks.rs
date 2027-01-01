@@ -539,7 +539,9 @@ fn prepare(store: &ArtifactStore, m: &TaskMetadata, tasks: &[Outcome], i: usize)
     let g = m.plan_group().unwrap();
     let id = s.children[i].task_id;
     let previous = i.checked_sub(1).map(|j| s.children[j].task_id);
-    let options = restore_task_options(m).plan_child(previous);
+    let options = restore_task_options(m)
+        .plan_child(previous)
+        .with_labels(m.labels.clone());
     let mut input = m.input.clone().context("Missing requirements")?;
     let t = &tasks[i];
     input.input = None;
@@ -623,11 +625,19 @@ fn prepare(store: &ArtifactStore, m: &TaskMetadata, tasks: &[Outcome], i: usize)
             );
         }
         member(m, &existing, i)?;
+        // The parent's labels may be edited after publication; align both
+        // manifests to the published child's labels for comparison.
+        let mut expected_manifest = serde_json::to_value(&launch)?;
+        let mut published_manifest = serde_json::to_value(read_tui_launch_manifest(&dest)?)?;
+        for manifest in [&mut expected_manifest, &mut published_manifest] {
+            if let Some(options) = manifest.get_mut("options") {
+                options["labels"] = serde_json::to_value(&existing.labels)?;
+            }
+        }
         ensure!(
             existing.status == TaskStatus::WaitingForDependencies
                 && serde_json::to_value(existing.input)? == serde_json::to_value(c.input)?
-                && serde_json::to_value(read_tui_launch_manifest(&dest)?)?
-                    == serde_json::to_value(launch)?,
+                && published_manifest == expected_manifest,
             "Unexpected task at {dest}"
         );
     } else {

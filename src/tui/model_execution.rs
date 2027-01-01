@@ -425,8 +425,18 @@ fn requests<'a>(
     })
 }
 fn auxiliary(e: &Execution, r: &ModelRequest) -> bool {
-    // Classification is the only workflow request for an imported Plan.
-    !e.interactive_import && r.selection.step == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION
+    if !crate::harness_adapters::is_isolated_plan_auxiliary_invocation(&r.selection.step) {
+        return false;
+    }
+    if !e.interactive_import {
+        return true;
+    }
+    // On an imported Plan, keep Classification as the primary row when present;
+    // fall back to Labeling only when it is the sole workflow request.
+    r.selection.step == crate::harness_adapters::PLAN_LABELING_INVOCATION
+        && e.requests.iter().any(|other| {
+            other.selection.step == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION
+        })
 }
 pub(super) fn main<'a>(meta: &'a TaskMetadata, e: &Execution) -> Option<&'a ModelRequest> {
     requests(meta, e).rev().find(|r| !auxiliary(e, r))
@@ -726,6 +736,7 @@ fn repair_note(reason: &str) -> String {
 pub(super) fn selection_details(meta: &TaskMetadata, e: &Execution) -> String {
     let mut selections = Vec::new();
     let mut classification = Vec::new();
+    let mut labeling = Vec::new();
     for r in requests(meta, e) {
         let s = &r.selection;
         let [provider, _, effort] = requested(s);
@@ -771,6 +782,8 @@ pub(super) fn selection_details(meta: &TaskMetadata, e: &Execution) -> String {
         let selections = if r.selection.step == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION
         {
             &mut classification
+        } else if r.selection.step == crate::harness_adapters::PLAN_LABELING_INVOCATION {
+            &mut labeling
         } else {
             &mut selections
         };
@@ -788,6 +801,7 @@ pub(super) fn selection_details(meta: &TaskMetadata, e: &Execution) -> String {
             .iter()
             .map(|s| format!("Classification\n{s}")),
     );
+    blocks.extend(labeling.iter().map(|s| format!("Labeling\n{s}")));
     let mut seen_plans = std::collections::BTreeSet::new();
     for seq in (e.step_id == "plan")
         .then_some(e.sequence)
@@ -829,7 +843,21 @@ pub(super) fn selection_details(meta: &TaskMetadata, e: &Execution) -> String {
         .iter()
         .filter(|t| matches!(t.request, TranscriptRequest::Explain { .. }))
         .count();
-    for (label, count) in [("Classification", classifications), ("Explain", explains)] {
+    let labelings = e
+        .transcripts
+        .iter()
+        .filter_map(|t| match t.request {
+            TranscriptRequest::Labeling { invocation } => Some(invocation),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        .max(usize::from(!labeling.is_empty()));
+    for (label, count) in [
+        ("Classification", classifications),
+        ("Labeling", labelings),
+        ("Explain", explains),
+    ] {
         if count > 0 {
             blocks.push(format!("{label}: {count}"));
         }

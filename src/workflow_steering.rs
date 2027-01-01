@@ -463,7 +463,11 @@ mod tests {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let mut request = test_request(&root, HarnessKind::Codex);
         let (rx, _events) = fixture(&mut request, Uuid::new_v4(), &root);
-        for role in [HarnessRole::Explain, HarnessRole::Classification] {
+        for role in [
+            HarnessRole::Explain,
+            HarnessRole::Classification,
+            HarnessRole::Labeling,
+        ] {
             request.harness_role = Some(role);
             assert!(Turn::open(&request, "s", "one", None, true).is_none());
             assert!(rx.borrow().is_none());

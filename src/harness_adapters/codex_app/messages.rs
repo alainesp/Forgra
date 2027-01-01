@@ -239,14 +239,16 @@ pub(super) async fn handle_codex_notification(
     params: &Value,
     raw: &str,
 ) -> Result<()> {
-    if request.step_id == PLAN_DIFFICULTY_INVOCATION
-        && matches!(
-            method,
-            "item/started" | "item/completed" | "rawResponseItem/completed"
-        )
-        && codex_notification_item(params).is_some_and(crate::codex_semantic::codex_item_is_tool)
+    if let Some(phase) = match request.step_id.as_str() {
+        PLAN_DIFFICULTY_INVOCATION => Some("Plan classification"),
+        PLAN_LABELING_INVOCATION => Some("Plan labeling"),
+        _ => None,
+    } && matches!(
+        method,
+        "item/started" | "item/completed" | "rawResponseItem/completed"
+    ) && codex_notification_item(params).is_some_and(crate::codex_semantic::codex_item_is_tool)
     {
-        bail!("unexpected tool use during Plan classification");
+        bail!("unexpected tool use during {phase}");
     }
     for (tail, metadata) in final_message.logs.finish(method, params) {
         append_stdout(request, stdout, &tail).await?;

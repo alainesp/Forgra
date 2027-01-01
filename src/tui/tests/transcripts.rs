@@ -9,6 +9,9 @@ fn classification_markdown_uses_transcript_filename_detection() {
         "01-plan/classification-transcript.md"
     ));
     assert!(super::super::tasks::artifact_name_is_transcript(
+        "01-plan/labeling.md"
+    ));
+    assert!(super::super::tasks::artifact_name_is_transcript(
         "01-plan/explain-01-transcript.md"
     ));
     assert!(!super::super::tasks::artifact_name_is_transcript(

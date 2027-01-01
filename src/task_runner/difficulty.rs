@@ -236,6 +236,11 @@ pub(crate) fn replan_eligible(meta: &TaskMetadata) -> Result<bool> {
         !matches!(
             plan.difficulty,
             Some(Progress::Pending | Progress::Submitted)
+        ) && !matches!(
+            plan.labeling,
+            Some(
+                crate::artifacts::PlanLabeling::Pending | crate::artifacts::PlanLabeling::Submitted
+            )
         ) && meta
             .step("plan")
             .is_some_and(|s| s.attempts == plan.attempt)
@@ -345,6 +350,7 @@ pub(crate) fn needs_rating(
 pub(crate) struct PlanWork {
     pub planning: bool,
     pub classification: bool,
+    pub labeling: bool,
 }
 
 // Use only metadata here. Recovery additionally verifies the artifact on disk.
@@ -355,8 +361,13 @@ pub(crate) fn saved_plan(meta: &TaskMetadata) -> Option<&crate::artifacts::StepE
             && match plan.status {
                 StepStatus::Completed | StepStatus::Skipped => false,
                 StepStatus::Pending => e.interactive_import && e.completed_at.is_none(),
-                StepStatus::Blocked => e.difficulty.is_some(),
-                _ => e.interactive_import || e.difficulty.is_some() || plan.artifact.is_some(),
+                StepStatus::Blocked => e.difficulty.is_some() || e.labeling.is_some(),
+                _ => {
+                    e.interactive_import
+                        || e.difficulty.is_some()
+                        || e.labeling.is_some()
+                        || plan.artifact.is_some()
+                }
             }
     })
 }
@@ -365,6 +376,7 @@ pub(crate) fn expected_plan_work(
     meta: &TaskMetadata,
     graph: &WorkflowGraph,
     options: &TaskOptions,
+    has_configured_labels: bool,
 ) -> PlanWork {
     let Some(plan) = meta.step("plan") else {
         return PlanWork::default();
@@ -379,6 +391,11 @@ pub(crate) fn expected_plan_work(
             && matches!(
                 saved.and_then(|e| e.difficulty.as_ref()),
                 None | Some(Progress::Pending)
+            ),
+        labeling: super::labeling::required(meta, graph, options, has_configured_labels)
+            && matches!(
+                saved.and_then(|e| e.labeling.as_ref()),
+                None | Some(crate::artifacts::PlanLabeling::Pending)
             ),
     }
 }
@@ -409,6 +426,10 @@ pub(super) fn recoverable(
                 && e.attempt == plan.attempts
                 && e.completed_at.is_none()
                 && matches!(e.difficulty, None | Some(Progress::Pending))
+                && matches!(
+                    e.labeling,
+                    None | Some(crate::artifacts::PlanLabeling::Pending)
+                )
         });
     if !pending_import
         && !matches!(
@@ -422,7 +443,8 @@ pub(super) fn recoverable(
         return Ok(false);
     }
     if plan.status == StepStatus::Blocked
-        && execution.is_none_or(|execution| execution.difficulty.is_none())
+        && execution
+            .is_none_or(|execution| execution.difficulty.is_none() && execution.labeling.is_none())
     {
         return Ok(false);
     }
@@ -552,27 +574,41 @@ fn parse(value: &serde_json::Value) -> std::result::Result<Progress, &'static st
 #[error("{0:#}")]
 pub(super) struct ProviderError(pub anyhow::Error);
 
+impl ProviderError {
+    pub(super) fn is_timeout(&self) -> bool {
+        self.0.is::<tokio::time::error::Elapsed>()
+            || self
+                .0
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ClassificationFailure {
     cause: &'static str,
     rejected_output: Option<String>,
 }
 
+pub(super) fn rejected_evidence(cause: &str, rejected_output: Option<&str>) -> String {
+    let Some(raw) = rejected_output else {
+        return if cause == "unexpected question" {
+            "<output omitted for unexpected question>".to_owned()
+        } else {
+            "<no output returned>".to_owned()
+        };
+    };
+    let redacted = crate::log_redaction::redact_transcript_text(raw);
+    super::bounded_head_tail(&redacted, REJECTED_OUTPUT_END_LIMIT)
+}
+
 impl ClassificationFailure {
     fn rejected_evidence(&self) -> String {
-        let Some(raw) = &self.rejected_output else {
-            return if self.cause == "unexpected question" {
-                "<output omitted for unexpected question>".to_owned()
-            } else {
-                "<no output returned>".to_owned()
-            };
-        };
-        let redacted = crate::log_redaction::redact_transcript_text(raw);
-        super::bounded_head_tail(&redacted, REJECTED_OUTPUT_END_LIMIT)
+        rejected_evidence(self.cause, self.rejected_output.as_deref())
     }
 }
 
-fn response_text(response: &HarnessResponse) -> Option<String> {
+pub(super) fn response_text(response: &HarnessResponse) -> Option<String> {
     match response.output.as_ref() {
         Some(HarnessOutput::Json(value)) => Some(
             serde_json::to_string_pretty(value)
@@ -699,12 +735,7 @@ impl TaskRunner {
                 if let Some(provider) = error.downcast_ref::<ProviderError>()
                     && !is_user_abort_error(&error.to_string())
                 {
-                    if provider.0.is::<tokio::time::error::Elapsed>()
-                        || provider
-                            .0
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
-                    {
+                    if provider.is_timeout() {
                         return Ok(Timeout);
                     }
                     return Ok(ProviderFailure);
@@ -968,6 +999,14 @@ impl TaskRunner {
                 set_progress(metadata, progress)?;
             }
             None => clear(metadata)?,
+        }
+        if let Some(disposition) = self
+            .run_plan_labeling(
+                step, graph, store, metadata, worktree, control, options, &plan, attempt,
+            )
+            .await?
+        {
+            return Ok(disposition);
         }
         if metadata
             .latest_step_execution("plan")

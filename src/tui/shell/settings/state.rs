@@ -22,6 +22,7 @@ pub(in crate::tui) enum SettingsAction {
     Theme,
     ModelImages,
     PlanClassification,
+    TaskLabeling,
     MinimumReplanDifficulty,
     MinimumAutoSubtaskDifficulty,
     MinimumRefactorDifficulty,
@@ -399,6 +400,9 @@ pub(in crate::tui) enum SettingsPopover {
         selected: usize,
     },
     PlanClassification {
+        selected: usize,
+    },
+    TaskLabeling {
         selected: usize,
     },
     MinimumDifficulty {

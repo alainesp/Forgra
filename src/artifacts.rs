@@ -18,6 +18,9 @@ use crate::workflows::types::{
 
 mod difficulty;
 pub use difficulty::*;
+mod labeling;
+pub use labeling::PlanLabeling;
+pub(crate) use labeling::match_configured_labels;
 mod fix_publication;
 mod json;
 mod metadata;

@@ -121,6 +121,7 @@ fn portable(config: &Value, tui: &Value) -> Result<Snapshot> {
             "roles",
             "harness_profiles",
             "classification",
+            "labeling",
             "review",
             "replan",
             "refactor",
@@ -694,6 +695,52 @@ mod tests {
                 .classification
                 .enabled
         );
+    }
+
+    #[test]
+    fn global_defaults_labeling_export_initialize_and_legacy_default() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join("defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(
+            harness::config_path(&base),
+            r#"{"labeling":{"enabled":false}}"#,
+        )
+        .unwrap();
+        write_atomic_text(tui_document::tui_config_path(&base), "{}").unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["config"]["labeling"], json!({"enabled": false}));
+        let (_fresh, fresh) = temp_utf8_dir();
+        assert!(initialize(&fresh, &path).unwrap());
+        assert!(
+            !harness::load_validated_forgra_config(&fresh)
+                .unwrap()
+                .labeling
+                .enabled
+        );
+        // Legacy snapshot without `labeling` seeds enabled.
+        let (_legacy, legacy) = temp_utf8_dir();
+        fs::write(
+            &path,
+            json!({"version": 1, "config": {}, "tui": {}}).to_string(),
+        )
+        .unwrap();
+        assert!(initialize(&legacy, &path).unwrap());
+        assert!(
+            harness::load_validated_forgra_config(&legacy)
+                .unwrap()
+                .labeling
+                .enabled
+        );
+        for invalid in [
+            r#"{"labeling":null}"#,
+            r#"{"labeling":{"enabled":"bogus"}}"#,
+            r#"{"labeling":{"enabled":true,"extra":1}}"#,
+        ] {
+            fs::write(harness::config_path(&base), invalid).unwrap();
+            assert!(save(&base, &path, true).is_err(), "{invalid}");
+        }
     }
 
     #[test]

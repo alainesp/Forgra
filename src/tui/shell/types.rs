@@ -388,6 +388,7 @@ pub(in crate::tui) enum PopoverHitKind {
     DashboardTasksOption(usize),
     ReviewImpactOption(usize),
     PlanClassificationOption(usize),
+    TaskLabelingOption(usize),
     ReviewEffortOption(usize),
     AutoReviewReworksOption(usize),
     MinimumDifficultyOption(usize),

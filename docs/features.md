@@ -9,7 +9,7 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 | Capability | Contract | Guide |
 | --- | --- | --- |
 | Muse | Native MSP workflow steps, interactive chats and Ask continuations. CLI Doctor checks an isolated host, model discovery and available allowance windows. | [MSP baseline](muse.md) |
-| Workflow orchestration | Compiled DAGs, typed artifacts, checkpoints, durable task state, dependencies, resume, and retry; `questions.auto_answer` recommended auto-answering, the `classification.enabled` toggle, and reproduction-only Tests Fix | [Workflows](workflows.md) |
+| Workflow orchestration | Compiled DAGs, typed artifacts, checkpoints, durable task state, dependencies, resume, and retry; `questions.auto_answer` recommended auto-answering, the `classification.enabled` toggle and automatic task labeling (`labeling.enabled`), and reproduction-only Tests Fix | [Workflows](workflows.md) |
 | Repository isolation | One task worktree, patch capture, refresh/replay, pooling, queued delivery and retained failure state | [Worktrees](worktrees.md) |
 | Harness integration | Codex app-server, Antigravity ACP, OpenCode ACP, [Copilot ACP](copilot.md), Claude Code embedded ACP v1, Muse native MSP, and deterministic fakes. Live workflow steering works on running Task/Artifacts tabs | [Workflows](workflows.md), [Codex workflow harness](codex-workflow-harness.md), [Muse Code](muse.md) |
 | Terminal workspace | Restorable panes and tabs, bounded task scheduling, composer workflows, repository views, Backlog, Charts, TUI themes (Default, Dark, Light, High Contrast), and persistent OpenCode and Muse chat hosts | [TUI](tui.md) |

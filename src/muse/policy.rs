@@ -200,4 +200,29 @@ mod tests {
         assert_eq!(policy(false, true).audit().reason, None);
         assert_eq!(policy(false, false).audit().reason, None);
     }
+
+    #[test]
+    fn labeling_policy_disables_write_and_shell() {
+        let req = HarnessRequest {
+            harness: HarnessKind::Muse,
+            harness_role: Some(HarnessRole::Labeling),
+            step_id: crate::harness_adapters::PLAN_LABELING_INVOCATION.into(),
+            skill: None,
+            skill_source: None,
+            prompt: "label".into(),
+            image_attachments: Vec::new(),
+            cwd: camino::Utf8PathBuf::from("."),
+            output_schema: serde_json::json!({}),
+            output_format: crate::workflows::types::StepArtifactFormat::Json,
+            timeout: std::time::Duration::from_secs(30),
+            mode: StepMode::ReadOnly,
+            permission: PermissionPosture::ReadOnly,
+            options: crate::harness_adapters::HarnessOptions::default(),
+            execution: crate::harness_adapters::HarnessExecution::default(),
+        };
+        let resolved = Policy::resolve(&req, false).unwrap();
+        assert!(!resolved.write);
+        assert!(!resolved.shell);
+        assert!(!resolved.trusted);
+    }
 }

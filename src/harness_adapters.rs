@@ -23,6 +23,14 @@ mod deps {
 }
 
 pub(crate) const PLAN_DIFFICULTY_INVOCATION: &str = "plan_difficulty";
+pub(crate) const PLAN_LABELING_INVOCATION: &str = "plan_labeling";
+
+pub(crate) fn is_isolated_plan_auxiliary_invocation(step_id: &str) -> bool {
+    matches!(
+        step_id,
+        PLAN_DIFFICULTY_INVOCATION | PLAN_LABELING_INVOCATION
+    )
+}
 
 pub(crate) mod acp_workflow;
 pub(crate) mod approval;

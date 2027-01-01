@@ -659,6 +659,7 @@ pub(in crate::tui) struct DashboardTaskProjection {
     pub(in crate::tui) step_quota_models: BTreeMap<String, QuotaModel>,
     pub(in crate::tui) live_quota_keys: BTreeMap<String, InvocationKey>,
     pub(in crate::tui) classification_key: Option<InvocationKey>,
+    pub(in crate::tui) labeling_key: Option<InvocationKey>,
     pub(in crate::tui) auxiliary_quotas: BTreeMap<InvocationKey, QuotaModel>,
     pub(in crate::tui) cost: DashboardCostProjection,
     pub(in crate::tui) context_window_compactions: u64,
@@ -970,14 +971,16 @@ fn project_task_actions(
                 }
                 if let Some(CheckpointBody::Review(review)) = &dialog.checkpoint_body
                     && !review.artifact.blockers.is_empty()
-                    && let Ok((options, config, catalog)) =
-                        crate::task_runner::prospective_models(base, &task.metadata)
+                    && let Ok(models) = crate::task_runner::prospective_models(base, &task.metadata)
                 {
                     let mut view = task.metadata.clone();
-                    view.runtime_options = Some(options);
-                    if let Some(context) =
-                        crate::task_runner::review_effort::preview(&view, &step.id, config, catalog)
-                    {
+                    view.runtime_options = Some(models.options);
+                    if let Some(context) = crate::task_runner::review_effort::preview(
+                        &view,
+                        &step.id,
+                        models.config,
+                        models.catalog,
+                    ) {
                         projection.review_efforts.insert(step.id.clone(), context);
                     }
                 }
@@ -1278,8 +1281,17 @@ fn load_dashboard_task_projection(
                 invocation.harness,
                 actual.or_else(|| invocation.requested_model.clone()),
             ) {
-                // Keep the current classifier (including repair) separate from Plan.
-                if invocation.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION {
+                // Keep the current classifier/labeler (including repair) separate from Plan.
+                let auxiliary_key = if invocation.step_id
+                    == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION
+                {
+                    Some(&mut projection.classification_key)
+                } else if invocation.step_id == crate::harness_adapters::PLAN_LABELING_INVOCATION {
+                    Some(&mut projection.labeling_key)
+                } else {
+                    None
+                };
+                if let Some(auxiliary_key) = auxiliary_key {
                     if task
                         .metadata
                         .latest_step_execution("plan")
@@ -1288,7 +1300,7 @@ fn load_dashboard_task_projection(
                             step.status != crate::artifacts::StepStatus::Pending
                         })
                     {
-                        if let Some(previous) = projection.classification_key.replace(key.clone()) {
+                        if let Some(previous) = auxiliary_key.replace(key.clone()) {
                             projection.auxiliary_quotas.remove(&previous);
                         }
                         projection.auxiliary_quotas.insert(key.clone(), quota);
@@ -1322,41 +1334,45 @@ fn load_dashboard_task_projection(
                         usage: invocation_usage,
                     },
                 );
-            let filename =
-                if invocation.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION {
-                    execution
-                        .transcripts
-                        .iter()
-                        .find(|t| {
-                            matches!(
-                                t.request,
-                                crate::artifacts::TranscriptRequest::Classification { .. }
-                            )
-                        })
-                        .map_or_else(
-                            || {
-                                crate::artifacts::TranscriptRequest::classification(
-                                    invocation.invocation_index,
-                                )
-                                .filename()
-                            },
-                            |t| t.request.filename(),
+            let filename = if invocation.step_id
+                == crate::harness_adapters::PLAN_LABELING_INVOCATION
+            {
+                crate::artifacts::TranscriptRequest::labeling(invocation.invocation_index)
+                    .filename()
+            } else if invocation.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION {
+                execution
+                    .transcripts
+                    .iter()
+                    .find(|t| {
+                        matches!(
+                            t.request,
+                            crate::artifacts::TranscriptRequest::Classification { .. }
                         )
-                } else {
-                    execution
-                        .transcripts
-                        .iter()
-                        .find(|t| {
-                            matches!(
-                                t.request,
-                                crate::artifacts::TranscriptRequest::Classification {
-                                    invocation: index,
-                                    ..
-                                } if index == invocation.invocation_index
+                    })
+                    .map_or_else(
+                        || {
+                            crate::artifacts::TranscriptRequest::classification(
+                                invocation.invocation_index,
                             )
-                        })
-                        .map_or_else(|| "transcript.md".to_owned(), |t| t.request.filename())
-                };
+                            .filename()
+                        },
+                        |t| t.request.filename(),
+                    )
+            } else {
+                execution
+                    .transcripts
+                    .iter()
+                    .find(|t| {
+                        matches!(
+                            t.request,
+                            crate::artifacts::TranscriptRequest::Classification {
+                                invocation: index,
+                                ..
+                            } if index == invocation.invocation_index
+                        )
+                    })
+                    .map_or_else(|| "transcript.md".to_owned(), |t| t.request.filename())
+            };
             let path = format!("{}/{}", destination.execution_dir, filename);
             let invocation_provider = task_cost::lookup_provider(
                 invocation
@@ -1425,6 +1441,7 @@ fn load_dashboard_task_projection(
                 matches!(
                     t.request,
                     crate::artifacts::TranscriptRequest::Classification { .. }
+                        | crate::artifacts::TranscriptRequest::Labeling { .. }
                 )
             });
         if attributable && let Some(step_metadata) = task.metadata.step(&execution.step_id) {
@@ -1518,6 +1535,7 @@ fn load_dashboard_task_projection(
                     matches!(
                         t.request,
                         crate::artifacts::TranscriptRequest::Classification { .. }
+                            | crate::artifacts::TranscriptRequest::Labeling { .. }
                     )
                 })
             {
@@ -3030,5 +3048,103 @@ mod tests {
             projection.cost.copilot.text().as_deref(),
             Some("0.25 AI credits · 2 premium requests")
         );
+    }
+
+    #[test]
+    fn projection_tracks_labeling_key_and_attributes_usage_to_labeling_transcript() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut metadata = crate::artifacts::TaskMetadata::new(
+            "plan_implement_review",
+            root.clone(),
+            None,
+            crate::artifacts::TaskKind::Workflow,
+            1,
+        );
+        metadata.status = crate::artifacts::TaskStatus::Running;
+        metadata.record_step_execution_start("plan", 1, now);
+        metadata.step_executions[0]
+            .transcripts
+            .push(crate::artifacts::AuxiliaryTranscript {
+                request: crate::artifacts::TranscriptRequest::labeling(2),
+                status: crate::artifacts::TranscriptStatus::Completed,
+            });
+        let exec_dir = metadata.step_executions[0].execution_dir.clone();
+        metadata.steps.push(crate::artifacts::StepTaskMetadata {
+            id: "plan".into(),
+            harness: Some(HarnessKind::Codex),
+            mode: crate::workflows::types::StepMode::ReadOnly,
+            status: crate::artifacts::StepStatus::Running,
+            attempts: 1,
+            worktree: None,
+            artifact: None,
+            patch: None,
+            pending_question: None,
+            auxiliary_artifacts: Vec::new(),
+            warnings: Vec::new(),
+            latest_harness_invocation: None,
+            usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
+            eta_threshold_reached: false,
+            explanation_usage: Vec::new(),
+            retry_state: Default::default(),
+            error: None,
+            accumulated_elapsed_ms: 0,
+            started_at: Some(now),
+            completed_at: None,
+        });
+        let store = crate::artifacts::ArtifactStore::create(&root, &metadata).unwrap();
+        let labeling_usage = crate::artifacts::StepUsageMetrics {
+            tokens_read: 500,
+            tokens_written: 40,
+            ..Default::default()
+        };
+        let audit = crate::artifacts::HarnessInvocationAudit {
+            selection: None,
+            step_id: crate::harness_adapters::PLAN_LABELING_INVOCATION.into(),
+            invocation_index: 2,
+            attempt: 1,
+            harness: HarnessKind::Codex,
+            role: Some(crate::workflows::types::HarnessRole::Labeling),
+            mode: crate::workflows::types::StepMode::ReadOnly,
+            cwd: ".".into(),
+            requested_model: Some("gpt-5.3-luna".into()),
+            requested_effort: Some("low".into()),
+            requested_service_tier: None,
+            requested_sandbox: None,
+            requested_approval: None,
+            image_attachments: Vec::new(),
+            started_at: now,
+            completed_at: Some(now),
+            status: crate::artifacts::HarnessInvocationStatus::Completed,
+            error: None,
+            actual: None,
+            usage: labeling_usage,
+            request_usage: Vec::new(),
+            idle_recoveries: 0,
+            idle_recovery_notes: Vec::new(),
+        };
+        store.write_harness_invocations("plan", &[audit]).unwrap();
+        let task = RecentTask {
+            task_dir: store.root().to_path_buf(),
+            metadata,
+        };
+        let signature = dashboard_audit_signature(&task);
+        let projection = load_dashboard_task_projection(&task, &signature, PricingPeriod::Verified);
+        let expected_key = InvocationKey {
+            task: task.metadata.id,
+            step: "plan".into(),
+            execution: 1,
+            invocation: 2,
+        };
+        assert_eq!(projection.labeling_key, Some(expected_key.clone()));
+        assert!(projection.auxiliary_quotas.contains_key(&expected_key));
+        let transcript_path = format!("{exec_dir}/labeling.md");
+        let transcript = projection
+            .transcripts
+            .get(&transcript_path)
+            .expect("labeling.md transcript usage");
+        assert_eq!(transcript.tokens.tokens_read, 500);
+        assert_eq!(transcript.tokens.tokens_written, 40);
     }
 }

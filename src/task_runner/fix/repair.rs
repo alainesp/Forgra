@@ -275,6 +275,7 @@ fn execution_options(
         worktrees: settings.worktrees,
         project_environment: environment.environment,
         codex_process_owner: Some(owner),
+        label_definitions: settings.label_definitions,
     })
 }
 

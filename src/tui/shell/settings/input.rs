@@ -108,6 +108,10 @@ impl TuiApp {
         self.forgra_config.classification.enabled
     }
 
+    pub(in crate::tui) fn settings_labeling_enabled(&self) -> bool {
+        self.forgra_config.labeling.enabled
+    }
+
     pub(in crate::tui) fn settings_action_disabled(&self, action: SettingsAction) -> bool {
         (action.requires_review() && !self.settings_review_enabled())
             || (action.requires_classification() && !self.settings_classification_enabled())
@@ -432,6 +436,10 @@ impl TuiApp {
                 let selected = usize::from(!self.forgra_config.classification.enabled);
                 self.settings.popover = Some(SettingsPopover::PlanClassification { selected });
             }
+            SettingsAction::TaskLabeling => {
+                let selected = usize::from(!self.forgra_config.labeling.enabled);
+                self.settings.popover = Some(SettingsPopover::TaskLabeling { selected });
+            }
             SettingsAction::AutoReviewReworks => {
                 let selected = self.forgra_config.review.max_auto_reworks.count();
                 self.settings.popover = Some(SettingsPopover::AutoReviewReworks { selected });
@@ -682,6 +690,28 @@ impl TuiApp {
         }
     }
 
+    fn apply_task_labeling(&mut self, enabled: bool) {
+        if !self.ensure_workspace_owner("update TUI settings") {
+            return;
+        }
+        match crate::harness_config::update_labeling_enabled(&self.state_dir, enabled) {
+            Ok(()) => {
+                self.forgra_config.labeling.enabled = enabled;
+                self.invalidate_config_inputs();
+                self.harness_limits_refresh_due = true;
+                self.error_message = None;
+                self.status_message = Some(if enabled {
+                    "Task labeling enabled".to_owned()
+                } else {
+                    "Task labeling disabled".to_owned()
+                });
+            }
+            Err(error) => {
+                self.error_message = Some(format!("Saving task labeling failed: {error:#}"));
+            }
+        }
+    }
+
     fn apply_plan_classification(&mut self, enabled: bool) {
         if !self.ensure_workspace_owner("update TUI settings") {
             return;
@@ -824,6 +854,20 @@ impl TuiApp {
                     _ => {}
                 }
                 self.settings.popover = Some(SettingsPopover::PlanClassification { selected });
+            }
+            SettingsPopover::TaskLabeling { mut selected } => {
+                let count = TASK_LABELING_LABELS.len();
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Up | KeyCode::BackTab => selected = (selected + count - 1) % count,
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % count,
+                    KeyCode::Enter => {
+                        self.apply_task_labeling(selected == 0);
+                        return;
+                    }
+                    _ => {}
+                }
+                self.settings.popover = Some(SettingsPopover::TaskLabeling { selected });
             }
             SettingsPopover::MinimumDifficulty {
                 action,
@@ -1283,6 +1327,7 @@ fn settings_owner_action(
         SettingsAction::ModelQuestions => Some("update settings"),
         SettingsAction::DashboardTasks | SettingsAction::Theme => Some("update TUI settings"),
         SettingsAction::PlanClassification
+        | SettingsAction::TaskLabeling
         | SettingsAction::AutoReviewReworks
         | SettingsAction::ReviewEffort
         | SettingsAction::MinimumReplanDifficulty

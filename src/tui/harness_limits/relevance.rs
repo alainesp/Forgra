@@ -1,5 +1,6 @@
 use super::*;
 use crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION as CLASSIFIER;
+use crate::harness_adapters::PLAN_LABELING_INVOCATION as LABELER;
 use crate::task_runner::{possible_step_profiles, selected_role};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -128,6 +129,19 @@ impl StepQuota {
                 )
             });
         }
+        if self.step == LABELER {
+            return metadata.step("plan").is_some_and(|p| {
+                !matches!(
+                    p.status,
+                    crate::artifacts::StepStatus::Completed | crate::artifacts::StepStatus::Skipped
+                )
+            }) && crate::task_runner::saved_plan(metadata).is_none_or(|e| {
+                matches!(
+                    e.labeling,
+                    None | Some(crate::artifacts::PlanLabeling::Pending)
+                )
+            });
+        }
         if self.step == "plan" && crate::task_runner::saved_plan(metadata).is_some() {
             return false;
         }
@@ -196,8 +210,10 @@ fn workflow_models(
     options: &TaskOptions,
     config: &crate::harness_config::ForgraConfig,
     catalog: &HarnessCatalog,
+    has_configured_labels: bool,
 ) -> Vec<StepQuota> {
-    let work = crate::task_runner::expected_plan_work(metadata, graph, options);
+    let work =
+        crate::task_runner::expected_plan_work(metadata, graph, options, has_configured_labels);
     graph
         .steps()
         .iter()
@@ -229,6 +245,24 @@ fn workflow_models(
                 })
         })
         .chain(
+            work.labeling
+                .then(|| {
+                    let role = HarnessRole::Labeling;
+                    let profile =
+                        crate::harness_config::effective_profile_for_role(config, catalog, role)
+                            .for_display(catalog);
+                    QuotaModel::new(profile.harness, profile.model).map(|model| StepQuota {
+                        step: LABELER.into(),
+                        role: Some(role),
+                        provider: profile.harness.real_kind(),
+                        model,
+                        automatic: false,
+                    })
+                })
+                .into_iter()
+                .flatten(),
+        )
+        .chain(
             work.classification
                 .then(|| {
                     let role = HarnessRole::Classification;
@@ -251,6 +285,7 @@ fn workflow_models(
 
 fn pending_step_candidate(metadata: &TaskMetadata, id: &str) -> bool {
     id == CLASSIFIER
+        || id == LABELER
         || metadata
             .step(id)
             .is_some_and(|step| step.status == crate::artifacts::StepStatus::Pending)
@@ -265,6 +300,7 @@ fn merge_pending_run_models(
     options: &TaskOptions,
     config: &crate::harness_config::ForgraConfig,
     catalog: &HarnessCatalog,
+    has_configured_labels: bool,
 ) -> Vec<StepQuota> {
     models.retain(|candidate| {
         !pending_step_candidate(metadata, &candidate.step)
@@ -272,9 +308,16 @@ fn merge_pending_run_models(
                 || metadata.step(&candidate.step).is_some())
     });
     models.extend(
-        workflow_models(metadata, graph, options, config, catalog)
-            .into_iter()
-            .filter(|candidate| pending_step_candidate(metadata, &candidate.step)),
+        workflow_models(
+            metadata,
+            graph,
+            options,
+            config,
+            catalog,
+            has_configured_labels,
+        )
+        .into_iter()
+        .filter(|candidate| pending_step_candidate(metadata, &candidate.step)),
     );
     models
 }
@@ -287,21 +330,28 @@ fn target_run_models(
     let graph = metadata.graph.as_ref()?;
     // A live invocation keeps its launch preview until an audit replaces it.
     // Only forthcoming steps should follow changes to the diagram or target.
-    let (options, config, catalog) = crate::task_runner::prospective_models(base, metadata).ok()?;
+    let prospective = crate::task_runner::prospective_models(base, metadata).ok()?;
     let models = previous.map_or_else(
         || {
             workflow_models(
                 metadata,
                 graph,
                 &crate::task_options::restore_task_options(metadata),
-                &config,
-                &catalog,
+                &prospective.config,
+                &prospective.catalog,
+                prospective.has_label_definitions,
             )
         },
         <[StepQuota]>::to_vec,
     );
     Some(merge_pending_run_models(
-        models, metadata, graph, &options, &config, &catalog,
+        models,
+        metadata,
+        graph,
+        &prospective.options,
+        &prospective.config,
+        &prospective.catalog,
+        prospective.has_label_definitions,
     ))
 }
 
@@ -404,6 +454,7 @@ impl TuiApp {
                     })
                     .flat_map(|step| profiles.candidates(step))
                     .chain(profiles.classification(id, graph))
+                    .chain(profiles.labeling(id, graph))
                     .filter_map(|profile| QuotaModel::new(profile.harness, profile.model))
                     .collect()
             })
@@ -434,6 +485,7 @@ impl TuiApp {
                 .unwrap_or(&TaskOptions::default()),
             &self.forgra_config,
             &self.model_catalog,
+            !self.label_definitions.is_empty(),
         )
     }
 
@@ -458,6 +510,7 @@ impl TuiApp {
             options,
             &self.forgra_config,
             &self.model_catalog,
+            !self.label_definitions.is_empty(),
         )
     }
 
@@ -536,6 +589,9 @@ impl TuiApp {
                     if step == CLASSIFIER
                         && projection.is_some_and(|p| p.classification_key.is_some())
                     {
+                        continue;
+                    }
+                    if step == LABELER && projection.is_some_and(|p| p.labeling_key.is_some()) {
                         continue;
                     }
                     providers.insert(candidate.provider);

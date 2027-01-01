@@ -405,6 +405,8 @@ impl TuiApp {
                         "explain (Follow Ask)".to_owned()
                     } else if self.follows_implement_medium(info.role) {
                         "ui_preview (Follow Implement Medium)".to_owned()
+                    } else if self.follows_classification(info.role) {
+                        "labeling (Follow Classification)".to_owned()
                     } else {
                         info.id.to_owned()
                     };
@@ -857,6 +859,14 @@ impl TuiApp {
                 true,
                 Some(self.dashboard_tasks_mode.hint().to_owned()),
             ),
+            SettingsAction::TaskLabeling => {
+                let enabled = self.settings_labeling_enabled();
+                (
+                    PreferenceValue::Plain(TASK_LABELING_LABELS[usize::from(!enabled)].to_owned()),
+                    true,
+                    Some(task_labeling_hint(enabled).to_owned()),
+                )
+            }
             SettingsAction::PlanClassification => {
                 let enabled = self.settings_classification_enabled();
                 (

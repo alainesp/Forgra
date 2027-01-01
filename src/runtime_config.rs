@@ -60,28 +60,40 @@ pub(crate) fn load_repo_launch_config(
     repo_root: &Utf8Path,
     storage_base: &Utf8Path,
 ) -> anyhow::Result<ForgraConfig> {
-    load_workflow_launch_config(repo_root, storage_base).map(|(config, _)| config)
+    load_workflow_launch_config(repo_root, storage_base).map(|launch| launch.config)
 }
 
-/// Read each owner once so preset and diagram are from the same document.
+pub(crate) struct WorkflowLaunchConfig {
+    pub config: ForgraConfig,
+    pub diagram: tui_document::ValidatedWorkflowOverrides,
+    pub label_definitions: Vec<String>,
+}
+
+/// Read each owner once so preset, diagram, and labels come from the same document.
 pub(crate) fn load_workflow_launch_config(
     repo_root: &Utf8Path,
     storage_base: &Utf8Path,
-) -> anyhow::Result<(ForgraConfig, tui_document::ValidatedWorkflowOverrides)> {
+) -> anyhow::Result<WorkflowLaunchConfig> {
     let owner = crate::git::managed_owner_for_git_root(repo_root)?;
     let managed = owner.as_deref().map(read_launch_config).transpose()?;
-    let (mut config, local) = read_launch_config(repo_root)?;
-    if let Some((owner_config, _)) = &managed {
+    let (mut config, local_diagram, local_labels) = read_launch_config(repo_root)?;
+    if let Some((owner_config, _, _)) = &managed {
         config.model_preset = owner_config.model_preset;
     }
-    let diagram = if storage_base == repo_root {
-        local
+    let (diagram, label_definitions) = if storage_base == repo_root {
+        (local_diagram, local_labels)
     } else if owner.as_deref() == Some(storage_base) {
-        managed.unwrap().1
+        let (_, diagram, labels) = managed.unwrap();
+        (diagram, labels)
     } else {
-        read_launch_config(storage_base)?.1
+        let (_, diagram, labels) = read_launch_config(storage_base)?;
+        (diagram, labels)
     };
-    Ok((config, diagram))
+    Ok(WorkflowLaunchConfig {
+        config,
+        diagram,
+        label_definitions,
+    })
 }
 
 pub(crate) fn check_launch_harness_settings(base: &Utf8Path) -> anyhow::Result<()> {
@@ -90,7 +102,11 @@ pub(crate) fn check_launch_harness_settings(base: &Utf8Path) -> anyhow::Result<(
 
 fn read_launch_config(
     base: &Utf8Path,
-) -> anyhow::Result<(ForgraConfig, tui_document::ValidatedWorkflowOverrides)> {
+) -> anyhow::Result<(
+    ForgraConfig,
+    tui_document::ValidatedWorkflowOverrides,
+    Vec<String>,
+)> {
     let mut config = crate::harness_config::load_validated_forgra_config(base)
         .map_err(|e| anyhow::anyhow!("correct config.json manually before launch: {e:#}"))?;
     let doc = tui_document::read_strict(base).map_err(|e| {
@@ -100,9 +116,11 @@ fn read_launch_config(
         .as_ref()
         .map(|d| d.onboarding.model_preset)
         .unwrap_or_default();
+    let label_definitions = tui_document::effective_label_names(doc.as_ref());
     Ok((
         config,
         doc.map(|d| d.workflow_overrides).unwrap_or_default(),
+        label_definitions,
     ))
 }
 

@@ -310,7 +310,11 @@ mod tests {
             let (calls, adapter) = recording_adapter("explain");
             map.insert(kind, adapter);
             let req = request(kind);
-            for role in [HarnessRole::Explain, HarnessRole::Classification] {
+            for role in [
+                HarnessRole::Explain,
+                HarnessRole::Classification,
+                HarnessRole::Labeling,
+            ] {
                 let mut req = req.clone();
                 req.harness_role = Some(role);
                 req.options.approval_policy =

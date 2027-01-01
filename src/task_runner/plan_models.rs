@@ -46,14 +46,14 @@ pub(crate) fn preview(base: &Utf8Path, meta: &TaskMetadata) -> Option<Choices> {
     {
         return None;
     }
-    let (options, config, catalog) = prospective_models(base, meta).ok()?;
+    let models = prospective_models(base, meta).ok()?;
     let mut view = meta.clone();
-    view.runtime_options = Some(options);
+    view.runtime_options = Some(models.options);
     Some(Choices::new(
         &view,
         &meta.runtime_graph()?,
-        &config,
-        catalog,
+        &models.config,
+        models.catalog,
     ))
 }
 

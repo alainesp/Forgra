@@ -28,7 +28,7 @@ pub(crate) const MUSE_DEFAULT_MODEL: &str = "muse-ember-1.1";
 pub(crate) const MUSE_DEFAULT_EFFORT: &str = "max";
 pub const DEFAULT_QUEUE_TEST_TIMEOUT_SECONDS: u64 = 60 * 30;
 
-pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 17] = [
+pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 18] = [
     HarnessRoleInfo {
         role: HarnessRole::Git,
         id: "git",
@@ -62,6 +62,11 @@ pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 17] = [
     HarnessRoleInfo {
         role: HarnessRole::Classification,
         id: "classification",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
+    HarnessRoleInfo {
+        role: HarnessRole::Labeling,
+        id: "labeling",
         default_harness: DEFAULT_ROLE_HARNESS,
     },
     HarnessRoleInfo {
@@ -132,6 +137,7 @@ pub struct ForgraConfig {
     pub refactor: RefactorConfig,
     pub subtasks: SubtasksConfig,
     pub classification: ClassificationConfig,
+    pub labeling: LabelingConfig,
     pub questions: QuestionsConfig,
     pub review: ReviewConfig,
     // Runtime-only: populated from the project's validated TUI preference.
@@ -376,6 +382,8 @@ struct RawForgraConfig {
     #[serde(default, deserialize_with = "crate::json_object::deserialize_object")]
     classification: ClassificationConfig,
     #[serde(default, deserialize_with = "crate::json_object::deserialize_object")]
+    labeling: LabelingConfig,
+    #[serde(default, deserialize_with = "crate::json_object::deserialize_object")]
     questions: QuestionsConfig,
     #[serde(default)]
     review: ReviewConfig,
@@ -520,6 +528,7 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
         refactor: raw.refactor,
         subtasks: raw.subtasks,
         classification: raw.classification,
+        labeling: raw.labeling,
         questions: raw.questions,
         model_preset: ModelPreset::default(),
     })
@@ -837,6 +846,33 @@ pub(crate) fn update_classification_enabled(base: &Utf8Path, enabled: bool) -> R
     let path = config_path(base);
     let (mut root, _) = read_mutable_config_root(&path)?;
     required_config_object(&mut root, "classification")?
+        .insert("enabled".into(), serde_json::json!(enabled));
+    write_config_root(&path, &root)
+}
+
+pub(crate) fn default_labeling_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelingConfig {
+    #[serde(default = "default_labeling_enabled")]
+    pub enabled: bool,
+}
+
+impl Default for LabelingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_labeling_enabled(),
+        }
+    }
+}
+
+pub(crate) fn update_labeling_enabled(base: &Utf8Path, enabled: bool) -> Result<()> {
+    let path = config_path(base);
+    let (mut root, _) = read_mutable_config_root(&path)?;
+    required_config_object(&mut root, "labeling")?
         .insert("enabled".into(), serde_json::json!(enabled));
     write_config_root(&path, &root)
 }
@@ -1212,7 +1248,7 @@ fn normalized_preset_role(role: HarnessRole) -> Option<HarnessRole> {
 fn preset_category(role: HarnessRole) -> usize {
     use HarnessRole::*;
     match role {
-        Git | ImplementLow | ReviewLow => 0,
+        Git | ImplementLow | ReviewLow | Labeling => 0,
         WorkflowAsk | ImplementMedium | ReviewMedium | UiPreview => 1,
         ImplementHigh | ReviewHigh => 2,
         ConflictResolution | WorkflowPlan | Classification | Replan | Refactor | ImplementXHigh
@@ -1593,6 +1629,8 @@ pub(crate) fn apply_onboarding_config(
         } else if info.role == HarnessRole::Classification {
             profile = plan_profile.take().expect("Plan precedes Classification");
             clear_read_only_permissions(&mut profile);
+        } else if info.role == HarnessRole::Labeling {
+            clear_read_only_permissions(&mut profile);
         }
         assigned_profile_names.insert(profile_name.clone());
         role_writes.push((info.role, profile_name, profile));
@@ -1882,6 +1920,13 @@ pub fn profile_for_role_or_default(config: &ForgraConfig, role: HarnessRole) -> 
         HarnessRole::Classification if !config.roles.contains_key(&role) => {
             HarnessRole::WorkflowPlan
         }
+        HarnessRole::Labeling if !config.roles.contains_key(&role) => {
+            if config.roles.contains_key(&HarnessRole::Classification) {
+                HarnessRole::Classification
+            } else {
+                HarnessRole::WorkflowPlan
+            }
+        }
         _ => role,
     };
     let mut profile = profile_for_role(config, source)
@@ -2018,6 +2063,7 @@ pub fn codex_default_effort_for_role(role: HarnessRole) -> &'static str {
         | HarnessRole::WorkflowPlan
         | HarnessRole::Classification
         | HarnessRole::Replan => CODEX_WORKFLOW_DEEP_REASONING_EFFORT,
+        HarnessRole::Labeling => "low",
         HarnessRole::WorkflowImplement | HarnessRole::ImplementMedium | HarnessRole::UiPreview => {
             "medium"
         }
@@ -2995,6 +3041,80 @@ mod tests {
     }
 
     #[test]
+    fn labeling_defaults_to_enabled_inherits_classification_and_persists_independently() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        assert!(
+            load_validated_forgra_config(&root)
+                .unwrap()
+                .labeling
+                .enabled
+        );
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"labeling":{"enabled":false}}"#).unwrap();
+        assert!(
+            !load_validated_forgra_config(&root)
+                .unwrap()
+                .labeling
+                .enabled
+        );
+        for invalid in [
+            r#"{"labeling":null}"#,
+            r#"{"labeling":{"enabled":1}}"#,
+            r#"{"labeling":{"enabled":true,"extra":1}}"#,
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(load_validated_forgra_config(&root).is_err(), "{invalid}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+        // Unconfigured labeling inherits Classification in memory (never
+        // force-persisted by parsing) with write permissions cleared.
+        let config = parse_forgra_config(
+            r#"{"harness_profiles":{"p":{"harness":"codex","model":"m1","approval_policy":"full_access","codex_sandbox":"danger_full_access"}},
+                "roles":{"plan":"p"}}"#,
+        )
+        .unwrap();
+        assert!(!config.roles.contains_key(&HarnessRole::Labeling));
+        let labeling = profile_for_role_or_default(&config, HarnessRole::Labeling);
+        let classification = profile_for_role_or_default(&config, HarnessRole::Classification);
+        assert_eq!(labeling.harness, classification.harness);
+        assert_eq!(labeling.model, classification.model);
+        assert_eq!(labeling.approval_policy, None);
+        assert_eq!(labeling.codex_sandbox, None);
+        assert_eq!(codex_default_effort_for_role(HarnessRole::Labeling), "low");
+        assert_eq!(
+            preset_selection(
+                HarnessKind::Codex,
+                ModelPreset::Balance,
+                Some(HarnessRole::Labeling)
+            )
+            .map(|(_, effort)| effort),
+            Some("low")
+        );
+        // First edit persists labeling independently.
+        fs::write(&path, "{}").unwrap();
+        update_role_profile(&root, HarnessRole::Labeling, |profile| {
+            profile.model = Some("m2".to_owned());
+        })
+        .unwrap();
+        let saved = load_validated_forgra_config(&root).unwrap();
+        assert!(saved.roles.contains_key(&HarnessRole::Labeling));
+        assert_eq!(
+            profile_for_role_or_default(&saved, HarnessRole::Labeling)
+                .model
+                .as_deref(),
+            Some("m2")
+        );
+        update_labeling_enabled(&root, false).unwrap();
+        assert!(
+            !load_validated_forgra_config(&root)
+                .unwrap()
+                .labeling
+                .enabled
+        );
+    }
+
+    #[test]
     fn classification_defaults_to_enabled_and_rejects_invalid_without_rewriting() {
         let (_temp, root) = temp_utf8_dir();
         let path = config_path(&root);
@@ -3129,7 +3249,7 @@ mod tests {
         let flash_high = ("opencode-go/deepseek-v4.1-flash", "high");
         let flash_max = ("opencode-go/deepseek-v4.1-flash", "max");
         let roles: Vec<HarnessRole> = onboarding_roles().map(|info| info.role).collect();
-        assert_eq!(roles.len(), 17);
+        assert_eq!(roles.len(), 18);
         let roles: Vec<_> = roles.into_iter().filter(|r| *r != Classification).collect();
         assert!(
             roles.contains(&Explain)
@@ -3142,8 +3262,9 @@ mod tests {
                 HarnessKind::Codex,
                 Quality,
                 [
-                    astra, astra_high, astra, astra, astra, astra_high, astra_high, astra_high,
-                    astra_high, astra_high, astra, astra, astra_high, astra_high, astra, astra,
+                    astra, astra_high, astra, astra, astra, astra_high, astra, astra_high,
+                    astra_high, astra_high, astra_high, astra, astra, astra_high, astra_high,
+                    astra, astra,
                 ],
             ),
             (
@@ -3156,6 +3277,7 @@ mod tests {
                     astra_low,
                     astra_low,
                     astra_high,
+                    astra_low,
                     astra_high,
                     astra_high,
                     astra_high,
@@ -3172,9 +3294,9 @@ mod tests {
                 HarnessKind::Codex,
                 Cheap,
                 [
-                    luna_high, astra_low, luna_high, luna_high, luna_high, astra_low, astra_low,
-                    astra_low, astra_low, astra_low, luna_high, luna_high, astra_low, astra_low,
-                    luna_high, luna_high,
+                    luna_high, astra_low, luna_high, luna_high, luna_high, astra_low, luna_high,
+                    astra_low, astra_low, astra_low, astra_low, luna_high, luna_high, astra_low,
+                    astra_low, luna_high, luna_high,
                 ],
             ),
             (
@@ -3187,6 +3309,7 @@ mod tests {
                     hydrogen_high,
                     hydrogen_high,
                     neon_xhigh,
+                    helium_high,
                     neon_xhigh,
                     neon_xhigh,
                     neon_xhigh,
@@ -3209,6 +3332,7 @@ mod tests {
                     helium_high,
                     helium_high,
                     neon_xhigh,
+                    helium_medium,
                     neon_xhigh,
                     neon_xhigh,
                     neon_xhigh,
@@ -3231,6 +3355,7 @@ mod tests {
                     helium_medium,
                     helium_medium,
                     hydrogen_high,
+                    helium_low,
                     hydrogen_high,
                     hydrogen_high,
                     hydrogen_high,
@@ -3243,23 +3368,23 @@ mod tests {
                     helium_low,
                 ],
             ),
-            (HarnessKind::OpenCode, Quality, [flash_max; 16]),
+            (HarnessKind::OpenCode, Quality, [flash_max; 17]),
             (
                 HarnessKind::OpenCode,
                 Balance,
                 [
                     flash_high, flash_max, flash_high, flash_high, flash_high, flash_max,
-                    flash_max, flash_max, flash_max, flash_high, flash_high, flash_high, flash_max,
-                    flash_high, flash_high, flash_high,
+                    flash_high, flash_max, flash_max, flash_max, flash_high, flash_high,
+                    flash_high, flash_max, flash_high, flash_high, flash_high,
                 ],
             ),
             (
                 HarnessKind::OpenCode,
                 Cheap,
                 [
-                    flash_low, flash_high, flash_low, flash_low, flash_low, flash_high, flash_high,
-                    flash_high, flash_high, flash_high, flash_low, flash_low, flash_high,
-                    flash_high, flash_low, flash_low,
+                    flash_low, flash_high, flash_low, flash_low, flash_low, flash_high, flash_low,
+                    flash_high, flash_high, flash_high, flash_high, flash_low, flash_low,
+                    flash_high, flash_high, flash_low, flash_low,
                 ],
             ),
         ];
@@ -3269,7 +3394,7 @@ mod tests {
                 .iter()
                 .map(|(_, _, expected)| expected.len())
                 .sum::<usize>(),
-            144
+            153
         );
         let (_temp, root) = temp_utf8_dir();
         for (harness, preset, expected) in cases {
@@ -3566,7 +3691,7 @@ mod tests {
                 assert!(profile.opencode_agent.is_none(), "Explain custom agent");
             }
         }
-        assert_eq!(all_profile_names.len(), 17);
+        assert_eq!(all_profile_names.len(), 18);
     }
 
     #[test]
@@ -3989,7 +4114,7 @@ mod tests {
             let names: BTreeSet<_> = onboarding_roles()
                 .map(|info| config.roles[&info.role].clone())
                 .collect();
-            assert_eq!(names.len(), 17, "{primary:?}");
+            assert_eq!(names.len(), 18, "{primary:?}");
             follow_ask(&root).unwrap();
             let after = load_validated_forgra_config(&root).unwrap();
             assert!(!after.roles.contains_key(&Explain), "{primary:?}");
@@ -4085,7 +4210,7 @@ mod tests {
             let names: BTreeSet<_> = onboarding_roles()
                 .map(|info| config.roles[&info.role].clone())
                 .collect();
-            assert_eq!(names.len(), 17, "{other:?}");
+            assert_eq!(names.len(), 18, "{other:?}");
             let classification = profile_for_role(&config, Classification).unwrap();
             let plan = profile_for_role(&config, WorkflowPlan).unwrap();
             assert_eq!(classification.model, plan.model, "{other:?}");
@@ -4139,7 +4264,7 @@ mod tests {
             let names: BTreeSet<_> = onboarding_roles()
                 .map(|info| config.roles[&info.role].clone())
                 .collect();
-            assert_eq!(names.len(), 17);
+            assert_eq!(names.len(), 18);
         }
     }
 
@@ -4306,6 +4431,7 @@ mod tests {
                 "ui_preview",
                 "plan",
                 "classification",
+                "labeling",
                 "replan",
                 "refactor",
                 "implement_xhigh",

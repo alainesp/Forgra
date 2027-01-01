@@ -133,6 +133,7 @@ pub enum HarnessRole {
     #[serde(rename = "plan")]
     WorkflowPlan,
     Classification,
+    Labeling,
     #[serde(rename = "implement")]
     WorkflowImplement,
     #[serde(rename = "review")]
@@ -166,7 +167,7 @@ impl HarnessRole {
     }
 
     pub(crate) fn read_only_role(self) -> bool {
-        matches!(self, Self::Explain | Self::Classification)
+        matches!(self, Self::Explain | Self::Classification | Self::Labeling)
     }
 
     pub(crate) fn manual_profile(self) -> Self {
@@ -342,6 +343,20 @@ mod tests {
         assert_eq!(
             HarnessRole::UiPreview.manual_profile(),
             HarnessRole::UiPreview
+        );
+        assert_eq!(
+            serde_json::to_value(HarnessRole::Labeling).unwrap(),
+            json!("labeling")
+        );
+        assert_eq!(
+            serde_json::from_value::<HarnessRole>(json!("labeling")).unwrap(),
+            HarnessRole::Labeling
+        );
+        assert!(HarnessRole::Labeling.read_only_role());
+        assert!(!HarnessRole::Labeling.is_review());
+        assert_eq!(
+            HarnessRole::Labeling.manual_profile(),
+            HarnessRole::Labeling
         );
     }
 

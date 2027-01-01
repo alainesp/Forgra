@@ -169,8 +169,15 @@ impl TuiApp {
         role == HarnessRole::UiPreview && !self.forgra_config.roles.contains_key(&role)
     }
 
+    pub(super) fn follows_classification(&self, role: HarnessRole) -> bool {
+        role == HarnessRole::Labeling && !self.forgra_config.roles.contains_key(&role)
+    }
+
     pub(super) fn settings_edit_profile(&self, role: HarnessRole) -> HarnessProfile {
-        if self.follows_ask(role) || self.follows_implement_medium(role) {
+        if self.follows_ask(role)
+            || self.follows_implement_medium(role)
+            || self.follows_classification(role)
+        {
             return self.effective_role_profile(role);
         }
         profile_for_role_or_default(&self.forgra_config, role)

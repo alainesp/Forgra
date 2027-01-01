@@ -886,6 +886,7 @@ fn auxiliary_names_are_validated_before_allocation_and_recovery_evidence_is_pres
         "stderr.log",
         "transcript.md",
         "classification.md",
+        "labeling.md",
         "harness-invocations.json",
         "patch.patch",
         "delivery-rework.patch",

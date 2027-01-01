@@ -417,7 +417,7 @@ fn onboarding_warning_tracks_primary_without_io() {
         for _ in 0..2 {
             let text = render_to_text(&mut app, 52, 60);
             assert!(text.contains("Applying onboarding"), "{text}");
-            assert!(text.contains("17 roles."), "{text}");
+            assert!(text.contains("18 roles."), "{text}");
             assert!(
                 !text.contains("Customized Explain settings stay unchanged"),
                 "{text}"
@@ -425,7 +425,7 @@ fn onboarding_warning_tracks_primary_without_io() {
             assert!(
                 !text
                     .lines()
-                    .any(|line| line.contains("Applying onboarding") && line.contains("17 roles."))
+                    .any(|line| line.contains("Applying onboarding") && line.contains("18 roles."))
             );
         }
     }
@@ -1222,6 +1222,7 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  UI Preview           deepseek-v4.1-flash / high",
             "  Plan                 deepseek-v4.1-flash / max",
             "  Classification       deepseek-v4.1-flash / max",
+            "  Labeling             deepseek-v4.1-flash / high",
             "  Replan               deepseek-v4.1-flash / max",
             "  Refactor             deepseek-v4.1-flash / max",
         ]
@@ -1249,6 +1250,8 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "                       max",
             "  Classification       deepseek-v4.1-flash",
             "                       max",
+            "  Labeling             deepseek-v4.1-flash",
+            "                       high",
             "  Replan               deepseek-v4.1-flash",
             "                       max",
             "  Refactor             deepseek-v4.1-flash",
@@ -1271,6 +1274,7 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  UI Preview           deepseek-v4.1-flash / high",
             "  Plan                 deepseek-v4.1-flash / max",
             "  Classification       deepseek-v4.1-flash / max",
+            "  Labeling             deepseek-v4.1-flash / high",
             "  Replan               deepseek-v4.1-flash / max",
             "  Refactor             deepseek-v4.1-flash / max",
         ]
@@ -1299,6 +1303,8 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "                  max",
             "  Classification  deepseek-v4.1-flash",
             "                  max",
+            "  Labeling        deepseek-v4.1-flash",
+            "                  high",
             "  Replan          deepseek-v4.1-flash",
             "                  max",
             "  Refactor        deepseek-v4.1-flash",
@@ -1343,6 +1349,9 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  Classification  deepseek-v4.1-",
             "                  flash",
             "                  max",
+            "  Labeling        deepseek-v4.1-",
+            "                  flash",
+            "                  high",
             "  Replan          deepseek-v4.1-",
             "                  flash",
             "                  max",
@@ -1388,6 +1397,9 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  Classification",
             "    deepseek-v4.1-flash",
             "    max",
+            "  Labeling",
+            "    deepseek-v4.1-flash",
+            "    high",
             "  Replan",
             "    deepseek-v4.1-flash",
             "    max",

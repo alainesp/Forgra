@@ -79,6 +79,10 @@ fn default_plan_classification_enabled() -> bool {
     true
 }
 
+fn default_plan_labeling_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskOptions {
@@ -119,6 +123,8 @@ pub struct TaskOptions {
     pub(crate) subtasks_minimum: crate::harness_config::RefactorMinimum,
     #[serde(default = "default_plan_classification_enabled")]
     pub(crate) plan_classification_enabled: bool,
+    #[serde(default = "default_plan_labeling_enabled")]
+    pub(crate) plan_labeling_enabled: bool,
     #[serde(
         default,
         skip_serializing_if = "crate::harness_config::ModelQuestionMode::is_wait_for_user"
@@ -167,6 +173,7 @@ impl Default for TaskOptions {
             refactor_minimum: crate::harness_config::RefactorMinimum::default(),
             subtasks_minimum: crate::harness_config::RefactorMinimum::default(),
             plan_classification_enabled: default_plan_classification_enabled(),
+            plan_labeling_enabled: default_plan_labeling_enabled(),
             question_auto_answer: crate::harness_config::ModelQuestionMode::default(),
             refactor_override: None,
             step_harness_overrides: BTreeMap::new(),
@@ -355,6 +362,7 @@ impl TaskOptions {
             self.refactor_minimum = saved.refactor_minimum;
             self.subtasks_minimum = saved.subtasks_minimum;
             self.plan_classification_enabled = saved.plan_classification_enabled;
+            self.plan_labeling_enabled = saved.plan_labeling_enabled;
             self.refactor_override = saved.refactor_override;
         }
         self.review_rework_effort = saved.map(|o| o.review_rework_effort).unwrap_or_default();
@@ -1649,6 +1657,46 @@ mod tests {
                 .unwrap()
                 .plan_classification_enabled
         );
+    }
+
+    #[test]
+    fn plan_labeling_round_trips_defaults_when_missing_and_rejects_invalid() {
+        assert!(TaskOptions::default().plan_labeling_enabled);
+        let options = TaskOptions {
+            plan_labeling_enabled: false,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&options).unwrap();
+        assert_eq!(value["plan_labeling_enabled"], false);
+        assert_eq!(
+            serde_json::from_value::<TaskOptions>(value.clone()).unwrap(),
+            options
+        );
+        let mut legacy_options = value.clone();
+        legacy_options
+            .as_object_mut()
+            .unwrap()
+            .remove("plan_labeling_enabled");
+        assert!(
+            serde_json::from_value::<TaskOptions>(legacy_options)
+                .unwrap()
+                .plan_labeling_enabled
+        );
+        for invalid in [
+            serde_json::json!("bogus"),
+            serde_json::json!(1),
+            serde_json::Value::Null,
+        ] {
+            let mut bogus = value.clone();
+            bogus["plan_labeling_enabled"] = invalid;
+            assert!(serde_json::from_value::<TaskOptions>(bogus).is_err());
+        }
+        let saved = round_tripped(&planning_metadata(options.clone()));
+        let mut caller = TaskOptions::default();
+        caller.restore_review_settings(&saved);
+        assert!(!caller.plan_labeling_enabled);
+        assert!(!restore_task_options(&saved).plan_labeling_enabled);
+        assert!(!options.clone().plan_child(None).plan_labeling_enabled);
     }
 
     #[test]

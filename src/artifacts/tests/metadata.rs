@@ -593,6 +593,50 @@ fn metadata_validation_allows_one_classification_per_filename_and_invocation() {
 }
 
 #[test]
+fn metadata_validation_allows_one_labeling_transcript_on_plan_only() {
+    let make_metadata = |step_id: &str, transcripts: Vec<TranscriptRequest>| {
+        let mut metadata =
+            TaskMetadata::new("test", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);
+        metadata.record_step_execution_start(step_id, 1, OffsetDateTime::UNIX_EPOCH);
+        metadata.step_executions[0].transcripts = transcripts
+            .into_iter()
+            .map(|request| AuxiliaryTranscript {
+                request,
+                status: TranscriptStatus::Completed,
+            })
+            .collect();
+        metadata
+    };
+    let labeling = TranscriptRequest::labeling(3);
+    assert_eq!(labeling.filename(), "labeling.md");
+    make_metadata("plan", vec![TranscriptRequest::classification(2), labeling])
+        .validate_execution_identities()
+        .unwrap();
+    // Duplicate invocation with classification, zero invocation, duplicate
+    // labeling filename, and non-plan step are all rejected.
+    for invalid in [
+        make_metadata(
+            "plan",
+            vec![
+                TranscriptRequest::classification(2),
+                TranscriptRequest::labeling(2),
+            ],
+        ),
+        make_metadata("plan", vec![TranscriptRequest::labeling(0)]),
+        make_metadata(
+            "plan",
+            vec![
+                TranscriptRequest::labeling(2),
+                TranscriptRequest::labeling(3),
+            ],
+        ),
+        make_metadata("implement", vec![TranscriptRequest::labeling(1)]),
+    ] {
+        assert!(invalid.validate_execution_identities().is_err());
+    }
+}
+
+#[test]
 fn request_usage_cost_is_exclusive_and_sparse() {
     let mut record = crate::artifacts::RequestUsageRecord::default();
     assert_eq!(

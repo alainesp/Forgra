@@ -9,6 +9,7 @@ pub(super) struct WorkflowPreviewProfiles<'a> {
     config: Cow<'a, ForgraConfig>,
     pub(super) catalog: Cow<'a, HarnessCatalog>,
     options: TaskOptions,
+    has_label_definitions: bool,
 }
 
 pub(super) fn load_workflow_target_settings(
@@ -16,10 +17,12 @@ pub(super) fn load_workflow_target_settings(
     target_git_root: Option<&Utf8Path>,
 ) -> Option<CachedWorkflowTargetSettings> {
     let root = target_git_root.filter(|root| *root != state_dir)?;
+    let launch = crate::runtime_config::load_workflow_launch_config(root, state_dir).ok()?;
     Some(CachedWorkflowTargetSettings {
         root: root.to_owned(),
-        config: crate::runtime_config::load_repo_launch_config(root, state_dir).ok()?,
+        config: launch.config,
         catalog: load_tui_model_catalog(root).0,
+        has_label_definitions: !launch.label_definitions.is_empty(),
     })
 }
 
@@ -44,6 +47,24 @@ impl WorkflowPreviewProfiles<'_> {
             )
             .for_display(&self.catalog)
         })
+    }
+
+    pub(super) fn labeling(&self, workflow: &str, graph: &WorkflowGraph) -> Option<HarnessProfile> {
+        if workflow != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+            || !self.config.labeling.enabled
+            || !self.has_label_definitions
+            || graph.step("plan").is_none()
+        {
+            return None;
+        }
+        Some(
+            crate::harness_config::effective_profile_for_role(
+                &self.config,
+                &self.catalog,
+                HarnessRole::Labeling,
+            )
+            .for_display(&self.catalog),
+        )
     }
 
     pub(super) fn launch_profile(&self, step: &Step) -> HarnessProfile {
@@ -438,7 +459,7 @@ impl TuiApp {
         &self,
         workflow_id: &str,
     ) -> WorkflowPreviewProfiles<'_> {
-        let (config, catalog) = match self
+        let (config, catalog, has_label_definitions) = match self
             .workflow_target_git_root
             .as_deref()
             .filter(|root| *root != self.state_dir)
@@ -451,23 +472,28 @@ impl TuiApp {
                 Some(cached) => (
                     Cow::Borrowed(&cached.config),
                     Cow::Borrowed(&cached.catalog),
+                    cached.has_label_definitions,
                 ),
                 None => (
                     Cow::Owned(ForgraConfig::default()),
                     Cow::Owned(HarnessCatalog::default()),
+                    true,
                 ),
             },
             None => (
                 Cow::Borrowed(&self.forgra_config),
                 Cow::Borrowed(&self.model_catalog),
+                !self.label_definitions.is_empty(),
             ),
         };
         let mut options = self.workflow_options(workflow_id);
         options.plan_classification_enabled = config.classification.enabled;
+        options.plan_labeling_enabled = config.labeling.enabled;
         WorkflowPreviewProfiles {
             config,
             catalog,
             options,
+            has_label_definitions,
         }
     }
 

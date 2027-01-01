@@ -114,6 +114,7 @@ pub(crate) fn is_user_abort_error(error: &str) -> bool {
 
 pub(crate) mod blocked_worktree;
 mod difficulty;
+mod labeling;
 pub(crate) use difficulty::{expected_plan_work, needs_rating, replan_eligible, saved_plan};
 pub(crate) mod fix;
 mod refactor;
@@ -1123,6 +1124,7 @@ struct GraphExecutionOptions {
     worktrees: WorktreeConfig,
     project_environment: ProjectCommandEnvironment,
     codex_process_owner: Option<Arc<CodexProcessOwner>>,
+    label_definitions: Vec<String>,
 }
 
 struct GraphExecutionSettings {
@@ -1132,6 +1134,7 @@ struct GraphExecutionSettings {
     harness_config: ForgraConfig,
     model_catalog: HarnessCatalog,
     worktrees: WorktreeConfig,
+    label_definitions: Vec<String>,
 }
 
 fn restore_invocation_profile(
@@ -1156,16 +1159,28 @@ fn restore_invocation_profile(
     }
 }
 
+pub(crate) struct ProspectiveModels {
+    pub(crate) options: TaskOptions,
+    pub(crate) config: ForgraConfig,
+    pub(crate) catalog: HarnessCatalog,
+    pub(crate) has_label_definitions: bool,
+}
+
 /// Background previews must use the same diagram and project preset snapshot.
 pub(crate) fn prospective_models(
     base: &Utf8Path,
     meta: &TaskMetadata,
-) -> Result<(TaskOptions, ForgraConfig, HarnessCatalog)> {
+) -> Result<ProspectiveModels> {
     let root = review_effort::config_root(meta)?;
-    let (config, diagram) = crate::runtime_config::load_workflow_launch_config(&root, base)?;
-    let options = restore_task_options(meta).with_diagram(&meta.workflow_id, Some(&diagram));
+    let launch = crate::runtime_config::load_workflow_launch_config(&root, base)?;
+    let options = restore_task_options(meta).with_diagram(&meta.workflow_id, Some(&launch.diagram));
     let (catalog, _) = load_tui_model_catalog(&root);
-    Ok((options, config, catalog))
+    Ok(ProspectiveModels {
+        options,
+        config: launch.config,
+        catalog,
+        has_label_definitions: !launch.label_definitions.is_empty(),
+    })
 }
 
 fn prospective_metadata(base: &Utf8Path, meta: &TaskMetadata) -> Result<TaskMetadata> {
@@ -1303,6 +1318,7 @@ impl GraphExecutionOptions {
             store.write_runtime_metadata_preserving_user_fields(meta)?;
         }
         self.run_options = options;
+        self.label_definitions = settings.label_definitions;
         self.harness_config = settings.harness_config;
         self.model_catalog = settings.model_catalog;
         Ok(())
@@ -1322,6 +1338,7 @@ impl GraphExecutionSettings {
         options.refactor_minimum = self.harness_config.refactor.minimum_difficulty;
         options.subtasks_minimum = self.harness_config.subtasks.minimum_difficulty;
         options.plan_classification_enabled = self.harness_config.classification.enabled;
+        options.plan_labeling_enabled = self.harness_config.labeling.enabled;
         options.question_auto_answer = self.harness_config.questions.auto_answer;
         options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
         for step in graph.steps() {
@@ -1389,8 +1406,8 @@ fn load_graph_execution_settings(
     config_base: &Utf8Path,
     storage_base: &Utf8Path,
 ) -> Result<GraphExecutionSettings> {
-    let (harness_config, diagram) =
-        crate::runtime_config::load_workflow_launch_config(config_base, storage_base)?;
+    let launch = crate::runtime_config::load_workflow_launch_config(config_base, storage_base)?;
+    let (harness_config, diagram) = (launch.config, launch.diagram);
     let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(config_base);
     let worktrees = harness_config.worktrees.clone();
     Ok(GraphExecutionSettings {
@@ -1400,6 +1417,7 @@ fn load_graph_execution_settings(
         harness_config,
         model_catalog,
         worktrees,
+        label_definitions: launch.label_definitions,
     })
 }
 
@@ -1415,6 +1433,7 @@ pub(crate) fn validate_workflow_image_input(
         options.review_minimum = ReviewMinimum::Disabled;
     }
     options.plan_classification_enabled = settings.harness_config.classification.enabled;
+    options.plan_labeling_enabled = settings.harness_config.labeling.enabled;
     validate_image_profiles(
         None,
         graph,
@@ -2339,6 +2358,9 @@ fn begin_harness_invocation_audit(
     if request.step_id == difficulty::INVOCATION {
         difficulty::start(store, metadata, invocation_index)?;
     }
+    if request.step_id == labeling::INVOCATION {
+        labeling::start(store, metadata, invocation_index)?;
+    }
     invocations.push(audit.clone());
     persist_harness_invocation_audit(store, metadata, parent_step_id, &invocations, &audit)?;
     Ok(invocation_index)
@@ -2530,17 +2552,17 @@ fn record_harness_invocation_event(
         }
         return Ok(());
     }
-    if invocation_step_id == difficulty::INVOCATION
-        && matches!(
-            event,
-            HarnessStreamEvent::UserQuestion { .. }
-                | HarnessStreamEvent::AutoAnsweredQuestion { .. }
-        )
-    {
-        return Err(difficulty::ProviderError(anyhow!(
-            "unexpected question during classification"
-        ))
-        .into());
+    if let Some(phase) = match invocation_step_id {
+        difficulty::INVOCATION => Some("classification"),
+        labeling::INVOCATION => Some("labeling"),
+        _ => None,
+    } && matches!(
+        event,
+        HarnessStreamEvent::UserQuestion { .. } | HarnessStreamEvent::AutoAnsweredQuestion { .. }
+    ) {
+        return Err(
+            difficulty::ProviderError(anyhow!("unexpected question during {phase}")).into(),
+        );
     }
     if let HarnessStreamEvent::AutoAnsweredQuestion {
         question, answer, ..
@@ -2604,37 +2626,53 @@ fn record_harness_invocation_event(
     )? {
         return Ok(());
     }
-    if invocation_step_id == difficulty::INVOCATION {
+    if crate::harness_adapters::is_isolated_plan_auxiliary_invocation(invocation_step_id) {
         match event {
             HarnessStreamEvent::SemanticTranscript { event, .. } => {
                 let execution = metadata
                     .latest_step_execution("plan")
                     .context("missing Plan")?;
+                let matches_kind = |request: crate::artifacts::TranscriptRequest| {
+                    if invocation_step_id == labeling::INVOCATION {
+                        matches!(
+                            request,
+                            crate::artifacts::TranscriptRequest::Labeling { .. }
+                        )
+                    } else {
+                        matches!(
+                            request,
+                            crate::artifacts::TranscriptRequest::Classification { .. }
+                        )
+                    }
+                };
+                let invocation_of = |request: crate::artifacts::TranscriptRequest| match request {
+                    crate::artifacts::TranscriptRequest::Classification { invocation, .. }
+                    | crate::artifacts::TranscriptRequest::Labeling { invocation } => {
+                        Some(invocation)
+                    }
+                    crate::artifacts::TranscriptRequest::Explain { .. } => None,
+                };
                 let request = execution
                     .transcripts
                     .iter()
                     .rev()
-                    .find_map(|transcript| match transcript.request {
-                        crate::artifacts::TranscriptRequest::Classification {
-                            invocation, ..
-                        } if invocation == invocation_index => Some(transcript.request),
-                        _ => None,
+                    .find(|t| {
+                        matches_kind(t.request)
+                            && invocation_of(t.request) == Some(invocation_index)
                     })
                     .or_else(|| {
-                        execution.transcripts.iter().rev().find_map(|transcript| {
-                            match transcript.request {
-                                crate::artifacts::TranscriptRequest::Classification { .. }
-                                    if transcript.status
-                                        == crate::artifacts::TranscriptStatus::Running =>
-                                {
-                                    Some(transcript.request)
-                                }
-                                _ => None,
-                            }
+                        execution.transcripts.iter().rev().find(|t| {
+                            matches_kind(t.request)
+                                && t.status == crate::artifacts::TranscriptStatus::Running
                         })
                     })
+                    .map(|t| t.request)
                     .unwrap_or_else(|| {
-                        crate::artifacts::TranscriptRequest::classification(invocation_index)
+                        if invocation_step_id == labeling::INVOCATION {
+                            crate::artifacts::TranscriptRequest::labeling(invocation_index)
+                        } else {
+                            crate::artifacts::TranscriptRequest::classification(invocation_index)
+                        }
                     });
                 stream_capture.auxiliary_activity(store, execution, request, event)?;
                 return Ok(());
@@ -2755,8 +2793,10 @@ fn persist_harness_invocation_audit(
         StepAuxiliaryArtifactKind::HarnessInvocation,
     )?;
     metadata.update_step(parent_step_id, |step| {
-        // Keep the Plan session visible while accounting for both requests.
-        if latest.role != Some(HarnessRole::Fast) && latest.step_id != difficulty::INVOCATION {
+        // Keep the Plan session visible while accounting for auxiliary Plan requests.
+        if latest.role != Some(HarnessRole::Fast)
+            && !crate::harness_adapters::is_isolated_plan_auxiliary_invocation(&latest.step_id)
+        {
             step.latest_harness_invocation = Some(latest.into());
         }
         step.usage = aggregate_step_usage(invocations);
@@ -2954,6 +2994,7 @@ impl TaskRunner {
                     worktrees: settings.worktrees,
                     project_environment: ProjectCommandEnvironment::default(),
                     codex_process_owner: None,
+                    label_definitions: settings.label_definitions,
                 },
             )
             .await?;
@@ -3143,7 +3184,7 @@ impl TaskRunner {
         options: TaskOptions,
         storage_base: Option<&Utf8Path>,
     ) -> Result<TaskOutcome> {
-        let (storage_base, mut metadata) =
+        let (storage_base, mut metadata, _) =
             self.prepare_metadata(workflow_id, input, jobs, options, storage_base)?;
         let store = ArtifactStore::create(&storage_base, &metadata)?;
         retain_workflow_input_image_attachments(&store, &mut metadata)?;
@@ -3160,7 +3201,7 @@ impl TaskRunner {
         jobs: usize,
         options: TaskOptions,
         storage_base: Option<&Utf8Path>,
-    ) -> Result<(Utf8PathBuf, TaskMetadata)> {
+    ) -> Result<(Utf8PathBuf, TaskMetadata, Vec<String>)> {
         let workflow = self.registry.require(workflow_id)?;
         let graph = workflow.graph(&input)?;
         let target = normalize_existing_dir(&input.target, "target")?;
@@ -3194,7 +3235,7 @@ impl TaskRunner {
         )?;
         metadata.set_status(TaskStatus::Queued);
 
-        Ok((storage_base, metadata))
+        Ok((storage_base, metadata, settings.label_definitions))
     }
 
     pub(crate) fn prepare_interactive_plan(
@@ -3216,7 +3257,7 @@ impl TaskRunner {
         let transcript = crate::artifacts::decode_transcript_events(&import.transcript)?
             .filter(|events| !events.is_empty())
             .context("Missing planning transcript")?;
-        let (base, mut metadata) =
+        let (base, mut metadata, label_definitions) =
             self.prepare_metadata(workflow, input.clone(), 1, options.clone(), Some(base))?;
         let id = metadata.id;
         GitRepo::head_sha_at(&metadata.target)?;
@@ -3245,6 +3286,17 @@ impl TaskRunner {
             .is_some_and(|graph| difficulty::required(&metadata, graph, &requirement_options));
         if classify {
             difficulty::set_progress(&mut metadata, crate::artifacts::PlanClassification::Pending)?;
+        }
+        let label = metadata.graph.as_ref().is_some_and(|graph| {
+            labeling::required(
+                &metadata,
+                graph,
+                &requirement_options,
+                !label_definitions.is_empty(),
+            )
+        });
+        if label {
+            labeling::set_progress(&mut metadata, crate::artifacts::PlanLabeling::Pending)?;
         }
         let execution = metadata
             .step_executions
@@ -3484,6 +3536,7 @@ impl TaskRunner {
                     worktrees: settings.worktrees,
                     project_environment: ProjectCommandEnvironment::default(),
                     codex_process_owner: None,
+                    label_definitions: settings.label_definitions,
                 },
             )
             .await?;
@@ -3657,6 +3710,7 @@ impl TaskRunner {
                     worktrees: settings.worktrees,
                     project_environment: ProjectCommandEnvironment::default(),
                     codex_process_owner: None,
+                    label_definitions: settings.label_definitions,
                 },
             )
             .await?;
@@ -3847,6 +3901,7 @@ impl TaskRunner {
                     worktrees: settings.worktrees,
                     project_environment: ProjectCommandEnvironment::default(),
                     codex_process_owner: None,
+                    label_definitions: settings.label_definitions,
                 },
             )
             .await?;
@@ -7041,7 +7096,8 @@ impl TaskRunner {
                 .as_deref(),
         )
         .await?;
-        let interactive = request.step_id != difficulty::INVOCATION;
+        let interactive =
+            !crate::harness_adapters::is_isolated_plan_auxiliary_invocation(&request.step_id);
         let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
         request.execution.output.event_sender = Some(event_sender);
         let (live_sender, live_receiver) = std::sync::mpsc::channel();
@@ -10550,12 +10606,12 @@ fn stop_step_for_provider_rate_limit(
     details: &ProviderRateLimitDetails,
 ) -> Result<ProviderRateLimitStop> {
     let message = details.stop_message();
-    let classifying = step_id == "plan"
+    let auxiliary_plan = step_id == "plan"
         && metadata
             .latest_step_execution(step_id)
-            .is_some_and(|e| e.difficulty.is_some());
+            .is_some_and(|e| e.difficulty.is_some() || e.labeling.is_some());
     metadata.update_step(step_id, |step_meta| {
-        if !classifying {
+        if !auxiliary_plan {
             step_meta.harness = Some(harness);
         }
         if step_meta.worktree.is_none()

@@ -6,6 +6,16 @@ use crate::workflows::types::ReviewMinimum;
 const AUTO_REWORK_LABELS: [&str; 4] = ["0 — Ask immediately", "1 — Default", "2", "3"];
 pub(in crate::tui) const PLAN_CLASSIFICATION_LABELS: [&str; 2] = ["Enabled", "Disabled"];
 
+pub(in crate::tui) const TASK_LABELING_LABELS: [&str; 2] = ["Enabled", "Disabled"];
+
+pub(in crate::tui) fn task_labeling_hint(enabled: bool) -> &'static str {
+    if enabled {
+        "Selects labels from Settings for local tasks after Plan."
+    } else {
+        "Skips automatic task labeling after Plan."
+    }
+}
+
 pub(in crate::tui) fn plan_classification_hint(enabled: bool) -> &'static str {
     if enabled {
         "Rates plan difficulty for models, Replan, Refactor, and auto-subtasks."

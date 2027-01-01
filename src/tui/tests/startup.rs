@@ -69,6 +69,53 @@ fn startup_interruption_appends_to_legacy_classification_transcript_without_new_
 }
 
 #[test]
+fn startup_interruption_marks_running_labeling_transcript_interrupted() {
+    use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
+    let (_temp, root) = temp_git_root();
+    let mut metadata = TaskMetadata::new(
+        "plan_implement_review",
+        root.clone(),
+        None,
+        TaskKind::Workflow,
+        1,
+    );
+    metadata.status = TaskStatus::Running;
+    metadata.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+    let labeling = TranscriptRequest::labeling(2);
+    metadata.step_executions[0]
+        .transcripts
+        .push(AuxiliaryTranscript {
+            request: labeling,
+            status: TranscriptStatus::Running,
+        });
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    let execution = &metadata.step_executions[0];
+    store
+        .append_auxiliary_event(
+            execution,
+            labeling,
+            &TranscriptEvent::agent("Label task from plan.md\n"),
+        )
+        .unwrap();
+    store.replace_metadata(&metadata).unwrap();
+
+    assert_eq!(recover_running_tasks_on_startup(&root).unwrap(), 1);
+    let recovered = store.read_metadata().unwrap();
+    assert_eq!(recovered.status, TaskStatus::Stopped);
+    assert_eq!(
+        recovered.step_executions[0].transcripts[0].status,
+        TranscriptStatus::Interrupted
+    );
+    let execution_root = store
+        .root()
+        .join(&metadata.step_executions[0].execution_dir);
+    let source = fs::read_to_string(execution_root.join("labeling.md")).unwrap();
+    let text = crate::artifacts::visible_transcript_text(&source);
+    assert!(text.contains("Label task from plan.md"), "{text}");
+    assert!(text.contains("Labeling interrupted."), "{text}");
+}
+
+#[test]
 fn onboarding_project_tests_render_explicit_harness_status() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();

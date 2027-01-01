@@ -680,6 +680,9 @@ fn workflow_immediate_answer_inner(
     if host.request.step_id == PLAN_DIFFICULTY_INVOCATION {
         bail!("unexpected question during Plan classification");
     }
+    if host.request.step_id == PLAN_LABELING_INVOCATION {
+        bail!("unexpected question during Plan labeling");
+    }
     let session = host
         .session
         .as_ref()
@@ -1212,7 +1215,11 @@ pub(super) fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Resul
             "Read-only planning step. Leave all workspace files unchanged.\n\n{prompt}\n\n## Output Contract\n{}",
             planning_instructions(request)
         ),
-        (_, PermissionPosture::ReadOnly) if request.step_id == PLAN_DIFFICULTY_INVOCATION => prompt,
+        (_, PermissionPosture::ReadOnly)
+            if is_isolated_plan_auxiliary_invocation(&request.step_id) =>
+        {
+            prompt
+        }
         (_, PermissionPosture::ReadOnly) => format!(
             "This is a read-only workflow step. Inspect the workspace and return the requested result in your final message. Leave workspace files unchanged.\n\n{prompt}"
         ),
@@ -1221,6 +1228,8 @@ pub(super) fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Resul
     let mut prompt = if request.output_format == StepArtifactFormat::Json {
         if request.step_id == PLAN_DIFFICULTY_INVOCATION {
             prompt_with_plan_difficulty_contract(&prompt, &request.output_schema)
+        } else if request.step_id == PLAN_LABELING_INVOCATION {
+            prompt_with_plan_labeling_contract(&prompt)
         } else {
             prompt_with_schema(&prompt, &request.output_schema)?
         }
@@ -1907,6 +1916,28 @@ mod tests {
         assert!(prompt.contains("Respond with JSON matching this schema:"));
         assert!(prompt.contains("\"title\": \"ImplementationResult\""));
         assert!(!prompt.contains("Include only `difficulty` and `reason`."));
+    }
+
+    #[test]
+    fn acp_labeling_prompt_uses_clean_contract_without_workspace_inspection() {
+        let (_temp, cwd) = crate::test_support::temp_utf8_dir();
+        let mut request = extraction_request(cwd);
+        request.step_id = PLAN_LABELING_INVOCATION.into();
+        request.harness_role = Some(HarnessRole::Labeling);
+        request.permission = PermissionPosture::ReadOnly;
+        request.prompt = "Select labels for the plan.".into();
+        request.output_schema = json!({
+            "type":"object","additionalProperties":false,
+            "properties":{"labels":{"type":"array","items":{"type":"string","enum":["bug","feature"]}}},
+            "required":["labels"]
+        });
+        let (rendered, plan) = workflow_prompt(&request, request.prompt.clone()).unwrap();
+        assert!(!plan);
+        assert!(rendered.starts_with("Select labels for the plan."));
+        assert!(!rendered.contains("Inspect the workspace"));
+        assert!(rendered.contains("Include only `labels`"));
+        assert!(!rendered.contains("Respond with JSON matching this schema:"));
+        assert!(!rendered.contains("\"properties\""));
     }
 
     #[test]

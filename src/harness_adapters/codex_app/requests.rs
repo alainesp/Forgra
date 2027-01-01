@@ -178,6 +178,10 @@ pub(super) async fn handle_codex_server_request(
                 client.respond_unsupported(id, method).await?;
                 bail!("unexpected request during Plan classification");
             }
+            if request.step_id == PLAN_LABELING_INVOCATION {
+                client.respond_unsupported(id, method).await?;
+                bail!("unexpected request during Plan labeling");
+            }
             let approved = resolve_codex_approval(request, stderr, method, params).await?;
             // The decision still applies if the provider disconnects during the reply.
             if !approved {

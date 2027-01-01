@@ -2535,6 +2535,10 @@ impl TuiApp {
                     Some(SettingsPopover::PlanClassification { selected: index });
                 self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
+            PopoverHitKind::TaskLabelingOption(index) => {
+                self.settings.popover = Some(SettingsPopover::TaskLabeling { selected: index });
+                self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
             PopoverHitKind::MinimumDifficultyOption(index) => {
                 let action = match &self.settings.popover {
                     Some(SettingsPopover::MinimumDifficulty { action, .. }) => Some(*action),

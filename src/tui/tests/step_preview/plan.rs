@@ -90,3 +90,37 @@ fn classifier_repair_history_counts_one_classification() {
         rows[0].settings[0].notes
     );
 }
+
+#[test]
+fn history_notes_count_auxiliary_labeling_alongside_classification() {
+    use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let meta = &mut run.metadata;
+    let mut classifier = recorded_request();
+    classifier.index = 2;
+    classifier.selection.step = crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into();
+    let mut labeler = recorded_request();
+    labeler.index = 3;
+    labeler.selection.step = crate::harness_adapters::PLAN_LABELING_INVOCATION.into();
+    labeler.selection.role = Some(HarnessRole::Labeling);
+    let exec = &mut meta.step_executions[0];
+    exec.requests = vec![recorded_request(), classifier, labeler];
+    exec.transcripts.push(AuxiliaryTranscript {
+        request: TranscriptRequest::classification(2),
+        status: TranscriptStatus::Completed,
+    });
+    exec.transcripts.push(AuxiliaryTranscript {
+        request: TranscriptRequest::labeling(3),
+        status: TranscriptStatus::Completed,
+    });
+    let rows = model_execution::history(meta, false);
+    assert_eq!(rows[0].settings.len(), 1);
+    let details = model_execution::selection_details(meta, &meta.step_executions[0]);
+    assert!(details.contains("Classification\n"), "{details}");
+    assert!(details.contains("Labeling\n"), "{details}");
+    assert!(
+        details.contains("Classification: 1\n\nLabeling: 1"),
+        "{details}"
+    );
+}

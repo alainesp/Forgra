@@ -762,7 +762,7 @@ fn settings_plan_classification_defaults_enabled_and_toggles_with_persistence() 
     let mut app = test_app(root.clone());
     app.open_core_tab(MainView::Settings);
 
-    let buffer = render_to_buffer(&mut app, 180, 44);
+    let buffer = render_to_buffer(&mut app, 180, 50);
     let text = buffer_to_text(&buffer);
     assert!(text.contains("Plan classification"), "{text}");
     assert!(
@@ -838,6 +838,91 @@ fn settings_plan_classification_defaults_enabled_and_toggles_with_persistence() 
 }
 
 #[test]
+fn settings_task_labeling_defaults_enabled_toggles_and_stays_editable_when_classification_disabled()
+{
+    let (_temp, root) = temp_root();
+    write_forgra_config(&root, r#"{"classification":{"enabled":false}}"#);
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    assert!(app.forgra_config.labeling.enabled);
+    assert!(app.settings_labeling_enabled());
+    assert!(
+        !app.settings_action_disabled(SettingsAction::TaskLabeling),
+        "task labeling stays editable while classification is disabled"
+    );
+    let text = render_to_text(&mut app, 180, 50);
+    assert!(text.contains("Task labeling"), "{text}");
+    assert!(text.contains("labeling (Follow Classi"), "{text}");
+    assert!(
+        text.contains("Selects labels from Settings for local tasks after Plan."),
+        "{text}"
+    );
+
+    app.settings.selection = SettingsSelection::Action(SettingsAction::TaskLabeling);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::TaskLabeling { selected: 0 })
+    ));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert!(!app.forgra_config.labeling.enabled);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["labeling"]["enabled"], false);
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("Task labeling disabled")
+    );
+
+    // Mouse click opens the popover and re-enables Task labeling.
+    let _ = render_to_text(&mut app, 180, 50);
+    let action_hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::TaskLabeling)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        action_hit.area.x,
+        action_hit.area.y,
+    ));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::TaskLabeling { selected: 1 })
+    ));
+    let _ = render_to_text(&mut app, 180, 50);
+    let enable_hit = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::TaskLabelingOption(0))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        enable_hit.area.x,
+        enable_hit.area.y,
+    ));
+    assert!(app.forgra_config.labeling.enabled);
+    assert_eq!(app.status_message.as_deref(), Some("Task labeling enabled"));
+
+    // Editing the labeling role persists it independently and drops the
+    // `(Follow Classification)` suffix without mutating classification.
+    let mut profile = app.effective_role_profile(HarnessRole::Labeling);
+    profile.model = Some("gpt-5.3-luna".to_owned());
+    app.save_role_profile(HarnessRole::Labeling, profile);
+    assert!(app.forgra_config.roles.contains_key(&HarnessRole::Labeling));
+    let text = render_to_text(&mut app, 180, 50);
+    assert!(!text.contains("labeling (Follow Classi"), "{text}");
+
+    // Non-owner cannot toggle Task labeling.
+    app.workspace_owner = None;
+    app.settings.selection = SettingsSelection::Action(SettingsAction::TaskLabeling);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    assert!(app.forgra_config.labeling.enabled);
+}
+
+#[test]
 fn settings_disabled_plan_classification_gates_subtasks_and_keeps_other_controls_editable() {
     let (_temp, root) = temp_root();
     write_forgra_config(
@@ -859,7 +944,7 @@ fn settings_disabled_plan_classification_gates_subtasks_and_keeps_other_controls
         crate::harness_config::RefactorMinimum::Medium
     );
 
-    let buffer = render_to_buffer(&mut app, 180, 44);
+    let buffer = render_to_buffer(&mut app, 180, 50);
     let text = buffer_to_text(&buffer);
     assert!(text.contains("Requires Plan classification."), "{text}");
     assert!(
@@ -1105,7 +1190,7 @@ fn settings_subtasks_without_saved_threshold_displays_disabled_and_saves_choice(
         RefactorMinimum::Disabled
     );
     app.open_core_tab(MainView::Settings);
-    let text = render_to_text(&mut app, 180, 44);
+    let text = render_to_text(&mut app, 180, 50);
     assert!(text.contains("Minimum auto-subtask difficulty"), "{text}");
     assert!(
         text.contains("Disables automatic subtask execution."),
@@ -1133,7 +1218,7 @@ fn settings_subtasks_without_saved_threshold_displays_disabled_and_saves_choice(
     let saved: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
     assert_eq!(saved["subtasks"]["minimum_difficulty"], "xhigh");
-    let text = render_to_text(&mut app, 180, 44);
+    let text = render_to_text(&mut app, 180, 50);
     assert!(
         text.contains("Automatically runs subtasks only on 9+ Auto Plans."),
         "{text}"

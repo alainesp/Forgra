@@ -20,11 +20,7 @@ const RESTRICTED: &[&str] = &[
 
 pub(crate) fn restricted(role: HarnessRole) -> bool {
     use HarnessRole::*;
-    role.is_review()
-        || matches!(
-            role,
-            WorkflowAsk | Explain | Classification | WorkflowPlan | Replan
-        )
+    role.is_review() || role.read_only_role() || matches!(role, WorkflowAsk | WorkflowPlan | Replan)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -807,5 +803,8 @@ mod tests {
         let spec = launch(&turn).unwrap();
         assert!(spec.args.iter().any(|arg| arg == "--available-tools"));
         assert!(spec.args.iter().any(|arg| arg == "--deny-tool"));
+        assert!(restricted(HarnessRole::Labeling));
+        assert!(restricted(HarnessRole::Classification));
+        assert!(!crate::acp::claude::writable_role(HarnessRole::Labeling));
     }
 }

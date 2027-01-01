@@ -295,6 +295,7 @@ pub(in crate::tui) fn recover_startup_tasks_from_scan(
                             let name = match record.request {
                                 TranscriptRequest::Explain { .. } => "Explanation",
                                 TranscriptRequest::Classification { .. } => "Classification",
+                                TranscriptRequest::Labeling { .. } => "Labeling",
                             };
                             store.append_auxiliary_event(
                                 execution,

@@ -119,6 +119,7 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
             "",
             FINAL,
             CLASSIFICATION,
+            r##"{"labels":["#FEATURE","unknown"]}"##,
         ],
         false,
     )?;
@@ -225,6 +226,7 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
                 Update::AnswerContinuation,
                 Update::Reset,
                 Update::Reset, // Isolated classification session.
+                Update::Reset, // Isolated labeling session.
             ]
         );
         Ok::<_, anyhow::Error>(tokens)
@@ -249,17 +251,35 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
         store.read_markdown_artifact("plan")?.trim(),
         "# Preview\n\nExpand the summary. Read preview.toml."
     );
-    assert_eq!(requests(&shim, "session/new").len(), 2);
+    assert_eq!(requests(&shim, "session/new").len(), 3);
     assert_eq!(
         shim.records()
             .iter()
             .filter(|record| !record.args.iter().any(|arg| arg == "usage"))
             .count(),
-        2
+        3
     );
     let meta = store.read_metadata()?;
     let plan = meta.latest_step_execution("plan").unwrap();
-    assert_eq!(plan.requests.len(), 2);
+    assert_eq!(plan.requests.len(), 3);
+    assert_eq!(plan.requests[2].selection.step, PLAN_LABELING_INVOCATION);
+    assert_eq!(plan.requests[2].selection.role, Some(HarnessRole::Labeling));
+    assert_eq!(
+        plan.labeling,
+        Some(crate::artifacts::PlanLabeling::Labeled {
+            labels: vec!["feature".into()],
+        })
+    );
+    assert_eq!(meta.labels, vec!["feature"]);
+    assert_eq!(
+        meta.step("plan")
+            .unwrap()
+            .latest_harness_invocation
+            .as_ref()
+            .map(|inv| inv.step_id.as_str()),
+        Some("plan"),
+        "auxiliary labeling must not overwrite Plan's latest_harness_invocation"
+    );
     assert_eq!(plan.requests[1].selection.step, PLAN_DIFFICULTY_INVOCATION);
     assert_eq!(
         plan.requests[1].selection.role,
@@ -271,7 +291,7 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
     assert_eq!(evidence.model.as_deref(), Some("Gemini Neon"));
     assert_eq!(evidence.effort.as_deref(), Some("XHigh"));
     let prompts = requests(&shim, "session/prompt");
-    assert_eq!(prompts.len(), 6);
+    assert_eq!(prompts.len(), 7);
     assert!(prompts[0].to_string().contains("<forgra_plan>"));
     let initial_prompt = prompts[0]["params"]["prompt"][0]["text"]
         .as_str()
@@ -300,7 +320,7 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
             .unwrap()
             .usage
             .tokens_read,
-        42
+        49
     );
     let transcript = fs::read_to_string(dir.join("transcript.md"))?;
     for fragment in [

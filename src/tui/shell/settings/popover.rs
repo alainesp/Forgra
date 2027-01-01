@@ -135,6 +135,20 @@ impl TuiApp {
                     },
                 );
             }
+            SettingsPopover::TaskLabeling { selected } => {
+                let entries = TASK_LABELING_LABELS.map(str::to_owned);
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Task labeling",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::TaskLabelingOption,
+                        hint: None,
+                    },
+                );
+            }
             SettingsPopover::MinimumDifficulty { action, selected } => {
                 if action.requires_classification() && !self.settings_classification_enabled() {
                     self.settings.popover = None;
@@ -501,6 +515,9 @@ impl TuiApp {
             }
             Some(SettingsPopover::PlanClassification { .. }) => {
                 self.preference_action_anchor(SettingsAction::PlanClassification)
+            }
+            Some(SettingsPopover::TaskLabeling { .. }) => {
+                self.preference_action_anchor(SettingsAction::TaskLabeling)
             }
             Some(SettingsPopover::MinimumDifficulty { action, .. }) => {
                 self.preference_action_anchor(action)

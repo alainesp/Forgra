@@ -124,6 +124,7 @@ fn read_only_guard_and_durable_task_patch_restore_keep_non_utf8_bytes() -> Resul
         worktrees: WorktreeConfig::default(),
         project_environment: ProjectCommandEnvironment::default(),
         codex_process_owner: None,
+        label_definitions: Vec::new(),
     };
     restore_durable_task_patch(&store, &metadata, &graph, &worktree, &worktree, &options)?;
     assert_eq!(fs::read(worktree.join("legacy.txt"))?, durable);

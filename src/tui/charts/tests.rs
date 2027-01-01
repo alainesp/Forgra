@@ -111,6 +111,7 @@ fn github_source(labels: &[&str], original_labels: &[&str]) -> GitHubTaskSource 
             .iter()
             .map(|label| (*label).to_owned())
             .collect(),
+        label_colors: Default::default(),
     }
 }
 

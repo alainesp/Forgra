@@ -81,6 +81,7 @@ fn task_pr_body_only_closes_github_issue_from_same_target_repo() {
         issue_url: "https://github.com/target-owner/target-repo/issues/42".to_owned(),
         original_labels: Vec::new(),
         labels: Vec::new(),
+        label_colors: Default::default(),
     };
     let github_tracker = TrackerItemSource::from_github_task_source(
         Some(crate::connectors::DEFAULT_GITHUB_CONNECTOR_ID.to_owned()),
@@ -108,6 +109,7 @@ fn task_pr_body_only_closes_github_issue_from_same_target_repo() {
         issue_url: "https://github.com/other-owner/other-repo/issues/43".to_owned(),
         original_labels: Vec::new(),
         labels: Vec::new(),
+        label_colors: Default::default(),
     };
     let other_github_tracker = TrackerItemSource::from_github_task_source(
         Some(crate::connectors::DEFAULT_GITHUB_CONNECTOR_ID.to_owned()),
@@ -139,6 +141,7 @@ fn task_pr_body_only_closes_github_issue_from_same_target_repo() {
         url: "https://linear.app/acme/issue/ENG-42/fix".to_owned(),
         original_labels: Vec::new(),
         labels: Vec::new(),
+        label_colors: Default::default(),
     };
     let linear_body = tracker_pr_body_with_github_closing_issue(
         task_id,
@@ -161,6 +164,7 @@ fn task_pr_body_only_closes_github_issue_from_same_target_repo() {
         url: "https://example.atlassian.net/browse/FGR-7".to_owned(),
         original_labels: Vec::new(),
         labels: Vec::new(),
+        label_colors: Default::default(),
     };
     let jira_body = tracker_pr_body_with_github_closing_issue(
         task_id,

@@ -116,6 +116,8 @@ Provider label names are preserved in `original_labels`. Task-safe copies are st
 
 Started tracker tasks persist provider, connector ID, remote ID/key, URL, original labels, and sanitized labels in generic `tracker_source` metadata.
 
+GitHub issue sync and issue creation also capture validated 6-digit hex label colors from the existing issue payload (no extra API calls), normalized to lowercase `#rrggbb` and aligned with the sanitized labels under strict first-win deduplication. Missing or malformed values are ignored. Colors persist as `label_colors` on tracker source metadata (`tracker_source` and `github_source`) without changing `.forgra/tui.json` `labels` definitions.
+
 ## Backlog behavior
 
 Backlog is a filtered view of pending task records under `.forgra/tasks/`; attachments are under `.forgra/backlog/attachments/<task-id>/`.

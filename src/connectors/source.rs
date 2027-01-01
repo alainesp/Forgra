@@ -1,10 +1,12 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::github::{GitHubBacklogSource, GitHubRepo, GitHubTaskSource};
-use crate::labels::{normalize_label, normalize_labels};
+use crate::labels::normalize_label;
 
 use super::config::{
     CodeHostProvider, DEFAULT_GITHUB_CONNECTOR_ID, TrackerProvider, normalize_connector_id,
@@ -23,6 +25,8 @@ pub struct TrackerItemSource {
     pub original_labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub label_colors: BTreeMap<String, String>,
 }
 
 impl TrackerItemSource {
@@ -38,6 +42,7 @@ impl TrackerItemSource {
             url: source.issue_url.clone(),
             original_labels: source.original_labels.clone(),
             labels: source.labels.clone(),
+            label_colors: source.label_colors.clone(),
         }
     }
 
@@ -58,6 +63,7 @@ impl TrackerItemSource {
             original_labels: source.original_labels.clone(),
             labels: sanitize_tracker_labels(&source.original_labels, "github-label")
                 .unwrap_or_default(),
+            label_colors: BTreeMap::new(),
         }
     }
 
@@ -221,12 +227,60 @@ pub(super) fn sanitize_tracker_label(label: &str, fallback: &str) -> String {
     }
 }
 
+pub(crate) fn parse_hex_rgb(input: &str) -> Option<(u8, u8, u8)> {
+    let trimmed = input.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((
+        u8::from_str_radix(&hex[0..2], 16).ok()?,
+        u8::from_str_radix(&hex[2..4], 16).ok()?,
+        u8::from_str_radix(&hex[4..6], 16).ok()?,
+    ))
+}
+
+pub(crate) fn normalize_hex_color(input: &str) -> Option<String> {
+    let (r, g, b) = parse_hex_rgb(input)?;
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
+pub(crate) fn sanitize_tracker_labels_with_colors<'a>(
+    labels: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    fallback: &str,
+) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+    let mut sanitized_labels = Vec::new();
+    let mut label_colors = BTreeMap::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (raw_name, raw_color) in labels {
+        let sanitized = normalize_label(&sanitize_tracker_label(raw_name, fallback))?;
+        if seen.insert(sanitized.to_lowercase()) {
+            if let Some(color) = raw_color.and_then(normalize_hex_color) {
+                label_colors.insert(sanitized.clone(), color);
+            }
+            sanitized_labels.push(sanitized);
+        }
+    }
+    Ok((sanitized_labels, label_colors))
+}
+
+pub(crate) fn lookup_label_color_rgb(
+    label_colors: &BTreeMap<String, String>,
+    label: &str,
+) -> Option<(u8, u8, u8)> {
+    if let Some(value) = label_colors.get(label) {
+        return parse_hex_rgb(value);
+    }
+    let key = label.to_lowercase();
+    label_colors
+        .iter()
+        .find(|(candidate, _)| candidate.to_lowercase() == key)
+        .and_then(|(_, value)| parse_hex_rgb(value))
+}
+
 pub(crate) fn sanitize_tracker_labels(labels: &[String], fallback: &str) -> Result<Vec<String>> {
-    normalize_labels(
-        labels
-            .iter()
-            .map(|label| sanitize_tracker_label(label, fallback)),
-    )
+    sanitize_tracker_labels_with_colors(labels.iter().map(|label| (label.as_str(), None)), fallback)
+        .map(|(labels, _)| labels)
 }
 
 #[cfg(test)]
@@ -247,6 +301,99 @@ mod tests {
             sanitize_tracker_label("###", "github-label"),
             "github-label"
         );
+    }
+
+    #[test]
+    fn hex_color_parsing_normalizes_valid_and_rejects_malformed_values() {
+        assert_eq!(normalize_hex_color("d73a4a"), Some("#d73a4a".to_owned()));
+        assert_eq!(normalize_hex_color("#D73A4A"), Some("#d73a4a".to_owned()));
+        assert_eq!(
+            normalize_hex_color("  #008672  "),
+            Some("#008672".to_owned())
+        );
+        assert_eq!(parse_hex_rgb("#0075ca"), Some((0, 117, 202)));
+        for malformed in [
+            "", "#fff", "#1234567", "+12345", "-12345", "zzzzzz", "#12 456", "é12345", "#12345é",
+        ] {
+            assert_eq!(normalize_hex_color(malformed), None, "{malformed:?}");
+            assert_eq!(parse_hex_rgb(malformed), None, "{malformed:?}");
+        }
+        assert_eq!(normalize_hex_color("  "), None);
+    }
+
+    #[test]
+    fn sanitization_with_colors_is_strict_first_win_without_backfill() {
+        let (labels, colors) = sanitize_tracker_labels_with_colors(
+            [
+                ("help wanted", Some("D73A4A")),
+                ("Help Wanted", Some("0075ca")),
+                ("###", Some("#A2EEEF")),
+                ("bug", None),
+                ("Bug", Some("ffffff")),
+                ("bad-color", Some("not-hex")),
+                ("Bad-Color", Some("000000")),
+            ],
+            "github-label",
+        )
+        .unwrap();
+        assert_eq!(
+            labels,
+            vec!["help-wanted", "github-label", "bug", "bad-color"]
+        );
+        assert_eq!(
+            colors,
+            BTreeMap::from([
+                ("help-wanted".to_owned(), "#d73a4a".to_owned()),
+                ("github-label".to_owned(), "#a2eeef".to_owned()),
+            ])
+        );
+
+        let (labels, colors) = sanitize_tracker_labels_with_colors(
+            [("first", Some("bad")), ("First", Some("#0075ca"))],
+            "github-label",
+        )
+        .unwrap();
+        assert_eq!(labels, vec!["first"]);
+        assert!(colors.is_empty());
+    }
+
+    #[test]
+    fn label_color_lookup_is_case_insensitive_and_defensive() {
+        let colors = BTreeMap::from([
+            ("Bug".to_owned(), "#D73A4A".to_owned()),
+            ("bad".to_owned(), "nope".to_owned()),
+        ]);
+        assert_eq!(lookup_label_color_rgb(&colors, "bug"), Some((215, 58, 74)));
+        assert_eq!(lookup_label_color_rgb(&colors, "Bug"), Some((215, 58, 74)));
+        assert_eq!(lookup_label_color_rgb(&colors, "bad"), None);
+        assert_eq!(lookup_label_color_rgb(&colors, "missing"), None);
+    }
+
+    #[test]
+    fn tracker_and_github_sources_accept_legacy_json_without_label_colors() {
+        let tracker: TrackerItemSource = serde_json::from_value(serde_json::json!({
+            "provider": "github",
+            "remote_id": "1",
+            "remote_key": "1",
+            "url": "https://github.com/owner/repo/issues/1",
+            "labels": ["bug"]
+        }))
+        .unwrap();
+        assert!(tracker.label_colors.is_empty());
+        let serialized = serde_json::to_value(&tracker).unwrap();
+        assert!(serialized.get("label_colors").is_none(), "{serialized}");
+
+        let github: GitHubTaskSource = serde_json::from_value(serde_json::json!({
+            "repo": { "owner": "owner", "name": "repo" },
+            "issue_id": 1,
+            "issue_number": 1,
+            "issue_url": "https://github.com/owner/repo/issues/1",
+            "labels": ["bug"]
+        }))
+        .unwrap();
+        assert!(github.label_colors.is_empty());
+        let serialized = serde_json::to_value(&github).unwrap();
+        assert!(serialized.get("label_colors").is_none(), "{serialized}");
     }
 
     #[test]

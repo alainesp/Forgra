@@ -73,6 +73,7 @@ pub(in crate::tui) fn task_title_display(text: &str) -> String {
 pub(in crate::tui) fn task_label_spans(
     labels: &[String],
     definitions: &[ConfiguredLabel<Color>],
+    label_colors: &std::collections::BTreeMap<String, String>,
     palette: ThemePalette,
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
@@ -87,10 +88,30 @@ pub(in crate::tui) fn task_label_spans(
         }
         spans.push(Span::styled(
             display,
-            task_label_style(&normalized, definitions, palette),
+            task_label_style(&normalized, definitions, label_colors, palette),
         ));
     }
     spans
+}
+
+fn relative_luminance_channel(channel: u8) -> f64 {
+    let srgb = f64::from(channel) / 255.0;
+    if srgb <= 0.03928 {
+        srgb / 12.92
+    } else {
+        ((srgb + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(in crate::tui) fn contrasting_rgb_foreground(r: u8, g: u8, b: u8) -> Color {
+    let luminance = 0.2126 * relative_luminance_channel(r)
+        + 0.7152 * relative_luminance_channel(g)
+        + 0.0722 * relative_luminance_channel(b);
+    if luminance > 0.179_128_78 {
+        Color::Rgb(0, 0, 0)
+    } else {
+        Color::Rgb(255, 255, 255)
+    }
 }
 
 fn task_label_text(label: &str) -> String {
@@ -103,8 +124,15 @@ fn task_label_text(label: &str) -> String {
 fn task_label_style(
     label: &str,
     definitions: &[ConfiguredLabel<Color>],
+    label_colors: &std::collections::BTreeMap<String, String>,
     palette: ThemePalette,
 ) -> Style {
+    if let Some((r, g, b)) = crate::connectors::lookup_label_color_rgb(label_colors, label) {
+        return Style::default()
+            .fg(contrasting_rgb_foreground(r, g, b))
+            .bg(Color::Rgb(r, g, b))
+            .add_modifier(Modifier::BOLD);
+    }
     configured_label_color(definitions, label).map_or_else(
         || palette.muted_style(),
         |color| Style::default().fg(*color).add_modifier(Modifier::BOLD),

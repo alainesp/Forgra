@@ -754,6 +754,7 @@ mod tests {
             url: "https://github.com/owner/repo/issues/42".to_owned(),
             original_labels: Vec::new(),
             labels: Vec::new(),
+            label_colors: Default::default(),
         };
         let github_source = GitHubTaskSource {
             repo: GitHubRepo::parse("owner/repo").unwrap(),
@@ -762,6 +763,7 @@ mod tests {
             issue_url: "https://github.com/owner/repo/issues/42".to_owned(),
             original_labels: Vec::new(),
             labels: Vec::new(),
+            label_colors: Default::default(),
         };
 
         let options = TaskOptions::default()
@@ -841,6 +843,7 @@ mod tests {
             issue_url: "https://github.com/owner/repo/issues/42".to_owned(),
             original_labels: vec!["bug".to_owned()],
             labels: vec!["bug".to_owned()],
+            label_colors: Default::default(),
         };
 
         let options = TaskOptions {
@@ -860,6 +863,7 @@ mod tests {
             issue_url: "https://github.com/owner/repo/issues/99".to_owned(),
             original_labels: Vec::new(),
             labels: Vec::new(),
+            label_colors: Default::default(),
         };
         let delivery = TaskDeliveryOptions {
             branch_mode: TaskDeliveryBranchMode::CurrentBranch,

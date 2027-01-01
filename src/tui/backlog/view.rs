@@ -365,6 +365,11 @@ impl TuiApp {
                 issue_url: github.issue_url.clone(),
                 original_labels: github.original_labels.clone(),
                 labels: item.labels.clone(),
+                label_colors: item
+                    .source
+                    .as_ref()
+                    .map(|source| source.label_colors.clone())
+                    .unwrap_or_default(),
             });
         }
         let (outcome, manifest_input, manifest_options, manifest_jobs) = match (|| -> Result<_> {

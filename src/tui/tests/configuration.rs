@@ -13,7 +13,7 @@ fn task_label_spans_use_configured_colors_and_muted_unknowns() {
         "#Review".to_owned(),
     ];
 
-    let spans = task_label_spans(&labels, &definitions, palette);
+    let spans = task_label_spans(&labels, &definitions, &Default::default(), palette);
 
     assert_eq!(spans[0].content.as_ref(), "Review");
     assert_eq!(spans[0].style.fg, Some(Color::Yellow));
@@ -25,6 +25,88 @@ fn task_label_spans_use_configured_colors_and_muted_unknowns() {
     assert_eq!(spans[4].content.as_ref(), "Review");
     assert_eq!(spans[4].style.fg, Some(Color::Yellow));
     assert!(spans[4].style.add_modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn task_label_spans_use_captured_github_colors_with_contrasting_foregrounds() {
+    let definitions = vec![crate::labels::ConfiguredLabel {
+        name: "bug".to_owned(),
+        color: Color::Yellow,
+    }];
+    let colors = std::collections::BTreeMap::from([
+        ("bug".to_owned(), "#d73a4a".to_owned()),
+        ("Dark".to_owned(), "#0075ca".to_owned()),
+        ("black".to_owned(), "#000000".to_owned()),
+        ("pale".to_owned(), "#a2eeef".to_owned()),
+        ("white".to_owned(), "#ffffff".to_owned()),
+        ("broken".to_owned(), "not-a-color".to_owned()),
+    ]);
+    let labels = vec![
+        "bug".to_owned(),
+        "dark".to_owned(),
+        "BLACK".to_owned(),
+        "pale".to_owned(),
+        "white".to_owned(),
+        "unknown".to_owned(),
+    ];
+    for palette in [
+        ThemePalette::default(),
+        ThemePalette::dark(),
+        ThemePalette::light(),
+        ThemePalette::high_contrast(),
+    ] {
+        let spans = task_label_spans(&labels, &definitions, &colors, palette);
+        // bug, space, dark, space, BLACK, space, pale, space, white, space, unknown
+        assert_eq!(spans.len(), 11);
+        assert_eq!(spans[0].style.bg, Some(Color::Rgb(215, 58, 74)));
+        // #d73a4a luminance ≈0.17968 sits just above the 0.17912878 crossover.
+        assert_eq!(spans[0].style.fg, Some(Color::Rgb(0, 0, 0)));
+        assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[2].style.bg, Some(Color::Rgb(0, 117, 202)));
+        assert_eq!(spans[2].style.fg, Some(Color::Rgb(255, 255, 255)));
+        assert_eq!(spans[4].style.bg, Some(Color::Rgb(0, 0, 0)));
+        assert_eq!(spans[4].style.fg, Some(Color::Rgb(255, 255, 255)));
+        assert_eq!(spans[6].style.bg, Some(Color::Rgb(162, 238, 239)));
+        assert_eq!(spans[6].style.fg, Some(Color::Rgb(0, 0, 0)));
+        assert_eq!(spans[8].style.bg, Some(Color::Rgb(255, 255, 255)));
+        assert_eq!(spans[8].style.fg, Some(Color::Rgb(0, 0, 0)));
+        assert_eq!(spans[10].style.fg, Some(palette.muted));
+        assert_eq!(spans[10].style.bg, None);
+        for separator in [&spans[1], &spans[3], &spans[5], &spans[7], &spans[9]] {
+            assert_eq!(separator.content.as_ref(), " ");
+            assert_eq!(separator.style.bg, None);
+        }
+    }
+
+    // Malformed stored colors fall back to definitions, then muted.
+    let broken_labels = vec!["broken".to_owned(), "bug".to_owned()];
+    let broken_colors = std::collections::BTreeMap::from([
+        ("broken".to_owned(), "#fff".to_owned()),
+        ("bug".to_owned(), "zzzzzz".to_owned()),
+    ]);
+    let spans = task_label_spans(
+        &broken_labels,
+        &definitions,
+        &broken_colors,
+        ThemePalette::default(),
+    );
+    assert_eq!(spans[0].style.bg, None);
+    assert_eq!(spans[0].style.fg, Some(ThemePalette::default().muted));
+    assert_eq!(spans[2].style.bg, None);
+    assert_eq!(spans[2].style.fg, Some(Color::Yellow));
+    assert!(spans[2].style.add_modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn contrasting_foreground_matches_wcag_threshold_edges() {
+    assert_eq!(
+        contrasting_rgb_foreground(255, 255, 255),
+        Color::Rgb(0, 0, 0)
+    );
+    assert_eq!(
+        contrasting_rgb_foreground(0, 0, 0),
+        Color::Rgb(255, 255, 255)
+    );
 }
 
 #[test]

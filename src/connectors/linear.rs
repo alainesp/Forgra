@@ -408,6 +408,7 @@ pub(crate) fn linear_issue_source(
         url: issue.url.clone().unwrap_or_default(),
         original_labels,
         labels,
+        label_colors: std::collections::BTreeMap::new(),
     })
 }
 

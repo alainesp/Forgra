@@ -8,7 +8,7 @@ use crate::connectors::{
     JiraIssue, LinearIssue, SharedJiraApi, SharedLinearApi, TrackerConnectorConfig,
     TrackerItemSource, TrackerProvider, jira_description_plain_text, jira_issue_source,
     jira_site_url, jira_sync_jql, linear_issue_source, load_connector_config, real_jira_api,
-    real_linear_api, sanitize_tracker_labels,
+    real_linear_api, sanitize_tracker_labels_with_colors,
 };
 use crate::github::{GitHubIssue, SharedGitHubApi, infer_repo_from_origin, real_github_api};
 use crate::launch_manifest::LaunchStorageError;
@@ -141,10 +141,16 @@ impl AutomationTrackerClients {
 fn github_issue_candidate(connector_id: &str, issue: GitHubIssue) -> Result<AutomationCandidate> {
     let original_labels = issue
         .labels
-        .into_iter()
-        .map(|label| label.name)
+        .iter()
+        .map(|label| label.name.clone())
         .collect::<Vec<_>>();
-    let labels = sanitize_tracker_labels(&original_labels, "github-label")?;
+    let (labels, label_colors) = sanitize_tracker_labels_with_colors(
+        issue
+            .labels
+            .iter()
+            .map(|label| (label.name.as_str(), label.color.as_deref())),
+        "github-label",
+    )?;
     Ok(AutomationCandidate::TrackerIssue {
         source: TrackerItemSource {
             connector_id: Some(connector_id.to_owned()),
@@ -154,6 +160,7 @@ fn github_issue_candidate(connector_id: &str, issue: GitHubIssue) -> Result<Auto
             url: issue.html_url,
             original_labels,
             labels,
+            label_colors,
         },
         title: issue.title,
         body: issue.body,
@@ -440,6 +447,7 @@ mod tests {
                 .iter()
                 .map(|label| GitHubLabel {
                     name: (*label).to_owned(),
+                    color: None,
                 })
                 .collect(),
             pull_request: pull_request.then(|| serde_json::json!({})),

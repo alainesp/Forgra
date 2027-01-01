@@ -266,6 +266,7 @@ mod tests {
             issue_url: "https://github.com/owner/repo/issues/7".into(),
             original_labels: vec![],
             labels: vec![],
+            label_colors: Default::default(),
         });
         metadata.tracker_source = Some(
             crate::connectors::TrackerItemSource::from_default_github_task_source(

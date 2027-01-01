@@ -880,6 +880,7 @@ mod tests {
             url: "https://example.atlassian.net/browse/FGR-1".to_owned(),
             original_labels: Vec::new(),
             labels: Vec::new(),
+            label_colors: Default::default(),
         });
         seed_backlog(&root, vec![existing]).unwrap();
 
@@ -1570,6 +1571,7 @@ mod tests {
             url: "https://linear.app/acme/issue/ABC-123".to_owned(),
             original_labels: Vec::new(),
             labels: Vec::new(),
+            label_colors: Default::default(),
         };
         assert_eq!(
             tracker_branch_name_for_task(task_id, Some(&source), "Fix the UI bug!"),
@@ -2381,6 +2383,7 @@ mod tests {
             url: "https://linear.app/acme/issue/ENG-1".to_owned(),
             original_labels: vec!["Ready".to_owned()],
             labels: vec!["Ready".to_owned()],
+            label_colors: Default::default(),
         });
         seed_backlog(&root, vec![item]).unwrap();
         let mut config = linear_tracker_config();
@@ -2550,6 +2553,7 @@ mod tests {
             url: "https://example.atlassian.net/browse/FGR-1".to_owned(),
             original_labels: vec!["Ready".to_owned()],
             labels: vec!["Ready".to_owned()],
+            label_colors: Default::default(),
         });
         seed_backlog(&root, vec![item]).unwrap();
         let tracker = ResolvedTrackerConnector {

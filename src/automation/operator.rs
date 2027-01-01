@@ -787,6 +787,7 @@ mod tests {
                 url: "https://linear.app/acme/issue/ENG-1".to_owned(),
                 original_labels: vec!["Needs Review".to_owned()],
                 labels: vec!["needs-review".to_owned()],
+                label_colors: Default::default(),
             },
             title: "Fix tracker issue".to_owned(),
             body: Some("Body".to_owned()),

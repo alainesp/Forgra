@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::fs;
 use std::path::PathBuf;
@@ -27,8 +27,9 @@ use crate::connectors::{
     CodeHostConnectorConfig, CodeHostProvider, CodeHostPullRequestLink, ConnectorConfig,
     ConnectorSyncReport, DEFAULT_GITHUB_CONNECTOR_ID, RemoteTrackerIssue, TrackerConnectorConfig,
     TrackerItemSource, TrackerProvider, begin_issue_creation, link_created_issue,
-    load_backlog_item, load_connector_config, record_created_issue, sanitize_tracker_labels,
-    save_connector_config, sync_tracker_issues, update_connector_state,
+    load_backlog_item, load_connector_config, record_created_issue,
+    sanitize_tracker_labels_with_colors, save_connector_config, sync_tracker_issues,
+    update_connector_state,
 };
 use crate::git::run_git_at;
 use crate::remote_tracker_prompt::{RemoteIssuePrompt, remote_issue_prompt};
@@ -173,6 +174,8 @@ pub struct GitHubTaskSource {
     pub original_labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub label_colors: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +213,8 @@ pub struct GitHubPrLink {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHubLabel {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -929,7 +934,13 @@ fn original_issue_labels(issue: &GitHubIssue) -> Vec<String> {
 
 fn issue_source(repo: &GitHubRepo, issue: &GitHubIssue) -> Result<GitHubTaskSource> {
     let original_labels = original_issue_labels(issue);
-    let labels = sanitize_tracker_labels(&original_labels, "github-label")?;
+    let (labels, label_colors) = sanitize_tracker_labels_with_colors(
+        issue
+            .labels
+            .iter()
+            .map(|label| (label.name.as_str(), label.color.as_deref())),
+        "github-label",
+    )?;
     Ok(GitHubTaskSource {
         repo: repo.clone(),
         issue_id: issue.id,
@@ -937,6 +948,7 @@ fn issue_source(repo: &GitHubRepo, issue: &GitHubIssue) -> Result<GitHubTaskSour
         issue_url: issue.html_url.clone(),
         original_labels,
         labels,
+        label_colors,
     })
 }
 
@@ -1190,6 +1202,7 @@ mod tests {
     pub(super) struct FakeGitHubApi {
         issues: Vec<GitHubIssue>,
         created_issues: Mutex<Vec<CreateGitHubIssueRequest>>,
+        created_label_colors: BTreeMap<String, String>,
         pull_requests: Mutex<Vec<GitHubPullRequest>>,
         on_create: Option<Box<dyn Fn() + Send + Sync>>,
     }
@@ -1218,7 +1231,10 @@ mod tests {
                     .labels
                     .iter()
                     .cloned()
-                    .map(|name| GitHubLabel { name })
+                    .map(|name| GitHubLabel {
+                        color: self.created_label_colors.get(&name).cloned(),
+                        name,
+                    })
                     .collect(),
                 pull_request: None,
             })
@@ -1813,6 +1829,7 @@ mod tests {
             html_url: "https://github.com/owner/repo/issues/2".to_owned(),
             labels: vec![GitHubLabel {
                 name: "help wanted".to_owned(),
+                color: None,
             }],
             pull_request: None,
         };
@@ -1867,6 +1884,7 @@ mod tests {
             html_url: "https://github.com/owner/repo/issues/2\r\n# injected".to_owned(),
             labels: vec![GitHubLabel {
                 name: "ready\n# injected".to_owned(),
+                color: None,
             }],
             pull_request: None,
         };
@@ -2269,9 +2287,11 @@ mod tests {
                     labels: vec![
                         GitHubLabel {
                             name: "forgra".to_owned(),
+                            color: None,
                         },
                         GitHubLabel {
                             name: "help wanted".to_owned(),
+                            color: None,
                         },
                     ],
                     pull_request: None,
@@ -2337,6 +2357,145 @@ mod tests {
         assert_eq!(second.updated, 1);
         assert_eq!(second.auto_started, 0);
         assert!(second.auto_started_tasks.is_empty());
+    }
+
+    fn colored_label(name: &str, color: Option<&str>) -> GitHubLabel {
+        GitHubLabel {
+            name: name.to_owned(),
+            color: color.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn sync_captures_label_colors_and_resync_updates_them_without_touching_tui_labels() {
+        let (_temp, root) = temp_git_repo();
+        fs::create_dir_all(forgra_root(&root)).unwrap();
+        let config_text = serde_json::to_string_pretty(&json!({
+            "labels": [{ "name": "bug", "color": "red" }],
+            "workflow_git_delivery": {
+                "ask": { "branch_mode": "current_branch", "push": false, "pull_request": false }
+            },
+            "connectors": {
+                "default_tracker": "github",
+                "trackers": {
+                    "github": {
+                        "enabled": true,
+                        "provider": "github",
+                        "repo": "owner/repo",
+                        "auto_start_label": "forgra",
+                        "default_workflow_id": "ask"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        fs::write(forgra_root(&root).join(TUI_CONFIG_FILE), &config_text).unwrap();
+        let issue_with_colors = |help_color: &str| GitHubIssue {
+            id: 1,
+            number: 1,
+            title: "Fix sync".to_owned(),
+            body: Some("Body".to_owned()),
+            html_url: "https://github.com/owner/repo/issues/1".to_owned(),
+            labels: vec![
+                colored_label("forgra", Some("D73A4A")),
+                colored_label("help wanted", Some(help_color)),
+                colored_label("malformed", Some("not-hex")),
+            ],
+            pull_request: None,
+        };
+        let api = FakeGitHubApi {
+            issues: vec![issue_with_colors("0075ca")],
+            ..FakeGitHubApi::default()
+        };
+        let tracker = github_tracker_config("owner/repo", Some("forgra"));
+        let first =
+            sync_github_tracker(&root, DEFAULT_GITHUB_CONNECTOR_ID, &tracker, &api).unwrap();
+        assert_eq!(first.auto_started, 1);
+        assert_eq!(
+            fs::read_to_string(forgra_root(&root).join(TUI_CONFIG_FILE)).unwrap(),
+            config_text
+        );
+
+        let expected = BTreeMap::from([
+            ("forgra".to_owned(), "#d73a4a".to_owned()),
+            ("help-wanted".to_owned(), "#0075ca".to_owned()),
+        ]);
+        let backlog = load_backlog_for_sync(&root).unwrap();
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(backlog[0].source.as_ref().unwrap().label_colors, expected);
+        let task_id = first.auto_started_tasks[0].task_id;
+        let metadata = crate::artifacts::ArtifactStore::find_from(&root, task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert_eq!(
+            metadata.tracker_source.as_ref().unwrap().label_colors,
+            expected
+        );
+        assert_eq!(
+            metadata.github_source.as_ref().unwrap().label_colors,
+            expected
+        );
+        let manifest =
+            crate::launch_manifest::read_tui_launch_manifest(&first.auto_started_tasks[0].task_dir)
+                .unwrap();
+        let manifest_options = manifest.workflow_options().unwrap();
+        assert_eq!(
+            manifest_options.tracker_source().unwrap().label_colors,
+            expected
+        );
+        assert_eq!(
+            manifest_options.github_source().unwrap().label_colors,
+            expected
+        );
+
+        let updated_api = FakeGitHubApi {
+            issues: vec![issue_with_colors("a2eeef")],
+            ..FakeGitHubApi::default()
+        };
+        let second =
+            sync_github_tracker(&root, DEFAULT_GITHUB_CONNECTOR_ID, &tracker, &updated_api)
+                .unwrap();
+        assert_eq!(second.updated, 1);
+        let backlog = load_backlog_for_sync(&root).unwrap();
+        assert_eq!(
+            backlog[0].source.as_ref().unwrap().label_colors["help-wanted"],
+            "#a2eeef"
+        );
+        assert_eq!(
+            fs::read_to_string(forgra_root(&root).join(TUI_CONFIG_FILE)).unwrap(),
+            config_text
+        );
+    }
+
+    #[test]
+    fn issue_creation_captures_returned_label_colors() {
+        let (_temp, root) = temp_utf8_dir();
+        let id = Uuid::new_v4();
+        seed_backlog(&root, vec![local_backlog_item(id, "Local", "Body", "ask")]).unwrap();
+        let mut tracker = github_tracker_config("owner/repo", None);
+        tracker.default_issue_create_labels = vec!["triage".to_owned()];
+        let api = FakeGitHubApi {
+            created_label_colors: BTreeMap::from([("triage".to_owned(), "0075CA".to_owned())]),
+            ..FakeGitHubApi::default()
+        };
+        create_issue_from_backlog_item_with_tracker(&root, id, "work", &tracker, &api).unwrap();
+        let expected = BTreeMap::from([("triage".to_owned(), "#0075ca".to_owned())]);
+        let items = load_backlog_for_sync(&root).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source.as_ref().unwrap().label_colors, expected);
+        let metadata = crate::artifacts::ArtifactStore::open(&root, id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert_eq!(
+            metadata.tracker_source.as_ref().unwrap().label_colors,
+            expected
+        );
+        assert_eq!(
+            metadata.github_source.as_ref().unwrap().label_colors,
+            expected
+        );
     }
 
     #[test]
@@ -2423,6 +2582,7 @@ mod tests {
         let mut issue: GitHubIssue = serde_json::from_value(github_issue_value(99)).unwrap();
         issue.labels.push(GitHubLabel {
             name: "ready".to_owned(),
+            color: None,
         });
         let listing = FakeGitHubApi {
             issues: vec![

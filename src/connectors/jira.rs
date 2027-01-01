@@ -237,6 +237,7 @@ pub(crate) fn jira_issue_source(
         url: jira_issue_url(site_url, &issue.key),
         original_labels,
         labels,
+        label_colors: std::collections::BTreeMap::new(),
     })
 }
 

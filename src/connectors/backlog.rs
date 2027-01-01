@@ -405,6 +405,11 @@ pub(crate) fn seed_backlog(base: &Utf8Path, items: Vec<ConnectorBacklogItem>) ->
             issue_url: source.issue_url,
             original_labels: source.original_labels,
             labels: metadata.labels.clone(),
+            label_colors: metadata
+                .tracker_source
+                .as_ref()
+                .map(|source| source.label_colors.clone())
+                .unwrap_or_default(),
         });
         ArtifactStore::create(base, &metadata)?;
     }
@@ -456,6 +461,7 @@ mod tests {
             url: "https://github.com/acme/project/issues/7".to_owned(),
             original_labels: vec!["Bug".to_owned()],
             labels: vec!["Bug".to_owned()],
+            label_colors: Default::default(),
         });
         item.github = Some(GitHubBacklogSource {
             repo: crate::github::GitHubRepo::parse("acme/project").unwrap(),
@@ -564,6 +570,7 @@ mod tests {
                 url: format!("https://linear.app/acme/issue/{remote_id}"),
                 original_labels: Vec::new(),
                 labels: Vec::new(),
+                label_colors: Default::default(),
             });
             ArtifactStore::create(&root, &metadata).unwrap()
         };
@@ -610,6 +617,7 @@ mod tests {
             url: "https://linear.app/acme/issue/ENG-1".to_owned(),
             original_labels: Vec::new(),
             labels: Vec::new(),
+            label_colors: Default::default(),
         };
         let mut other = source.clone();
         other.remote_id = "2".to_owned();

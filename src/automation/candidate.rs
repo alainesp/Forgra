@@ -14,6 +14,7 @@ use crate::remote_tracker_prompt::{
 };
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum AutomationCandidate {
     Schedule {
         due_at: OffsetDateTime,
@@ -464,6 +465,7 @@ mod tests {
                 .iter()
                 .map(|label| (*label).to_owned())
                 .collect(),
+            label_colors: Default::default(),
         }
     }
 

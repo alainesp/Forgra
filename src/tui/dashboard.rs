@@ -37,6 +37,7 @@ pub(in crate::tui) struct DashboardCard {
     pub(in crate::tui) status: String,
     status_color: Option<Color>,
     labels: Vec<String>,
+    label_colors: BTreeMap<String, String>,
     queue_presentation: Option<TaskDeliveryQueuePresentation>,
     git_queue_index: Option<usize>,
     task_id: Option<Uuid>,
@@ -1477,6 +1478,16 @@ impl TuiApp {
             run.metadata.favorite.hash(&mut hasher);
             run.metadata.labels.hash(&mut hasher);
             run.metadata
+                .tracker_source
+                .as_ref()
+                .map(|source| &source.label_colors)
+                .hash(&mut hasher);
+            run.metadata
+                .github_source
+                .as_ref()
+                .map(|source| &source.label_colors)
+                .hash(&mut hasher);
+            run.metadata
                 .git_commit
                 .as_ref()
                 .map(|commit| commit.committed_at.unix_timestamp_nanos())
@@ -2198,6 +2209,7 @@ impl TuiApp {
         let label_spans = dashboard_action_row_label_spans(
             &card.labels,
             &self.label_definitions,
+            &card.label_colors,
             label_budget,
             self.palette,
         );
@@ -2564,6 +2576,7 @@ impl TuiApp {
                 self.palette,
             )),
             labels: Vec::new(),
+            label_colors: BTreeMap::new(),
             queue_presentation: None,
             git_queue_index: None,
             task_id: Some(record.id),
@@ -2628,6 +2641,11 @@ impl TuiApp {
                         },
                         labels: recent
                             .map(|run| run.metadata.labels.clone())
+                            .unwrap_or_default(),
+                        label_colors: recent
+                            .map(|run| {
+                                task_label_colors_for_run(run, subtask_parent_task(run, indexes))
+                            })
                             .unwrap_or_default(),
                         queue_presentation: recent
                             .and_then(|run| self.task_delivery_queue_presentation_for_run(run)),
@@ -2868,6 +2886,19 @@ impl TuiApp {
                 self.dashboard_status_color_for_task(snapshot.display)
             }),
             labels: snapshot.display.metadata.labels.clone(),
+            label_colors: {
+                let parent_colors = task_label_colors_for_metadata(&snapshot.parent.metadata)
+                    .cloned()
+                    .or_else(|| {
+                        subtask_parent_task(snapshot.parent, indexes).and_then(|grandparent| {
+                            task_label_colors_for_metadata(&grandparent.metadata).cloned()
+                        })
+                    });
+                task_label_colors_for_metadata(&snapshot.display.metadata)
+                    .cloned()
+                    .or(parent_colors)
+                    .unwrap_or_default()
+            },
             queue_presentation: self.task_delivery_queue_presentation_for_run(snapshot.parent),
             git_queue_index,
             task_id: Some(snapshot.display.metadata.id),
@@ -5208,6 +5239,33 @@ fn subtask_parent_task<'a>(
 ) -> Option<&'a RecentTask> {
     let parent = run.metadata.parent_subtask.as_ref()?;
     indexes.recent(parent.parent_task_id)
+}
+
+fn task_label_colors_for_metadata(metadata: &TaskMetadata) -> Option<&BTreeMap<String, String>> {
+    metadata
+        .tracker_source
+        .as_ref()
+        .map(|source| &source.label_colors)
+        .filter(|colors| !colors.is_empty())
+        .or_else(|| {
+            metadata
+                .github_source
+                .as_ref()
+                .map(|source| &source.label_colors)
+                .filter(|colors| !colors.is_empty())
+        })
+}
+
+fn task_label_colors_for_run(
+    display: &RecentTask,
+    parent: Option<&RecentTask>,
+) -> BTreeMap<String, String> {
+    task_label_colors_for_metadata(&display.metadata)
+        .cloned()
+        .or_else(|| {
+            parent.and_then(|parent| task_label_colors_for_metadata(&parent.metadata).cloned())
+        })
+        .unwrap_or_default()
 }
 
 fn dashboard_card_section_for_basis(
@@ -7850,10 +7908,11 @@ fn render_dashboard_title_favorite(
 fn dashboard_action_row_label_spans(
     labels: &[String],
     definitions: &[ConfiguredLabel<Color>],
+    label_colors: &BTreeMap<String, String>,
     label_budget: usize,
     palette: ThemePalette,
 ) -> Vec<Span<'static>> {
-    let styled_spans = task_label_spans(labels, definitions, palette);
+    let styled_spans = task_label_spans(labels, definitions, label_colors, palette);
     let label_segments = styled_spans
         .iter()
         .map(|span| DashboardStyledTextSegment::new(span.content.as_ref().to_owned(), span.style))
@@ -7868,7 +7927,8 @@ fn dashboard_action_row_label_spans(
     if label_budget <= 1 {
         return Vec::new();
     }
-    let truncated = dashboard_truncated_styled_spans(label_segments, label_budget);
+    let truncated =
+        dashboard_truncated_label_spans(label_segments, label_budget, palette.muted_style());
     let text = truncated
         .iter()
         .map(|span| span.content.as_ref())
@@ -7975,6 +8035,54 @@ fn dashboard_status_metadata(
         }
     }
     segments
+}
+
+fn dashboard_truncated_label_spans(
+    segments: Vec<DashboardStyledTextSegment>,
+    max_width: usize,
+    ellipsis_style: Style,
+) -> Vec<Span<'static>> {
+    if max_width == 0 {
+        return Vec::new();
+    }
+    if dashboard_styled_segments_display_width(&segments) <= max_width {
+        return segments
+            .into_iter()
+            .filter(|segment| !segment.text.is_empty())
+            .map(|segment| Span::styled(segment.text, segment.style))
+            .collect();
+    }
+    let ellipsis = "…";
+    let ellipsis_width = display_width(ellipsis);
+    if max_width <= ellipsis_width {
+        return vec![Span::styled(
+            ellipsis.chars().take(max_width).collect::<String>(),
+            ellipsis_style,
+        )];
+    }
+    let target_width = max_width.saturating_sub(ellipsis_width);
+    let mut spans = Vec::new();
+    let mut used_width = 0usize;
+    'segments: for segment in segments {
+        let mut text = String::new();
+        for ch in segment.text.chars() {
+            let mut buffer = [0; 4];
+            let char_width = display_width(ch.encode_utf8(&mut buffer));
+            if used_width.saturating_add(char_width) > target_width {
+                if !text.is_empty() {
+                    spans.push(Span::styled(text, segment.style));
+                }
+                break 'segments;
+            }
+            text.push(ch);
+            used_width = used_width.saturating_add(char_width);
+        }
+        if !text.is_empty() {
+            spans.push(Span::styled(text, segment.style));
+        }
+    }
+    spans.push(Span::styled(ellipsis.to_owned(), ellipsis_style));
+    spans
 }
 
 fn dashboard_truncated_styled_spans(
@@ -11668,16 +11776,19 @@ mod tests {
                 .collect::<String>()
         };
         let labels = vec!["Review".to_owned(), "unknown".to_owned()];
+        let no_colors = BTreeMap::new();
         assert_eq!(
             joined(&dashboard_action_row_label_spans(
                 &labels,
                 &definitions,
+                &no_colors,
                 14,
                 palette
             )),
             "Review unknown"
         );
-        let truncated = dashboard_action_row_label_spans(&labels, &definitions, 8, palette);
+        let truncated =
+            dashboard_action_row_label_spans(&labels, &definitions, &no_colors, 8, palette);
         assert_eq!(joined(&truncated), "Review …");
         assert_eq!(truncated[0].style.fg, Some(Color::Yellow));
         assert!(truncated[0].style.add_modifier.contains(Modifier::BOLD));
@@ -11687,30 +11798,42 @@ mod tests {
             joined(&dashboard_action_row_label_spans(
                 &one,
                 &definitions,
+                &no_colors,
                 1,
                 palette
             )),
             "a"
         );
         let two = vec!["ab".to_owned()];
-        assert!(dashboard_action_row_label_spans(&two, &definitions, 0, palette).is_empty());
-        assert!(dashboard_action_row_label_spans(&two, &definitions, 1, palette).is_empty());
+        assert!(
+            dashboard_action_row_label_spans(&two, &definitions, &no_colors, 0, palette).is_empty()
+        );
+        assert!(
+            dashboard_action_row_label_spans(&two, &definitions, &no_colors, 1, palette).is_empty()
+        );
         let wide = vec!["界x".to_owned()];
-        assert!(dashboard_action_row_label_spans(&wide, &definitions, 2, palette).is_empty());
+        assert!(
+            dashboard_action_row_label_spans(&wide, &definitions, &no_colors, 2, palette)
+                .is_empty()
+        );
         let wide_only = vec!["界".to_owned()];
         assert_eq!(
             joined(&dashboard_action_row_label_spans(
                 &wide_only,
                 &definitions,
+                &no_colors,
                 2,
                 palette
             )),
             "界"
         );
-        assert!(dashboard_action_row_label_spans(&[], &definitions, 10, palette).is_empty());
+        assert!(
+            dashboard_action_row_label_spans(&[], &definitions, &no_colors, 10, palette).is_empty()
+        );
 
         let muted_labels = vec!["unknownlong".to_owned()];
-        let muted = dashboard_action_row_label_spans(&muted_labels, &definitions, 5, palette);
+        let muted =
+            dashboard_action_row_label_spans(&muted_labels, &definitions, &no_colors, 5, palette);
         assert_eq!(joined(&muted), "unkn…");
         assert_eq!(muted[0].style.fg, Some(palette.muted));
     }
@@ -11785,6 +11908,202 @@ mod tests {
         assert!(text.contains("Review unknown"), "{text}");
         assert!(!text.contains("#Review"), "{text}");
         assert!(!text.contains("labels "), "{text}");
+    }
+
+    fn tracker_source_with_label_colors(
+        colors: BTreeMap<String, String>,
+    ) -> crate::connectors::TrackerItemSource {
+        crate::connectors::TrackerItemSource {
+            connector_id: Some("github".to_owned()),
+            provider: crate::connectors::TrackerProvider::GitHub,
+            remote_id: "1".to_owned(),
+            remote_key: "1".to_owned(),
+            url: "https://github.com/owner/repo/issues/1".to_owned(),
+            original_labels: Vec::new(),
+            labels: Vec::new(),
+            label_colors: colors,
+        }
+    }
+
+    #[test]
+    fn dashboard_and_archived_cards_render_captured_label_colors() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.label_definitions = vec![ConfiguredLabel {
+            name: "bug".to_owned(),
+            color: Color::Yellow,
+        }];
+        let colors = BTreeMap::from([
+            ("bug".to_owned(), "#0075ca".to_owned()),
+            ("help-wanted".to_owned(), "#a2eeef".to_owned()),
+        ]);
+        let steps = ["plan", "implement", "tests", "review", "git"];
+        let mut recent = plan_review_test_run(&root, &steps);
+        recent.metadata.labels = vec![
+            "bug".to_owned(),
+            "help-wanted".to_owned(),
+            "unknown".to_owned(),
+        ];
+        recent.metadata.tracker_source = Some(tracker_source_with_label_colors(colors.clone()));
+        let recent_id = recent.metadata.id;
+        let mut archived = plan_review_test_run(&root, &steps);
+        archived.metadata.labels = recent.metadata.labels.clone();
+        archived.metadata.tracker_source = Some(tracker_source_with_label_colors(colors.clone()));
+        archived.metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::hours(2);
+        let archived_id = archived.metadata.id;
+        app.recent_tasks = vec![recent, archived];
+        app.open_core_tab(MainView::Dashboard);
+        let guard = crate::tui::guarded_fs::forbid_io();
+        let cold = render_dashboard_test_buffer(&mut app, 140, 40);
+        let warm = render_dashboard_test_buffer(&mut app, 140, 40);
+        drop(guard);
+        assert_eq!(cold, warm);
+
+        for (card, labeled) in [
+            (
+                app.dashboard_cards()
+                    .into_iter()
+                    .find(|card| card.task_id == Some(recent_id))
+                    .expect("dashboard card"),
+                true,
+            ),
+            (
+                app.archived_task_cards()
+                    .into_iter()
+                    .find(|card| card.task_id == Some(archived_id))
+                    .expect("archived card"),
+                true,
+            ),
+        ] {
+            assert!(labeled);
+            assert_eq!(card.label_colors, colors);
+            let segments = dashboard_action_segments(&card.actions, app.icon_mode, 80);
+            let line = app.dashboard_action_line(&card, 80, &segments);
+            let spans = &line.spans;
+            let bug = spans
+                .iter()
+                .find(|span| span.content.as_ref() == "bug")
+                .expect("bug span");
+            assert_eq!(bug.style.bg, Some(Color::Rgb(0, 117, 202)));
+            assert_eq!(bug.style.fg, Some(Color::Rgb(255, 255, 255)));
+            assert!(bug.style.add_modifier.contains(Modifier::BOLD));
+            let help = spans
+                .iter()
+                .find(|span| span.content.as_ref() == "help-wanted")
+                .expect("help-wanted span");
+            assert_eq!(help.style.bg, Some(Color::Rgb(162, 238, 239)));
+            assert_eq!(help.style.fg, Some(Color::Rgb(0, 0, 0)));
+            assert!(help.style.add_modifier.contains(Modifier::BOLD));
+            let unknown = spans
+                .iter()
+                .find(|span| span.content.as_ref() == "unknown")
+                .expect("unknown span");
+            assert_eq!(unknown.style.bg, None);
+            assert_eq!(unknown.style.fg, Some(app.palette.muted));
+            for span in spans.iter().filter(|span| span.content.as_ref() == " ") {
+                assert_eq!(span.style.bg, None);
+            }
+        }
+        assert_eq!(dashboard_card_static_lines(), 4);
+        assert_eq!(dashboard_card_action_line_index(), 3);
+
+        let started = Instant::now();
+        let before = app.dashboard_runtime_signature(started);
+        app.recent_tasks[0]
+            .metadata
+            .tracker_source
+            .as_mut()
+            .unwrap()
+            .label_colors
+            .insert("bug".to_owned(), "#000000".to_owned());
+        assert_ne!(app.dashboard_runtime_signature(started), before);
+    }
+
+    #[test]
+    fn dashboard_label_truncation_ellipsis_never_inherits_label_background() {
+        let palette = ThemePalette::default();
+        let definitions: Vec<ConfiguredLabel<Color>> = Vec::new();
+        let colors = BTreeMap::from([
+            ("bug".to_owned(), "#0075ca".to_owned()),
+            ("help-wanted".to_owned(), "#a2eeef".to_owned()),
+        ]);
+        let joined = |spans: &[Span<'static>]| {
+            spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+        let labels = vec!["help-wanted".to_owned()];
+        let truncated =
+            dashboard_action_row_label_spans(&labels, &definitions, &colors, 6, palette);
+        assert_eq!(joined(&truncated), "help-…");
+        assert_eq!(truncated[0].style.bg, Some(Color::Rgb(162, 238, 239)));
+        let ellipsis = truncated.last().unwrap();
+        assert_eq!(ellipsis.content.as_ref(), "…");
+        assert_eq!(ellipsis.style, palette.muted_style());
+        assert_eq!(ellipsis.style.bg, None);
+
+        let two_labels = vec!["bug".to_owned(), "help-wanted".to_owned()];
+        for budget in [4, 5] {
+            let truncated = dashboard_action_row_label_spans(
+                &two_labels,
+                &definitions,
+                &colors,
+                budget,
+                palette,
+            );
+            let ellipsis = truncated.last().expect("ellipsis span");
+            assert_eq!(ellipsis.content.as_ref(), "…", "budget {budget}");
+            assert_eq!(ellipsis.style, palette.muted_style(), "budget {budget}");
+            assert_eq!(ellipsis.style.bg, None, "budget {budget}");
+        }
+        assert_eq!(
+            joined(&dashboard_action_row_label_spans(
+                &two_labels,
+                &definitions,
+                &colors,
+                5,
+                palette
+            )),
+            "bug …"
+        );
+        assert_eq!(
+            joined(&dashboard_action_row_label_spans(
+                &two_labels,
+                &definitions,
+                &colors,
+                4,
+                palette
+            )),
+            "bug…"
+        );
+    }
+
+    #[test]
+    fn subtask_group_and_active_fallbacks_inherit_parent_label_colors() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let colors = BTreeMap::from([("bug".to_owned(), "#0075ca".to_owned())]);
+        let (mut parent, mut child, _sibling) =
+            group_totals_test_group(&root, TaskStatus::Running, false);
+        parent.metadata.labels = vec!["bug".to_owned()];
+        parent.metadata.tracker_source = Some(tracker_source_with_label_colors(colors.clone()));
+        child.metadata.labels = vec!["bug".to_owned()];
+        // Children inherit labels while tracker/github sources stay cleared.
+        assert!(child.metadata.tracker_source.is_none());
+        assert_eq!(task_label_colors_for_run(&child, Some(&parent)), colors);
+
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        let parent_id = parent.metadata.id;
+        app.recent_tasks = vec![parent, child];
+        let card = app
+            .dashboard_cards()
+            .into_iter()
+            .find(|card| card.selection == TaskCardSelection::Recent(parent_id))
+            .expect("subtask group card");
+        assert_eq!(card.labels, vec!["bug".to_owned()]);
+        assert_eq!(card.label_colors, colors);
     }
 
     fn numbered_rework_test_task(

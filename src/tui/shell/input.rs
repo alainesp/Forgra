@@ -742,7 +742,15 @@ impl TuiApp {
     fn refresh_key_allowed(&self) -> bool {
         match self.focus_pane {
             FocusPane::Composer => false,
-            FocusPane::Main => self.active_core_view() != Some(MainView::Charts),
+            FocusPane::Main => {
+                if matches!(
+                    self.active_pane_tab().map(|tab| &tab.kind),
+                    Some(MainTabKind::BacklogDetail(_))
+                ) {
+                    return false;
+                }
+                self.active_core_view() != Some(MainView::Charts)
+            }
             FocusPane::Side => true,
         }
     }
@@ -791,7 +799,7 @@ impl TuiApp {
         match self.tabs.get(index).map(|tab| &tab.kind) {
             Some(MainTabKind::Core(view)) => self.handle_core_tab_key(*view, key, app_tx),
             Some(MainTabKind::File(_)) => self.handle_file_tab_key(key),
-            Some(MainTabKind::BacklogDetail(_)) => self.handle_backlog_detail_tab_key(key),
+            Some(MainTabKind::BacklogDetail(_)) => self.handle_backlog_detail_tab_key(key, app_tx),
             Some(MainTabKind::GitDiff(_)) => self.handle_git_diff_tab_key(key),
             Some(MainTabKind::Task(_) | MainTabKind::ActiveTask(_)) => {
                 self.handle_tabbed_task_details_key(key, app_tx)
@@ -1445,6 +1453,10 @@ impl TuiApp {
         }
 
         if self.handle_ui_preview_mouse_down(column, row, app_tx) {
+            return Ok(false);
+        }
+
+        if self.handle_backlog_detail_mouse_down(column, row, app_tx) {
             return Ok(false);
         }
 
@@ -2915,7 +2927,7 @@ impl TuiApp {
             self.tabs.get(index).map(|tab| &tab.kind),
             Some(MainTabKind::BacklogDetail(_))
         ) {
-            self.scroll_backlog_detail_tab_by_id(tab_id, delta, 3);
+            self.scroll_backlog_detail_by(tab_id, delta * 3);
             return;
         }
         let options = self.markdown_preview_options_for_tab(tab_id);

@@ -243,12 +243,69 @@ pub(super) enum FileContent {
     Unreadable(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum BacklogDetailFocus {
+    #[default]
+    Prompt,
+    Dependencies,
+    Attachments,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BacklogDetailAction {
+    PrevItem,
+    NextItem,
+    Run,
+    OpenTracker,
+    LinkTracker,
+    Copy,
+    ToggleRawPrompt,
+    Delete,
+    JumpDependencies,
+    JumpAttachments,
+    OpenStartedTask,
+    CloseTab,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct BacklogDetailLayout {
+    pub(super) body_area: Option<Rect>,
+    pub(super) prompt_line_count: usize,
+    pub(super) dependencies_row: Option<usize>,
+    pub(super) attachments_row: Option<usize>,
+    pub(super) total_lines: usize,
+    pub(super) action_hits: Vec<(Rect, BacklogDetailAction)>,
+    pub(super) dependency_hits: Vec<(Rect, usize)>,
+    pub(super) attachment_hits: Vec<(Rect, usize)>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct BacklogDetailTab {
     pub(super) item_id: Uuid,
     pub(super) title: String,
     pub(super) scroll: usize,
     pub(super) markdown_preview_cache: Option<MarkdownPreviewCache>,
+    pub(super) focus: BacklogDetailFocus,
+    pub(super) selected_dependency: usize,
+    pub(super) selected_attachment: usize,
+    pub(super) show_raw_prompt: bool,
+    pub(super) layout: BacklogDetailLayout,
+}
+
+impl BacklogDetailTab {
+    pub(super) fn new(item_id: Uuid, title: String, scroll: usize) -> Self {
+        Self {
+            item_id,
+            title,
+            scroll,
+            markdown_preview_cache: None,
+            focus: BacklogDetailFocus::Prompt,
+            selected_dependency: 0,
+            selected_attachment: 0,
+            show_raw_prompt: false,
+            layout: BacklogDetailLayout::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

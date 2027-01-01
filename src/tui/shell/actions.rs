@@ -73,6 +73,9 @@ impl TuiApp {
                     Err(error) => self.error_message = Some(format!("{error:#}")),
                 }
             }
+            ConfirmAction::RemoveBacklogItem { item_id, tab_id } => {
+                self.remove_backlog_item_by_id(item_id, tab_id);
+            }
             ConfirmAction::CleanupSelected { task_id } => {
                 match cleanup_task(&self.state_dir, task_id) {
                     Ok(()) => {

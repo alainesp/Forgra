@@ -242,7 +242,7 @@ fn unsafe_file(path: &Utf8Path) -> bool {
     )
 }
 
-fn unsafe_format(path: &Utf8Path) -> Result<bool> {
+pub(super) fn unsafe_format(path: &Utf8Path) -> Result<bool> {
     use std::io::Read;
     #[cfg(unix)]
     {

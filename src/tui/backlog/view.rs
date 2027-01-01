@@ -153,7 +153,7 @@ impl TuiApp {
         self.open_backlog_detail_tab(&item);
     }
 
-    fn open_backlog_detail_tab(&mut self, item: &BacklogItem) {
+    pub(in crate::tui::backlog) fn open_backlog_detail_tab(&mut self, item: &BacklogItem) {
         if let Some(tab_id) = self
             .tabs
             .iter()
@@ -174,12 +174,11 @@ impl TuiApp {
             }
             self.activate_tab_by_id(tab_id);
         } else {
-            self.push_tab(MainTabKind::BacklogDetail(BacklogDetailTab {
-                item_id: item.id,
-                title: item.title.clone(),
-                scroll: 0,
-                markdown_preview_cache: None,
-            }));
+            self.push_tab(MainTabKind::BacklogDetail(BacklogDetailTab::new(
+                item.id,
+                item.title.clone(),
+                0,
+            )));
         }
         self.reveal_side_panel(SidePanel::Backlog);
         self.focus_pane = FocusPane::Main;
@@ -230,22 +229,40 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn remove_selected_backlog_item(&mut self) {
+        let Some(item_id) = self
+            .backlog_items
+            .get(self.backlog_selected_line)
+            .map(|item| item.id)
+        else {
+            return;
+        };
+        self.remove_backlog_item_by_id(item_id, None);
+    }
+
+    pub(in crate::tui) fn remove_backlog_item_by_id(
+        &mut self,
+        item_id: Uuid,
+        close_tab_id: Option<u64>,
+    ) {
         if !self.ensure_workspace_owner("remove backlog items") {
             return;
         }
-        let Some(item) = self.backlog_items.get(self.backlog_selected_line).cloned() else {
-            return;
-        };
-        match remove_backlog_item(&self.state_dir, item.id) {
+        match remove_backlog_item(&self.state_dir, item_id) {
             Ok(true) => {
-                self.backlog_items.retain(|existing| existing.id != item.id);
+                self.backlog_items.retain(|existing| existing.id != item_id);
                 self.status_message = Some("removed backlog item".to_owned());
                 self.backlog_warning = None;
                 self.clamp_backlog_selection();
+                if let Some(tab_id) = close_tab_id {
+                    self.close_backlog_detail_tab(tab_id);
+                }
             }
             Ok(false) => {
                 self.status_message = Some("backlog item was already removed".to_owned());
                 self.refresh_backlog();
+                if let Some(tab_id) = close_tab_id {
+                    self.close_backlog_detail_tab(tab_id);
+                }
             }
             Err(error) => {
                 self.backlog_warning = Some(format!("Backlog remove failed: {error:#}"));
@@ -253,16 +270,32 @@ impl TuiApp {
         }
     }
 
+    pub(in crate::tui) fn close_backlog_detail_tab(&mut self, tab_id: u64) {
+        if let Some(index) = self.tab_index_by_id(tab_id)
+            && matches!(&self.tabs[index].kind, MainTabKind::BacklogDetail(_))
+        {
+            self.remove_tab_by_index(index);
+        }
+    }
+
     pub(in crate::tui) fn create_tracker_issue_for_selected_backlog_item(&mut self) {
+        let Some(item_id) = self
+            .backlog_items
+            .get(self.backlog_selected_line)
+            .map(|item| item.id)
+        else {
+            return;
+        };
+        self.create_tracker_issue_for_backlog_item(item_id);
+    }
+
+    pub(in crate::tui) fn create_tracker_issue_for_backlog_item(&mut self, item_id: Uuid) {
         if !self.ensure_workspace_owner("create tracker issues") {
             return;
         }
-        let Some(item) = self.backlog_items.get(self.backlog_selected_line).cloned() else {
-            return;
-        };
         match crate::connectors::create_default_tracker_item_from_backlog_item(
             &self.state_dir,
-            item.id,
+            item_id,
         ) {
             Ok(link) => {
                 self.status_message = Some(format!(
@@ -301,6 +334,27 @@ impl TuiApp {
         item_id: Uuid,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
+        self.queue_backlog_item_by_id_with_open(item_id, None, app_tx);
+    }
+
+    pub(in crate::tui) fn queue_backlog_item_from_detail_tab(
+        &mut self,
+        tab_id: u64,
+        item_id: Uuid,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        self.queue_backlog_item_by_id_with_open(item_id, Some(tab_id), app_tx);
+    }
+
+    fn queue_backlog_item_by_id_with_open(
+        &mut self,
+        item_id: Uuid,
+        open_started_tab: Option<u64>,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        if !self.ensure_workspace_owner("queue backlog items") {
+            return;
+        }
         let item = match self.load_backlog_item_by_id(item_id) {
             Ok(Some(item)) => item,
             Ok(None) => {
@@ -313,7 +367,7 @@ impl TuiApp {
                 return;
             }
         };
-        self.queue_backlog_item(item, app_tx);
+        self.queue_backlog_item_with_open(item, open_started_tab, app_tx);
     }
 
     pub(in crate::tui::backlog) fn load_backlog_item_by_id(
@@ -325,9 +379,10 @@ impl TuiApp {
             .find(|item| item.id == item_id))
     }
 
-    fn queue_backlog_item(
+    fn queue_backlog_item_with_open(
         &mut self,
         item: BacklogItem,
+        open_started_tab: Option<u64>,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         if !self.ensure_workspace_owner("queue backlog items") {
@@ -399,7 +454,13 @@ impl TuiApp {
         };
         if outcome.status == TaskStatus::Blocked {
             self.refresh_tasks();
+            self.backlog_items.retain(|existing| existing.id != item.id);
+            self.clamp_backlog_selection();
             self.status_message = Some(format!("task {} blocked", outcome.task_id));
+            if let Some(tab_id) = open_started_tab {
+                self.close_backlog_detail_tab(tab_id);
+                self.open_backlog_target_task_tab(outcome.task_id);
+            }
             return;
         }
         let manifest = TuiLaunchManifest::start_workflow(
@@ -411,11 +472,11 @@ impl TuiApp {
         let task_id = outcome.task_id;
         if let Err(error) = self.enqueue_prepared_task(
             outcome,
-            workflow_id,
+            workflow_id.clone(),
             Some(item.prompt.clone()),
-            None,
-            false,
-            true,
+            open_started_tab,
+            open_started_tab.is_some(),
+            open_started_tab.is_none(),
             &manifest,
             app_tx,
         ) {
@@ -435,6 +496,10 @@ impl TuiApp {
             .map(|error| format!("Backlog attachment cleanup failed: {error:#}"));
         self.clamp_backlog_selection();
         self.status_message = Some(format!("queued backlog task {task_id}"));
+        if let Some(tab_id) = open_started_tab {
+            self.close_backlog_detail_tab(tab_id);
+            self.open_backlog_target_task_tab(task_id);
+        }
     }
 
     pub(in crate::tui) fn clamp_backlog_selection(&mut self) {
@@ -444,121 +509,6 @@ impl TuiApp {
         self.backlog_scroll = self
             .backlog_scroll
             .min(self.backlog_items.len().saturating_sub(1));
-    }
-
-    pub(in crate::tui) fn render_backlog_detail_tab(
-        frame: &mut Frame<'_>,
-        area: Rect,
-        tab: &mut BacklogDetailTab,
-        item: Option<&BacklogItem>,
-        pane_focused: bool,
-        palette: ThemePalette,
-        options: MarkdownPreviewOptions,
-    ) {
-        if let Some(item) = item {
-            tab.title = item.title.clone();
-        }
-        let inner_width = area.width.saturating_sub(2);
-        let text = backlog_detail_tab_wrapped_text(tab, item, palette, options, inner_width);
-        tab.scroll = tab.scroll.min(text.lines.len().saturating_sub(1));
-        frame.render_widget(
-            Paragraph::new(tasks::artifact_preview_viewport_text(
-                text.as_ref(),
-                tab.scroll,
-                area.height.saturating_sub(2),
-            ))
-            .block(focused_panel_block(
-                "read-only backlog",
-                pane_focused,
-                palette,
-            )),
-            area,
-        );
-    }
-
-    pub(in crate::tui) fn handle_backlog_detail_tab_key(&mut self, key: KeyEvent) {
-        let Some(tab_id) = self.active_tab_id() else {
-            return;
-        };
-        match key.code {
-            KeyCode::Down => self.scroll_backlog_detail_tab_by_id(tab_id, 1, 1),
-            KeyCode::Up => self.scroll_backlog_detail_tab_by_id(tab_id, -1, 1),
-            KeyCode::PageDown => self.scroll_backlog_detail_tab_by_id(tab_id, 1, 10),
-            KeyCode::PageUp => self.scroll_backlog_detail_tab_by_id(tab_id, -1, 10),
-            KeyCode::Home => {
-                if let Some(MainTab {
-                    kind: MainTabKind::BacklogDetail(tab),
-                    ..
-                }) = self.tab_mut_by_id(tab_id)
-                {
-                    tab.scroll = 0;
-                }
-            }
-            KeyCode::End => self.scroll_backlog_detail_tab_to_end(tab_id),
-            _ => {}
-        }
-    }
-
-    pub(in crate::tui) fn scroll_backlog_detail_tab_by_id(
-        &mut self,
-        tab_id: u64,
-        delta: isize,
-        amount: usize,
-    ) {
-        let item = self.backlog_detail_item_for_tab(tab_id);
-        let options = self.markdown_preview_options_for_tab(tab_id);
-        let palette = self.palette;
-        let visible_width = self.backlog_detail_visible_width_for_tab(tab_id);
-        let Some(MainTab {
-            kind: MainTabKind::BacklogDetail(tab),
-            ..
-        }) = self.tab_mut_by_id(tab_id)
-        else {
-            return;
-        };
-        let max_scroll =
-            backlog_detail_tab_max_scroll(tab, item.as_ref(), palette, options, visible_width);
-        if delta > 0 {
-            tab.scroll = tab.scroll.saturating_add(amount).min(max_scroll);
-        } else {
-            tab.scroll = tab.scroll.saturating_sub(amount);
-        }
-    }
-
-    fn scroll_backlog_detail_tab_to_end(&mut self, tab_id: u64) {
-        let item = self.backlog_detail_item_for_tab(tab_id);
-        let options = self.markdown_preview_options_for_tab(tab_id);
-        let palette = self.palette;
-        let visible_width = self.backlog_detail_visible_width_for_tab(tab_id);
-        let Some(MainTab {
-            kind: MainTabKind::BacklogDetail(tab),
-            ..
-        }) = self.tab_mut_by_id(tab_id)
-        else {
-            return;
-        };
-        tab.scroll =
-            backlog_detail_tab_max_scroll(tab, item.as_ref(), palette, options, visible_width);
-    }
-
-    fn backlog_detail_item_for_tab(&self, tab_id: u64) -> Option<BacklogItem> {
-        let item_id = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
-            MainTabKind::BacklogDetail(detail) => Some(detail.item_id),
-            _ => None,
-        })?;
-        self.backlog_items
-            .iter()
-            .find(|item| item.id == item_id)
-            .cloned()
-    }
-
-    fn backlog_detail_visible_width_for_tab(&self, tab_id: u64) -> usize {
-        self.layout
-            .pane_hits
-            .iter()
-            .find(|pane| pane.tab_id == Some(tab_id))
-            .map(|pane| pane.content.width.saturating_sub(2) as usize)
-            .unwrap_or_default()
     }
 }
 
@@ -614,190 +564,6 @@ fn backlog_metadata_display(item: &BacklogItem) -> String {
         format!(" img:{}", item.image_attachments.len())
     };
     format!("{}{}{}{}", item.workflow_id, source, labels, attachments)
-}
-
-fn backlog_detail_tab_wrapped_text(
-    tab: &mut BacklogDetailTab,
-    item: Option<&BacklogItem>,
-    palette: ThemePalette,
-    options: MarkdownPreviewOptions,
-    width: u16,
-) -> std::sync::Arc<Text<'static>> {
-    let lines = backlog_detail_markdown_lines(tab.item_id, item);
-    let key = markdown_preview_cache_key(&lines, palette, options);
-    if !tab
-        .markdown_preview_cache
-        .as_ref()
-        .is_some_and(|cache| cache.key == key)
-    {
-        let preview = markdown_preview_text_with_source_map(&lines, palette, options);
-        tab.markdown_preview_cache = Some(MarkdownPreviewCache {
-            preview: preview.into(),
-            key,
-            wrapped: None,
-        });
-    }
-    tab.markdown_preview_cache
-        .as_mut()
-        .expect("backlog markdown preview cache populated")
-        .wrapped_text(width)
-}
-
-fn backlog_detail_tab_max_scroll(
-    tab: &mut BacklogDetailTab,
-    item: Option<&BacklogItem>,
-    palette: ThemePalette,
-    options: MarkdownPreviewOptions,
-    visible_width: usize,
-) -> usize {
-    let width = visible_width.min(usize::from(u16::MAX)) as u16;
-    backlog_detail_tab_wrapped_text(tab, item, palette, options, width)
-        .lines
-        .len()
-        .saturating_sub(1)
-}
-
-fn backlog_detail_markdown_lines(item_id: Uuid, item: Option<&BacklogItem>) -> Vec<String> {
-    let Some(item) = item else {
-        return vec![
-            "# Backlog Item".to_owned(),
-            String::new(),
-            format!("Item `{item_id}` no longer exists."),
-        ];
-    };
-
-    let mut lines = Vec::new();
-    lines.push(format!("# {}", item.title));
-    lines.push(String::new());
-    lines.push("## Item".to_owned());
-    push_backlog_detail_field(&mut lines, "id", item.id.to_string());
-    push_backlog_detail_field(&mut lines, "created", format_time(item.created_at));
-    push_backlog_detail_field(&mut lines, "title", item.title.clone());
-    push_backlog_detail_field(&mut lines, "workflow", item.workflow_id.clone());
-    push_backlog_detail_field(&mut lines, "labels", backlog_detail_labels(&item.labels));
-    push_backlog_detail_field(
-        &mut lines,
-        "dependencies",
-        backlog_detail_uuid_list(&item.depends_on),
-    );
-    lines.push(String::new());
-
-    lines.push("## Prompt".to_owned());
-    if item.prompt.trim().is_empty() {
-        lines.push("_empty_".to_owned());
-    } else {
-        lines.extend(item.prompt.lines().map(str::to_owned));
-    }
-    lines.push(String::new());
-
-    push_backlog_detail_sources(&mut lines, item);
-    push_backlog_detail_images(&mut lines, item);
-    push_backlog_detail_raw_json(&mut lines, item);
-    lines
-}
-
-fn push_backlog_detail_sources(lines: &mut Vec<String>, item: &BacklogItem) {
-    lines.push("## Source".to_owned());
-    if let Some(source) = &item.source {
-        push_backlog_detail_field(lines, "tracker", source.source_chip());
-        push_backlog_detail_field(lines, "provider", source.provider.id());
-        push_backlog_detail_field(
-            lines,
-            "connector",
-            source.connector_id.as_deref().unwrap_or("none"),
-        );
-        push_backlog_detail_field(lines, "remote id", &source.remote_id);
-        push_backlog_detail_field(lines, "remote key", &source.remote_key);
-        push_backlog_detail_field(lines, "url", &source.url);
-        push_backlog_detail_field(
-            lines,
-            "original labels",
-            backlog_detail_labels(&source.original_labels),
-        );
-        push_backlog_detail_field(lines, "labels", backlog_detail_labels(&source.labels));
-    } else {
-        push_backlog_detail_field(lines, "tracker", "none");
-    }
-    if let Some(github) = &item.github {
-        push_backlog_detail_field(lines, "github repo", github.repo.slug());
-        push_backlog_detail_field(lines, "github issue id", github.issue_id.to_string());
-        push_backlog_detail_field(
-            lines,
-            "github issue number",
-            github.issue_number.to_string(),
-        );
-        push_backlog_detail_field(lines, "github issue url", &github.issue_url);
-        push_backlog_detail_field(
-            lines,
-            "github original labels",
-            backlog_detail_labels(&github.original_labels),
-        );
-        push_backlog_detail_field(lines, "github synced", format_time(github.synced_at));
-    } else {
-        push_backlog_detail_field(lines, "github", "none");
-    }
-    lines.push(String::new());
-}
-
-fn push_backlog_detail_images(lines: &mut Vec<String>, item: &BacklogItem) {
-    lines.push("## Image Attachments".to_owned());
-    if item.image_attachments.is_empty() {
-        lines.push("- none".to_owned());
-    } else {
-        for image in &item.image_attachments {
-            lines.push(format!(
-                "- {}: {}x{}, {}, {} bytes, `{}`",
-                image.name,
-                image.width,
-                image.height,
-                image.mime_type,
-                image.size_bytes,
-                image.path
-            ));
-        }
-    }
-    lines.push(String::new());
-}
-
-fn push_backlog_detail_raw_json(lines: &mut Vec<String>, item: &BacklogItem) {
-    lines.push("## Raw JSON".to_owned());
-    lines.push("~~~json".to_owned());
-    match serde_json::to_string_pretty(item) {
-        Ok(json) => lines.extend(json.lines().map(str::to_owned)),
-        Err(error) => lines.push(format!("{{\"error\":\"{error}\"}}")),
-    }
-    lines.push("~~~".to_owned());
-}
-
-fn push_backlog_detail_field(
-    lines: &mut Vec<String>,
-    label: impl AsRef<str>,
-    value: impl AsRef<str>,
-) {
-    lines.push(format!("- {}: {}", label.as_ref(), value.as_ref()));
-}
-
-fn backlog_detail_labels(labels: &[String]) -> String {
-    if labels.is_empty() {
-        "none".to_owned()
-    } else {
-        labels
-            .iter()
-            .map(|label| display_label(label))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
-fn backlog_detail_uuid_list(ids: &[Uuid]) -> String {
-    if ids.is_empty() {
-        "none".to_owned()
-    } else {
-        ids.iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
 }
 
 fn backlog_queue_label(queue_icon: &str) -> String {

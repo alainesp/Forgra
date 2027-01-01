@@ -1597,25 +1597,8 @@ impl TuiApp {
         };
 
         let area = self.render_progress_summary(frame, area, tab_id);
-        if let MainTabKind::BacklogDetail(detail) = &self.tabs[index].kind {
-            let item = self
-                .backlog_items
-                .iter()
-                .find(|item| item.id == detail.item_id)
-                .cloned();
-            let palette = self.palette;
-            let options = Self::markdown_preview_options_for_area(area, self.icon_mode);
-            if let MainTabKind::BacklogDetail(tab) = &mut self.tabs[index].kind {
-                Self::render_backlog_detail_tab(
-                    frame,
-                    area,
-                    tab,
-                    item.as_ref(),
-                    pane_focused,
-                    palette,
-                    options,
-                );
-            }
+        if matches!(&self.tabs[index].kind, MainTabKind::BacklogDetail(_)) {
+            self.render_backlog_detail_tab(frame, area, tab_id, pane_focused);
             return;
         }
 

@@ -370,6 +370,10 @@ pub(super) enum ConfirmAction {
         tab_id: u64,
     },
     QuitWithOpenCodeBackground,
+    RemoveBacklogItem {
+        item_id: Uuid,
+        tab_id: Option<u64>,
+    },
 }
 
 impl ConfirmAction {
@@ -410,6 +414,7 @@ impl ConfirmAction {
             | Self::FreshChatWithBackground { .. }
             | Self::SwitchWorktreeWithBackground { .. }
             | Self::StopOpenCodeBackground { .. }
+            | Self::RemoveBacklogItem { .. }
             | Self::QuitWithOpenCodeBackground => None,
         }
     }
@@ -450,6 +455,7 @@ impl ConfirmAction {
             | Self::FreshChatWithBackground { .. }
             | Self::SwitchWorktreeWithBackground { .. }
             | Self::StopOpenCodeBackground { .. }
+            | Self::RemoveBacklogItem { .. }
             | Self::QuitWithOpenCodeBackground => None,
         }
     }
@@ -490,6 +496,7 @@ impl ConfirmAction {
             | Self::FreshChatWithBackground { .. }
             | Self::SwitchWorktreeWithBackground { .. }
             | Self::StopOpenCodeBackground { .. }
+            | Self::RemoveBacklogItem { .. }
             | Self::QuitWithOpenCodeBackground => None,
         }
     }
@@ -534,6 +541,7 @@ impl ConfirmAction {
                 AuditFindingAction::Backlog => "add audit findings to backlog",
                 AuditFindingAction::Enqueue => "queue audit finding fix tasks",
             }),
+            Self::RemoveBacklogItem { .. } => Some("remove backlog items"),
             Self::DeleteUntrackedPaths { .. } => Some("delete untracked paths"),
             Self::ReplaceGlobalDefaults => Some("save global defaults"),
             Self::PruneIdleWorktrees => Some("prune worktrees"),

@@ -1,6 +1,6 @@
 use super::*;
 use crate::path_containment::ContainmentRoots;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 mod launch;
 pub(in crate::tui) mod resolve;
@@ -125,6 +125,82 @@ fn body_link(
     })
 }
 
+fn parse_external_web_url(raw: &str) -> Result<String> {
+    ensure!(!raw.contains(char::is_control), "Invalid link character");
+    let Some((scheme, tail)) = raw.split_once(':') else {
+        bail!("Invalid web link");
+    };
+    ensure!(
+        matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") && tail.starts_with("//"),
+        "Invalid web link"
+    );
+    let url = url::Url::parse(raw)?;
+    ensure!(url.host().is_some(), "Invalid web link");
+    Ok(url.into())
+}
+
+fn verify_backlog_attachment(
+    state_dir: &Utf8Path,
+    item_id: Uuid,
+    path: &Utf8Path,
+) -> Result<Utf8PathBuf> {
+    let forgra_root = crate::artifacts::forgra_root(state_dir);
+    let root = crate::tui::backlog::backlog_attachment_dir(state_dir, item_id);
+    let root_meta = std::fs::symlink_metadata(&root)
+        .with_context(|| format!("reading backlog attachment directory {root}"))?;
+    ensure!(
+        !crate::path_containment::redirected(&root_meta),
+        "redirected backlog attachment directory"
+    );
+    let forgra_roots =
+        ContainmentRoots::from_existing_dirs([(forgra_root.as_path(), "forgra root")])?;
+    let canonical_root =
+        forgra_roots.resolve_existing_dir(&root, "backlog attachment directory")?;
+    let roots =
+        ContainmentRoots::from_existing_dirs([(canonical_root.as_path(), "backlog attachments")])?;
+    let normalized = crate::path_containment::normalize_untrusted_path_allowing_absolute(path)
+        .with_context(|| format!("invalid backlog attachment path: {path}"))?;
+    let candidate = if normalized.is_absolute() {
+        normalized
+    } else {
+        root.join(normalized)
+    };
+    let meta = std::fs::symlink_metadata(&candidate)
+        .with_context(|| format!("reading backlog attachment {candidate}"))?;
+    ensure!(
+        !crate::path_containment::redirected(&meta),
+        "redirected backlog attachment"
+    );
+    let canonical = roots.resolve_existing_file(&root, path, "backlog attachment")?;
+    let extension = canonical
+        .extension()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    ensure!(
+        matches!(
+            extension.as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "bmp"
+                | "avif"
+                | "ico"
+                | "tif"
+                | "tiff"
+                | "heic"
+                | "heif"
+        ),
+        "unsupported attachment type"
+    );
+    ensure!(
+        !launch::unsafe_format(&canonical)?,
+        "unsafe attachment format"
+    );
+    Ok(canonical)
+}
+
 enum Surface {
     Chat,
     Document,
@@ -241,8 +317,17 @@ impl TuiApp {
                 })
             }
             MainTabKind::BacklogDetail(t) => {
+                let body = t.layout.body_area?;
+                if x < body.x || y < body.y || x >= body.right() || y >= body.bottom() {
+                    return None;
+                }
                 let doc = &t.markdown_preview_cache.as_ref()?.preview;
-                let dest = doc.link_at(t.scroll + row, col)?;
+                let body_row = usize::from(y - body.y);
+                let body_col = usize::from(x - body.x);
+                if t.scroll + body_row >= t.layout.prompt_line_count {
+                    return None;
+                }
+                let dest = doc.link_at(t.scroll + body_row, body_col)?;
                 Some(Hit {
                     surface: Surface::Other,
                     id,
@@ -299,6 +384,74 @@ impl TuiApp {
                     Err(error) => TuiMessage::LinkStatus(format!("Image unavailable: {error}")),
                 };
                 if let Some(tx) = tx {
+                    let _ = tx.send(message);
+                }
+            });
+        if let Err(error) = started {
+            self.error_message = Some(format!("Cannot open image: {error}"));
+        }
+    }
+
+    pub(in crate::tui) fn open_external_url(&mut self, raw_url: &str) {
+        let url = match parse_external_web_url(raw_url) {
+            Ok(url) => url,
+            Err(error) => {
+                self.error_message = Some(format!("Cannot open link: {error:#}"));
+                return;
+            }
+        };
+        let request = Request::Web(url);
+        #[cfg(test)]
+        let launched = if let Some(tx) = self.images.test_viewer.clone() {
+            launch::background(
+                request,
+                None,
+                self.runtime_tx.clone(),
+                move |request: &Request| {
+                    tx.send(request.clone())?;
+                    Ok(())
+                },
+            )
+        } else {
+            launch::background(request, None, self.runtime_tx.clone(), launch::system)
+        };
+        #[cfg(not(test))]
+        let launched = launch::background(request, None, self.runtime_tx.clone(), launch::system);
+        if let Err(error) = launched {
+            self.error_message = Some(format!("Cannot open link: {error:#}"));
+        }
+    }
+
+    pub(in crate::tui) fn open_backlog_attachment(&mut self, item_id: Uuid, path: Utf8PathBuf) {
+        let state_dir = self.state_dir.clone();
+        let runtime_tx = self.runtime_tx.clone();
+        #[cfg(test)]
+        let test_viewer = self.images.test_viewer.clone();
+        let started = std::thread::Builder::new()
+            .name("forgra-link".into())
+            .spawn(move || {
+                let message = match verify_backlog_attachment(&state_dir, item_id, &path) {
+                    Err(error) => TuiMessage::LinkError(format!("Cannot open image: {error:#}")),
+                    Ok(canonical) => {
+                        let request = Request::Registered(canonical);
+                        #[cfg(test)]
+                        let opened = if let Some(tx) = &test_viewer {
+                            tx.send(request.clone())
+                                .map_err(|error| anyhow::anyhow!("{error}"))
+                        } else {
+                            launch::system(&request)
+                        };
+                        #[cfg(not(test))]
+                        let opened = launch::system(&request);
+                        match opened {
+                            Ok(()) => return,
+                            Err(error) => {
+                                TuiMessage::LinkError(format!("Cannot open image: {error:#}"))
+                            }
+                        }
+                    }
+                };
+                if let Some(tx) = runtime_tx {
                     let _ = tx.send(message);
                 }
             });
@@ -392,18 +545,11 @@ impl TuiApp {
             !hit.dest.contains(char::is_control),
             "Invalid link character"
         );
-        if let Some((scheme, tail)) = hit.dest.split_once(':')
+        if let Some((scheme, _)) = hit.dest.split_once(':')
             && matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
         {
-            ensure!(tail.starts_with("//"), "Invalid web link");
-            let url = url::Url::parse(&hit.dest)?;
-            ensure!(url.host().is_some(), "Invalid web link");
-            return launch::background(
-                Request::Web(url.into()),
-                None,
-                self.runtime_tx.clone(),
-                open,
-            );
+            let url = parse_external_web_url(&hit.dest)?;
+            return launch::background(Request::Web(url), None, self.runtime_tx.clone(), open);
         }
         let Local {
             path,
@@ -436,7 +582,10 @@ impl TuiApp {
                         t.scroll = row;
                     }
                     MainTabKind::File(f) => f.scroll = row,
-                    MainTabKind::BacklogDetail(t) => t.scroll = row,
+                    MainTabKind::BacklogDetail(t) => {
+                        t.focus = BacklogDetailFocus::Prompt;
+                        t.scroll = row;
+                    }
                     _ => self.scroll_to_document_row(hit.id, row),
                 }
             }

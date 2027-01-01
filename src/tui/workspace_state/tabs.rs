@@ -160,12 +160,7 @@ pub(super) fn main_tab_from_state(
                 .backlog_items
                 .iter()
                 .find(|item| item.id == *item_id)?;
-            MainTabKind::BacklogDetail(BacklogDetailTab {
-                item_id: *item_id,
-                title: item.title.clone(),
-                scroll: *scroll,
-                markdown_preview_cache: None,
-            })
+            MainTabKind::BacklogDetail(BacklogDetailTab::new(*item_id, item.title.clone(), *scroll))
         }
         WorkspaceTabKindState::UiPreview {
             preview_id,

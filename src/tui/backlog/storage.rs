@@ -212,7 +212,7 @@ pub(in crate::tui::backlog) fn remove_backlog_attachment_dir(
     }
 }
 
-fn backlog_attachment_dir(base: &Utf8Path, id: Uuid) -> Utf8PathBuf {
+pub(in crate::tui) fn backlog_attachment_dir(base: &Utf8Path, id: Uuid) -> Utf8PathBuf {
     forgra_root(base)
         .join(BACKLOG_DIR)
         .join(BACKLOG_ATTACHMENTS_DIR)

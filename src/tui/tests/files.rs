@@ -184,11 +184,14 @@ fn file_tab_wrapping_preserves_unicode_width_and_tab_indent() {
     let continuation = buffer_row_text(&buffer, inner.y.saturating_add(1), inner.x, inner.width);
 
     assert_eq!(file_tab.horizontal_scroll, 0);
-    assert!(first.starts_with("1 "), "first row: {first:?}");
+    assert!(
+        first.starts_with("1     界"),
+        "first row should expand the leading tab to four visible spaces: {first:?}"
+    );
     assert!(first.contains("界"), "first row: {first:?}");
     assert!(
-        continuation.starts_with("  "),
-        "continuation should keep a blank gutter: {continuation:?}"
+        continuation.starts_with("      界"),
+        "continuation should keep a blank gutter plus four-space hanging tab indent: {continuation:?}"
     );
     assert!(!continuation.starts_with("1 "));
 
@@ -203,8 +206,12 @@ fn file_tab_wrapping_preserves_unicode_width_and_tab_indent() {
         semantic
             .lines()
             .nth(1)
-            .is_some_and(|line| line.starts_with("  \t")),
-        "styled wrap should preserve tab indentation: {semantic:?}"
+            .is_some_and(|line| line.starts_with("      界")),
+        "styled wrap should materialize tab indentation as spaces: {semantic:?}"
+    );
+    assert!(
+        !semantic.contains('\t'),
+        "styled wrap must not emit raw tabs: {semantic:?}"
     );
 }
 
@@ -443,4 +450,277 @@ fn file_tab_source_cache_reuses_highlighting_without_ui_thread_io() {
         assert!(tab.layout.inline_source.is_some());
         drop(_guard);
     }
+}
+
+fn cpp_tab_fixture() -> (Vec<String>, Vec<String>) {
+    let mut lines = vec!["int filler = 0;".to_owned(); 20];
+    lines[0] = "\tint one = 1;".to_owned();
+    lines[1] = "\t\tint two = 2;".to_owned();
+    lines[2] = "\t\t\t\tint four = 4;".to_owned();
+    lines[3] = "\t  u += a[j];".to_owned();
+    lines[4] = "  \tx;".to_owned();
+    lines[5] = "#define DCC_MAX_KEY_LENGHT\t27".to_owned();
+    lines[6] = "#define BINARY_SIZE\t\t\t16".to_owned();
+    lines[7] = "#define SALT_SIZE\t\t\t(11*4)".to_owned();
+
+    let define_line = |line_number: usize, name: &str, value: &str| {
+        let directive = format!("#define {name}");
+        let padding = 28_usize.saturating_sub(directive.len());
+        format!("{line_number:>2} {directive}{}{value}", " ".repeat(padding))
+    };
+    let expected = vec![
+        format!("{:>2} {}{}", 1, "    ", "int one = 1;"),
+        format!("{:>2} {}{}", 2, "        ", "int two = 2;"),
+        format!("{:>2} {}{}", 3, "                ", "int four = 4;"),
+        format!("{:>2} {}{}", 4, "      ", "u += a[j];"),
+        format!("{:>2} {}{}", 5, "    ", "x;"),
+        define_line(6, "DCC_MAX_KEY_LENGHT", "27"),
+        define_line(7, "BINARY_SIZE", "16"),
+        define_line(8, "SALT_SIZE", "(11*4)"),
+    ];
+    (lines, expected)
+}
+
+fn render_text_to_buffer(
+    text: ratatui::text::Text<'static>,
+    width: u16,
+    height: u16,
+) -> ratatui::buffer::Buffer {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| {
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new(text),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+            );
+        })
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
+#[test]
+fn file_tab_cpp_tabs_expand_to_visible_spaces_on_inline_and_large_paths() {
+    let (_temp, root) = temp_root();
+    let path = root.join("account_page.cpp");
+    let (lines, expected) = cpp_tab_fixture();
+    fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+    let mut tab = read_only_file_tab(&root, path.clone(), 0, 0);
+    assert!(
+        matches!(tab.content, FileContent::Text(_)),
+        "small fixture should load inline"
+    );
+    let mut large_tab = read_only_file_tab(&root, path, 0, 0);
+    large_tab.replace_content(FileContent::Large(Arc::new(lines)));
+    let palette = ThemePalette::dark();
+    let _guard = crate::tui::guarded_fs::forbid_io();
+
+    let cold = render_file_tab_with_palette(&mut tab, palette, 100, 12);
+    let wrapped_ptr = {
+        let cache = tab.layout.inline_source.as_ref().expect("inline cache");
+        let (width, wrapped) = cache.wrapped.as_ref().expect("wrapped cache");
+        assert_eq!(*width, 98);
+        Arc::as_ptr(wrapped)
+    };
+    let warm = render_file_tab_with_palette(&mut tab, palette, 100, 12);
+    assert_eq!(
+        Arc::as_ptr(
+            &tab.layout
+                .inline_source
+                .as_ref()
+                .unwrap()
+                .wrapped
+                .as_ref()
+                .unwrap()
+                .1
+        ),
+        wrapped_ptr,
+        "warm render should reuse wrapped inline cache"
+    );
+
+    for (index, expected_row) in expected.iter().enumerate() {
+        let y = 1 + u16::try_from(index).unwrap();
+        let cold_row = buffer_row_text(&cold, y, 1, 98);
+        let warm_row = buffer_row_text(&warm, y, 1, 98);
+        assert_eq!(cold_row, warm_row, "row {index} cold/warm mismatch");
+        assert!(
+            cold_row.starts_with(expected_row.as_str()),
+            "row {index}: {cold_row:?} should start with {expected_row:?}"
+        );
+        assert!(
+            !cold_row.contains('\t'),
+            "row {index} must render spaces, not tabs: {cold_row:?}"
+        );
+    }
+    let cold_row0 = buffer_row_text(&cold, 1, 1, 98);
+    let token_column = cold_row0.find("int one").expect("line 1 token");
+    assert_ne!(
+        cold[(1 + u16::try_from(token_column).unwrap(), 1)].fg,
+        Color::Reset,
+        "tab-indented token should keep syntax foreground"
+    );
+    assert!(
+        buffer_foregrounds(
+            &cold,
+            Rect {
+                x: 1,
+                y: 1,
+                width: 98,
+                height: 10,
+            }
+        )
+        .len()
+            >= 2,
+        "syntax colors should remain present"
+    );
+
+    let options = TuiApp::markdown_preview_options_for_area(
+        Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 12,
+        },
+        IconMode::Unicode,
+    );
+    let render = file_tab_render_text(&mut large_tab, palette, options);
+    let wrapped = wrap_file_tab_text(&render, 98);
+    let semantic = semantic_text(&wrapped);
+    assert!(
+        !semantic.contains('\t'),
+        "large wrapped text must not contain raw tabs: {semantic:?}"
+    );
+    for (index, expected_row) in expected.iter().enumerate() {
+        assert!(
+            semantic
+                .lines()
+                .nth(index)
+                .is_some_and(|line| line.starts_with(expected_row.as_str())),
+            "large row {index} mismatch: {semantic:?}"
+        );
+    }
+    let large_buffer = render_text_to_buffer(wrapped, 98, 8);
+    for (index, expected_row) in expected.iter().enumerate() {
+        let y = u16::try_from(index).unwrap();
+        let row = buffer_row_text(&large_buffer, y, 0, 98);
+        assert!(
+            row.starts_with(expected_row.as_str()),
+            "large buffer row {index}: {row:?} should start with {expected_row:?}"
+        );
+        assert!(!row.contains('\t'), "large row {index} leaked a tab");
+    }
+    drop(_guard);
+}
+
+#[test]
+fn file_tab_cpp_tab_stop_columns_ignore_line_number_digit_count() {
+    let (_temp, root) = temp_root();
+    let path = root.join("attack.h");
+    let mut lines = vec!["int filler = 0;".to_owned(); 120];
+    lines[0] = "#define DCC_MAX_KEY_LENGHT\t27".to_owned();
+    lines[9] = "#define BINARY_SIZE\t\t\t16".to_owned();
+    lines[99] = "#define SALT_SIZE\t\t\t(11*4)".to_owned();
+    fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+    let mut tab = read_only_file_tab(&root, path, 0, 0);
+    let palette = ThemePalette::dark();
+
+    let options = TuiApp::markdown_preview_options_for_area(
+        Rect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 10,
+        },
+        IconMode::Unicode,
+    );
+    let render = file_tab_render_text(&mut tab, palette, options);
+    let wrapped = wrap_file_tab_text(&render, 78);
+    let semantic = semantic_text(&wrapped);
+    assert!(
+        !semantic.contains('\t'),
+        "wrapped semantic text must not contain raw tabs"
+    );
+    let semantic_lines = semantic.lines().collect::<Vec<_>>();
+    assert_eq!(semantic_lines.len(), lines.len());
+    for (index, value) in [(0, "27"), (9, "16"), (99, "(11*4)")] {
+        let line = semantic_lines[index];
+        let column = unicode_width::UnicodeWidthStr::width(&line[..line.find(value).unwrap()]);
+        assert_eq!(
+            column,
+            32,
+            "line {} value {value:?} column in {line:?}",
+            index + 1
+        );
+    }
+
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for (scroll, value) in [(0, "27"), (9, "16"), (99, "(11*4)")] {
+        tab.scroll = scroll;
+        let buffer = render_file_tab_with_palette(&mut tab, palette, 80, 6);
+        let row = buffer_row_text(&buffer, 1, 1, 78);
+        let column = row.find(value).unwrap();
+        assert_eq!(
+            column,
+            32,
+            "rendered line {} value {value:?} in {row:?}",
+            scroll + 1
+        );
+        assert!(!row.contains('\t'), "rendered row leaked tab: {row:?}");
+    }
+    let warm = render_file_tab_with_palette(&mut tab, palette, 80, 6);
+    assert!(
+        token_row_has_foreground(&warm),
+        "warm render should retain syntax colors"
+    );
+    drop(_guard);
+}
+
+fn token_row_has_foreground(buffer: &ratatui::buffer::Buffer) -> bool {
+    buffer_foregrounds(
+        buffer,
+        Rect {
+            x: 1,
+            y: 1,
+            width: 78,
+            height: 4,
+        },
+    )
+    .len()
+        >= 2
+}
+
+#[test]
+fn file_tab_oversized_tab_indented_line_uses_plain_fallback_and_visible_spaces() {
+    let (_temp, root) = temp_root();
+    let path = root.join("huge_line.cpp");
+    let long_line = format!("\t{}", "x".repeat(SYNTAX_HIGHLIGHT_LINE_BYTE_LIMIT + 100));
+    fs::write(&path, format!("{long_line}\n}}\n")).unwrap();
+    let mut tab = read_only_file_tab(&root, path, 0, 0);
+    assert!(
+        matches!(tab.content, FileContent::Text(_)),
+        "oversized-line fixture should stay inline"
+    );
+    let _guard = crate::tui::guarded_fs::forbid_io();
+
+    let buffer = render_file_tab_with_palette(&mut tab, ThemePalette::dark(), 60, 6);
+    let row = buffer_row_text(&buffer, 1, 1, 58);
+    assert!(
+        row.starts_with("1     xxxx"),
+        "oversized plain fallback should expand its leading tab: {row:?}"
+    );
+    assert!(!row.contains('\t'), "row leaked tab: {row:?}");
+    let all_rows = (0..6)
+        .map(|y| buffer_row_text(&buffer, y, 0, 60))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !all_rows.contains('\t'),
+        "buffer cells must not contain raw tabs: {all_rows:?}"
+    );
+    drop(_guard);
 }

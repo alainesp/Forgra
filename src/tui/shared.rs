@@ -364,13 +364,16 @@ fn soft_wrap_styled_chars(
 
 fn styled_wrap_chars(line: &Line<'static>) -> Vec<StyledWrapChar> {
     let mut chars = Vec::new();
+    let mut column = 0_usize;
     for span in &line.spans {
         for ch in span.content.as_ref().chars() {
+            let width = wrap_char_width_at(ch, column);
             chars.push(StyledWrapChar {
                 ch,
                 style: span.style,
-                width: wrap_char_width(ch),
+                width,
             });
+            column = column.saturating_add(width);
         }
     }
     chars
@@ -382,6 +385,18 @@ fn line_from_styled_wrap_chars(
 ) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     for unit in chars {
+        if unit.ch == '\t' {
+            if let Some(last) = spans.last_mut()
+                && last.style == unit.style
+            {
+                for _ in 0..unit.width {
+                    last.content.to_mut().push(' ');
+                }
+            } else {
+                spans.push(Span::styled(" ".repeat(unit.width), unit.style));
+            }
+            continue;
+        }
         if let Some(last) = spans.last_mut()
             && last.style == unit.style
         {
@@ -408,6 +423,7 @@ fn split_line_at_display_width(
     width: usize,
 ) -> (Vec<Span<'static>>, Line<'static>) {
     let mut remaining = width;
+    let mut column = 0_usize;
     let mut prefix = Vec::new();
     let mut suffix = Vec::new();
     let mut in_suffix = false;
@@ -417,19 +433,45 @@ fn split_line_at_display_width(
             suffix.push(Span::styled(content.to_owned(), span.style));
             continue;
         }
-        let span_width = content.chars().map(wrap_char_width).sum::<usize>();
-        if span_width <= remaining {
-            remaining = remaining.saturating_sub(span_width);
-            prefix.push(Span::styled(content.to_owned(), span.style));
-            continue;
+        if !content.contains('\t') {
+            let span_width = content
+                .chars()
+                .map(|ch| wrap_char_width_at(ch, column))
+                .sum::<usize>();
+            if span_width <= remaining {
+                remaining = remaining.saturating_sub(span_width);
+                column = column.saturating_add(span_width);
+                prefix.push(Span::styled(content.to_owned(), span.style));
+                continue;
+            }
         }
         let mut prefix_text = String::new();
         let mut suffix_text = String::new();
         for ch in content.chars() {
-            let char_width = wrap_char_width(ch);
-            if char_width <= remaining {
-                prefix_text.push(ch);
+            let char_width = wrap_char_width_at(ch, column);
+            if in_suffix {
+                suffix_text.push(ch);
+            } else if char_width <= remaining {
+                if ch == '\t' {
+                    for _ in 0..char_width {
+                        prefix_text.push(' ');
+                    }
+                } else {
+                    prefix_text.push(ch);
+                }
                 remaining -= char_width;
+                column = column.saturating_add(char_width);
+            } else if ch == '\t' && remaining > 0 {
+                for _ in 0..remaining {
+                    prefix_text.push(' ');
+                }
+                let overflow = char_width.saturating_sub(remaining);
+                column = column.saturating_add(remaining);
+                remaining = 0;
+                for _ in 0..overflow {
+                    suffix_text.push(' ');
+                }
+                in_suffix = true;
             } else {
                 suffix_text.push(ch);
                 in_suffix = true;
@@ -458,9 +500,15 @@ fn blank_gutter_spans(gutter: &[Span<'static>], width: usize) -> Vec<Span<'stati
     vec![Span::styled(" ".repeat(width), style)]
 }
 
-fn wrap_char_width(ch: char) -> usize {
+const TAB_STOP_WIDTH: usize = 4;
+
+fn tab_stop_spaces(column: usize) -> usize {
+    TAB_STOP_WIDTH - (column % TAB_STOP_WIDTH)
+}
+
+fn wrap_char_width_at(ch: char, column: usize) -> usize {
     if ch == '\t' {
-        4
+        tab_stop_spaces(column)
     } else {
         UnicodeWidthChar::width(ch).unwrap_or(0)
     }
@@ -664,5 +712,149 @@ mod tests {
             sanitize_plain_text("alpha\x00 beta\tgamma\r\ndelta\nomega\x08"),
             "alpha beta\tgamma\ndelta\nomega"
         );
+    }
+
+    fn wrapped_text(row: &Line<'static>) -> String {
+        row.spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    fn wrap_text(line: &Line<'static>, width: u16) -> Vec<String> {
+        soft_wrap_line(line, width)
+            .into_iter()
+            .map(|row| wrapped_text(&row))
+            .collect()
+    }
+
+    #[test]
+    fn soft_wrap_expands_tabs_to_four_column_stops() {
+        for (source, expected) in [
+            ("\tx", "    x"),
+            ("\t\tx", "        x"),
+            ("\t  x", "      x"),
+            ("  \tx", "    x"),
+            ("a\tb", "a   b"),
+            ("ab\tc", "ab  c"),
+            ("abc\td", "abc d"),
+            ("abcd\te", "abcd    e"),
+            ("界\tx", "界  x"),
+        ] {
+            let rows = wrap_text(&Line::from(source), 40);
+            assert_eq!(rows, [expected], "{source:?}");
+            assert!(rows.iter().all(|row| !row.contains('\t')), "{source:?}");
+        }
+
+        let styled = Line::from(vec![
+            Span::styled("#define ", Style::default().fg(Color::Yellow)),
+            Span::styled("DCC_MAX_KEY_LENGHT", Style::default().fg(Color::Cyan)),
+            Span::styled("\t27", Style::default().fg(Color::White)),
+        ]);
+        let rows = soft_wrap_line(&styled, 60);
+        let text = wrapped_text(&rows[0]);
+        assert_eq!(text, "#define DCC_MAX_KEY_LENGHT  27");
+        assert_eq!(
+            UnicodeWidthStr::width(&text[..text.find("27").unwrap()]),
+            28
+        );
+        assert!(
+            rows.iter()
+                .all(|row| { row.spans.iter().all(|span| !span.content.contains('\t')) })
+        );
+    }
+
+    #[test]
+    fn soft_wrap_aligns_inline_tabs_across_styled_spans() {
+        let lines = [
+            "#define DCC_MAX_KEY_LENGHT\t27",
+            "#define BINARY_SIZE\t\t\t16",
+            "#define SALT_SIZE\t\t\t(11*4)",
+        ];
+        let mut value_columns = Vec::new();
+        for source in lines {
+            let (directive, rest) = source.split_at("#define ".len());
+            let (name, tail) = rest.split_once('\t').unwrap();
+            let extra_tabs = tail.chars().take_while(|ch| *ch == '\t').count();
+            let value = &tail[extra_tabs..];
+            let line = Line::from(vec![
+                Span::styled(directive, Style::default().fg(Color::Magenta)),
+                Span::styled(name, Style::default().fg(Color::Cyan)),
+                Span::styled("\t".repeat(extra_tabs + 1), Style::default()),
+                Span::styled(value, Style::default().fg(Color::Green)),
+            ]);
+            let rows = soft_wrap_line(&line, 80);
+            assert_eq!(rows.len(), 1, "{source}");
+            let text = wrapped_text(&rows[0]);
+            assert!(!text.contains('\t'), "{source:?} -> {text:?}");
+            value_columns.push(UnicodeWidthStr::width(&text[..text.find(value).unwrap()]));
+        }
+        assert_eq!(value_columns, [28, 28, 28]);
+    }
+
+    #[test]
+    fn soft_wrap_with_offsets_records_source_character_offsets_for_tabs() {
+        let line = Line::from(vec![
+            Span::styled("\t", Style::default()),
+            Span::styled("abcdefghijkl", Style::default().fg(Color::Green)),
+        ]);
+        let mut starts = Vec::new();
+        let rows = soft_wrap_with_offsets(&line, 8, |offset| starts.push(offset));
+        let texts = rows.iter().map(wrapped_text).collect::<Vec<_>>();
+
+        assert_eq!(texts, ["    abcd", "    efgh", "    ijkl"]);
+        assert_eq!(starts, [0, 5, 9]);
+        assert!(texts.iter().all(|row| !row.contains('\t')));
+    }
+
+    #[test]
+    fn soft_wrap_with_gutter_exposes_tab_indentation_and_continuation_indent() {
+        let line = Line::from(vec![
+            Span::styled("1 ", Style::default().fg(Color::DarkGray)),
+            Span::styled("\tabcdefghij", Style::default().fg(Color::Green)),
+        ]);
+        let rows = soft_wrap_line_with_gutter(&line, 10, 2);
+        let texts = rows.iter().map(wrapped_text).collect::<Vec<_>>();
+
+        assert_eq!(texts, ["1     abcd", "      efgh", "      ij"]);
+        assert!(texts.iter().all(|row| !row.contains('\t')));
+        assert!(rows[1].spans[0].content.starts_with("  "));
+        assert_ne!(rows[1].spans[0].style, Style::default().fg(Color::Green));
+    }
+
+    #[test]
+    fn soft_wrap_with_gutter_expands_tabs_inside_gutter_prefix() {
+        let line = Line::from(vec![Span::raw("\tfoo")]);
+        let rows = soft_wrap_line_with_gutter(&line, 10, 4);
+        let texts = rows.iter().map(wrapped_text).collect::<Vec<_>>();
+        assert_eq!(texts, ["    foo"]);
+        assert!(texts.iter().all(|row| !row.contains('\t')));
+
+        let overflow = soft_wrap_line_with_gutter(&line, 10, 2);
+        let overflow_texts = overflow.iter().map(wrapped_text).collect::<Vec<_>>();
+        assert_eq!(overflow_texts, ["    foo"]);
+        assert!(overflow_texts.iter().all(|row| !row.contains('\t')));
+    }
+
+    #[test]
+    fn soft_wrap_narrow_panes_never_emit_raw_tabs_or_loop() {
+        for width in [0_u16, 1, 2, 3, 4, 5] {
+            for source in ["\tfoo", "a\tb", "\t\t", "\t", "  \tx", "\t\tx y\tz"] {
+                let rows = soft_wrap_line(&Line::from(source), width);
+                assert!(!rows.is_empty(), "{source:?} at width {width}");
+                for row in rows {
+                    let text = wrapped_text(&row);
+                    assert!(
+                        !text.contains('\t'),
+                        "raw tab leaked for {source:?} at width {width}: {text:?}"
+                    );
+                }
+            }
+            let gutter_line = Line::from(vec![Span::raw("1 "), Span::raw("\tfoo")]);
+            for row in soft_wrap_line_with_gutter(&gutter_line, width, 2) {
+                let text = wrapped_text(&row);
+                assert!(
+                    !text.contains('\t'),
+                    "raw tab leaked from gutter for width {width}: {text:?}"
+                );
+            }
+        }
     }
 }

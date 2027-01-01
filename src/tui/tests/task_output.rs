@@ -2279,3 +2279,71 @@ fn step_output_targeting_locks_selection_on_reused_active_task_tab() {
         TaskOutputEntry::LiveTranscript { .. }
     ));
 }
+
+#[test]
+fn artifact_preview_expands_tabs_and_preserves_workflow_offsets() {
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let path = Utf8PathBuf::from("sample.cpp");
+    let lines = vec![
+        "\tif (ready) {".to_owned(),
+        "\t\tvalue\t=\t42;".to_owned(),
+        "}".to_owned(),
+    ];
+    let text = highlighted_file_text_without_line_numbers(&path, &lines, ThemePalette::dark());
+    let mut positions = WorkflowRows {
+        blocks: vec![(0, FoldId::Call(0))],
+        ..Default::default()
+    };
+    let (wrapped, _) = wrap_calls(&text, &[], &[], 16, &mut [], &mut [], &mut positions);
+
+    assert_eq!(positions.offsets, vec![0, 14, 22, 28]);
+    let rendered = wrapped
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rendered,
+        ["    if (ready) {", "        value", "        =   42;", "}"]
+    );
+    assert!(!rendered.iter().any(|line| line.contains('\t')));
+    let (plain, _) = wrap_artifact_preview(&text, &[], &[], 16);
+    let plain_lines = plain
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        plain_lines, rendered,
+        "soft_wrap_line and soft_wrap_with_offsets should render tabs identically"
+    );
+
+    let backend = TestBackend::new(16, 5);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| {
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new(wrapped.clone()),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 16,
+                    height: 5,
+                },
+            );
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    assert_eq!(buffer_row_text(&buffer, 0, 0, 16), "    if (ready) {");
+    assert!(buffer_row_text(&buffer, 1, 0, 16).starts_with("        value"));
+    assert!(buffer_row_text(&buffer, 2, 0, 16).starts_with("        =   42;"));
+    for y in 0_u16..4 {
+        for x in 0_u16..16 {
+            assert_ne!(buffer[(x, y)].symbol(), "\t");
+        }
+    }
+    assert!(
+        (0_u16..16).any(|x| buffer[(x, 0)].fg != Color::Reset),
+        "tab-indented tokens should keep syntax colors"
+    );
+}

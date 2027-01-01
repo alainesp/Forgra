@@ -751,12 +751,12 @@ impl FileTab {
     }
 }
 
-struct FileTabRenderText {
+pub(super) struct FileTabRenderText {
     text: Text<'static>,
     line_number_gutter_width: Option<usize>,
 }
 
-fn file_tab_render_text(
+pub(super) fn file_tab_render_text(
     file: &mut FileTab,
     palette: ThemePalette,
     options: MarkdownPreviewOptions,
@@ -794,7 +794,7 @@ fn file_tab_render_text(
     }
 }
 
-fn wrap_file_tab_text(render: &FileTabRenderText, width: u16) -> Text<'static> {
+pub(super) fn wrap_file_tab_text(render: &FileTabRenderText, width: u16) -> Text<'static> {
     if let Some(gutter_width) = render.line_number_gutter_width {
         soft_wrap_text_with_gutter(&render.text, width, gutter_width)
     } else {

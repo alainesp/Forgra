@@ -1244,6 +1244,27 @@ impl TuiApp {
     }
 
     fn handle_process_success_exit(&mut self, index: usize, exit: PtyExit) {
+        let keep_open_on_success = match &self.tabs[index].kind {
+            MainTabKind::Process(tab) => {
+                if tab.status.is_killed() || !tab.status.is_running() {
+                    return;
+                }
+                tab.keep_open_on_success
+            }
+            _ => return,
+        };
+        if keep_open_on_success {
+            let (title, refresh_git) = match &self.tabs[index].kind {
+                MainTabKind::Process(tab) => (tab.title.clone(), tab.refresh_git_on_exit),
+                _ => return,
+            };
+            self.set_process_tab_status(index, PtyStatus::Exited(exit));
+            self.status_message = Some(format!("{title} exited successfully"));
+            if refresh_git {
+                self.request_git_event_refresh_via_runtime();
+            }
+            return;
+        }
         let finalize_now = match &mut self.tabs[index].kind {
             MainTabKind::Process(tab) => {
                 if tab.status.is_killed() || !tab.status.is_running() {

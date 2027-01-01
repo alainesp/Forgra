@@ -637,6 +637,7 @@ fn process_stub(root: &Utf8Path, title: &str) -> ProcessTab {
         scrollback: 0,
         size,
         refresh_git_on_exit: false,
+        keep_open_on_success: false,
     }
 }
 

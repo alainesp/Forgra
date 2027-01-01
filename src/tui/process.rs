@@ -20,6 +20,7 @@ pub(super) struct ProcessCommandSpec {
     pub(super) transcript_slug: String,
     pub(super) transcript_header_command: String,
     pub(super) refresh_git_on_exit: bool,
+    pub(super) keep_open_on_success: bool,
 }
 
 impl ProcessCommandSpec {
@@ -46,6 +47,7 @@ pub(super) struct ProcessTab {
     pub(super) scrollback: usize,
     pub(super) size: PtySize,
     pub(super) refresh_git_on_exit: bool,
+    pub(super) keep_open_on_success: bool,
 }
 
 impl std::fmt::Debug for ProcessTab {
@@ -60,6 +62,7 @@ impl std::fmt::Debug for ProcessTab {
             .field("scrollback", &self.scrollback)
             .field("size", &self.size)
             .field("refresh_git_on_exit", &self.refresh_git_on_exit)
+            .field("keep_open_on_success", &self.keep_open_on_success)
             .finish_non_exhaustive()
     }
 }
@@ -101,6 +104,9 @@ impl TuiApp {
             pixel_height: 0,
         };
         if terminal_size.rows != tab.size.rows || terminal_size.cols != tab.size.cols {
+            if terminal_size.rows < tab.size.rows {
+                preserve_bottom_output_before_shrink(tab, terminal_size.rows);
+            }
             tab.parser
                 .screen_mut()
                 .set_size(terminal_size.rows, terminal_size.cols);
@@ -111,14 +117,16 @@ impl TuiApp {
         }
         tab.parser.screen_mut().set_scrollback(tab.scrollback);
 
-        frame.render_widget(
-            PseudoTerminal::new(tab.parser.screen()).block(focused_panel_block(
-                process_title(tab),
-                pane_focused,
-                palette,
-            )),
-            terminal_area,
+        let finished = !tab.is_running();
+        let mut terminal_widget = PseudoTerminal::new(tab.parser.screen()).block(
+            focused_panel_block(process_title(tab), pane_focused, palette),
         );
+        if finished {
+            let mut cursor = tui_term::widget::Cursor::default();
+            cursor.hide();
+            terminal_widget = terminal_widget.cursor(cursor);
+        }
+        frame.render_widget(terminal_widget, terminal_area);
 
         if let Some(status_area) = status_area {
             frame.render_widget(
@@ -172,9 +180,27 @@ impl TuiApp {
         let Some(tab) = self.process_tab_mut_by_id(tab_id) else {
             return;
         };
-        tab.scrollback =
-            apply_pty_scrollback_delta(tab.scrollback, delta, PROCESS_SCROLLBACK_LIMIT);
-        tab.parser.screen_mut().set_scrollback(tab.scrollback);
+        let next = apply_pty_scrollback_delta(tab.scrollback, delta, PROCESS_SCROLLBACK_LIMIT);
+        tab.parser.screen_mut().set_scrollback(next);
+        tab.scrollback = tab.parser.screen().scrollback();
+    }
+
+    pub(super) fn scroll_process_to_top_by_id(&mut self, tab_id: u64) {
+        let Some(tab) = self.process_tab_mut_by_id(tab_id) else {
+            return;
+        };
+        tab.parser
+            .screen_mut()
+            .set_scrollback(PROCESS_SCROLLBACK_LIMIT);
+        tab.scrollback = tab.parser.screen().scrollback();
+    }
+
+    pub(super) fn scroll_process_to_bottom_by_id(&mut self, tab_id: u64) {
+        let Some(tab) = self.process_tab_mut_by_id(tab_id) else {
+            return;
+        };
+        tab.scrollback = 0;
+        tab.parser.screen_mut().set_scrollback(0);
     }
 
     pub(super) fn handle_process_tab_key(&mut self, key: KeyEvent) {
@@ -185,12 +211,33 @@ impl TuiApp {
     }
 
     pub(super) fn handle_process_tab_key_by_id(&mut self, tab_id: u64, key: KeyEvent) {
+        let is_running = {
+            let Some(tab) = self.process_tab_mut_by_id(tab_id) else {
+                return;
+            };
+            tab.is_running()
+        };
+        if !is_running {
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return;
+            }
+            match key.code {
+                KeyCode::Up => self.scroll_process_by_id(tab_id, -1),
+                KeyCode::Down => self.scroll_process_by_id(tab_id, 1),
+                KeyCode::PageUp => self.scroll_process_by_id(tab_id, -10),
+                KeyCode::PageDown => self.scroll_process_by_id(tab_id, 10),
+                KeyCode::Home => self.scroll_process_to_top_by_id(tab_id),
+                KeyCode::End => self.scroll_process_to_bottom_by_id(tab_id),
+                _ => {}
+            }
+            return;
+        }
         let Some(tab) = self.process_tab_mut_by_id(tab_id) else {
             return;
         };
-        if !tab.is_running() {
-            return;
-        }
         let Some(bytes) = encode_key_for_process_pty(key) else {
             return;
         };
@@ -291,6 +338,7 @@ pub(super) fn git_command_spec(args: Vec<String>) -> ProcessCommandSpec {
         args,
         transcript_slug: "git".to_owned(),
         refresh_git_on_exit: true,
+        keep_open_on_success: false,
     }
 }
 
@@ -323,6 +371,7 @@ pub(super) fn terminal_command_spec_for(
         transcript_slug: "terminal".to_owned(),
         transcript_header_command,
         refresh_git_on_exit: false,
+        keep_open_on_success: command_text.is_some(),
     }
 }
 
@@ -435,6 +484,7 @@ pub(super) fn spawn_process_tab(
         scrollback: spawned.scrollback,
         size: spawned.size,
         refresh_git_on_exit: spec.refresh_git_on_exit,
+        keep_open_on_success: spec.keep_open_on_success,
     })
 }
 
@@ -464,8 +514,74 @@ fn process_title(tab: &ProcessTab) -> String {
     tab.status.tab_title(&tab.title, &tab.title)
 }
 
+pub(super) fn process_tab_strip_title(mode: IconMode, tab: &ProcessTab) -> String {
+    match &tab.status {
+        PtyStatus::Running => tab.title.clone(),
+        PtyStatus::Exited(exit) if exit.success => {
+            format!("{} {}", tui_success_status_icon(mode), tab.title)
+        }
+        PtyStatus::Exited(_) | PtyStatus::Failed(_) => {
+            format!("{} {}", tui_command_failure_icon(mode), tab.title)
+        }
+    }
+}
+
+pub(super) fn preserve_bottom_output_before_shrink(tab: &mut ProcessTab, new_rows: u16) {
+    if new_rows >= tab.size.rows {
+        return;
+    }
+    if tab.parser.screen().alternate_screen() {
+        return;
+    }
+    let previous_scrollback = tab.scrollback;
+    tab.parser.screen_mut().set_scrollback(0);
+    let mut last_content_row: Option<usize> = None;
+    for row in 0..tab.size.rows {
+        for col in 0..tab.size.cols {
+            if tab
+                .parser
+                .screen()
+                .cell(row, col)
+                .is_some_and(|cell| cell.has_contents())
+            {
+                last_content_row = Some(usize::from(row));
+                break;
+            }
+        }
+    }
+    tab.parser.screen_mut().set_scrollback(previous_scrollback);
+    let Some(last_content_row) = last_content_row else {
+        return;
+    };
+    let new_rows = usize::from(new_rows);
+    if last_content_row < new_rows {
+        return;
+    }
+    let overflow = last_content_row - new_rows + 1;
+    tab.parser
+        .process(format!("\x1b[r\x1b[{overflow}S").as_bytes());
+    if previous_scrollback > 0 {
+        let desired = previous_scrollback
+            .saturating_add(overflow)
+            .min(PROCESS_SCROLLBACK_LIMIT);
+        tab.parser.screen_mut().set_scrollback(desired);
+        tab.scrollback = tab.parser.screen().scrollback();
+    }
+}
+
 fn process_status_line(tab: &ProcessTab) -> String {
-    tab.status.transcript_status_line(&tab.transcript_path)
+    match &tab.status {
+        PtyStatus::Exited(exit) => format!(
+            "exit: {}  ·  Ctrl+W to close\ntranscript: {}",
+            exit_status_label(exit),
+            tab.transcript_path
+        ),
+        PtyStatus::Failed(error) => format!(
+            "error: {error}  ·  Ctrl+W to close\ntranscript: {}",
+            tab.transcript_path
+        ),
+        PtyStatus::Running => String::new(),
+    }
 }
 
 fn shell_label(command: &Path) -> String {

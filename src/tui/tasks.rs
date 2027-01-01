@@ -5879,6 +5879,7 @@ impl TuiApp {
                 .find(|item| item.id == detail.item_id)
                 .map(|item| backlog_detail_tab_label(&item.title))
                 .unwrap_or_else(|| tab.title()),
+            MainTabKind::Process(tab) => process_tab_strip_title(self.icon_mode, tab),
             _ => tab.title(),
         }
     }

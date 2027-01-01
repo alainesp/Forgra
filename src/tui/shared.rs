@@ -591,6 +591,14 @@ pub(super) fn tui_failure_status_icon(mode: IconMode) -> &'static str {
     }
 }
 
+pub(super) fn tui_command_failure_icon(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Ascii => "x",
+        IconMode::Unicode => "✗",
+        IconMode::Nerd => tui_failure_status_icon(mode),
+    }
+}
+
 pub(in crate::tui) fn wrap_display_columns(text: &str, width: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();

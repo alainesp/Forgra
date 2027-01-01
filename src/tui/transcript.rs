@@ -1804,11 +1804,7 @@ pub(super) use activity::{
 };
 
 fn command_failure_icon(mode: IconMode) -> &'static str {
-    match mode {
-        IconMode::Ascii => "x",
-        IconMode::Unicode => "✗",
-        IconMode::Nerd => tui_failure_status_icon(mode),
-    }
+    tui_command_failure_icon(mode)
 }
 
 fn push_indented_body_lines(lines: &mut Vec<Line<'static>>, body: &str, style: Style) {

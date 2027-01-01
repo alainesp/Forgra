@@ -161,6 +161,7 @@ impl PtyStatus {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn transcript_status_line(&self, transcript_path: &Utf8Path) -> String {
         match self {
             Self::Exited(exit) => format!(

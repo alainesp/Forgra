@@ -125,52 +125,23 @@ enum ClassificationAttempt {
     Invalid(ClassificationFailure),
     Timeout,
     ProviderFailure,
-    Cancelled,
-    SafetyViolation(StepDisposition),
+    ExternalCancelled,
+    CancelledBySibling,
+    RateLimit {
+        harness: HarnessKind,
+        details: ProviderRateLimitDetails,
+    },
+    Fatal(anyhow::Error),
+    ReadOnlyViolation(ReadOnlyWorktreeWarning),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_classifier_safety_violation(
-    guard: &Option<ReadOnlyWorktreeGuard>,
-    step: &Step,
-    store: &ArtifactStore,
-    metadata: &mut TaskMetadata,
-    control: &TaskControl,
-    attempt: u32,
-    capture: &mut TranscriptStreamCapture,
-) -> Result<Option<StepDisposition>> {
-    if let Some(disposition) = handle_harness_read_only_guard(
-        guard,
-        step,
-        store,
-        metadata,
-        control,
-        attempt,
-        "Plan difficulty",
-        capture,
-    )? {
-        finish_transcript(store, metadata, capture, TranscriptStatus::Failed, None)?;
-        // A safety violation requires a fresh execution.
-        metadata
-            .step_executions
-            .iter_mut()
-            .rev()
-            .find(|e| e.step_id == "plan")
-            .context("missing Plan execution")?
-            .difficulty = None;
-        store.write_runtime_metadata_preserving_user_fields(metadata)?;
-        return Ok(Some(disposition));
-    }
-    Ok(None)
-}
-
-fn finish_transcript(
+fn close_running_transcript(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     capture: &mut TranscriptStreamCapture,
     status: TranscriptStatus,
     result: Option<&Progress>,
-) -> Result<()> {
+) -> Result<bool> {
     let execution = metadata
         .step_executions
         .iter_mut()
@@ -181,7 +152,7 @@ fn finish_transcript(
         matches!(t.request, TranscriptRequest::Classification { .. })
             && t.status == TranscriptStatus::Running
     }) else {
-        return Ok(());
+        return Ok(false);
     };
     record.status = status;
     let request = record.request;
@@ -204,7 +175,20 @@ fn finish_transcript(
         ),
     };
     store.append_auxiliary_event(execution, request, &TranscriptEvent::agent(text))?;
-    store.write_runtime_metadata_preserving_user_fields(metadata)
+    Ok(true)
+}
+
+fn finish_transcript(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    capture: &mut TranscriptStreamCapture,
+    status: TranscriptStatus,
+    result: Option<&Progress>,
+) -> Result<()> {
+    if close_running_transcript(store, metadata, capture, status, result)? {
+        store.write_runtime_metadata_preserving_user_fields(metadata)?;
+    }
+    Ok(())
 }
 
 pub(super) use crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION as INVOCATION;
@@ -475,15 +459,6 @@ pub(super) fn set_progress(metadata: &mut TaskMetadata, progress: Progress) -> R
     Ok(())
 }
 
-pub(super) fn save(
-    store: &ArtifactStore,
-    metadata: &mut TaskMetadata,
-    progress: Progress,
-) -> Result<()> {
-    set_progress(metadata, progress)?;
-    store.write_runtime_metadata_preserving_user_fields(metadata)
-}
-
 pub(super) fn clear(metadata: &mut TaskMetadata) -> Result<()> {
     metadata
         .step_executions
@@ -695,55 +670,561 @@ fn repair_prompt(
     )
 }
 
+/// Builds a read-only, repository-isolated auxiliary Plan request
+/// (classification or labeling) with shared hardening invariants:
+/// fresh temp dir, no skills/images, auto approval, Codex read-only
+/// without full access, and zero idle recoveries.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_isolated_plan_auxiliary_request(
+    metadata: &TaskMetadata,
+    step: &Step,
+    options: &GraphExecutionOptions,
+    role: HarnessRole,
+    invocation: &str,
+    prompt: String,
+    output_schema: serde_json::Value,
+    attempt: u32,
+    cancellation_token: CancellationToken,
+    dir_label: &str,
+) -> Result<(HarnessRequest, tempfile::TempDir)> {
+    let config = &options.harness_config;
+    let base = crate::harness_config::profile_for_role_or_default(config, role);
+    let resolved = effective_profile_from_base_with_preset(
+        &options.model_catalog,
+        Some(role),
+        base.clone(),
+        config.model_preset,
+    );
+    let selection = explain_base(
+        invocation,
+        Some(role),
+        &TaskOptions::default(),
+        &base,
+        &resolved,
+        config.model_preset,
+    );
+    let harness = resolved.harness;
+    let mut profile = resolved.harness_options();
+    if harness.real_kind() == HarnessKind::Codex {
+        profile.effort = Some(profile.codex_effort_for_role(Some(role)).to_owned());
+    }
+    profile.force_codex_read_only_without_full_access();
+    profile.approval_policy = Some(crate::harness_adapters::ApprovalPolicy::Auto);
+    // Keep repository files and instructions out of the auxiliary session.
+    let isolated = tempfile::tempdir()?;
+    let cwd = Utf8Path::from_path(isolated.path())
+        .with_context(|| format!("{dir_label} directory is not UTF-8"))?;
+    let mut execution = HarnessExecution::new(
+        HarnessExecutionControl::new(cancellation_token, attempt),
+        HarnessExecutionOutput::new(None, None, None, None),
+        HarnessExecutionWorkspace::new(
+            options.codex_process_owner.clone(),
+            None,
+            options.project_environment.clone(),
+        )
+        .with_catalog_root(&options.catalog_root)
+        .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
+    );
+    execution.output.selection = Some(Box::new(selection));
+    execution.idle_recovery.policy.max_recoveries = 0;
+    let request = HarnessRequest {
+        harness,
+        harness_role: Some(role),
+        step_id: invocation.into(),
+        skill: None,
+        skill_source: None,
+        image_attachments: Vec::new(),
+        prompt,
+        cwd: cwd.to_owned(),
+        output_schema,
+        output_format: StepArtifactFormat::Json,
+        timeout: step.timeout(),
+        mode: StepMode::ReadOnly,
+        permission: PermissionPosture::ReadOnly,
+        options: profile,
+        execution,
+    };
+    Ok((request, isolated))
+}
+
+pub(super) struct PreparedClassification {
+    pub(super) request: HarnessRequest,
+    pub(super) prompt: String,
+    pub(super) isolated: tempfile::TempDir,
+}
+
+fn preflight_rate_limit_request(
+    request: &HarnessRequest,
+    options: &GraphExecutionOptions,
+) -> ProviderRateLimitRequest {
+    ProviderRateLimitRequest {
+        harness: request.harness,
+        harness_role: request.harness_role,
+        step_id: request.step_id.clone(),
+        cwd: request.cwd.clone(),
+        codex_process_owner: request.execution.workspace.codex_process_owner.clone(),
+        project_environment: options.project_environment.clone(),
+        model: request.options.model.clone(),
+    }
+}
+
 impl TaskRunner {
+    async fn check_preflight_rate_limit_cancellable(
+        &self,
+        request: ProviderRateLimitRequest,
+        token: &CancellationToken,
+    ) -> Option<(HarnessKind, crate::rate_limits::ProviderRateLimitCheck)> {
+        let harness = request.harness;
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => None,
+            check = self.rate_limit_reader.check(request) => Some((harness, check)),
+        }
+    }
+
+    async fn check_auxiliary_preflight_rate_limits(
+        &self,
+        class_prepared: Option<&PreparedClassification>,
+        label_prepared: Option<&labeling::PreparedLabeling>,
+        both_codex: bool,
+        options: &GraphExecutionOptions,
+        control: &TaskControl,
+    ) -> Result<Option<(HarnessKind, ProviderRateLimitDetails)>> {
+        let class_req = class_prepared.map(|p| preflight_rate_limit_request(&p.request, options));
+        let label_req = label_prepared.map(|p| preflight_rate_limit_request(&p.request, options));
+        let token = &control.cancellation_token;
+        let reached = if both_codex {
+            // One check on the warm task owner; acquiring a second Codex
+            // worker before this check passes would spawn and tear down an
+            // ephemeral worker for nothing.
+            let request = class_req.expect("classification check request");
+            let Some((harness, check)) = self
+                .check_preflight_rate_limit_cancellable(request, token)
+                .await
+            else {
+                bail!("cancelled before difficulty classification");
+            };
+            check
+                .reached_details()
+                .map(|details| (harness, details.clone()))
+        } else {
+            match (class_req, label_req) {
+                (Some(class_req), Some(label_req)) => {
+                    let (class_res, label_res) = tokio::join!(
+                        self.check_preflight_rate_limit_cancellable(class_req, token),
+                        self.check_preflight_rate_limit_cancellable(label_req, token),
+                    );
+                    let (Some((class_harness, class_check)), Some((label_harness, label_check))) =
+                        (class_res, label_res)
+                    else {
+                        bail!("cancelled before Plan auxiliary requests");
+                    };
+                    class_check
+                        .reached_details()
+                        .map(|details| (class_harness, details.clone()))
+                        .or_else(|| {
+                            label_check
+                                .reached_details()
+                                .map(|details| (label_harness, details.clone()))
+                        })
+                }
+                (Some(class_req), None) => {
+                    let Some((harness, check)) = self
+                        .check_preflight_rate_limit_cancellable(class_req, token)
+                        .await
+                    else {
+                        bail!("cancelled before difficulty classification");
+                    };
+                    check
+                        .reached_details()
+                        .map(|details| (harness, details.clone()))
+                }
+                (None, Some(label_req)) => {
+                    let Some((harness, check)) = self
+                        .check_preflight_rate_limit_cancellable(label_req, token)
+                        .await
+                    else {
+                        bail!("cancelled during task labeling");
+                    };
+                    check
+                        .reached_details()
+                        .map(|details| (harness, details.clone()))
+                }
+                (None, None) => None,
+            }
+        };
+        if token.is_cancelled() {
+            bail!("cancelled before Plan auxiliary requests");
+        }
+        Ok(reached)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    async fn classification_attempt(
+    async fn classification_attempt_coordinated(
         &self,
         request: HarnessRequest,
         step: &Step,
         store: &ArtifactStore,
-        metadata: &mut TaskMetadata,
-        control: &TaskControl,
+        coordinator: &PlanAuxiliaryCoordinator,
+        external_control: &TaskControl,
+        branch_control: &TaskControl,
         attempt: u32,
         guard: &Option<ReadOnlyWorktreeGuard>,
         capture: &mut TranscriptStreamCapture,
-    ) -> Result<ClassificationAttempt> {
+        skip_preflight_rate_limit: bool,
+    ) -> ClassificationAttempt {
         use ClassificationAttempt::*;
         let contract = DifficultyContract::from_schema(&request.output_schema);
-        if control.cancellation_token.is_cancelled() {
-            return Ok(Cancelled);
+        if external_control.cancellation_token.is_cancelled() {
+            return ExternalCancelled;
+        }
+        if coordinator.sibling_cancel.is_cancelled() {
+            return CancelledBySibling;
         }
         let response = self
-            .execute_audited_harness_request(
-                request, store, metadata, "plan", "plan", attempt, control, capture,
+            .execute_audited_harness_request_coordinated(
+                request,
+                store,
+                coordinator,
+                "plan",
+                "plan",
+                attempt,
+                branch_control,
+                skip_preflight_rate_limit,
+                capture,
             )
             .await;
-        if let Some(disposition) = finish_classifier_safety_violation(
-            guard, step, store, metadata, control, attempt, capture,
-        )? {
-            return Ok(SafetyViolation(disposition));
+        if let Err(error) = &response
+            && let Some(stop) = error.downcast_ref::<CoordinatedRateLimitStop>()
+        {
+            return RateLimit {
+                harness: stop.harness,
+                details: stop.details.clone(),
+            };
         }
-        if control.cancellation_token.is_cancelled() {
-            return Ok(Cancelled);
+        if external_control.cancellation_token.is_cancelled() {
+            return ExternalCancelled;
+        }
+        let sibling_cancelled = coordinator.sibling_cancel.is_cancelled();
+        if !(sibling_cancelled && response.is_err()) {
+            match coordinator.detect_read_only_violation(guard, step, attempt, "Plan difficulty") {
+                Ok(Some(warning)) => return ReadOnlyViolation(warning),
+                Ok(None) => {}
+                Err(error) => return Fatal(error),
+            }
         }
         match response {
-            Ok(value) => Ok(match classify_response(contract, value) {
+            Ok(value) => match classify_response(contract, value) {
                 Ok(result) => Success(result),
                 Err(invalid) => Invalid(invalid),
-            }),
+            },
             Err(error) => {
+                if sibling_cancelled {
+                    return CancelledBySibling;
+                }
                 if let Some(provider) = error.downcast_ref::<ProviderError>()
                     && !is_user_abort_error(&error.to_string())
                 {
                     if provider.is_timeout() {
-                        return Ok(Timeout);
+                        return Timeout;
                     }
-                    return Ok(ProviderFailure);
+                    return ProviderFailure;
                 }
-                finish_transcript(store, metadata, capture, TranscriptStatus::Failed, None)?;
-                Err(error)
+                Fatal(error)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_classification_branch(
+        &self,
+        step: &Step,
+        store: &ArtifactStore,
+        coordinator: &PlanAuxiliaryCoordinator,
+        external_control: &TaskControl,
+        attempt: u32,
+        guard: &Option<ReadOnlyWorktreeGuard>,
+        mut request: HarnessRequest,
+        prompt: String,
+    ) -> BranchOutcome {
+        use ClassificationAttempt::*;
+        let mut branch_control = external_control.clone();
+        branch_control.cancellation_token = coordinator.sibling_cancel.clone();
+        let mut capture = TranscriptStreamCapture::default();
+        let mut initial_cause = None;
+        for number in 1..=2 {
+            let outcome = self
+                .classification_attempt_coordinated(
+                    request.clone(),
+                    step,
+                    store,
+                    coordinator,
+                    external_control,
+                    &branch_control,
+                    attempt,
+                    guard,
+                    &mut capture,
+                    number == 1,
+                )
+                .await;
+            match outcome {
+                Success(progress) => {
+                    let result = coordinator.with_metadata(|metadata| {
+                        set_progress(metadata, progress.clone())?;
+                        close_running_transcript(
+                            store,
+                            metadata,
+                            &mut capture,
+                            TranscriptStatus::Completed,
+                            Some(&progress),
+                        )?;
+                        store.write_runtime_metadata_preserving_user_fields(metadata)
+                    });
+                    return match result {
+                        Ok(()) => BranchOutcome::Done { warning: None },
+                        Err(error) => {
+                            coordinator.trigger_hard_stop();
+                            BranchOutcome::Fatal(error)
+                        }
+                    };
+                }
+                ReadOnlyViolation(warning) => {
+                    coordinator.trigger_hard_stop();
+                    let _ = coordinator.with_metadata(|metadata| {
+                        // A safety violation requires a fresh execution.
+                        clear(metadata)?;
+                        close_running_transcript(
+                            store,
+                            metadata,
+                            &mut capture,
+                            TranscriptStatus::Failed,
+                            None,
+                        )?;
+                        store.write_runtime_metadata_preserving_user_fields(metadata)
+                    });
+                    return BranchOutcome::ReadOnlyViolation(warning);
+                }
+                RateLimit { harness, details } => {
+                    coordinator.trigger_hard_stop();
+                    let _ = coordinator.with_metadata(|metadata| {
+                        finish_transcript(
+                            store,
+                            metadata,
+                            &mut capture,
+                            TranscriptStatus::Failed,
+                            None,
+                        )
+                    });
+                    return BranchOutcome::RateLimit { harness, details };
+                }
+                ExternalCancelled => {
+                    let _ = coordinator.with_metadata(|metadata| {
+                        finish_transcript(
+                            store,
+                            metadata,
+                            &mut capture,
+                            TranscriptStatus::Cancelled,
+                            None,
+                        )
+                    });
+                    return BranchOutcome::ExternalCancelled;
+                }
+                CancelledBySibling => {
+                    let _ = coordinator.with_metadata(|metadata| {
+                        finish_transcript(
+                            store,
+                            metadata,
+                            &mut capture,
+                            TranscriptStatus::Cancelled,
+                            None,
+                        )
+                    });
+                    return BranchOutcome::CancelledBySibling;
+                }
+                Fatal(error) => {
+                    coordinator.trigger_hard_stop();
+                    let _ = coordinator.with_metadata(|metadata| {
+                        finish_transcript(
+                            store,
+                            metadata,
+                            &mut capture,
+                            TranscriptStatus::Failed,
+                            None,
+                        )
+                    });
+                    return BranchOutcome::Fatal(error);
+                }
+                Invalid(failure) => {
+                    let cause = failure.cause;
+                    let evidence = failure.rejected_evidence();
+                    let diagnostic = coordinator.with_metadata(|metadata| {
+                        append_transcript_diagnostic(
+                            store,
+                            metadata,
+                            &mut capture,
+                            number,
+                            number == 2,
+                            cause,
+                            &evidence,
+                        )
+                    });
+                    if let Err(error) = diagnostic {
+                        coordinator.trigger_hard_stop();
+                        return BranchOutcome::Fatal(error);
+                    }
+                    if number == 1 {
+                        initial_cause = Some(cause);
+                        let contract = DifficultyContract::from_schema(&request.output_schema);
+                        let repaired = coordinator.with_metadata(|metadata| {
+                            repair_prompt(contract, metadata, &prompt, cause, &evidence)
+                        });
+                        match repaired {
+                            Ok(repaired) => {
+                                request.prompt = repaired;
+                                continue;
+                            }
+                            Err(error) => {
+                                coordinator.trigger_hard_stop();
+                                return BranchOutcome::Fatal(error);
+                            }
+                        }
+                    }
+                    let first = initial_cause.expect("repair follows a local validation failure");
+                    let warning = format!(
+                        "Difficulty unavailable because the classifier returned an invalid response after one repair attempt: {cause}. Initial validation cause: {first}."
+                    );
+                    let progress = Progress::Skipped {
+                        warning: warning.clone(),
+                    };
+                    let result = coordinator.with_metadata(|metadata| {
+                        set_progress(metadata, progress.clone())?;
+                        close_running_transcript(
+                            store,
+                            metadata,
+                            &mut capture,
+                            TranscriptStatus::Failed,
+                            Some(&progress),
+                        )?;
+                        store.write_runtime_metadata_preserving_user_fields(metadata)
+                    });
+                    return match result {
+                        Ok(()) => BranchOutcome::Done {
+                            warning: Some(warning),
+                        },
+                        Err(error) => {
+                            coordinator.trigger_hard_stop();
+                            BranchOutcome::Fatal(error)
+                        }
+                    };
+                }
+                Timeout | ProviderFailure => {
+                    let timed_out = matches!(outcome, Timeout);
+                    let warning = if number == 2 {
+                        let diagnostic = coordinator.with_metadata(|metadata| {
+                            append_repair_failure_diagnostic(
+                                store,
+                                metadata,
+                                &mut capture,
+                                timed_out,
+                            )
+                        });
+                        if let Err(error) = diagnostic {
+                            coordinator.trigger_hard_stop();
+                            return BranchOutcome::Fatal(error);
+                        }
+                        if timed_out {
+                            "Difficulty unavailable because the classifier returned an invalid response and the repair request timed out."
+                        } else {
+                            "Difficulty unavailable because the classifier returned an invalid response and the repair request failed."
+                        }
+                    } else {
+                        "Difficulty unavailable because the classifier request failed."
+                    };
+                    let progress = Progress::Skipped {
+                        warning: warning.to_owned(),
+                    };
+                    let status = if timed_out {
+                        TranscriptStatus::TimedOut
+                    } else {
+                        TranscriptStatus::Failed
+                    };
+                    let result = coordinator.with_metadata(|metadata| {
+                        set_progress(metadata, progress.clone())?;
+                        close_running_transcript(
+                            store,
+                            metadata,
+                            &mut capture,
+                            status,
+                            Some(&progress),
+                        )?;
+                        store.write_runtime_metadata_preserving_user_fields(metadata)
+                    });
+                    return match result {
+                        Ok(()) => BranchOutcome::Done {
+                            warning: Some(warning.to_owned()),
+                        },
+                        Err(error) => {
+                            coordinator.trigger_hard_stop();
+                            BranchOutcome::Fatal(error)
+                        }
+                    };
+                }
+            }
+        }
+        BranchOutcome::Fatal(anyhow!("classification finished without a result"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_request(
+        metadata: &TaskMetadata,
+        step: &Step,
+        options: &GraphExecutionOptions,
+        plan: &str,
+        attempt: u32,
+        cancellation_token: CancellationToken,
+    ) -> Result<PreparedClassification> {
+        let id = metadata
+            .difficulty_prompt()
+            .context("missing frozen classifier")?;
+        let snapshot = metadata
+            .prompt_snapshot
+            .as_deref()
+            .context("missing frozen prompts")?;
+        let mut values = PromptValues::new().with("plan", plan);
+        let output_schema = if metadata.numeric_difficulty() {
+            values.insert(
+                "plan_subtasks_contract_v1",
+                crate::artifacts::SUBTASKS_CONTRACT,
+            );
+            numeric_schema(crate::prompt_catalog::expands_subtasks(
+                &snapshot.templates[id].template,
+                &values,
+            ))
+        } else {
+            schema()
+        };
+        let prompt = PromptCatalog::load_for_target(&metadata.target)?.render(
+            id,
+            Some(snapshot),
+            &values,
+        )?;
+        let (request, isolated) = build_isolated_plan_auxiliary_request(
+            metadata,
+            step,
+            options,
+            HarnessRole::Classification,
+            INVOCATION,
+            prompt.clone(),
+            output_schema,
+            attempt,
+            cancellation_token,
+            "classifier",
+        )?;
+        Ok(PreparedClassification {
+            request,
+            prompt,
+            isolated,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -765,248 +1246,325 @@ impl TaskRunner {
                 "Saved Plan evidence changed during recovery"
             );
         }
-        let execution = metadata
-            .latest_step_execution("plan")
-            .context("missing Plan execution")?;
-        let attempt = execution.attempt;
-        let sequence = execution.sequence;
+        let (attempt, sequence, initial_difficulty) = {
+            let execution = metadata
+                .latest_step_execution("plan")
+                .context("missing Plan execution")?;
+            (
+                execution.attempt,
+                execution.sequence,
+                execution.difficulty.clone(),
+            )
+        };
         let artifact = store
             .latest_execution("plan")?
             .output_path(StepArtifactFormat::Markdown)
             .strip_prefix(store.root())?
             .as_str()
             .replace('\\', "/");
+        // Upfront reconciliation for both auxiliary requests. Re-read live
+        // labels first: the user may have labeled the task while Plan ran.
         let classify = required(metadata, graph, &options.run_options);
-        let result = match execution.difficulty.clone() {
-            Some(
-                progress @ (Progress::Scored(_)
-                | Progress::Classified { .. }
-                | Progress::Skipped { .. }),
-            ) => Some(progress),
+        let live = store.read_metadata()?;
+        metadata.labels.clone_from(&live.labels);
+        let mut needs_classification = false;
+        let mut reconciled_class_warning: Option<String> = None;
+        let was_pending = matches!(initial_difficulty, Some(Progress::Pending));
+        match initial_difficulty {
+            Some(Progress::Scored(_) | Progress::Classified { .. }) => {}
+            Some(Progress::Skipped { warning }) => {
+                reconciled_class_warning = Some(warning);
+            }
             Some(Progress::Submitted) => {
-                finish_transcript(
+                let warning =
+                    "Difficulty unavailable because submission was interrupted.".to_owned();
+                set_progress(
+                    metadata,
+                    Progress::Skipped {
+                        warning: warning.clone(),
+                    },
+                )?;
+                close_running_transcript(
                     store,
                     metadata,
                     &mut Default::default(),
                     TranscriptStatus::Interrupted,
                     None,
                 )?;
-                Some(Progress::Skipped {
-                    warning: "Difficulty unavailable because submission was interrupted.".into(),
-                })
+                reconciled_class_warning = Some(warning);
             }
-            Some(Progress::Pending) | None if !classify => None,
+            Some(Progress::Pending) | None if !classify => {
+                if was_pending {
+                    clear(metadata)?;
+                }
+            }
             Some(Progress::Pending) | None => {
-                if execution.difficulty.is_none() {
-                    save(store, metadata, Progress::Pending)?;
+                needs_classification = true;
+                if metadata
+                    .latest_step_execution("plan")
+                    .is_some_and(|e| e.difficulty.is_none())
+                {
+                    set_progress(metadata, Progress::Pending)?;
                 }
-                if control.cancellation_token.is_cancelled() {
-                    bail!("cancelled before difficulty classification");
-                }
-                let id = metadata
-                    .difficulty_prompt()
-                    .context("missing frozen classifier")?;
-                let snapshot = metadata
-                    .prompt_snapshot
-                    .as_deref()
-                    .context("missing frozen prompts")?;
-                let mut values = PromptValues::new().with("plan", &plan);
-                let output_schema = if metadata.numeric_difficulty() {
-                    values.insert(
-                        "plan_subtasks_contract_v1",
-                        crate::artifacts::SUBTASKS_CONTRACT,
-                    );
-                    numeric_schema(crate::prompt_catalog::expands_subtasks(
-                        &snapshot.templates[id].template,
-                        &values,
-                    ))
-                } else {
-                    schema()
-                };
-                let prompt = PromptCatalog::load_for_target(&metadata.target)?.render(
-                    id,
-                    Some(snapshot),
-                    &values,
+            }
+        }
+        let labeling_required_live = labeling::required(
+            &live,
+            graph,
+            &options.run_options,
+            !options.label_definitions.is_empty(),
+        );
+        let (needs_labeling, reconciled_label_warning) =
+            labeling::reconcile_initial_state(store, metadata, labeling_required_live)?;
+        // Persist plan.artifact and reconciled Pending/cleared/interrupted
+        // auxiliary states together in one atomic metadata write.
+        store.write_runtime_metadata_preserving_user_fields(metadata)?;
+        if control.cancellation_token.is_cancelled() && needs_classification {
+            bail!("cancelled before difficulty classification");
+        }
+        if control.cancellation_token.is_cancelled() && needs_labeling {
+            bail!("cancelled during task labeling");
+        }
+        let mut class_outcome = BranchOutcome::Done { warning: None };
+        let mut label_outcome = BranchOutcome::Done { warning: None };
+        if needs_classification || needs_labeling {
+            let guard = read_only_worktree_snapshot(step, worktree)?;
+            // Declare prepared tempdirs before any dedicated CodexProcessOwner
+            // so even on unwind/drop the Codex owner releases before TempDir
+            // removes the directory on Windows.
+            let mut class_prepared = if needs_classification {
+                Some(Self::prepare_request(
+                    metadata,
+                    step,
+                    options,
+                    &plan,
+                    attempt,
+                    control.cancellation_token.clone(),
+                )?)
+            } else {
+                None
+            };
+            let mut label_prepared = if needs_labeling {
+                Some(labeling::prepare_request(
+                    metadata,
+                    step,
+                    options,
+                    &plan,
+                    attempt,
+                    control.cancellation_token.clone(),
+                )?)
+            } else {
+                None
+            };
+            let both_codex = class_prepared
+                .as_ref()
+                .is_some_and(|p| p.request.harness == HarnessKind::Codex)
+                && label_prepared
+                    .as_ref()
+                    .is_some_and(|p| p.request.harness == HarnessKind::Codex);
+            // Concurrent pre-flight rate-limit barrier: no auxiliary request
+            // is submitted until every required check has passed.
+            if let Some((harness, details)) = self
+                .check_auxiliary_preflight_rate_limits(
+                    class_prepared.as_ref(),
+                    label_prepared.as_ref(),
+                    both_codex,
+                    options,
+                    control,
+                )
+                .await?
+            {
+                let stop = stop_step_for_provider_rate_limit(
+                    store, metadata, "plan", harness, None, &details,
                 )?;
-                let role = HarnessRole::Classification;
-                let config = &options.harness_config;
-                let base = crate::harness_config::profile_for_role_or_default(config, role);
-                let resolved = effective_profile_from_base_with_preset(
-                    &options.model_catalog,
-                    Some(role),
-                    base.clone(),
-                    config.model_preset,
-                );
-                let selection = explain_base(
-                    INVOCATION,
-                    Some(role),
-                    &TaskOptions::default(),
-                    &base,
-                    &resolved,
-                    config.model_preset,
-                );
-                let harness = resolved.harness;
-                let mut profile = resolved.harness_options();
-                if harness.real_kind() == HarnessKind::Codex {
-                    profile.effort = Some(profile.codex_effort_for_role(Some(role)).to_owned());
-                }
-                profile.force_codex_read_only_without_full_access();
-                profile.approval_policy = Some(crate::harness_adapters::ApprovalPolicy::Auto);
-                // Keep repository files and instructions out of the classifier session.
-                let isolated = tempfile::tempdir()?;
-                let cwd = Utf8Path::from_path(isolated.path())
-                    .context("classifier directory is not UTF-8")?;
-                let mut execution = HarnessExecution::new(
-                    HarnessExecutionControl::new(control.cancellation_token.clone(), attempt),
-                    HarnessExecutionOutput::new(None, None, None, None),
-                    HarnessExecutionWorkspace::new(
-                        options.codex_process_owner.clone(),
-                        None,
-                        options.project_environment.clone(),
-                    )
-                    .with_catalog_root(&options.catalog_root)
-                    .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
-                );
-                execution.output.selection = Some(Box::new(selection));
-                execution.idle_recovery.policy.max_recoveries = 0;
-                let request = HarnessRequest {
-                    harness,
-                    harness_role: Some(role),
-                    step_id: INVOCATION.into(),
-                    skill: None,
-                    skill_source: None,
-                    image_attachments: Vec::new(),
-                    prompt: prompt.clone(),
-                    cwd: cwd.to_owned(),
-                    output_schema,
-                    output_format: StepArtifactFormat::Json,
-                    timeout: step.timeout(),
-                    mode: StepMode::ReadOnly,
-                    permission: PermissionPosture::ReadOnly,
-                    options: profile,
-                    execution,
+                return Err(anyhow!(stop));
+            }
+            let (class_request, class_prompt, _class_isolated) = match class_prepared.take() {
+                Some(prepared) => (
+                    Some(prepared.request),
+                    prepared.prompt,
+                    Some(prepared.isolated),
+                ),
+                None => (None, String::new(), None),
+            };
+            let (mut label_request, configured_labels, _label_isolated) =
+                match label_prepared.take() {
+                    Some(prepared) => (
+                        Some(prepared.request),
+                        prepared.configured_labels,
+                        Some(prepared.isolated),
+                    ),
+                    None => (None, Vec::new(), None),
                 };
-                let mut capture = TranscriptStreamCapture::default();
-                let guard = read_only_worktree_snapshot(step, worktree)?;
-                let mut request = request;
-                let mut initial_cause = None;
-                let mut result = None;
-                for number in 1..=2 {
-                    use ClassificationAttempt::*;
-                    let outcome = self
-                        .classification_attempt(
-                            request.clone(),
+            let mut dedicated_codex_owner = if both_codex {
+                let labeling_cwd = label_request
+                    .as_ref()
+                    .expect("labeling request")
+                    .cwd
+                    .clone();
+                let owner = crate::codex_process_pool::CodexProcessPool::global()
+                    .acquire_owner_with_environment(
+                        &labeling_cwd,
+                        options.project_environment.clone(),
+                    )?;
+                if let Some(request) = label_request.as_mut() {
+                    request.execution.workspace.codex_process_owner = Some(owner.clone());
+                }
+                Some(owner)
+            } else {
+                None
+            };
+            let sibling_cancel = control.cancellation_token.child_token();
+            let coordinator = PlanAuxiliaryCoordinator::new(metadata.clone(), sibling_cancel);
+            let coordinator_ref = &coordinator;
+            let guard_ref = &guard;
+            let class_future = async move {
+                match class_request {
+                    Some(request) => {
+                        self.run_classification_branch(
                             step,
                             store,
-                            metadata,
+                            coordinator_ref,
                             control,
                             attempt,
-                            &guard,
-                            &mut capture,
+                            guard_ref,
+                            request,
+                            class_prompt,
                         )
-                        .await?;
-                    let (progress, status) = match outcome {
-                        Success(progress) => (progress, TranscriptStatus::Completed),
-                        SafetyViolation(disposition) => return Ok(disposition),
-                        Cancelled => {
-                            finish_transcript(
-                                store,
-                                metadata,
-                                &mut capture,
-                                TranscriptStatus::Cancelled,
-                                None,
-                            )?;
-                            bail!("cancelled during difficulty classification");
-                        }
-                        Invalid(failure) => {
-                            let cause = failure.cause;
-                            let evidence = failure.rejected_evidence();
-                            append_transcript_diagnostic(
-                                store,
-                                metadata,
-                                &mut capture,
-                                number,
-                                number == 2,
-                                cause,
-                                &evidence,
-                            )?;
-                            if number == 1 {
-                                initial_cause = Some(cause);
-                                request.prompt = repair_prompt(
-                                    DifficultyContract::from_schema(&request.output_schema),
-                                    metadata,
-                                    &prompt,
-                                    cause,
-                                    &evidence,
-                                )?;
-                                continue;
-                            }
-                            let first =
-                                initial_cause.expect("repair follows a local validation failure");
-                            (
-                                Progress::Skipped {
-                                    warning: format!(
-                                        "Difficulty unavailable because the classifier returned an invalid response after one repair attempt: {cause}. Initial validation cause: {first}."
-                                    ),
-                                },
-                                TranscriptStatus::Failed,
-                            )
-                        }
-                        Timeout | ProviderFailure => {
-                            let timed_out = matches!(outcome, Timeout);
-                            let warning = if number == 2 {
-                                append_repair_failure_diagnostic(
-                                    store,
-                                    metadata,
-                                    &mut capture,
-                                    timed_out,
-                                )?;
-                                if timed_out {
-                                    "Difficulty unavailable because the classifier returned an invalid response and the repair request timed out."
-                                } else {
-                                    "Difficulty unavailable because the classifier returned an invalid response and the repair request failed."
-                                }
-                            } else {
-                                "Difficulty unavailable because the classifier request failed."
-                            };
-                            (
-                                Progress::Skipped {
-                                    warning: warning.into(),
-                                },
-                                if timed_out {
-                                    TranscriptStatus::TimedOut
-                                } else {
-                                    TranscriptStatus::Failed
-                                },
-                            )
-                        }
-                    };
-                    finish_transcript(store, metadata, &mut capture, status, Some(&progress))?;
-                    result = Some(progress);
-                    break;
-                }
-                Some(result.expect("only the first invalid response can request repair"))
-            }
-        };
-        match result {
-            Some(progress) => {
-                if let Progress::Skipped { warning } = &progress {
-                    let warnings = &mut metadata.step_mut("plan")?.warnings;
-                    if !warnings.contains(warning) {
-                        warnings.push(warning.clone());
+                        .await
                     }
+                    None => BranchOutcome::Done { warning: None },
                 }
-                set_progress(metadata, progress)?;
+            };
+            let label_future = async move {
+                match label_request {
+                    Some(request) => {
+                        self.run_labeling_branch(
+                            step,
+                            store,
+                            coordinator_ref,
+                            control,
+                            attempt,
+                            guard_ref,
+                            request,
+                            configured_labels,
+                        )
+                        .await
+                    }
+                    None => BranchOutcome::Done { warning: None },
+                }
+            };
+            let (c, l) = tokio::join!(class_future, label_future);
+            class_outcome = c;
+            label_outcome = l;
+            coordinator.flush_rate_limits(control);
+            *metadata = coordinator.into_metadata();
+            // Shut down the ephemeral Codex worker synchronously before
+            // dropping `_label_isolated` so Windows does not hold an open
+            // handle to the temporary directory during cleanup.
+            if let Some(owner) = dedicated_codex_owner.take() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = owner.shutdown_worker();
+                    drop(owner);
+                })
+                .await;
             }
-            None => clear(metadata)?,
+            drop(_label_isolated);
+            drop(_class_isolated);
+
+            // Hard-stop precedence, applied once after both branches settle:
+            // external cancellation, read-only violation, provider rate limit,
+            // then fatal internal/store errors.
+            if control.cancellation_token.is_cancelled()
+                || matches!(class_outcome, BranchOutcome::ExternalCancelled)
+                || matches!(label_outcome, BranchOutcome::ExternalCancelled)
+            {
+                bail!("cancelled during Plan auxiliary requests");
+            }
+            let branch_violation = match (&class_outcome, &label_outcome) {
+                (BranchOutcome::ReadOnlyViolation(warning), _) => Some(warning.clone()),
+                (_, BranchOutcome::ReadOnlyViolation(warning)) => Some(warning.clone()),
+                _ => None,
+            };
+            let violation = match branch_violation {
+                Some(warning) => Some(warning),
+                None if !step.allow_read_only_mutations => match &guard {
+                    Some(guard) => guard.detect_warning("Plan auxiliary", &step.id, attempt)?,
+                    None => None,
+                },
+                None => None,
+            };
+            if let (Some(guard), Some(warning)) = (&guard, violation) {
+                let default_capture = TranscriptStreamCapture::default();
+                return apply_harness_read_only_violation(
+                    guard,
+                    store,
+                    metadata,
+                    control,
+                    &step.id,
+                    attempt,
+                    &warning,
+                    &default_capture,
+                );
+            }
+            let rate_limit = match (&class_outcome, &label_outcome) {
+                (BranchOutcome::RateLimit { harness, details }, _) => {
+                    Some((*harness, details.clone()))
+                }
+                (_, BranchOutcome::RateLimit { harness, details }) => {
+                    Some((*harness, details.clone()))
+                }
+                _ => None,
+            };
+            if let Some((harness, details)) = rate_limit {
+                let stop = stop_step_for_provider_rate_limit(
+                    store, metadata, "plan", harness, None, &details,
+                )?;
+                return Err(anyhow!(stop));
+            }
+            if let BranchOutcome::Fatal(error) = class_outcome {
+                return Err(error);
+            }
+            if let BranchOutcome::Fatal(error) = label_outcome {
+                return Err(error);
+            }
+            if step.allow_read_only_mutations
+                && let Some(guard) = &guard
+                && let Some(warning) = guard.detect_warning("Plan auxiliary", &step.id, attempt)?
+            {
+                let default_capture = TranscriptStreamCapture::default();
+                apply_harness_read_only_warning(
+                    store,
+                    metadata,
+                    control,
+                    &step.id,
+                    attempt,
+                    &warning,
+                    &default_capture,
+                )?;
+            }
+            // Re-sync live labels in case labeling published or the user edited
+            // labels while auxiliary work ran.
+            let live_after = store.read_metadata()?;
+            metadata.labels.clone_from(&live_after.labels);
         }
-        if let Some(disposition) = self
-            .run_plan_labeling(
-                step, graph, store, metadata, worktree, control, options, &plan, attempt,
-            )
-            .await?
-        {
-            return Ok(disposition);
+        // Deterministic warning order: classification before labeling,
+        // regardless of which branch finished first.
+        let class_warning = match &class_outcome {
+            BranchOutcome::Done { warning } => warning.clone(),
+            _ => None,
+        }
+        .or(reconciled_class_warning);
+        let label_warning = match &label_outcome {
+            BranchOutcome::Done { warning } => warning.clone(),
+            _ => None,
+        }
+        .or(reconciled_label_warning);
+        for warning in class_warning.iter().chain(label_warning.iter()) {
+            let warnings = &mut metadata.step_mut("plan")?.warnings;
+            if !warnings.contains(warning) {
+                warnings.push(warning.clone());
+            }
         }
         if metadata
             .latest_step_execution("plan")

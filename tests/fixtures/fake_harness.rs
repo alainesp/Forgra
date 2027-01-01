@@ -46,16 +46,17 @@ fn record_invocation(
     stdin: Option<&str>,
 ) {
     let stdin_json = stdin.map(json_string).unwrap_or_else(|| "null".to_owned());
-    writeln!(
-        record,
-        "{{\"harness\":{},\"cwd\":{},\"args\":[{}],\"stdin\":{}}}",
+    let line = format!(
+        "{{\"harness\":{},\"cwd\":{},\"args\":[{}],\"stdin\":{}}}\n",
         json_string(harness),
         json_string(cwd),
         args_json,
         stdin_json
-    )
-    .expect("write record");
+    );
+    let _ = record.lock();
+    record.write_all(line.as_bytes()).expect("write record");
     record.flush().expect("flush record");
+    let _ = record.unlock();
 }
 
 fn json_id(line: &str) -> String {
@@ -967,9 +968,24 @@ fn apply_acp_config_option(request: &str, model: &mut String, effort: &mut Strin
 }
 
 // Each line is a completed assistant reply, or null to exit mid-prompt.
+// Optional `.routes` lines (`needle\tjson-reply`) deterministically match
+// concurrent auxiliary prompts regardless of arrival order.
 fn scripted_acp_plan(record_path: &Path) {
     let script = std::fs::read_to_string(record_path.with_extension("script")).unwrap();
+    let routes: Vec<(String, String)> =
+        std::fs::read_to_string(record_path.with_extension("routes"))
+            .ok()
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| {
+                        let (needle, reply) = line.split_once('\t')?;
+                        Some((needle.to_owned(), reply.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     let path = record_path.with_extension("requests");
+    let lock_path = record_path.with_extension("requests.lock");
     let previous = std::fs::read_to_string(&path).unwrap_or_default();
     let mut model = "gemini-4-neon".to_owned();
     let mut effort = "high".to_owned();
@@ -979,22 +995,34 @@ fn scripted_acp_plan(record_path: &Path) {
     {
         apply_acp_config_option(line, &mut model, &mut effort);
     }
-    let mut replies = script.lines().skip(
-        previous
-            .lines()
-            .filter(|s| s.contains("\"session/prompt\""))
-            .count(),
-    );
     let mut requests = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)
+        .open(&path)
         .unwrap();
     for request in std::io::stdin().lock().lines() {
         let request = request.unwrap();
-        writeln!(requests, "{request}").unwrap();
         let id = json_id(&request);
         let method = json_string_field(&request, "method");
+        let lock = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        lock.lock().unwrap();
+        let prior_prompts = if method.as_deref() == Some("session/prompt") {
+            std::fs::read_to_string(&path)
+                .unwrap_or_default()
+                .lines()
+                .filter(|s| s.contains("\"session/prompt\""))
+                .count()
+        } else {
+            0
+        };
+        writeln!(requests, "{request}").unwrap();
+        requests.flush().unwrap();
+        let _ = lock.unlock();
         let result = match method.as_deref() {
             Some("initialize") => {
                 r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}"#
@@ -1013,7 +1041,16 @@ fn scripted_acp_plan(record_path: &Path) {
                 )
             }
             Some("session/prompt") => {
-                let reply = replies.next().expect("unexpected automatic retry");
+                let routed = routes
+                    .iter()
+                    .find(|(needle, _)| request.contains(needle.as_str()))
+                    .map(|(_, reply)| reply.as_str());
+                let reply = routed.unwrap_or_else(|| {
+                    script
+                        .lines()
+                        .nth(prior_prompts)
+                        .expect("unexpected automatic retry")
+                });
                 if reply == "null" {
                     return;
                 }

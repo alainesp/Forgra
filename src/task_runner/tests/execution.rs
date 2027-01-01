@@ -510,6 +510,7 @@ fn rate_limit_transitions_flush_pending_output_and_follow_the_workflow_step() {
             &mut capture,
             &mut formatter,
             &mut batcher,
+            None,
         )
         .unwrap();
     };

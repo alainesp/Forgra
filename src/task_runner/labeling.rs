@@ -96,6 +96,31 @@ fn running_labeling_request(metadata: &TaskMetadata) -> Result<TranscriptRequest
         .context("missing running labeling transcript")
 }
 
+fn close_running_transcript(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    capture: &mut TranscriptStreamCapture,
+    status: TranscriptStatus,
+    outcome: Option<&str>,
+) -> Result<bool> {
+    let execution = plan_exec_mut(metadata)?;
+    let Some(record) = execution.transcripts.iter_mut().find(|t| {
+        matches!(t.request, TranscriptRequest::Labeling { .. })
+            && t.status == TranscriptStatus::Running
+    }) else {
+        return Ok(false);
+    };
+    record.status = status;
+    let request = record.request;
+    capture.flush_auxiliary(store, execution, request)?;
+    let text = match outcome {
+        Some(text) => format!("\n{text}\n"),
+        None => format!("\nLabeling {}.\n", status.notice().unwrap_or("failed")),
+    };
+    store.append_auxiliary_event(execution, request, &TranscriptEvent::agent(text))?;
+    Ok(true)
+}
+
 fn finish_transcript(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -103,24 +128,16 @@ fn finish_transcript(
     status: TranscriptStatus,
     outcome: Option<&str>,
 ) -> Result<()> {
-    let execution = plan_exec_mut(metadata)?;
-    if let Some(record) = execution.transcripts.iter_mut().find(|t| {
-        matches!(t.request, TranscriptRequest::Labeling { .. })
-            && t.status == TranscriptStatus::Running
-    }) {
-        record.status = status;
-        let request = record.request;
-        capture.flush_auxiliary(store, execution, request)?;
-        let text = match outcome {
-            Some(text) => format!("\n{text}\n"),
-            None => format!("\nLabeling {}.\n", status.notice().unwrap_or("failed")),
-        };
-        store.append_auxiliary_event(execution, request, &TranscriptEvent::agent(text))?;
+    if close_running_transcript(store, metadata, capture, status, outcome)? {
+        store.write_runtime_metadata_preserving_user_fields(metadata)?;
     }
-    store.write_runtime_metadata_preserving_user_fields(metadata)
+    Ok(())
 }
 
-fn finish_skipped(
+/// Marks labeling skipped and finishes its transcript without touching
+/// `plan.warnings`; `finish_plan` appends branch warnings deterministically
+/// (classification before labeling) once both branches settle.
+fn finish_skipped_coordinated(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     capture: &mut TranscriptStreamCapture,
@@ -133,8 +150,8 @@ fn finish_skipped(
             warning: Some(warning.to_owned()),
         },
     )?;
-    add_plan_warning(metadata, warning)?;
-    finish_transcript(store, metadata, capture, status, Some(warning))
+    close_running_transcript(store, metadata, capture, status, Some(warning))?;
+    store.write_runtime_metadata_preserving_user_fields(metadata)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,255 +264,216 @@ fn append_diagnostic(
     store.append_auxiliary_event(execution, request, &TranscriptEvent::agent(text))
 }
 
-fn add_plan_warning(metadata: &mut TaskMetadata, warning: &str) -> Result<()> {
-    let warnings = &mut metadata.step_mut("plan")?.warnings;
-    if !warnings.iter().any(|existing| existing == warning) {
-        warnings.push(warning.to_owned());
+pub(super) struct PreparedLabeling {
+    pub(super) request: HarnessRequest,
+    pub(super) isolated: tempfile::TempDir,
+    pub(super) configured_labels: Vec<String>,
+}
+
+/// Reconciles the labeling state before any concurrent request starts.
+/// Updates `metadata` in memory (and appends any interrupted transcript
+/// footer) so `finish_plan` persists both reconciled auxiliary states in one
+/// atomic write. Returns whether labeling work is scheduled, plus any warning
+/// from an already-terminal or interrupted state.
+pub(super) fn reconcile_initial_state(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    required_live: bool,
+) -> Result<(bool, Option<String>)> {
+    let current = metadata
+        .latest_step_execution("plan")
+        .and_then(|e| e.labeling.clone());
+    match &current {
+        Some(PlanLabeling::Labeled { .. }) => Ok((false, None)),
+        Some(PlanLabeling::Skipped { warning }) => Ok((false, warning.clone())),
+        Some(PlanLabeling::Submitted) => {
+            let warning = "Task labels unavailable because submission was interrupted.".to_owned();
+            set_progress(
+                metadata,
+                PlanLabeling::Skipped {
+                    warning: Some(warning.clone()),
+                },
+            )?;
+            close_running_transcript(
+                store,
+                metadata,
+                &mut Default::default(),
+                TranscriptStatus::Interrupted,
+                Some(&warning),
+            )?;
+            Ok((false, Some(warning)))
+        }
+        Some(PlanLabeling::Pending) | None => {
+            if !required_live {
+                if matches!(current, Some(PlanLabeling::Pending)) {
+                    plan_exec_mut(metadata)?.labeling = None;
+                }
+                Ok((false, None))
+            } else {
+                if current.is_none() {
+                    set_progress(metadata, PlanLabeling::Pending)?;
+                }
+                Ok((true, None))
+            }
+        }
     }
-    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_request(
+    metadata: &TaskMetadata,
+    step: &Step,
+    options: &GraphExecutionOptions,
+    plan: &str,
+    attempt: u32,
+    cancellation_token: CancellationToken,
+) -> Result<PreparedLabeling> {
+    let configured_labels = options.label_definitions.clone();
+    let id = metadata
+        .labeling_prompt()
+        .context("missing frozen labeling prompt")?;
+    let snapshot = metadata
+        .prompt_snapshot
+        .as_deref()
+        .context("missing frozen prompts")?;
+    let labels_text = configured_labels.join(", ");
+    let prompt = PromptCatalog::load_for_target(&metadata.target)?.render(
+        id,
+        Some(snapshot),
+        &PromptValues::new()
+            .with("plan", plan)
+            .with("labels", &labels_text),
+    )?;
+    let (request, isolated) = super::difficulty::build_isolated_plan_auxiliary_request(
+        metadata,
+        step,
+        options,
+        HarnessRole::Labeling,
+        INVOCATION,
+        prompt,
+        schema(&configured_labels),
+        attempt,
+        cancellation_token,
+        "labeling",
+    )?;
+    Ok(PreparedLabeling {
+        request,
+        isolated,
+        configured_labels,
+    })
 }
 
 impl TaskRunner {
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn run_plan_labeling(
+    pub(super) async fn run_labeling_branch(
         &self,
         step: &Step,
-        graph: &WorkflowGraph,
         store: &ArtifactStore,
-        metadata: &mut TaskMetadata,
-        worktree: &Utf8Path,
-        control: &TaskControl,
-        options: &GraphExecutionOptions,
-        plan: &str,
+        coordinator: &PlanAuxiliaryCoordinator,
+        external_control: &TaskControl,
         attempt: u32,
-    ) -> Result<Option<StepDisposition>> {
-        let configured_labels = options.label_definitions.clone();
-        let current = metadata
-            .latest_step_execution("plan")
-            .and_then(|e| e.labeling.clone());
-        match &current {
-            Some(PlanLabeling::Labeled { .. } | PlanLabeling::Skipped { .. }) => {
-                return Ok(None);
-            }
-            Some(PlanLabeling::Submitted) => {
-                finish_skipped(
-                    store,
-                    metadata,
-                    &mut Default::default(),
-                    TranscriptStatus::Interrupted,
-                    "Task labels unavailable because submission was interrupted.",
-                )?;
-                return Ok(None);
-            }
-            Some(PlanLabeling::Pending) | None => {}
-        }
-        // Re-read live labels: the user may have labeled the task while the
-        // plan or classification ran. Keep in-memory metadata synced for
-        // downstream steps such as Plan subtask creation.
-        let live = store.read_metadata()?;
-        metadata.labels.clone_from(&live.labels);
-        if !required(
-            &live,
-            graph,
-            &options.run_options,
-            !configured_labels.is_empty(),
-        ) {
-            if matches!(current, Some(PlanLabeling::Pending)) {
-                plan_exec_mut(metadata)?.labeling = None;
-                store.write_runtime_metadata_preserving_user_fields(metadata)?;
-            }
-            return Ok(None);
-        }
-        if current.is_none() {
-            set_progress(metadata, PlanLabeling::Pending)?;
-            store.write_runtime_metadata_preserving_user_fields(metadata)?;
-        }
-        if control.cancellation_token.is_cancelled() {
-            bail!("cancelled during task labeling");
-        }
-        let id = metadata
-            .labeling_prompt()
-            .context("missing frozen labeling prompt")?;
-        let snapshot = metadata
-            .prompt_snapshot
-            .as_deref()
-            .context("missing frozen prompts")?;
-        let labels_text = configured_labels.join(", ");
-        let prompt = PromptCatalog::load_for_target(&metadata.target)?.render(
-            id,
-            Some(snapshot),
-            &PromptValues::new()
-                .with("plan", plan)
-                .with("labels", &labels_text),
-        )?;
-        let role = HarnessRole::Labeling;
-        let config = &options.harness_config;
-        let base = crate::harness_config::profile_for_role_or_default(config, role);
-        let resolved = effective_profile_from_base_with_preset(
-            &options.model_catalog,
-            Some(role),
-            base.clone(),
-            config.model_preset,
-        );
-        let selection = explain_base(
-            INVOCATION,
-            Some(role),
-            &TaskOptions::default(),
-            &base,
-            &resolved,
-            config.model_preset,
-        );
-        let harness = resolved.harness;
-        let mut profile = resolved.harness_options();
-        if harness.real_kind() == HarnessKind::Codex {
-            profile.effort = Some(profile.codex_effort_for_role(Some(role)).to_owned());
-        }
-        profile.force_codex_read_only_without_full_access();
-        profile.approval_policy = Some(crate::harness_adapters::ApprovalPolicy::Auto);
-        let isolated = tempfile::tempdir()?;
-        let cwd =
-            Utf8Path::from_path(isolated.path()).context("labeling directory is not UTF-8")?;
-        let mut execution = HarnessExecution::new(
-            HarnessExecutionControl::new(control.cancellation_token.clone(), attempt),
-            HarnessExecutionOutput::new(None, None, None, None),
-            HarnessExecutionWorkspace::new(
-                options.codex_process_owner.clone(),
-                None,
-                options.project_environment.clone(),
-            )
-            .with_catalog_root(&options.catalog_root)
-            .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
-        );
-        execution.output.selection = Some(Box::new(selection));
-        execution.idle_recovery.policy.max_recoveries = 0;
-        let request = HarnessRequest {
-            harness,
-            harness_role: Some(role),
-            step_id: INVOCATION.into(),
-            skill: None,
-            skill_source: None,
-            image_attachments: Vec::new(),
-            prompt,
-            cwd: cwd.to_owned(),
-            output_schema: schema(&configured_labels),
-            output_format: StepArtifactFormat::Json,
-            timeout: step.timeout(),
-            mode: StepMode::ReadOnly,
-            permission: PermissionPosture::ReadOnly,
-            options: profile,
-            execution,
-        };
+        guard: &Option<ReadOnlyWorktreeGuard>,
+        request: HarnessRequest,
+        configured_labels: Vec<String>,
+    ) -> BranchOutcome {
+        let mut branch_control = external_control.clone();
+        branch_control.cancellation_token = coordinator.sibling_cancel.clone();
         let mut capture = TranscriptStreamCapture::default();
-        let guard = read_only_worktree_snapshot(step, worktree)?;
+        if external_control.cancellation_token.is_cancelled() {
+            return BranchOutcome::ExternalCancelled;
+        }
+        if coordinator.sibling_cancel.is_cancelled() {
+            return BranchOutcome::CancelledBySibling;
+        }
         let response = self
-            .execute_audited_harness_request(
+            .execute_audited_harness_request_coordinated(
                 request,
                 store,
-                metadata,
+                coordinator,
                 "plan",
                 "plan",
                 attempt,
-                control,
+                &branch_control,
+                true,
                 &mut capture,
             )
             .await;
-        if let Some(disposition) = handle_harness_read_only_guard(
-            &guard,
-            step,
-            store,
-            metadata,
-            control,
-            attempt,
-            "Plan labeling",
-            &capture,
-        )? {
-            plan_exec_mut(metadata)?.labeling = None;
-            finish_transcript(
-                store,
-                metadata,
-                &mut capture,
-                TranscriptStatus::Failed,
-                None,
-            )?;
-            return Ok(Some(disposition));
+        if let Err(error) = &response
+            && let Some(stop) = error.downcast_ref::<CoordinatedRateLimitStop>()
+        {
+            coordinator.trigger_hard_stop();
+            let harness = stop.harness;
+            let details = stop.details.clone();
+            let _ = coordinator.with_metadata(|metadata| {
+                finish_transcript(
+                    store,
+                    metadata,
+                    &mut capture,
+                    TranscriptStatus::Failed,
+                    None,
+                )
+            });
+            return BranchOutcome::RateLimit { harness, details };
         }
-        if control.cancellation_token.is_cancelled() {
-            finish_transcript(
-                store,
-                metadata,
-                &mut capture,
-                TranscriptStatus::Cancelled,
-                None,
-            )?;
-            bail!("cancelled during task labeling");
+        if external_control.cancellation_token.is_cancelled() {
+            let _ = coordinator.with_metadata(|metadata| {
+                finish_transcript(
+                    store,
+                    metadata,
+                    &mut capture,
+                    TranscriptStatus::Cancelled,
+                    None,
+                )
+            });
+            return BranchOutcome::ExternalCancelled;
         }
-        self.finish_labeling_response(store, metadata, &mut capture, &configured_labels, response)
-    }
-
-    fn finish_labeling_response(
-        &self,
-        store: &ArtifactStore,
-        metadata: &mut TaskMetadata,
-        capture: &mut TranscriptStreamCapture,
-        configured_labels: &[String],
-        response: Result<HarnessResponse>,
-    ) -> Result<Option<StepDisposition>> {
-        match response {
-            Ok(value) => match parse_response(configured_labels, value) {
-                Ok((matched, dropped)) => {
-                    let mut concurrent_skip = false;
-                    let matched_for_publish = matched.clone();
-                    store.publish_runtime_metadata(metadata, |meta| {
-                        let applied = if meta.labels.is_empty() {
-                            if !matched_for_publish.is_empty() {
-                                meta.labels = matched_for_publish.clone();
-                                meta.touch();
-                            }
-                            Some(PlanLabeling::Labeled {
-                                labels: matched_for_publish,
-                            })
-                        } else {
-                            concurrent_skip = true;
-                            Some(PlanLabeling::Skipped { warning: None })
-                        };
-                        plan_exec_mut(meta)?.labeling = applied;
-                        Ok(())
-                    })?;
-                    let outcome = if concurrent_skip {
-                        "Labeling skipped because the task was labeled concurrently.".to_owned()
-                    } else if matched.is_empty() {
-                        "No configured labels clearly apply to this task.".to_owned()
-                    } else {
-                        format!("Labels applied: {}.", matched.join(", "))
-                    };
-                    let outcome = if dropped.is_empty() {
-                        outcome
-                    } else {
-                        format!(
-                            "{outcome} Dropped unrecognized labels: {}",
-                            dropped.join(", ")
+        let sibling_cancelled = coordinator.sibling_cancel.is_cancelled();
+        if !(sibling_cancelled && response.is_err()) {
+            match coordinator.detect_read_only_violation(guard, step, attempt, "Plan labeling") {
+                Ok(Some(warning)) => {
+                    coordinator.trigger_hard_stop();
+                    let _ = coordinator.with_metadata(|metadata| {
+                        plan_exec_mut(metadata)?.labeling = None;
+                        close_running_transcript(
+                            store,
+                            metadata,
+                            &mut capture,
+                            TranscriptStatus::Failed,
+                            None,
+                        )?;
+                        store.write_runtime_metadata_preserving_user_fields(metadata)
+                    });
+                    return BranchOutcome::ReadOnlyViolation(warning);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    coordinator.trigger_hard_stop();
+                    let _ = coordinator.with_metadata(|metadata| {
+                        finish_transcript(
+                            store,
+                            metadata,
+                            &mut capture,
+                            TranscriptStatus::Failed,
+                            None,
                         )
-                    };
+                    });
+                    return BranchOutcome::Fatal(error);
+                }
+            }
+        }
+        match response {
+            Err(_error) if sibling_cancelled => {
+                let _ = coordinator.with_metadata(|metadata| {
                     finish_transcript(
                         store,
                         metadata,
-                        capture,
-                        TranscriptStatus::Completed,
-                        Some(&outcome),
-                    )?;
-                    Ok(None)
-                }
-                Err(failure) => {
-                    let cause = failure.cause;
-                    let evidence = failure.rejected_evidence();
-                    append_diagnostic(store, metadata, capture, cause, &evidence)?;
-                    let warning = format!(
-                        "Task labels unavailable because the labeler returned an invalid response: {cause}."
-                    );
-                    finish_skipped(store, metadata, capture, TranscriptStatus::Failed, &warning)?;
-                    Ok(None)
-                }
-            },
+                        &mut capture,
+                        TranscriptStatus::Cancelled,
+                        None,
+                    )
+                });
+                BranchOutcome::CancelledBySibling
+            }
             Err(error) => {
                 if let Some(provider) = error.downcast_ref::<ProviderError>()
                     && !is_user_abort_error(&error.to_string())
@@ -506,22 +484,121 @@ impl TaskRunner {
                     } else {
                         "Task labels unavailable because the labeling request failed."
                     };
-                    finish_skipped(
+                    let status = if timed_out {
+                        TranscriptStatus::TimedOut
+                    } else {
+                        TranscriptStatus::Failed
+                    };
+                    let result = coordinator.with_metadata(|metadata| {
+                        finish_skipped_coordinated(store, metadata, &mut capture, status, warning)
+                    });
+                    return match result {
+                        Ok(()) => BranchOutcome::Done {
+                            warning: Some(warning.to_owned()),
+                        },
+                        Err(error) => {
+                            coordinator.trigger_hard_stop();
+                            BranchOutcome::Fatal(error)
+                        }
+                    };
+                }
+                coordinator.trigger_hard_stop();
+                let _ = coordinator.with_metadata(|metadata| {
+                    finish_transcript(
                         store,
                         metadata,
-                        capture,
-                        if timed_out {
-                            TranscriptStatus::TimedOut
-                        } else {
-                            TranscriptStatus::Failed
-                        },
-                        warning,
-                    )?;
-                    return Ok(None);
-                }
-                finish_transcript(store, metadata, capture, TranscriptStatus::Failed, None)?;
-                Err(error)
+                        &mut capture,
+                        TranscriptStatus::Failed,
+                        None,
+                    )
+                });
+                BranchOutcome::Fatal(error)
             }
+            Ok(value) => match parse_response(&configured_labels, value) {
+                Ok((matched, dropped)) => {
+                    let result = coordinator.with_metadata(|metadata| {
+                        let mut concurrent_skip = false;
+                        let matched_for_publish = matched.clone();
+                        store.publish_runtime_metadata(metadata, |meta| {
+                            let applied = if meta.labels.is_empty() {
+                                if !matched_for_publish.is_empty() {
+                                    meta.labels = matched_for_publish.clone();
+                                    meta.touch();
+                                }
+                                Some(PlanLabeling::Labeled {
+                                    labels: matched_for_publish,
+                                })
+                            } else {
+                                concurrent_skip = true;
+                                Some(PlanLabeling::Skipped { warning: None })
+                            };
+                            plan_exec_mut(meta)?.labeling = applied;
+                            Ok(())
+                        })?;
+                        let outcome = if concurrent_skip {
+                            "Labeling skipped because the task was labeled concurrently.".to_owned()
+                        } else if matched.is_empty() {
+                            "No configured labels clearly apply to this task.".to_owned()
+                        } else {
+                            format!("Labels applied: {}.", matched.join(", "))
+                        };
+                        let outcome = if dropped.is_empty() {
+                            outcome
+                        } else {
+                            format!(
+                                "{outcome} Dropped unrecognized labels: {}",
+                                dropped.join(", ")
+                            )
+                        };
+                        finish_transcript(
+                            store,
+                            metadata,
+                            &mut capture,
+                            TranscriptStatus::Completed,
+                            Some(&outcome),
+                        )
+                    });
+                    match result {
+                        Ok(()) => BranchOutcome::Done { warning: None },
+                        Err(error) => {
+                            coordinator.trigger_hard_stop();
+                            BranchOutcome::Fatal(error)
+                        }
+                    }
+                }
+                Err(failure) => {
+                    let cause = failure.cause;
+                    let evidence = failure.rejected_evidence();
+                    let diagnostic = coordinator.with_metadata(|metadata| {
+                        append_diagnostic(store, metadata, &mut capture, cause, &evidence)
+                    });
+                    if let Err(error) = diagnostic {
+                        coordinator.trigger_hard_stop();
+                        return BranchOutcome::Fatal(error);
+                    }
+                    let warning = format!(
+                        "Task labels unavailable because the labeler returned an invalid response: {cause}."
+                    );
+                    let result = coordinator.with_metadata(|metadata| {
+                        finish_skipped_coordinated(
+                            store,
+                            metadata,
+                            &mut capture,
+                            TranscriptStatus::Failed,
+                            &warning,
+                        )
+                    });
+                    match result {
+                        Ok(()) => BranchOutcome::Done {
+                            warning: Some(warning),
+                        },
+                        Err(error) => {
+                            coordinator.trigger_hard_stop();
+                            BranchOutcome::Fatal(error)
+                        }
+                    }
+                }
+            },
         }
     }
 }

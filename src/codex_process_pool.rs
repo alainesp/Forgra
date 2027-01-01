@@ -333,6 +333,14 @@ impl CodexProcessPool {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_entry(&self, key: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("codex process pool lock")
+            .contains_key(key)
+    }
+
     fn ensure_worker_locked(
         &self,
         key: &str,
@@ -463,6 +471,11 @@ impl CodexProcessOwner {
 
     pub(crate) fn shutdown_worker(&self) -> Result<()> {
         self.pool.shutdown_owner_worker(&self.key).map(drop)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> &str {
+        &self.key
     }
 
     pub(crate) fn release_detached(self: Arc<Self>) {

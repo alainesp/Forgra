@@ -117,16 +117,18 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
     let (_temp, target) = crate::test_support::temp_git_repo();
     let (shim, runner, store) = prepare(
         &target,
-        &[
-            "Unmarked analysis",
-            INTERVIEW,
-            DRAFT,
-            "",
-            FINAL,
-            CLASSIFICATION,
-            r##"{"labels":["#FEATURE","unknown"]}"##,
-        ],
+        &["Unmarked analysis", INTERVIEW, DRAFT, "", FINAL],
         false,
+    )?;
+    // Classification and labeling run concurrently in separate ACP sessions,
+    // so route their replies by prompt contract rather than arrival order.
+    fs::write(
+        shim.record_path.with_extension("routes"),
+        format!(
+            "material_risks\t{}\nInclude only `labels`\t{}\n",
+            json!(CLASSIFICATION),
+            json!(r##"{"labels":["#FEATURE","unknown"]}"##),
+        ),
     )?;
     let (events, mut dialogs) = mpsc::unbounded_channel();
     let (answers, receiver) = mpsc::unbounded_channel();
@@ -222,6 +224,8 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
             }
             tokens.push(token);
         }
+        // Isolated classification and labeling sessions suppress Progress
+        // events so Plan's live progress snapshot is preserved.
         assert_eq!(
             boundaries,
             [
@@ -230,8 +234,6 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
                 Update::AnswerContinuation,
                 Update::AnswerContinuation,
                 Update::Reset,
-                Update::Reset, // Isolated classification session.
-                Update::Reset, // Isolated labeling session.
             ]
         );
         Ok::<_, anyhow::Error>(tokens)
@@ -267,8 +269,12 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
     let meta = store.read_metadata()?;
     let plan = meta.latest_step_execution("plan").unwrap();
     assert_eq!(plan.requests.len(), 3);
-    assert_eq!(plan.requests[2].selection.step, PLAN_LABELING_INVOCATION);
-    assert_eq!(plan.requests[2].selection.role, Some(HarnessRole::Labeling));
+    assert_eq!(plan.requests[0].selection.step, "plan");
+    let labeling_req = plan.requests[1..]
+        .iter()
+        .find(|r| r.selection.step == PLAN_LABELING_INVOCATION)
+        .expect("labeling request");
+    assert_eq!(labeling_req.selection.role, Some(HarnessRole::Labeling));
     assert_eq!(
         plan.labeling,
         Some(crate::artifacts::PlanLabeling::Labeled {
@@ -285,9 +291,12 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
         Some("plan"),
         "auxiliary labeling must not overwrite Plan's latest_harness_invocation"
     );
-    assert_eq!(plan.requests[1].selection.step, PLAN_DIFFICULTY_INVOCATION);
+    let difficulty_req = plan.requests[1..]
+        .iter()
+        .find(|r| r.selection.step == PLAN_DIFFICULTY_INVOCATION)
+        .expect("classification request");
     assert_eq!(
-        plan.requests[1].selection.role,
+        difficulty_req.selection.role,
         Some(HarnessRole::Classification)
     );
     assert_eq!(plan.forecast[0].role, Some(HarnessRole::ImplementLow));

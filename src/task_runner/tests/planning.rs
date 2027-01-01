@@ -1906,3 +1906,1961 @@ async fn plan_subtask_children_inherit_parent_labels_skip_child_labeling_and_rec
     );
     Ok(())
 }
+
+#[test]
+fn plan_auxiliary_rate_limit_aggregation_keeps_banner_until_all_clear() {
+    let (_temp, target) = temp_git_repo();
+    let metadata = TaskMetadata::new(
+        "plan_implement_review",
+        target.clone(),
+        None,
+        TaskKind::Workflow,
+        1,
+    );
+    let coordinator =
+        PlanAuxiliaryCoordinator::new(metadata, tokio_util::sync::CancellationToken::new());
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let control = TaskControl {
+        event_sender: Some(sender),
+        ..Default::default()
+    };
+    let t1 = std::time::Instant::now();
+    let t2 = t1 + Duration::from_secs(1);
+    coordinator.record_rate_limit(2, Some(t2), &control);
+    coordinator.record_rate_limit(3, Some(t1), &control);
+    coordinator.record_rate_limit(2, None, &control);
+    coordinator.clear_rate_limit(3, &control);
+    coordinator.record_rate_limit(2, Some(t2), &control);
+    coordinator.flush_rate_limits(&control);
+
+    let mut emitted = Vec::new();
+    while let Ok(TaskEvent::Harness(HarnessStreamEvent::RateLimit {
+        step_id,
+        started_at,
+    })) = receiver.try_recv()
+    {
+        assert_eq!(step_id, "plan");
+        emitted.push(started_at);
+    }
+    assert_eq!(emitted, vec![Some(t2), Some(t1), None, Some(t2), None]);
+}
+
+#[tokio::test]
+async fn plan_auxiliary_requests_run_concurrently() -> Result<()> {
+    struct BarrierAdapter {
+        barrier: Arc<tokio::sync::Barrier>,
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for BarrierAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            self.calls.lock().unwrap().push(request.step_id.clone());
+            let usage_for = |read: u64, written: u64, turn_id: &str| {
+                (
+                    crate::artifacts::StepUsageMetrics {
+                        tokens_read: read,
+                        tokens_written: written,
+                        ..Default::default()
+                    },
+                    vec![crate::artifacts::RequestUsageRecord {
+                        turn_id: Some(turn_id.to_owned()),
+                        input_tokens: read,
+                        output_tokens: written,
+                        ..Default::default()
+                    }],
+                )
+            };
+            match request.step_id.as_str() {
+                "plan" => {
+                    let (usage, request_usage) = usage_for(100, 40, "turn-plan");
+                    Ok(HarnessResponse {
+                        stdout: "# Plan\n\nDo the work. Verify it.".into(),
+                        stderr: String::new(),
+                        final_prompt: None,
+                        output: Some(HarnessOutput::Markdown(
+                            "# Plan\n\nDo the work. Verify it.".into(),
+                        )),
+                        user_question: None,
+                        actual_invocation: None,
+                        usage,
+                        request_usage,
+                    })
+                }
+                "plan_difficulty" | "plan_labeling" => {
+                    tokio::time::timeout(Duration::from_secs(15), self.barrier.wait())
+                        .await
+                        .map_err(|_| anyhow!("auxiliary requests did not overlap"))?;
+                    let (value, usage, request_usage) = if request.step_id == "plan_difficulty" {
+                        let (usage, request_usage) = usage_for(25, 10, "turn-diff");
+                        (
+                            difficulty_response("medium", "Edit a file. Verify it."),
+                            usage,
+                            request_usage,
+                        )
+                    } else {
+                        let (usage, request_usage) = usage_for(15, 5, "turn-label");
+                        (json!({"labels": ["feature"]}), usage, request_usage)
+                    };
+                    Ok(HarnessResponse {
+                        stdout: serde_json::to_string(&value).unwrap(),
+                        stderr: String::new(),
+                        final_prompt: None,
+                        output: Some(HarnessOutput::Json(value)),
+                        user_question: None,
+                        actual_invocation: None,
+                        usage,
+                        request_usage,
+                    })
+                }
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    write_aux_label_config(&target)?;
+    let adapter = Arc::new(BarrierAdapter {
+        barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        calls: Mutex::new(Vec::new()),
+    });
+    let runner = aux_test_runner(adapter.clone());
+    let outcome = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "concurrent aux"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    let calls = adapter.calls.lock().unwrap().clone();
+    assert!(calls.iter().any(|c| c == "plan_difficulty"), "{calls:?}");
+    assert!(calls.iter().any(|c| c == "plan_labeling"), "{calls:?}");
+
+    let store = ArtifactStore::open(&target, outcome.task_id)?;
+    let metadata = store.read_metadata()?;
+    let execution = metadata.latest_step_execution("plan").unwrap();
+    assert!(
+        matches!(
+            execution.difficulty,
+            Some(crate::artifacts::PlanClassification::Scored(_))
+        ),
+        "barrier-proven concurrent classification must score: {:?}",
+        execution.difficulty
+    );
+    assert_eq!(metadata.labels, vec!["Feature".to_owned()]);
+    let root = store.latest_execution("plan")?.root();
+    assert!(root.join("classification.md").exists());
+    assert!(root.join("labeling.md").exists());
+    let invocations = store.read_harness_invocations("plan")?;
+    let mut step_ids: Vec<&str> = invocations.iter().map(|i| i.step_id.as_str()).collect();
+    step_ids.sort_unstable();
+    assert_eq!(step_ids, ["plan", "plan_difficulty", "plan_labeling"]);
+    let mut indexes: Vec<u32> = invocations.iter().map(|i| i.invocation_index).collect();
+    indexes.sort_unstable();
+    assert_eq!(indexes, [1, 2, 3]);
+    let plan_step = metadata.step("plan").unwrap();
+    assert_eq!(
+        plan_step
+            .latest_harness_invocation
+            .as_ref()
+            .map(|inv| inv.step_id.as_str()),
+        Some("plan")
+    );
+    assert_eq!(
+        plan_step.usage,
+        crate::artifacts::StepUsageMetrics {
+            tokens_read: 140,
+            tokens_written: 55,
+            ..Default::default()
+        }
+    );
+    let mut turn_ids: Vec<&str> = plan_step
+        .request_usage
+        .iter()
+        .filter_map(|record| record.turn_id.as_deref())
+        .collect();
+    turn_ids.sort_unstable();
+    assert_eq!(turn_ids, ["turn-diff", "turn-label", "turn-plan"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_auxiliary_preflight_rate_limit_blocks_both_until_resume() -> Result<()> {
+    struct AuxRateLimitReader {
+        block: Arc<std::sync::atomic::AtomicBool>,
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl ProviderRateLimitReader for AuxRateLimitReader {
+        async fn check(&self, request: ProviderRateLimitRequest) -> ProviderRateLimitCheck {
+            self.calls.lock().unwrap().push(request.step_id.clone());
+            if request.step_id == "plan_difficulty"
+                && self.block.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return ProviderRateLimitCheck::Reached(ProviderRateLimitDetails {
+                    provider: request.harness,
+                    explicit_reached: true,
+                    reset_credits: Default::default(),
+                    windows: Vec::new(),
+                    detail: Some("scripted reached".into()),
+                });
+            }
+            ProviderRateLimitCheck::Unknown {
+                provider: request.harness,
+                reason: "test unknown".into(),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    fs::create_dir_all(forgra_root(&target))?;
+    fs::write(
+        crate::runtime_config::tui_document::tui_config_path(&target),
+        r#"{"labels":[{"name":"Feature","color":"green"}]}"#,
+    )?;
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        ("plan".into(), vec![FakeAction::text("# Plan".into())]),
+        (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "medium",
+                "Edit a file. Verify it.",
+            ))],
+        ),
+        (
+            "plan_labeling".into(),
+            vec![FakeAction::json(json!({"labels": ["feature"]}))],
+        ),
+    ]));
+    let block = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reader = Arc::new(AuxRateLimitReader {
+        block: block.clone(),
+        calls: Mutex::new(Vec::new()),
+    });
+    let runner = fake_builtin_runner(fake.clone()).with_rate_limit_reader(reader.clone());
+    let options = TaskOptions::default()
+        .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]);
+    let stopped = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "preflight"),
+            1,
+            TaskControl::default(),
+            options,
+        )
+        .await?;
+    assert_eq!(stopped.status, TaskStatus::Stopped);
+    assert_eq!(fake.calls(), ["plan"], "neither auxiliary may be submitted");
+    let checks = reader.calls.lock().unwrap().clone();
+    assert_eq!(
+        checks
+            .iter()
+            .filter(|c| c.as_str() == "plan_difficulty")
+            .count(),
+        1,
+        "both-Codex preflight checks once on the warm owner: {checks:?}"
+    );
+    assert_eq!(
+        checks
+            .iter()
+            .filter(|c| c.as_str() == "plan_labeling")
+            .count(),
+        0,
+        "deduped Codex check must not run for labeling: {checks:?}"
+    );
+    let store = ArtifactStore::open(&target, stopped.task_id)?;
+    let metadata = store.read_metadata()?;
+    let execution = metadata.latest_step_execution("plan").unwrap();
+    assert_eq!(
+        execution.difficulty,
+        Some(crate::artifacts::PlanClassification::Pending)
+    );
+    assert_eq!(
+        execution.labeling,
+        Some(crate::artifacts::PlanLabeling::Pending)
+    );
+    assert_eq!(metadata.step("plan").unwrap().status, StepStatus::Blocked);
+
+    block.store(false, std::sync::atomic::Ordering::SeqCst);
+    let resumed = runner.resume(&target, stopped.task_id).await?;
+    assert_eq!(resumed.status, TaskStatus::WaitingForUser);
+    assert!(fake.calls().iter().any(|c| c == "plan_difficulty"));
+    assert!(fake.calls().iter().any(|c| c == "plan_labeling"));
+    let metadata = store.read_metadata()?;
+    assert!(matches!(
+        metadata.latest_step_execution("plan").unwrap().difficulty,
+        Some(crate::artifacts::PlanClassification::Scored(_))
+    ));
+    assert_eq!(metadata.labels, vec!["Feature".to_owned()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_auxiliary_warnings_are_ordered_classification_before_labeling() -> Result<()> {
+    struct FastLabelingSlowClassification {
+        labeling_done_tx: tokio::sync::watch::Sender<bool>,
+        labeling_done_rx: tokio::sync::watch::Receiver<bool>,
+    }
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for FastLabelingSlowClassification {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            match request.step_id.as_str() {
+                "plan" => Ok(aux_text_response("# Plan")),
+                "plan_labeling" => {
+                    let _ = self.labeling_done_tx.send(true);
+                    Ok(HarnessResponse {
+                        stdout: "not json".into(),
+                        stderr: String::new(),
+                        final_prompt: None,
+                        output: None,
+                        user_question: None,
+                        actual_invocation: None,
+                        usage: Default::default(),
+                        request_usage: Vec::new(),
+                    })
+                }
+                "plan_difficulty" => {
+                    // Wait until labeling has failed fast so completion order
+                    // is guaranteed to be labeling first, classification second
+                    // (across both initial and repair classification attempts).
+                    let mut rx = self.labeling_done_rx.clone();
+                    let _ = rx.wait_for(|done| *done).await;
+                    Ok(HarnessResponse {
+                        stdout: "still not json".into(),
+                        stderr: String::new(),
+                        final_prompt: None,
+                        output: None,
+                        user_question: None,
+                        actual_invocation: None,
+                        usage: Default::default(),
+                        request_usage: Vec::new(),
+                    })
+                }
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    write_aux_label_config(&target)?;
+    let (labeling_done_tx, labeling_done_rx) = tokio::sync::watch::channel(false);
+    let runner = aux_test_runner(Arc::new(FastLabelingSlowClassification {
+        labeling_done_tx,
+        labeling_done_rx,
+    }));
+    let outcome = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "warning order"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    let store = ArtifactStore::open(&target, outcome.task_id)?;
+    let metadata = store.read_metadata()?;
+    let warnings = &metadata.step("plan").unwrap().warnings;
+    let class_at = warnings
+        .iter()
+        .position(|w| w.contains("classifier returned an invalid response"))
+        .expect("classification warning");
+    let label_at = warnings
+        .iter()
+        .position(|w| w.contains("labeler returned an invalid response"))
+        .expect("labeling warning");
+    assert!(
+        class_at < label_at,
+        "classification warning must precede labeling even when labeling fails first: {warnings:?}"
+    );
+    let execution = metadata.latest_step_execution("plan").unwrap();
+    assert!(matches!(
+        execution.difficulty,
+        Some(crate::artifacts::PlanClassification::Skipped { .. })
+    ));
+    assert!(matches!(
+        execution.labeling,
+        Some(crate::artifacts::PlanLabeling::Skipped { .. })
+    ));
+    Ok(())
+}
+
+struct UnknownRateLimitReader;
+
+#[async_trait::async_trait]
+impl ProviderRateLimitReader for UnknownRateLimitReader {
+    async fn check(&self, request: ProviderRateLimitRequest) -> ProviderRateLimitCheck {
+        ProviderRateLimitCheck::Unknown {
+            provider: request.harness,
+            reason: "test unknown".into(),
+        }
+    }
+}
+
+fn aux_test_runner(adapter: Arc<dyn crate::harness_adapters::HarnessAdapter>) -> TaskRunner {
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, adapter.clone());
+    adapters.insert(HarnessKind::Antigravity, adapter);
+    TaskRunner::new(
+        WorkflowRegistry::new(crate::workflows::built_in_workflows()).unwrap(),
+        adapters,
+    )
+    .with_rate_limit_reader(Arc::new(UnknownRateLimitReader))
+}
+
+fn aux_text_response(text: &str) -> HarnessResponse {
+    HarnessResponse {
+        stdout: text.to_owned(),
+        stderr: String::new(),
+        final_prompt: None,
+        output: Some(HarnessOutput::Markdown(text.to_owned())),
+        user_question: None,
+        actual_invocation: None,
+        usage: Default::default(),
+        request_usage: Vec::new(),
+    }
+}
+
+fn write_aux_label_config(target: &Utf8Path) -> Result<()> {
+    fs::create_dir_all(forgra_root(target))?;
+    fs::write(
+        crate::runtime_config::tui_document::tui_config_path(target),
+        r#"{"labels":[{"name":"Feature","color":"green"}]}"#,
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct AuxOwnerRecord {
+    step_id: String,
+    owner: Option<usize>,
+    owner_key: Option<String>,
+    cwd: String,
+    entry_present: bool,
+}
+
+fn owner_info(request: &HarnessRequest) -> (Option<usize>, Option<String>, bool) {
+    let Some(owner) = request.execution.workspace.codex_process_owner.as_ref() else {
+        return (None, None, false);
+    };
+    let key = owner.key().to_owned();
+    let present = crate::codex_process_pool::CodexProcessPool::global().has_entry(&key);
+    (Some(Arc::as_ptr(owner) as usize), Some(key), present)
+}
+
+#[tokio::test]
+async fn plan_auxiliary_codex_owner_selection_and_pool_cleanup() -> Result<()> {
+    struct OwnerAdapter {
+        records: Mutex<Vec<AuxOwnerRecord>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for OwnerAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            let (owner, owner_key, entry_present) = owner_info(&request);
+            self.records.lock().unwrap().push(AuxOwnerRecord {
+                step_id: request.step_id.clone(),
+                owner,
+                owner_key,
+                cwd: request.cwd.to_string(),
+                entry_present,
+            });
+            match request.step_id.as_str() {
+                "plan" => Ok(aux_text_response("# Plan")),
+                "plan_difficulty" => {
+                    scripted_json_response(difficulty_response("medium", "Edit a file. Verify it."))
+                }
+                "plan_labeling" => scripted_json_response(json!({"labels": ["feature"]})),
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    write_aux_label_config(&target)?;
+    let adapter = Arc::new(OwnerAdapter {
+        records: Mutex::new(Vec::new()),
+    });
+    let runner = aux_test_runner(adapter.clone());
+    let outcome = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "codex owners"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    let records = adapter.records.lock().unwrap().clone();
+    let plan = records
+        .iter()
+        .find(|r| r.step_id == "plan")
+        .expect("plan record");
+    let difficulty = records
+        .iter()
+        .find(|r| r.step_id == "plan_difficulty")
+        .expect("classification record");
+    let labeling = records
+        .iter()
+        .find(|r| r.step_id == "plan_labeling")
+        .expect("labeling record");
+    let (plan_owner, diff_owner, label_owner) = (
+        plan.owner.expect("plan warm owner"),
+        difficulty.owner.expect("classification warm owner"),
+        labeling.owner.expect("labeling dedicated owner"),
+    );
+    assert_eq!(
+        diff_owner, plan_owner,
+        "classification must reuse the warm task CodexProcessOwner"
+    );
+    assert_ne!(
+        diff_owner, label_owner,
+        "both-Codex runs must give labeling a distinct CodexProcessOwner"
+    );
+    assert_ne!(
+        difficulty.cwd, labeling.cwd,
+        "isolated tempdirs must differ"
+    );
+    let plan_key = plan.owner_key.as_deref().expect("plan key");
+    let label_key = labeling.owner_key.as_deref().expect("labeling key");
+    assert_ne!(plan_key, label_key);
+    assert!(
+        labeling.entry_present,
+        "dedicated labeling pool entry must exist during labeling"
+    );
+    assert!(
+        !Utf8Path::new(&labeling.cwd).exists(),
+        "labeling tempdir must be dropped after the run"
+    );
+    assert!(
+        !crate::codex_process_pool::CodexProcessPool::global().has_entry(label_key),
+        "dedicated labeling pool entry must be released after the run"
+    );
+    assert!(
+        !crate::codex_process_pool::CodexProcessPool::global().has_entry(plan_key),
+        "warm task pool entry must be released after the run"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_labeling_only_codex_reuses_warm_owner() -> Result<()> {
+    struct OwnerAdapter {
+        records: Mutex<Vec<AuxOwnerRecord>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for OwnerAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            let (owner, owner_key, entry_present) = owner_info(&request);
+            self.records.lock().unwrap().push(AuxOwnerRecord {
+                step_id: request.step_id.clone(),
+                owner,
+                owner_key,
+                cwd: request.cwd.to_string(),
+                entry_present,
+            });
+            match request.step_id.as_str() {
+                "plan" => Ok(aux_text_response("# Plan")),
+                "plan_labeling" => scripted_json_response(json!({"labels": ["feature"]})),
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_classification_enabled(&target, false)?;
+    write_aux_label_config(&target)?;
+    let adapter = Arc::new(OwnerAdapter {
+        records: Mutex::new(Vec::new()),
+    });
+    let runner = aux_test_runner(adapter.clone());
+    let outcome = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "labeling only codex"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    let records = adapter.records.lock().unwrap().clone();
+    assert!(
+        !records.iter().any(|r| r.step_id == "plan_difficulty"),
+        "classification disabled: {records:?}"
+    );
+    let plan = records
+        .iter()
+        .find(|r| r.step_id == "plan")
+        .expect("plan record");
+    let labeling = records
+        .iter()
+        .find(|r| r.step_id == "plan_labeling")
+        .expect("labeling record");
+    assert_eq!(
+        labeling.owner, plan.owner,
+        "labeling-only Codex run must reuse the warm task owner"
+    );
+    assert_eq!(labeling.owner_key, plan.owner_key);
+    assert!(labeling.entry_present);
+    assert!(!Utf8Path::new(&labeling.cwd).exists());
+    assert!(
+        !crate::codex_process_pool::CodexProcessPool::global()
+            .has_entry(plan.owner_key.as_deref().expect("plan key"))
+    );
+    Ok(())
+}
+
+fn rate_limit_error() -> anyhow::Error {
+    anyhow!(
+        "{}",
+        json!({
+            "error": {
+                "type": "rate_limit_reached",
+                "message": "limit reached"
+            }
+        })
+    )
+}
+
+#[tokio::test]
+async fn plan_auxiliary_mid_turn_rate_limit_cancels_sibling_and_resume_skips_both() -> Result<()> {
+    struct MidTurnAdapter {
+        calls: Mutex<Vec<String>>,
+        labeling_started: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for MidTurnAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            self.calls.lock().unwrap().push(request.step_id.clone());
+            match request.step_id.as_str() {
+                "plan" => Ok(aux_text_response("# Plan")),
+                "plan_difficulty" => {
+                    self.labeling_started.notified().await;
+                    Err(rate_limit_error())
+                }
+                "plan_labeling" => {
+                    self.labeling_started.notify_one();
+                    request
+                        .execution
+                        .control
+                        .cancellation_token
+                        .cancelled()
+                        .await;
+                    bail!("aborted by user")
+                }
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    write_aux_label_config(&target)?;
+    let adapter = Arc::new(MidTurnAdapter {
+        calls: Mutex::new(Vec::new()),
+        labeling_started: Arc::new(tokio::sync::Notify::new()),
+    });
+    let runner = aux_test_runner(adapter.clone());
+    let stopped = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "mid-turn rate limit"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )
+        .await?;
+    assert_eq!(stopped.status, TaskStatus::Stopped);
+    let store = ArtifactStore::open(&target, stopped.task_id)?;
+    let metadata = store.read_metadata()?;
+    assert_eq!(metadata.step("plan").unwrap().status, StepStatus::Blocked);
+    let execution = metadata.latest_step_execution("plan").unwrap();
+    assert_eq!(
+        execution.difficulty,
+        Some(crate::artifacts::PlanClassification::Submitted),
+        "rate-limited classification stays Submitted"
+    );
+    assert_eq!(
+        execution.labeling,
+        Some(crate::artifacts::PlanLabeling::Submitted),
+        "cancelled sibling stays Submitted so resume never resends it"
+    );
+    assert!(metadata.labels.is_empty());
+    let classification = execution
+        .transcripts
+        .iter()
+        .find(|t| {
+            matches!(
+                t.request,
+                crate::artifacts::TranscriptRequest::Classification { .. }
+            )
+        })
+        .expect("classification transcript");
+    assert_eq!(
+        classification.status,
+        crate::artifacts::TranscriptStatus::Failed
+    );
+    let labeling = execution
+        .transcripts
+        .iter()
+        .find(|t| {
+            matches!(
+                t.request,
+                crate::artifacts::TranscriptRequest::Labeling { .. }
+            )
+        })
+        .expect("labeling transcript");
+    assert_eq!(
+        labeling.status,
+        crate::artifacts::TranscriptStatus::Cancelled
+    );
+
+    adapter.calls.lock().unwrap().clear();
+    let resumed = runner.resume(&target, stopped.task_id).await?;
+    assert_eq!(resumed.status, TaskStatus::WaitingForUser);
+    assert!(
+        adapter.calls.lock().unwrap().is_empty(),
+        "interrupted Submitted requests must not be resent: {:?}",
+        adapter.calls.lock().unwrap()
+    );
+    let metadata = store.read_metadata()?;
+    let execution = metadata.latest_step_execution("plan").unwrap();
+    assert!(matches!(
+        execution.difficulty,
+        Some(crate::artifacts::PlanClassification::Skipped { .. })
+    ));
+    assert!(matches!(
+        execution.labeling,
+        Some(crate::artifacts::PlanLabeling::Skipped { .. })
+    ));
+    let warnings = &metadata.step("plan").unwrap().warnings;
+    assert!(
+        warnings.iter().any(|w| w.contains("interrupted")),
+        "{warnings:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_auxiliary_completed_labeling_preserved_when_classification_rate_limited() -> Result<()>
+{
+    struct PreservedAdapter {
+        target: Utf8PathBuf,
+        task_id: Mutex<Option<Uuid>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for PreservedAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            match request.step_id.as_str() {
+                "plan" => Ok(aux_text_response("# Plan")),
+                "plan_labeling" => scripted_json_response(json!({"labels": ["feature"]})),
+                "plan_difficulty" => {
+                    let task_id = self
+                        .task_id
+                        .lock()
+                        .unwrap()
+                        .expect("task id recorded before start");
+                    let store = ArtifactStore::open(&self.target, task_id)?;
+                    // Wait until labeling has durably published its labels to disk
+                    // before triggering the classification rate limit.
+                    for _ in 0..1000 {
+                        if store.read_metadata()?.labels == ["Feature".to_owned()] {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert_eq!(
+                        store.read_metadata()?.labels,
+                        vec!["Feature".to_owned()],
+                        "labeling must publish before classification fails"
+                    );
+                    Err(rate_limit_error())
+                }
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    write_aux_label_config(&target)?;
+    let adapter = Arc::new(PreservedAdapter {
+        target: target.clone(),
+        task_id: Mutex::new(None),
+    });
+    let runner = aux_test_runner(adapter.clone());
+    let prepared = runner.prepare_start_with_options(
+        "plan_implement_review",
+        workflow_input(&target, "completed sibling"),
+        1,
+        TaskOptions::default()
+            .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+    )?;
+    *adapter.task_id.lock().unwrap() = Some(prepared.task_id);
+    let stopped = runner
+        .start_prepared(&target, prepared.task_id, TaskControl::default())
+        .await?;
+    assert_eq!(stopped.status, TaskStatus::Stopped);
+    let store = ArtifactStore::open(&target, stopped.task_id)?;
+    let metadata = store.read_metadata()?;
+    assert_eq!(
+        metadata.labels,
+        vec!["Feature".to_owned()],
+        "labels published before the sibling hard stop must survive"
+    );
+    let execution = metadata.latest_step_execution("plan").unwrap();
+    assert_eq!(
+        execution.labeling,
+        Some(crate::artifacts::PlanLabeling::Labeled {
+            labels: vec!["Feature".to_owned()]
+        })
+    );
+    assert_eq!(
+        execution.difficulty,
+        Some(crate::artifacts::PlanClassification::Submitted)
+    );
+
+    let resumed = runner.resume(&target, stopped.task_id).await?;
+    assert_eq!(resumed.status, TaskStatus::WaitingForUser);
+    let metadata = store.read_metadata()?;
+    assert_eq!(metadata.labels, vec!["Feature".to_owned()]);
+    assert!(matches!(
+        metadata.latest_step_execution("plan").unwrap().difficulty,
+        Some(crate::artifacts::PlanClassification::Skipped { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_auxiliary_external_cancel_settles_both_transcripts() -> Result<()> {
+    struct WaitAdapter {
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for WaitAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            self.calls.lock().unwrap().push(request.step_id.clone());
+            match request.step_id.as_str() {
+                "plan" => Ok(aux_text_response("# Plan")),
+                "plan_difficulty" | "plan_labeling" => {
+                    request
+                        .execution
+                        .control
+                        .cancellation_token
+                        .cancelled()
+                        .await;
+                    bail!("aborted by user")
+                }
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    write_aux_label_config(&target)?;
+    let adapter = Arc::new(WaitAdapter {
+        calls: Mutex::new(Vec::new()),
+    });
+    let runner = Arc::new(aux_test_runner(adapter.clone()));
+    let token = tokio_util::sync::CancellationToken::new();
+    let control = TaskControl {
+        cancellation_token: token.clone(),
+        ..Default::default()
+    };
+    let spawned_target = target.clone();
+    let handle = tokio::spawn(async move {
+        runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&spawned_target, "external cancel"),
+                1,
+                control,
+                TaskOptions::default()
+                    .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+            )
+            .await
+    });
+    // Wait until both auxiliary requests are in flight.
+    for _ in 0..1000 {
+        {
+            let calls = adapter.calls.lock().unwrap();
+            if calls.iter().any(|c| c == "plan_difficulty")
+                && calls.iter().any(|c| c == "plan_labeling")
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    token.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(20), handle).await;
+    let result = result
+        .expect("cancelled run must settle")
+        .expect("task handle");
+    match &result {
+        Ok(outcome) => assert_ne!(outcome.status, TaskStatus::Completed),
+        Err(error) => assert!(
+            format!("{error:#}").contains("cancelled"),
+            "unexpected cancellation error: {error:#}"
+        ),
+    }
+    let task_id = match &result {
+        Ok(outcome) => outcome.task_id,
+        Err(_) => {
+            // Recover the task id from the single task directory.
+            let tasks = fs::read_dir(forgra_root(&target).join("tasks"))?
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().to_string_lossy().parse::<Uuid>().ok())
+                .collect::<Vec<_>>();
+            assert_eq!(tasks.len(), 1, "expected one task: {tasks:?}");
+            tasks[0]
+        }
+    };
+    let store = ArtifactStore::open(&target, task_id)?;
+    let metadata = store.read_metadata()?;
+    let execution = metadata.latest_step_execution("plan").unwrap();
+    assert_eq!(
+        execution.difficulty,
+        Some(crate::artifacts::PlanClassification::Submitted)
+    );
+    assert_eq!(
+        execution.labeling,
+        Some(crate::artifacts::PlanLabeling::Submitted)
+    );
+    for request_kind in ["classification", "labeling"] {
+        let transcript = execution
+            .transcripts
+            .iter()
+            .find(|t| {
+                matches!(
+                    (request_kind, t.request),
+                    (
+                        "classification",
+                        crate::artifacts::TranscriptRequest::Classification { .. }
+                    ) | (
+                        "labeling",
+                        crate::artifacts::TranscriptRequest::Labeling { .. }
+                    )
+                )
+            })
+            .expect("auxiliary transcript");
+        assert_eq!(
+            transcript.status,
+            crate::artifacts::TranscriptStatus::Cancelled,
+            "{request_kind} transcript must close Cancelled"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_auxiliary_read_only_violation_cancels_sibling_and_restores_once() -> Result<()> {
+    struct ViolatingAdapter {
+        calls: Mutex<Vec<String>>,
+        plan_cwd: Mutex<Option<String>>,
+        labeling_started: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for ViolatingAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            self.calls.lock().unwrap().push(request.step_id.clone());
+            match request.step_id.as_str() {
+                "plan" => {
+                    *self.plan_cwd.lock().unwrap() = Some(request.cwd.to_string());
+                    Ok(aux_text_response("# Plan"))
+                }
+                "plan_difficulty" => {
+                    self.labeling_started.notified().await;
+                    // Mutate the real task worktree (git top-level of the
+                    // Plan process cwd), then return a valid score.
+                    let cwd = self
+                        .plan_cwd
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("plan cwd recorded");
+                    let top = std::process::Command::new("git")
+                        .args(["-C", &cwd, "rev-parse", "--show-toplevel"])
+                        .output()?;
+                    assert!(top.status.success(), "git top-level failed");
+                    let root = String::from_utf8_lossy(&top.stdout).trim().to_owned();
+                    fs::write(Utf8Path::new(&root).join("violating.txt"), "bad")?;
+                    scripted_json_response(difficulty_response("medium", "Edit a file. Verify it."))
+                }
+                "plan_labeling" => {
+                    self.labeling_started.notify_one();
+                    request
+                        .execution
+                        .control
+                        .cancellation_token
+                        .cancelled()
+                        .await;
+                    bail!("aborted by user")
+                }
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    write_aux_label_config(&target)?;
+    let adapter = Arc::new(ViolatingAdapter {
+        calls: Mutex::new(Vec::new()),
+        plan_cwd: Mutex::new(None),
+        labeling_started: Arc::new(tokio::sync::Notify::new()),
+    });
+    let runner = aux_test_runner(adapter.clone());
+    let outcome = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "ro violation"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::Stopped);
+    let store = ArtifactStore::open(&target, outcome.task_id)?;
+    let metadata = store.read_metadata()?;
+    assert_eq!(metadata.step("plan").unwrap().status, StepStatus::Failed);
+    let execution = metadata.latest_step_execution("plan").unwrap();
+    assert_eq!(
+        execution.difficulty, None,
+        "violating classification must be cleared for a fresh execution"
+    );
+    assert_eq!(
+        execution.labeling,
+        Some(crate::artifacts::PlanLabeling::Submitted),
+        "cancelled sibling stays Submitted"
+    );
+    assert!(
+        metadata.labels.is_empty(),
+        "violating run must not apply labels"
+    );
+    let labeling = execution
+        .transcripts
+        .iter()
+        .find(|t| {
+            matches!(
+                t.request,
+                crate::artifacts::TranscriptRequest::Labeling { .. }
+            )
+        })
+        .expect("labeling transcript");
+    assert_eq!(
+        labeling.status,
+        crate::artifacts::TranscriptStatus::Cancelled
+    );
+    // Worktree restored once: the violating file is gone from the top-level.
+    let cwd = adapter.plan_cwd.lock().unwrap().clone().expect("plan cwd");
+    let top = std::process::Command::new("git")
+        .args(["-C", &cwd, "rev-parse", "--show-toplevel"])
+        .output()?;
+    let root = String::from_utf8_lossy(&top.stdout).trim().to_owned();
+    assert!(
+        !Utf8Path::new(&root).join("violating.txt").exists(),
+        "baseline must be restored"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_auxiliary_progress_events_are_suppressed() -> Result<()> {
+    struct ProgressAdapter;
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for ProgressAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            match request.step_id.as_str() {
+                "plan" => Ok(aux_text_response("# Plan")),
+                "plan_difficulty" | "plan_labeling" => {
+                    if let Some(sender) = &request.execution.output.event_sender {
+                        let _ = sender.send(HarnessStreamEvent::Progress {
+                            step_id: request.step_id.clone(),
+                            update: crate::agent_progress::Update::Reset,
+                        });
+                    }
+                    if request.step_id == "plan_difficulty" {
+                        scripted_json_response(difficulty_response(
+                            "medium",
+                            "Edit a file. Verify it.",
+                        ))
+                    } else {
+                        scripted_json_response(json!({"labels": ["feature"]}))
+                    }
+                }
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    write_aux_label_config(&target)?;
+    let runner = aux_test_runner(Arc::new(ProgressAdapter));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let control = TaskControl {
+        event_sender: Some(sender),
+        ..Default::default()
+    };
+    let outcome = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "progress suppression"),
+            1,
+            control,
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    let mut progress_events = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        if let TaskEvent::Harness(HarnessStreamEvent::Progress { step_id, .. }) = event {
+            progress_events.push(step_id);
+        }
+    }
+    assert!(
+        progress_events.is_empty(),
+        "auxiliary Progress must be suppressed, got: {progress_events:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_labeling_publishes_immediately_while_classification_repairs() -> Result<()> {
+    struct GatedRepairAdapter {
+        difficulty_calls: Mutex<usize>,
+        repair_started: Arc<std::sync::atomic::AtomicBool>,
+        release: Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for GatedRepairAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            match request.step_id.as_str() {
+                "plan" => Ok(aux_text_response("# Plan")),
+                "plan_labeling" => scripted_json_response(json!({"labels": ["feature"]})),
+                "plan_difficulty" => {
+                    let count = {
+                        let mut guard = self.difficulty_calls.lock().unwrap();
+                        *guard += 1;
+                        *guard
+                    };
+                    if count == 1 {
+                        scripted_json_response(json!({"bogus": 1}))
+                    } else {
+                        self.repair_started
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        while !self.release.load(std::sync::atomic::Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        scripted_json_response(difficulty_response(
+                            "medium",
+                            "Edit a file. Verify it.",
+                        ))
+                    }
+                }
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    write_aux_label_config(&target)?;
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let repair_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let adapter = Arc::new(GatedRepairAdapter {
+        difficulty_calls: Mutex::new(0),
+        repair_started: repair_started.clone(),
+        release: release.clone(),
+    });
+    let runner = Arc::new(aux_test_runner(adapter));
+    let prepared = runner.prepare_start_with_options(
+        "plan_implement_review",
+        workflow_input(&target, "immediate labels"),
+        1,
+        TaskOptions::default()
+            .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+    )?;
+    let task_id = prepared.task_id;
+    let spawned_target = target.clone();
+    let handle = tokio::spawn(async move {
+        runner
+            .start_prepared(&spawned_target, task_id, TaskControl::default())
+            .await
+    });
+    let store = ArtifactStore::open(&target, task_id)?;
+    let mut observed_before_release = false;
+    for _ in 0..1000 {
+        if store.read_metadata()?.labels == ["Feature".to_owned()]
+            && repair_started.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            observed_before_release = !release.load(std::sync::atomic::Ordering::SeqCst);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        observed_before_release,
+        "labels must be visible from disk while classification repair is still gated"
+    );
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    let outcome = tokio::time::timeout(Duration::from_secs(20), handle)
+        .await
+        .expect("gated run must settle")??;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    let metadata = store.read_metadata()?;
+    assert_eq!(metadata.labels, vec!["Feature".to_owned()]);
+    assert!(matches!(
+        metadata.latest_step_execution("plan").unwrap().difficulty,
+        Some(crate::artifacts::PlanClassification::Scored(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_labeling_concurrent_user_edit_wins_over_published_labels() -> Result<()> {
+    struct UserEditAdapter {
+        target: Utf8PathBuf,
+        task_id: Mutex<Option<Uuid>>,
+        difficulty_calls: Mutex<usize>,
+    }
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for UserEditAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            match request.step_id.as_str() {
+                "plan" => Ok(aux_text_response("# Plan")),
+                "plan_labeling" => {
+                    let task_id = self
+                        .task_id
+                        .lock()
+                        .unwrap()
+                        .expect("task id recorded before start");
+                    let store = ArtifactStore::open(&self.target, task_id)?;
+                    store.update_labels(|labels| {
+                        labels.push("user-label".to_owned());
+                        Ok(())
+                    })?;
+                    scripted_json_response(json!({"labels": ["feature"]}))
+                }
+                "plan_difficulty" => {
+                    let count = {
+                        let mut guard = self.difficulty_calls.lock().unwrap();
+                        *guard += 1;
+                        *guard
+                    };
+                    if count == 1 {
+                        scripted_json_response(json!({"bogus": 1}))
+                    } else {
+                        scripted_json_response(difficulty_response(
+                            "medium",
+                            "Edit a file. Verify it.",
+                        ))
+                    }
+                }
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    write_aux_label_config(&target)?;
+    let adapter = Arc::new(UserEditAdapter {
+        target: target.clone(),
+        task_id: Mutex::new(None),
+        difficulty_calls: Mutex::new(0),
+    });
+    let runner = aux_test_runner(adapter.clone());
+    let prepared = runner.prepare_start_with_options(
+        "plan_implement_review",
+        workflow_input(&target, "user edit wins"),
+        1,
+        TaskOptions::default()
+            .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+    )?;
+    *adapter.task_id.lock().unwrap() = Some(prepared.task_id);
+    let outcome = runner
+        .start_prepared(&target, prepared.task_id, TaskControl::default())
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    let store = ArtifactStore::open(&target, prepared.task_id)?;
+    let metadata = store.read_metadata()?;
+    assert_eq!(
+        metadata.labels,
+        vec!["user-label".to_owned()],
+        "concurrent user labels must win over the automatic publication"
+    );
+    let execution = metadata.latest_step_execution("plan").unwrap();
+    assert_eq!(
+        execution.labeling,
+        Some(crate::artifacts::PlanLabeling::Skipped { warning: None })
+    );
+    assert!(matches!(
+        execution.difficulty,
+        Some(crate::artifacts::PlanClassification::Scored(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_auxiliary_mixed_provider_preflight_rate_limit_blocks_both_until_resume() -> Result<()>
+{
+    struct MixedRateLimitReader {
+        block_labeling: Arc<std::sync::atomic::AtomicBool>,
+        calls: Mutex<Vec<(String, HarnessKind)>>,
+    }
+    #[async_trait::async_trait]
+    impl ProviderRateLimitReader for MixedRateLimitReader {
+        async fn check(&self, request: ProviderRateLimitRequest) -> ProviderRateLimitCheck {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((request.step_id.clone(), request.harness));
+            if request.step_id == "plan_labeling"
+                && self
+                    .block_labeling
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return ProviderRateLimitCheck::Reached(ProviderRateLimitDetails {
+                    provider: request.harness,
+                    explicit_reached: true,
+                    reset_credits: Default::default(),
+                    windows: Vec::new(),
+                    detail: Some("antigravity quota reached".into()),
+                });
+            }
+            ProviderRateLimitCheck::Available(ProviderRateLimitDetails {
+                provider: request.harness,
+                explicit_reached: false,
+                reset_credits: Default::default(),
+                windows: Vec::new(),
+                detail: None,
+            })
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    write_aux_label_config(&target)?;
+    crate::harness_config::update_role_profile(&target, HarnessRole::Labeling, |profile| {
+        profile.harness = HarnessKind::Antigravity;
+        profile.model = Some("gemini-3-flash".to_owned());
+        profile.effort = None;
+    })?;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    struct MixedBarrierAdapter {
+        barrier: Arc<tokio::sync::Barrier>,
+        calls: Mutex<Vec<(String, HarnessKind)>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for MixedBarrierAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((request.step_id.clone(), request.harness));
+            match request.step_id.as_str() {
+                "plan" => Ok(aux_text_response("# Plan")),
+                "plan_difficulty" => {
+                    tokio::time::timeout(Duration::from_secs(15), self.barrier.wait())
+                        .await
+                        .map_err(|_| anyhow!("mixed-provider auxiliaries did not overlap"))?;
+                    scripted_json_response(difficulty_response("medium", "Edit a file. Verify it."))
+                }
+                "plan_labeling" => {
+                    tokio::time::timeout(Duration::from_secs(15), self.barrier.wait())
+                        .await
+                        .map_err(|_| anyhow!("mixed-provider auxiliaries did not overlap"))?;
+                    scripted_json_response(json!({"labels": ["feature"]}))
+                }
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let adapter = Arc::new(MixedBarrierAdapter {
+        barrier,
+        calls: Mutex::new(Vec::new()),
+    });
+    let block_labeling = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reader = Arc::new(MixedRateLimitReader {
+        block_labeling: block_labeling.clone(),
+        calls: Mutex::new(Vec::new()),
+    });
+    let runner = aux_test_runner(adapter.clone()).with_rate_limit_reader(reader.clone());
+    let stopped = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "mixed preflight"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )
+        .await?;
+    assert_eq!(stopped.status, TaskStatus::Stopped);
+    assert_eq!(
+        adapter
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<Vec<_>>(),
+        ["plan"],
+        "neither auxiliary may be submitted when labeling pre-flight fails"
+    );
+    let checks = reader.calls.lock().unwrap().clone();
+    assert!(
+        checks.contains(&("plan_difficulty".into(), HarnessKind::Codex)),
+        "{checks:?}"
+    );
+    assert!(
+        checks.contains(&("plan_labeling".into(), HarnessKind::Antigravity)),
+        "{checks:?}"
+    );
+    let store = ArtifactStore::open(&target, stopped.task_id)?;
+    let metadata = store.read_metadata()?;
+    let execution = metadata.latest_step_execution("plan").unwrap();
+    assert_eq!(
+        execution.difficulty,
+        Some(crate::artifacts::PlanClassification::Pending)
+    );
+    assert_eq!(
+        execution.labeling,
+        Some(crate::artifacts::PlanLabeling::Pending)
+    );
+
+    block_labeling.store(false, std::sync::atomic::Ordering::SeqCst);
+    let resumed = runner.resume(&target, stopped.task_id).await?;
+    assert_eq!(resumed.status, TaskStatus::WaitingForUser);
+    let metadata = store.read_metadata()?;
+    assert!(matches!(
+        metadata.latest_step_execution("plan").unwrap().difficulty,
+        Some(crate::artifacts::PlanClassification::Scored(_))
+    ));
+    assert_eq!(metadata.labels, vec!["Feature".to_owned()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_auxiliary_partial_and_interrupted_resume_matrix_and_imported_plan() -> Result<()> {
+    // Helper to prepare a stopped task whose plan.md is saved on disk with custom
+    // auxiliary states for partial/interrupted resume testing.
+    let prepare_partial = |target: &Utf8Path,
+                           difficulty: Option<crate::artifacts::PlanClassification>,
+                           labeling: Option<crate::artifacts::PlanLabeling>,
+                           running_transcripts: bool|
+     -> Result<(Uuid, ArtifactStore)> {
+        write_aux_label_config(target)?;
+        let runner = aux_test_runner(Arc::new(FakeHarnessAdapter::default()));
+        let prepared = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(target, "partial resume"),
+            1,
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )?;
+        let store = ArtifactStore::open(target, prepared.task_id)?;
+        let mut metadata = store.read_metadata()?;
+        metadata.step_mut("plan")?.attempts = 1;
+        metadata.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+        let artifact = store.write_markdown_artifact("plan", "# Saved Plan\n\nDo it.")?;
+        metadata.update_step("plan", |step| {
+            step.status = StepStatus::Blocked;
+            step.artifact = Some(artifact);
+        })?;
+        let execution = metadata
+            .step_executions
+            .iter_mut()
+            .rev()
+            .find(|e| e.step_id == "plan")
+            .unwrap();
+        execution.difficulty = difficulty;
+        execution.labeling = labeling;
+        if running_transcripts {
+            execution
+                .transcripts
+                .push(crate::artifacts::AuxiliaryTranscript {
+                    request: crate::artifacts::TranscriptRequest::classification(2),
+                    status: crate::artifacts::TranscriptStatus::Running,
+                });
+            execution
+                .transcripts
+                .push(crate::artifacts::AuxiliaryTranscript {
+                    request: crate::artifacts::TranscriptRequest::labeling(3),
+                    status: crate::artifacts::TranscriptStatus::Running,
+                });
+        }
+        store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
+        Ok((prepared.task_id, store))
+    };
+
+    // Case A: difficulty = Scored + labeling = Pending -> only labeling runs.
+    {
+        let (_temp, target) = temp_git_repo();
+        let scored = crate::artifacts::Assessment::parse(&difficulty_response(
+            "medium",
+            "Edit a file. Verify it.",
+        ))
+        .unwrap();
+        let (task_id, store) = prepare_partial(
+            &target,
+            Some(scored),
+            Some(crate::artifacts::PlanLabeling::Pending),
+            false,
+        )?;
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "plan_labeling".into(),
+            vec![FakeAction::json(json!({"labels": ["feature"]}))],
+        )]));
+        let runner = aux_test_runner(fake.clone());
+        let outcome = runner.resume(&target, task_id).await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        assert_eq!(fake.calls(), ["plan_labeling"]);
+        let metadata = store.read_metadata()?;
+        assert_eq!(metadata.labels, vec!["Feature".to_owned()]);
+    }
+
+    // Case B: difficulty = Pending + labeling = Labeled -> only classification runs.
+    {
+        let (_temp, target) = temp_git_repo();
+        let (task_id, store) = prepare_partial(
+            &target,
+            Some(crate::artifacts::PlanClassification::Pending),
+            Some(crate::artifacts::PlanLabeling::Labeled {
+                labels: vec!["Feature".to_owned()],
+            }),
+            false,
+        )?;
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "medium",
+                "Edit a file. Verify it.",
+            ))],
+        )]));
+        let runner = aux_test_runner(fake.clone());
+        let outcome = runner.resume(&target, task_id).await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        assert_eq!(fake.calls(), ["plan_difficulty"]);
+        let metadata = store.read_metadata()?;
+        assert!(matches!(
+            metadata.latest_step_execution("plan").unwrap().difficulty,
+            Some(crate::artifacts::PlanClassification::Scored(_))
+        ));
+    }
+
+    // Case C: difficulty = Submitted + labeling = Submitted -> both transition to
+    // Skipped with Interrupted transcripts without invoking the adapter.
+    {
+        let (_temp, target) = temp_git_repo();
+        let (task_id, store) = prepare_partial(
+            &target,
+            Some(crate::artifacts::PlanClassification::Submitted),
+            Some(crate::artifacts::PlanLabeling::Submitted),
+            true,
+        )?;
+        let fake = Arc::new(FakeHarnessAdapter::default());
+        let runner = aux_test_runner(fake.clone());
+        let outcome = runner.resume(&target, task_id).await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        assert!(
+            fake.calls().is_empty(),
+            "interrupted submissions must not invoke adapter: {:?}",
+            fake.calls()
+        );
+        let metadata = store.read_metadata()?;
+        let execution = metadata.latest_step_execution("plan").unwrap();
+        assert!(matches!(
+            execution.difficulty,
+            Some(crate::artifacts::PlanClassification::Skipped { .. })
+        ));
+        assert!(matches!(
+            execution.labeling,
+            Some(crate::artifacts::PlanLabeling::Skipped { .. })
+        ));
+        assert!(
+            execution
+                .transcripts
+                .iter()
+                .all(|t| { t.status == crate::artifacts::TranscriptStatus::Interrupted })
+        );
+        let warnings = &metadata.step("plan").unwrap().warnings;
+        let class_at = warnings
+            .iter()
+            .position(|w| w.contains("Difficulty unavailable because submission was interrupted."))
+            .expect("classification interruption warning");
+        let label_at = warnings
+            .iter()
+            .position(|w| w.contains("Task labels unavailable because submission was interrupted."))
+            .expect("labeling interruption warning");
+        assert!(class_at < label_at, "{warnings:?}");
+    }
+
+    // Case D: Imported interactive Plan with both required -> runs both concurrently.
+    {
+        struct ImportedBarrierAdapter {
+            barrier: Arc<tokio::sync::Barrier>,
+            calls: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::harness_adapters::HarnessAdapter for ImportedBarrierAdapter {
+            async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+                self.calls.lock().unwrap().push(request.step_id.clone());
+                match request.step_id.as_str() {
+                    "plan_difficulty" => {
+                        tokio::time::timeout(Duration::from_secs(15), self.barrier.wait())
+                            .await
+                            .map_err(|_| anyhow!("imported plan auxiliaries did not overlap"))?;
+                        scripted_json_response(difficulty_response(
+                            "medium",
+                            "Edit a file. Verify it.",
+                        ))
+                    }
+                    "plan_labeling" => {
+                        tokio::time::timeout(Duration::from_secs(15), self.barrier.wait())
+                            .await
+                            .map_err(|_| anyhow!("imported plan auxiliaries did not overlap"))?;
+                        scripted_json_response(json!({"labels": ["feature"]}))
+                    }
+                    other => bail!("unexpected step {other}"),
+                }
+            }
+        }
+
+        let (_temp, target) = temp_git_repo();
+        write_aux_label_config(&target)?;
+        let adapter = Arc::new(ImportedBarrierAdapter {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            calls: Mutex::new(Vec::new()),
+        });
+        let runner = aux_test_runner(adapter.clone());
+        let transcript = crate::artifacts::encode_transcript_event(
+            &crate::artifacts::TranscriptEvent::agent("Imported plan"),
+        )?;
+        let id = runner.prepare_interactive_plan(
+            &target,
+            workflow_input(&target, "imported concurrent aux"),
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+            InteractivePlan {
+                plan: "## Imported plan\n- implement it".into(),
+                transcript,
+                source: json!({}),
+                attachments: Vec::new(),
+            },
+        )?;
+        let outcome = runner
+            .start_prepared(&target, id, TaskControl::default())
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        let calls = adapter.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls.iter().any(|c| c == "plan_difficulty"));
+        assert!(calls.iter().any(|c| c == "plan_labeling"));
+        let store = ArtifactStore::open(&target, id)?;
+        let metadata = store.read_metadata()?;
+        assert!(matches!(
+            metadata.latest_step_execution("plan").unwrap().difficulty,
+            Some(crate::artifacts::PlanClassification::Scored(_))
+        ));
+        assert_eq!(metadata.labels, vec!["Feature".to_owned()]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_auxiliary_labeling_read_only_violation_cancels_classification_and_never_applies_labels()
+-> Result<()> {
+    struct LabelingViolatingAdapter {
+        plan_cwd: Mutex<Option<String>>,
+        classification_started: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl crate::harness_adapters::HarnessAdapter for LabelingViolatingAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            match request.step_id.as_str() {
+                "plan" => {
+                    *self.plan_cwd.lock().unwrap() = Some(request.cwd.to_string());
+                    Ok(aux_text_response("# Plan"))
+                }
+                "plan_difficulty" => {
+                    self.classification_started.notify_one();
+                    request
+                        .execution
+                        .control
+                        .cancellation_token
+                        .cancelled()
+                        .await;
+                    bail!("aborted by user")
+                }
+                "plan_labeling" => {
+                    self.classification_started.notified().await;
+                    let cwd = self
+                        .plan_cwd
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("plan cwd recorded");
+                    let top = std::process::Command::new("git")
+                        .args(["-C", &cwd, "rev-parse", "--show-toplevel"])
+                        .output()?;
+                    assert!(top.status.success(), "git top-level failed");
+                    let root = String::from_utf8_lossy(&top.stdout).trim().to_owned();
+                    fs::write(Utf8Path::new(&root).join("label-violating.txt"), "bad")?;
+                    scripted_json_response(json!({"labels": ["feature"]}))
+                }
+                other => bail!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let (_temp, target) = temp_git_repo();
+    write_aux_label_config(&target)?;
+    let adapter = Arc::new(LabelingViolatingAdapter {
+        plan_cwd: Mutex::new(None),
+        classification_started: Arc::new(tokio::sync::Notify::new()),
+    });
+    let runner = aux_test_runner(adapter.clone());
+    let outcome = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "labeling ro violation"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::Stopped);
+    let store = ArtifactStore::open(&target, outcome.task_id)?;
+    let metadata = store.read_metadata()?;
+    assert_eq!(metadata.step("plan").unwrap().status, StepStatus::Failed);
+    let execution = metadata.latest_step_execution("plan").unwrap();
+    assert_eq!(
+        execution.labeling, None,
+        "violating labeling must be cleared for a fresh execution"
+    );
+    assert!(
+        metadata.labels.is_empty(),
+        "violating labeling must never apply labels"
+    );
+    assert_eq!(
+        execution.difficulty,
+        Some(crate::artifacts::PlanClassification::Submitted),
+        "cancelled classification sibling stays Submitted"
+    );
+    let classification = execution
+        .transcripts
+        .iter()
+        .find(|t| {
+            matches!(
+                t.request,
+                crate::artifacts::TranscriptRequest::Classification { .. }
+            )
+        })
+        .expect("classification transcript");
+    assert_eq!(
+        classification.status,
+        crate::artifacts::TranscriptStatus::Cancelled
+    );
+    let cwd = adapter.plan_cwd.lock().unwrap().clone().expect("plan cwd");
+    let top = std::process::Command::new("git")
+        .args(["-C", &cwd, "rev-parse", "--show-toplevel"])
+        .output()?;
+    let root = String::from_utf8_lossy(&top.stdout).trim().to_owned();
+    assert!(
+        !Utf8Path::new(&root).join("label-violating.txt").exists(),
+        "baseline must be restored"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_auxiliary_end_to_end_rate_limit_aggregation_and_question_event_closes_audit()
+-> Result<()> {
+    // Part A: overlapping RateLimit events across both concurrent auxiliary
+    // requests stay active until the last rate-limited branch finishes.
+    {
+        let t1 = std::time::Instant::now();
+        let t2 = t1 + Duration::from_secs(2);
+        struct RateLimitStreamAdapter {
+            t1: std::time::Instant,
+            t2: std::time::Instant,
+            both_limited: Arc<tokio::sync::Barrier>,
+            difficulty_cleared: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl crate::harness_adapters::HarnessAdapter for RateLimitStreamAdapter {
+            async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+                let sender = request.execution.output.event_sender.clone();
+                match request.step_id.as_str() {
+                    "plan" => Ok(aux_text_response("# Plan")),
+                    "plan_difficulty" => {
+                        if let Some(sender) = &sender {
+                            let _ = sender.send(HarnessStreamEvent::RateLimit {
+                                step_id: request.step_id.clone(),
+                                started_at: Some(self.t1),
+                            });
+                        }
+                        self.both_limited.wait().await;
+                        // Give the runner loop a chance to process both Some events.
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        if let Some(sender) = &sender {
+                            let _ = sender.send(HarnessStreamEvent::RateLimit {
+                                step_id: request.step_id.clone(),
+                                started_at: None,
+                            });
+                        }
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        self.difficulty_cleared.notify_one();
+                        scripted_json_response(difficulty_response(
+                            "medium",
+                            "Edit a file. Verify it.",
+                        ))
+                    }
+                    "plan_labeling" => {
+                        if let Some(sender) = &sender {
+                            let _ = sender.send(HarnessStreamEvent::RateLimit {
+                                step_id: request.step_id.clone(),
+                                started_at: Some(self.t2),
+                            });
+                        }
+                        self.both_limited.wait().await;
+                        self.difficulty_cleared.notified().await;
+                        // Exit without sending RateLimit(None) explicitly;
+                        // clear_rate_limit must clear the banner on completion.
+                        scripted_json_response(json!({"labels": ["feature"]}))
+                    }
+                    other => bail!("unexpected step {other}"),
+                }
+            }
+        }
+
+        let (_temp, target) = temp_git_repo();
+        write_aux_label_config(&target)?;
+        let runner = aux_test_runner(Arc::new(RateLimitStreamAdapter {
+            t1,
+            t2,
+            both_limited: Arc::new(tokio::sync::Barrier::new(2)),
+            difficulty_cleared: Arc::new(tokio::sync::Notify::new()),
+        }));
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let control = TaskControl {
+            event_sender: Some(sender),
+            ..Default::default()
+        };
+        let outcome = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "e2e rate limit aggregation"),
+                1,
+                control,
+                TaskOptions::default()
+                    .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+            )
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        let mut emitted = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            if let TaskEvent::Harness(HarnessStreamEvent::RateLimit {
+                step_id,
+                started_at,
+            }) = event
+            {
+                assert_eq!(step_id, "plan");
+                emitted.push(started_at);
+            }
+        }
+        assert!(
+            emitted.contains(&Some(t1)),
+            "earliest rate-limit start must be forwarded: {emitted:?}"
+        );
+        assert!(
+            emitted.contains(&Some(t2)),
+            "banner must transition to remaining labeling rate limit rather than clearing early: {emitted:?}"
+        );
+        assert_eq!(
+            emitted.last().copied(),
+            Some(None),
+            "banner must clear once both branches finish: {emitted:?}"
+        );
+        assert_eq!(
+            emitted.iter().filter(|at| at.is_none()).count(),
+            1,
+            "banner must emit a single None clear after both branches clear: {emitted:?}"
+        );
+    }
+
+    // Part B: an unexpected UserQuestion stream event during an auxiliary
+    // request degrades cleanly AND closes its harness-invocations.json audit
+    // record as Failed (never leaving it stuck Running).
+    {
+        struct QuestionEventAdapter;
+        #[async_trait::async_trait]
+        impl crate::harness_adapters::HarnessAdapter for QuestionEventAdapter {
+            async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+                match request.step_id.as_str() {
+                    "plan" => Ok(aux_text_response("# Plan")),
+                    "plan_difficulty" => scripted_json_response(difficulty_response(
+                        "medium",
+                        "Edit a file. Verify it.",
+                    )),
+                    "plan_labeling" => {
+                        if let Some(sender) = &request.execution.output.event_sender {
+                            let _ = sender.send(HarnessStreamEvent::UserQuestion {
+                                step_id: request.step_id.clone(),
+                                batch: crate::harness_adapters::HarnessUserQuestion {
+                                    explain: None,
+                                    question: "Which label?".into(),
+                                    options: Vec::new(),
+                                    kind:
+                                        crate::harness_adapters::HarnessQuestionKind::Clarification,
+                                    restored_indices: Vec::new(),
+                                }
+                                .into(),
+                            });
+                        }
+                        // Yield so the runner observes the stream event before exit.
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        scripted_json_response(json!({"labels": ["feature"]}))
+                    }
+                    other => bail!("unexpected step {other}"),
+                }
+            }
+        }
+
+        let (_temp, target) = temp_git_repo();
+        write_aux_label_config(&target)?;
+        let runner = aux_test_runner(Arc::new(QuestionEventAdapter));
+        let outcome = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "question stream event closes audit"),
+                1,
+                TaskControl::default(),
+                TaskOptions::default()
+                    .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+            )
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        let store = ArtifactStore::open(&target, outcome.task_id)?;
+        let invocations = store.read_harness_invocations("plan")?;
+        let labeling_audit = invocations
+            .iter()
+            .find(|inv| inv.step_id == "plan_labeling")
+            .expect("labeling audit record");
+        assert_eq!(
+            labeling_audit.status,
+            crate::artifacts::HarnessInvocationStatus::Failed,
+            "event-aborted auxiliary invocation must close as Failed, not stay Running"
+        );
+        assert!(labeling_audit.completed_at.is_some());
+    }
+    Ok(())
+}

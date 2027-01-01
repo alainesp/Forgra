@@ -17,7 +17,6 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-#[cfg(test)]
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -2278,6 +2277,199 @@ fn git_command_output_text(output: &crate::git::GitCommandOutput) -> String {
     text
 }
 
+#[derive(Default)]
+struct RateLimitAggregation {
+    active: BTreeMap<u32, std::time::Instant>,
+    last_emitted: Option<std::time::Instant>,
+}
+
+impl RateLimitAggregation {
+    fn emit_if_changed(&mut self, control: &TaskControl) {
+        let aggregated = self.active.values().min().copied();
+        if self.last_emitted == aggregated {
+            return;
+        }
+        self.last_emitted = aggregated;
+        forward_harness_event(
+            control,
+            HarnessStreamEvent::RateLimit {
+                step_id: "plan".to_owned(),
+                started_at: aggregated,
+            },
+        );
+    }
+}
+
+/// Coordinates the concurrent Plan auxiliary requests (difficulty
+/// classification and automatic labeling) inside `finish_plan`.
+///
+/// All in-process `TaskMetadata`, `harness-invocations.json`
+/// read-modify-write cycles, shared read-only worktree inspections, and
+/// aggregated live rate-limit transitions go through this coordinator so
+/// parallel branches never race on `invocation_index` allocation,
+/// `.git/index.lock`, audit/metadata writes, or rate-limit banner order.
+/// Coordinator locks are plain `Mutex`es that are never held across `.await`.
+pub(super) struct PlanAuxiliaryCoordinator {
+    metadata: std::sync::Mutex<TaskMetadata>,
+    rate_limits: std::sync::Mutex<RateLimitAggregation>,
+    read_only_check_lock: std::sync::Mutex<()>,
+    pub(super) sibling_cancel: CancellationToken,
+}
+
+impl PlanAuxiliaryCoordinator {
+    pub(super) fn new(metadata: TaskMetadata, sibling_cancel: CancellationToken) -> Self {
+        Self {
+            metadata: std::sync::Mutex::new(metadata),
+            rate_limits: std::sync::Mutex::new(RateLimitAggregation::default()),
+            read_only_check_lock: std::sync::Mutex::new(()),
+            sibling_cancel,
+        }
+    }
+
+    pub(super) fn with_metadata<R>(
+        &self,
+        update: impl FnOnce(&mut TaskMetadata) -> Result<R>,
+    ) -> Result<R> {
+        let mut metadata = self.metadata.lock().expect("plan auxiliary metadata lock");
+        update(&mut metadata)
+    }
+
+    pub(super) fn into_metadata(self) -> TaskMetadata {
+        self.metadata
+            .into_inner()
+            .expect("plan auxiliary metadata lock")
+    }
+
+    pub(super) fn trigger_hard_stop(&self) {
+        self.sibling_cancel.cancel();
+    }
+
+    /// Detects a read-only worktree violation under a lock so concurrent
+    /// branches never run overlapping `git status` commands against the same
+    /// worktree. Recording and baseline restore happen once in `finish_plan`
+    /// after both branches settle.
+    pub(super) fn detect_read_only_violation(
+        &self,
+        guard: &Option<ReadOnlyWorktreeGuard>,
+        step: &Step,
+        attempt: u32,
+        label: &str,
+    ) -> Result<Option<ReadOnlyWorktreeWarning>> {
+        if step.allow_read_only_mutations {
+            return Ok(None);
+        }
+        let Some(guard) = guard else {
+            return Ok(None);
+        };
+        let _lock = self
+            .read_only_check_lock
+            .lock()
+            .expect("plan auxiliary read-only check lock");
+        guard.detect_warning(label, &step.id, attempt)
+    }
+
+    pub(super) fn record_rate_limit(
+        &self,
+        invocation_index: u32,
+        started_at: Option<std::time::Instant>,
+        control: &TaskControl,
+    ) {
+        let mut state = self
+            .rate_limits
+            .lock()
+            .expect("plan auxiliary rate-limit lock");
+        match started_at {
+            Some(started_at) => {
+                state.active.insert(invocation_index, started_at);
+            }
+            None => {
+                state.active.remove(&invocation_index);
+            }
+        }
+        state.emit_if_changed(control);
+    }
+
+    pub(super) fn clear_rate_limit(&self, invocation_index: u32, control: &TaskControl) {
+        let mut state = self
+            .rate_limits
+            .lock()
+            .expect("plan auxiliary rate-limit lock");
+        state.active.remove(&invocation_index);
+        state.emit_if_changed(control);
+    }
+
+    pub(super) fn flush_rate_limits(&self, control: &TaskControl) {
+        let mut state = self
+            .rate_limits
+            .lock()
+            .expect("plan auxiliary rate-limit lock");
+        state.active.clear();
+        state.emit_if_changed(control);
+    }
+}
+
+enum AuditedMetadataSink<'a> {
+    Direct(&'a mut TaskMetadata),
+    Coordinated {
+        coordinator: &'a PlanAuxiliaryCoordinator,
+        skip_preflight_rate_limit: bool,
+    },
+}
+
+impl<'a> AuditedMetadataSink<'a> {
+    fn with_metadata<R>(
+        &mut self,
+        update: impl FnOnce(&mut TaskMetadata) -> Result<R>,
+    ) -> Result<R> {
+        match self {
+            Self::Direct(metadata) => update(metadata),
+            Self::Coordinated { coordinator, .. } => coordinator.with_metadata(update),
+        }
+    }
+
+    fn coordinator(&self) -> Option<&'a PlanAuxiliaryCoordinator> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Coordinated { coordinator, .. } => Some(*coordinator),
+        }
+    }
+}
+
+/// Terminal outcome of one concurrent Plan auxiliary branch. Advisory
+/// failures degrade to `Done` with a warning; hard stops are reported here
+/// so `finish_plan` can apply them once, after both branches settle.
+pub(super) enum BranchOutcome {
+    Done {
+        warning: Option<String>,
+    },
+    ExternalCancelled,
+    CancelledBySibling,
+    ReadOnlyViolation(ReadOnlyWorktreeWarning),
+    RateLimit {
+        harness: HarnessKind,
+        details: ProviderRateLimitDetails,
+    },
+    Fatal(anyhow::Error),
+}
+
+/// Structured mid-turn rate-limit outcome from a coordinated auxiliary
+/// request. Carrying the details (instead of stopping the step in place)
+/// lets `finish_plan` cancel the sibling, await both branches, and then
+/// call `stop_step_for_provider_rate_limit` exactly once.
+#[derive(Debug)]
+pub(super) struct CoordinatedRateLimitStop {
+    pub(super) harness: HarnessKind,
+    pub(super) details: ProviderRateLimitDetails,
+}
+
+impl std::fmt::Display for CoordinatedRateLimitStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.details.stop_message())
+    }
+}
+
+impl std::error::Error for CoordinatedRateLimitStop {}
+
 fn begin_harness_invocation_audit(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -2528,6 +2720,7 @@ fn record_harness_invocation_event(
     stream_capture: &mut TranscriptStreamCapture,
     stream_formatter: &mut CodexJsonlDisplayFormatter,
     event_batcher: &mut HarnessStreamBatcher,
+    coordinator: Option<&PlanAuxiliaryCoordinator>,
 ) -> Result<()> {
     if let HarnessStreamEvent::Selection { step_id, evidence } = event {
         if step_id == invocation_step_id {
@@ -2632,6 +2825,17 @@ fn record_harness_invocation_event(
     }
     if crate::harness_adapters::is_isolated_plan_auxiliary_invocation(invocation_step_id) {
         match event {
+            // Isolated Plan auxiliary invocations must not clobber Plan's own
+            // live progress snapshot or main stdout/stderr stream.
+            HarnessStreamEvent::Progress { .. }
+            | HarnessStreamEvent::Stdout { .. }
+            | HarnessStreamEvent::Stderr { .. } => return Ok(()),
+            HarnessStreamEvent::RateLimit { started_at, .. } if coordinator.is_some() => {
+                if let Some(coordinator) = coordinator {
+                    coordinator.record_rate_limit(invocation_index, started_at, control);
+                }
+                return Ok(());
+            }
             HarnessStreamEvent::SemanticTranscript { event, .. } => {
                 let execution = metadata
                     .latest_step_execution("plan")
@@ -2682,7 +2886,6 @@ fn record_harness_invocation_event(
                 stream_capture.auxiliary_activity(store, execution, request, event)?;
                 return Ok(());
             }
-            HarnessStreamEvent::Stdout { .. } | HarnessStreamEvent::Stderr { .. } => return Ok(()),
             _ => {}
         }
     }
@@ -5321,13 +5524,8 @@ impl TaskRunner {
                     options
                         .refresh(store, metadata)
                         .context(crate::harness_adapters::approval::ApprovalStop)?;
-                    if difficulty::required(metadata, graph, &options.run_options) {
-                        difficulty::save(
-                            store,
-                            metadata,
-                            crate::artifacts::PlanClassification::Pending,
-                        )?;
-                    }
+                    // `finish_plan` reconciles and persists the classification
+                    // and labeling `Pending` states together in one write.
                     return self
                         .finish_plan(
                             step,
@@ -6112,6 +6310,7 @@ impl TaskRunner {
                             stream_capture,
                             &mut stream_formatter,
                             &mut event_batcher,
+                            None,
                         )?;
                     }
                     flush_harness_event_formatter(
@@ -6267,6 +6466,7 @@ impl TaskRunner {
                         stream_capture,
                         &mut stream_formatter,
                         &mut event_batcher,
+                        None,
                     )?;
                 }
             }
@@ -7504,7 +7704,7 @@ impl TaskRunner {
     #[allow(clippy::too_many_arguments)]
     async fn execute_audited_harness_request(
         &self,
-        mut request: HarnessRequest,
+        request: HarnessRequest,
         store: &ArtifactStore,
         metadata: &mut TaskMetadata,
         parent_step_id: &str,
@@ -7513,26 +7713,139 @@ impl TaskRunner {
         control: &TaskControl,
         stream_capture: &mut TranscriptStreamCapture,
     ) -> Result<HarnessResponse> {
-        self.stop_if_provider_rate_limited(
-            ProviderRateLimitRequest {
-                harness: request.harness,
-                harness_role: request.harness_role,
-                step_id: request.step_id.clone(),
-                cwd: request.cwd.clone(),
-                codex_process_owner: request.execution.workspace.codex_process_owner.clone(),
-                project_environment: request.execution.workspace.project_environment.clone(),
-                model: request.options.model.clone(),
-            },
+        self.execute_audited_harness_request_inner(
+            request,
             store,
-            metadata,
+            AuditedMetadataSink::Direct(metadata),
             parent_step_id,
-            request
-                .execution
-                .workspace
-                .workspace_writable_root
-                .as_deref(),
+            transcript_step_id,
+            transcript_attempt,
+            control,
+            stream_capture,
         )
-        .await?;
+        .await
+    }
+
+    /// Coordinated variant of `execute_audited_harness_request` for the
+    /// isolated Plan auxiliary invocations. Every metadata/audit mutation
+    /// goes through the coordinator lock (never held across `.await`), the
+    /// request runs under the shared sibling cancellation token, and
+    /// provider rate limits return a structured
+    /// [`CoordinatedRateLimitStop`] instead of stopping the step in place,
+    /// so `finish_plan` can cancel the sibling, await both branches, and
+    /// stop the step exactly once.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_audited_harness_request_coordinated(
+        &self,
+        request: HarnessRequest,
+        store: &ArtifactStore,
+        coordinator: &PlanAuxiliaryCoordinator,
+        parent_step_id: &str,
+        transcript_step_id: &str,
+        transcript_attempt: u32,
+        control: &TaskControl,
+        skip_preflight_rate_limit: bool,
+        stream_capture: &mut TranscriptStreamCapture,
+    ) -> Result<HarnessResponse> {
+        self.execute_audited_harness_request_inner(
+            request,
+            store,
+            AuditedMetadataSink::Coordinated {
+                coordinator,
+                skip_preflight_rate_limit,
+            },
+            parent_step_id,
+            transcript_step_id,
+            transcript_attempt,
+            control,
+            stream_capture,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_audited_harness_request_inner(
+        &self,
+        mut request: HarnessRequest,
+        store: &ArtifactStore,
+        mut sink: AuditedMetadataSink<'_>,
+        parent_step_id: &str,
+        transcript_step_id: &str,
+        transcript_attempt: u32,
+        control: &TaskControl,
+        stream_capture: &mut TranscriptStreamCapture,
+    ) -> Result<HarnessResponse> {
+        let invocation_step_id = request.step_id.clone();
+        let request_harness = request.harness;
+        let worktree = request.execution.workspace.workspace_writable_root.clone();
+        match &mut sink {
+            AuditedMetadataSink::Direct(metadata) => {
+                self.stop_if_provider_rate_limited(
+                    ProviderRateLimitRequest {
+                        harness: request.harness,
+                        harness_role: request.harness_role,
+                        step_id: request.step_id.clone(),
+                        cwd: request.cwd.clone(),
+                        codex_process_owner: request
+                            .execution
+                            .workspace
+                            .codex_process_owner
+                            .clone(),
+                        project_environment: request
+                            .execution
+                            .workspace
+                            .project_environment
+                            .clone(),
+                        model: request.options.model.clone(),
+                    },
+                    store,
+                    metadata,
+                    parent_step_id,
+                    worktree.as_deref(),
+                )
+                .await?;
+            }
+            AuditedMetadataSink::Coordinated {
+                coordinator,
+                skip_preflight_rate_limit,
+            } => {
+                request.execution.control.cancellation_token = coordinator.sibling_cancel.clone();
+                if !*skip_preflight_rate_limit {
+                    let check_request = ProviderRateLimitRequest {
+                        harness: request.harness,
+                        harness_role: request.harness_role,
+                        step_id: request.step_id.clone(),
+                        cwd: request.cwd.clone(),
+                        codex_process_owner: request
+                            .execution
+                            .workspace
+                            .codex_process_owner
+                            .clone(),
+                        project_environment: request
+                            .execution
+                            .workspace
+                            .project_environment
+                            .clone(),
+                        model: request.options.model.clone(),
+                    };
+                    let check = tokio::select! {
+                        biased;
+                        _ = coordinator.sibling_cancel.cancelled() => {
+                            return Err(anyhow!("cancelled during Plan auxiliary request"));
+                        }
+                        check = self.rate_limit_reader.check(check_request) => check,
+                    };
+                    if let Some(details) = check.reached_details() {
+                        let details = details.clone();
+                        coordinator.trigger_hard_stop();
+                        return Err(anyhow::Error::new(CoordinatedRateLimitStop {
+                            harness: request_harness,
+                            details,
+                        }));
+                    }
+                }
+            }
+        }
         let interactive =
             !crate::harness_adapters::is_isolated_plan_auxiliary_invocation(&request.step_id);
         let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
@@ -7542,42 +7855,47 @@ impl TaskRunner {
             request.execution.control.live_answer_receiver =
                 Some(Arc::new(std::sync::Mutex::new(live_receiver)));
         }
-        let invocation_step_id = request.step_id.clone();
-        let request_harness = request.harness;
-        let worktree = request.execution.workspace.workspace_writable_root.clone();
-        let invocation_index =
-            begin_harness_invocation_audit(store, metadata, parent_step_id, &request)?;
+        let invocation_index = sink.with_metadata(|metadata| {
+            begin_harness_invocation_audit(store, metadata, parent_step_id, &request)
+        })?;
         if interactive {
-            request.execution.control.steering = control.steering_for(
-                store,
-                metadata,
-                transcript_step_id,
-                transcript_attempt,
-                invocation_index,
-            );
+            sink.with_metadata(|metadata| {
+                request.execution.control.steering = control.steering_for(
+                    store,
+                    metadata,
+                    transcript_step_id,
+                    transcript_attempt,
+                    invocation_index,
+                );
+                Ok(())
+            })?;
         }
         if transcript_step_id != parent_step_id {
-            let destination = metadata
-                .step_execution(transcript_step_id, transcript_attempt)
-                .context("missing transcript destination")?
-                .sequence;
-            metadata
-                .step_executions
-                .iter_mut()
-                .rev()
-                .find(|e| e.step_id == parent_step_id)
-                .context("missing invocation owner")?
-                .transcript_routes
-                .push((invocation_index, destination));
-            store.write_runtime_metadata_preserving_user_fields(metadata)?;
+            sink.with_metadata(|metadata| {
+                let destination = metadata
+                    .step_execution(transcript_step_id, transcript_attempt)
+                    .context("missing transcript destination")?
+                    .sequence;
+                metadata
+                    .step_executions
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.step_id == parent_step_id)
+                    .context("missing invocation owner")?
+                    .transcript_routes
+                    .push((invocation_index, destination));
+                store.write_runtime_metadata_preserving_user_fields(metadata)
+            })?;
         }
-        let _live_usage = register_live_acp_usage(
-            control,
-            metadata,
-            parent_step_id,
-            invocation_index,
-            &mut request,
-        );
+        let _live_usage = sink.with_metadata(|metadata| {
+            Ok(register_live_acp_usage(
+                control,
+                metadata,
+                parent_step_id,
+                invocation_index,
+                &mut request,
+            ))
+        })?;
         let idle_recovery_notes = request.execution.idle_recovery_notes_handle();
         let approval = request.execution.output.track_approval();
         let mut stream_formatter = CodexJsonlDisplayFormatter::for_harness(request.harness);
@@ -7597,72 +7915,77 @@ impl TaskRunner {
         let mut cancelled_during_live_question = false;
         let mut events_open = true;
         let mut event_batcher = HarnessStreamBatcher::default();
+        let coordinator = sink.coordinator();
+        let abort_on_event_error =
+            |sink: &mut AuditedMetadataSink<'_>,
+             event_batcher: &mut HarnessStreamBatcher,
+             pending_live_question: &mut Option<PendingLiveHarnessQuestion>,
+             error: anyhow::Error|
+             -> anyhow::Error {
+                let flush_res = sink
+                    .with_metadata(|metadata| event_batcher.flush_pending_usage(store, metadata));
+                if let Some(pending) = pending_live_question.take() {
+                    let _ = pending.close(store, control, transcript_step_id, transcript_attempt);
+                }
+                let audit_err: Result<HarnessResponse> = Err(anyhow!("{error:#}"));
+                let audit_res = sink.with_metadata(|metadata| {
+                    finish_harness_invocation_audit_for_result(
+                        store,
+                        metadata,
+                        parent_step_id,
+                        invocation_index,
+                        &audit_err,
+                        &approval,
+                        idle_recovery_notes.snapshot(),
+                    )
+                });
+                if let Some(coordinator) = coordinator {
+                    coordinator.clear_rate_limit(invocation_index, control);
+                }
+                if error.is::<difficulty::ProviderError>() {
+                    if let Err(store_error) = flush_res {
+                        return store_error;
+                    }
+                    if let Err(store_error) = audit_res {
+                        return store_error;
+                    }
+                }
+                error
+            };
 
         loop {
-            if !events_open {
-                let result = normalize_live_question_cancellation(
-                    response.await,
-                    cancelled_during_live_question,
-                );
-                flush_harness_event_formatter(
-                    store,
-                    control,
-                    transcript_step_id,
-                    transcript_attempt,
-                    stream_capture,
-                    &mut stream_formatter,
-                    &mut event_batcher,
-                )?;
-                flush_harness_event_batcher(
-                    store,
-                    control,
-                    transcript_step_id,
-                    transcript_attempt,
-                    stream_capture,
-                    &mut event_batcher,
-                )?;
-                event_batcher.flush_pending_usage(store, metadata)?;
-                if let Some(pending) = pending_live_question.take() {
-                    pending.close(store, control, transcript_step_id, transcript_attempt)?;
-                }
-                finish_harness_invocation_audit_for_result(
-                    store,
-                    metadata,
-                    parent_step_id,
-                    invocation_index,
-                    &result,
-                    &approval,
-                    idle_recovery_notes.snapshot(),
-                )?;
-                return self.convert_provider_rate_limit_error(
-                    request_harness,
-                    store,
-                    metadata,
-                    parent_step_id,
-                    worktree.as_deref(),
-                    result,
-                );
-            }
-
             tokio::select! {
                 result = &mut response => {
-                    let result = normalize_live_question_cancellation(result, cancelled_during_live_question);
+                    let result = normalize_live_question_cancellation(
+                        result,
+                        cancelled_during_live_question,
+                    );
                     while let Ok(event) = event_receiver.try_recv() {
-                        record_harness_invocation_event(
-                            store,
-                            metadata,
-                            parent_step_id,
-                            &invocation_step_id,
-                            invocation_index,
-                            transcript_step_id,
-                            transcript_attempt,
-                            control,
-                            usage_persisted.as_ref(),
-                            event,
-                            stream_capture,
-                            &mut stream_formatter,
-                            &mut event_batcher,
-                        )?;
+                        if let Err(error) = sink.with_metadata(|metadata| {
+                            record_harness_invocation_event(
+                                store,
+                                metadata,
+                                parent_step_id,
+                                &invocation_step_id,
+                                invocation_index,
+                                transcript_step_id,
+                                transcript_attempt,
+                                control,
+                                usage_persisted.as_ref(),
+                                event,
+                                stream_capture,
+                                &mut stream_formatter,
+                                &mut event_batcher,
+                                coordinator,
+                            )
+                        }) {
+                            return Err(abort_on_event_error(
+                                &mut sink,
+                                &mut event_batcher,
+                                &mut pending_live_question,
+                                error,
+                            ));
+                        }
                     }
                     flush_harness_event_formatter(
                         store,
@@ -7681,34 +8004,62 @@ impl TaskRunner {
                         stream_capture,
                         &mut event_batcher,
                     )?;
-                    event_batcher.flush_pending_usage(store, metadata)?;
+                    sink.with_metadata(|metadata| {
+                        event_batcher.flush_pending_usage(store, metadata)
+                    })?;
                     if let Some(pending) = pending_live_question.take() {
                         pending.close(store, control, transcript_step_id, transcript_attempt)?;
                     }
-                    finish_harness_invocation_audit_for_result(
-                        store,
-                        metadata,
-                        parent_step_id,
-                        invocation_index,
-                        &result,
-                        &approval,
-                        idle_recovery_notes.snapshot(),
-                    )?;
-                    return self.convert_provider_rate_limit_error(
-                        request_harness,
-                        store,
-                        metadata,
-                        parent_step_id,
-                        worktree.as_deref(),
-                        result,
-                    );
+                    sink.with_metadata(|metadata| {
+                        finish_harness_invocation_audit_for_result(
+                            store,
+                            metadata,
+                            parent_step_id,
+                            invocation_index,
+                            &result,
+                            &approval,
+                            idle_recovery_notes.snapshot(),
+                        )
+                    })?;
+                    if let Some(coordinator) = coordinator {
+                        coordinator.clear_rate_limit(invocation_index, control);
+                    }
+                    return match sink {
+                        AuditedMetadataSink::Direct(metadata) => self
+                            .convert_provider_rate_limit_error(
+                                request_harness,
+                                store,
+                                metadata,
+                                parent_step_id,
+                                worktree.as_deref(),
+                                result,
+                            ),
+                        AuditedMetadataSink::Coordinated { coordinator, .. } => match result {
+                            Err(error) => {
+                                if let Some(details) =
+                                    provider_rate_limit_error_details(request_harness, &error)
+                                {
+                                    coordinator.trigger_hard_stop();
+                                    Err(anyhow::Error::new(CoordinatedRateLimitStop {
+                                        harness: request_harness,
+                                        details,
+                                    }))
+                                } else {
+                                    Err(error)
+                                }
+                            }
+                            ok => ok,
+                        },
+                    };
                 }
                 _ = control.cancellation_token.cancelled(), if pending_live_question.is_some() => {
                     if let Some(pending) = pending_live_question.take() {
                         flush_harness_event_batcher(
                             store, control, transcript_step_id, transcript_attempt, stream_capture, &mut event_batcher,
                         )?;
-                        event_batcher.flush_pending_usage(store, metadata)?;
+                        sink.with_metadata(|metadata| {
+                            event_batcher.flush_pending_usage(store, metadata)
+                        })?;
                         pending.close(store, control, transcript_step_id, transcript_attempt)?;
                         if !pending.batch.first.kind.correlated() {
                             live_sender.take();
@@ -7734,17 +8085,19 @@ impl TaskRunner {
                     let sender = live_sender
                         .as_ref()
                         .ok_or_else(|| anyhow!("live harness answer receiver closed"))?;
-                    pending_live_question = complete_live_harness_question(
-                        store,
-                        metadata,
-                        control,
-                        pending,
-                        transcript_step_id,
-                        transcript_attempt,
-                        answer,
-                        stream_capture,
-                        sender,
-                    )?;
+                    pending_live_question = sink.with_metadata(|metadata| {
+                        complete_live_harness_question(
+                            store,
+                            metadata,
+                            control,
+                            pending,
+                            transcript_step_id,
+                            transcript_attempt,
+                            answer,
+                            stream_capture,
+                            sender,
+                        )
+                    })?;
                 }
                 _ = async {
                     if let Some(deadline) = event_batcher.flush_deadline() {
@@ -7759,9 +8112,11 @@ impl TaskRunner {
                         stream_capture,
                         &mut event_batcher,
                     )?;
-                    event_batcher.flush_due_usage(store, metadata)?;
+                    sink.with_metadata(|metadata| {
+                        event_batcher.flush_due_usage(store, metadata)
+                    })?;
                 }
-                event = event_receiver.recv() => {
+                event = event_receiver.recv(), if events_open => {
                     let Some(event) = event else {
                         flush_harness_event_formatter(
                             store,
@@ -7783,40 +8138,62 @@ impl TaskRunner {
                         events_open = false;
                         continue;
                     };
-                    if let HarnessStreamEvent::UserQuestion { batch, .. } = &event && interactive && request_harness.uses_provider_defaults() {
-                        event_batcher.flush_pending_usage(store, metadata)?;
-                        let step = metadata.runtime_graph().as_ref().and_then(|graph| graph.step(parent_step_id)).context("Missing parent step for ACP question")?.clone();
-                        let pending = start_live_harness_question(
-                            store,
-                            metadata,
-                            &step,
-                            control,
-                            (invocation_step_id != step.id).then_some(invocation_step_id.as_str()),
-                            transcript_step_id,
-                            transcript_attempt,
-                            batch.clone(),
-                            stream_capture,
-                            &mut stream_formatter,
-                            &mut event_batcher,
-                        )?;
+                    if let HarnessStreamEvent::UserQuestion { batch, .. } = &event
+                        && interactive
+                        && request_harness.uses_provider_defaults()
+                    {
+                        sink.with_metadata(|metadata| {
+                            event_batcher.flush_pending_usage(store, metadata)
+                        })?;
+                        let pending = sink.with_metadata(|metadata| {
+                            let step = metadata
+                                .runtime_graph()
+                                .as_ref()
+                                .and_then(|graph| graph.step(parent_step_id))
+                                .context("Missing parent step for ACP question")?
+                                .clone();
+                            start_live_harness_question(
+                                store,
+                                metadata,
+                                &step,
+                                control,
+                                (invocation_step_id != step.id).then_some(invocation_step_id.as_str()),
+                                transcript_step_id,
+                                transcript_attempt,
+                                batch.clone(),
+                                stream_capture,
+                                &mut stream_formatter,
+                                &mut event_batcher,
+                            )
+                        })?;
                         pending_live_question = Some(pending);
                         continue;
                     }
-                    record_harness_invocation_event(
-                        store,
-                        metadata,
-                        parent_step_id,
-                        &invocation_step_id,
-                        invocation_index,
-                        transcript_step_id,
-                        transcript_attempt,
-                        control,
-                        usage_persisted.as_ref(),
-                        event,
-                        stream_capture,
-                        &mut stream_formatter,
-                        &mut event_batcher,
-                    )?;
+                    if let Err(error) = sink.with_metadata(|metadata| {
+                        record_harness_invocation_event(
+                            store,
+                            metadata,
+                            parent_step_id,
+                            &invocation_step_id,
+                            invocation_index,
+                            transcript_step_id,
+                            transcript_attempt,
+                            control,
+                            usage_persisted.as_ref(),
+                            event,
+                            stream_capture,
+                            &mut stream_formatter,
+                            &mut event_batcher,
+                            coordinator,
+                        )
+                    }) {
+                        return Err(abort_on_event_error(
+                            &mut sink,
+                            &mut event_batcher,
+                            &mut pending_live_question,
+                            error,
+                        ));
+                    }
                 }
             }
         }
@@ -11880,6 +12257,68 @@ fn read_only_violation_restore_text(guard: &ReadOnlyWorktreeGuard) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn apply_harness_read_only_warning(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    control: &TaskControl,
+    step_id: &str,
+    attempt: u32,
+    warning: &ReadOnlyWorktreeWarning,
+    stream_capture: &TranscriptStreamCapture,
+) -> Result<()> {
+    let text = record_read_only_worktree_warning(store, metadata, step_id, warning)?;
+    append_harness_read_only_warning_stream(
+        store,
+        control,
+        step_id,
+        attempt,
+        stream_capture,
+        &text,
+    )?;
+    store.append_stdout_log(step_id, &text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_harness_read_only_violation(
+    guard: &ReadOnlyWorktreeGuard,
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    control: &TaskControl,
+    step_id: &str,
+    attempt: u32,
+    warning: &ReadOnlyWorktreeWarning,
+    stream_capture: &TranscriptStreamCapture,
+) -> Result<StepDisposition> {
+    let text = record_read_only_worktree_violation(store, metadata, step_id, warning)?;
+    append_harness_read_only_violation_stream(
+        store,
+        control,
+        step_id,
+        attempt,
+        stream_capture,
+        &text,
+    )?;
+    store.append_stderr_log(step_id, &text)?;
+    let restore_text = read_only_violation_restore_text(guard);
+    append_harness_read_only_violation_stream(
+        store,
+        control,
+        step_id,
+        attempt,
+        stream_capture,
+        &restore_text,
+    )?;
+    store.append_stderr_log(step_id, &restore_text)?;
+    fail_step(
+        store,
+        metadata,
+        step_id,
+        format!("{}\n{}", text.trim_end(), restore_text.trim_end()),
+    )?;
+    Ok(StepDisposition::Stopped)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_harness_read_only_guard(
     guard: &Option<ReadOnlyWorktreeGuard>,
     step: &Step,
@@ -11897,46 +12336,29 @@ fn handle_harness_read_only_guard(
         return Ok(None);
     };
     if step.allow_read_only_mutations {
-        let text = record_read_only_worktree_warning(store, metadata, &step.id, &warning)?;
-        append_harness_read_only_warning_stream(
+        apply_harness_read_only_warning(
             store,
+            metadata,
             control,
             &step.id,
             attempt,
+            &warning,
             stream_capture,
-            &text,
         )?;
-        store.append_stdout_log(&step.id, &text)?;
         return Ok(None);
     }
 
-    let text = record_read_only_worktree_violation(store, metadata, &step.id, &warning)?;
-    append_harness_read_only_violation_stream(
-        store,
-        control,
-        &step.id,
-        attempt,
-        stream_capture,
-        &text,
-    )?;
-    store.append_stderr_log(&step.id, &text)?;
-    let restore_text = read_only_violation_restore_text(guard);
-    append_harness_read_only_violation_stream(
-        store,
-        control,
-        &step.id,
-        attempt,
-        stream_capture,
-        &restore_text,
-    )?;
-    store.append_stderr_log(&step.id, &restore_text)?;
-    fail_step(
+    apply_harness_read_only_violation(
+        guard,
         store,
         metadata,
+        control,
         &step.id,
-        format!("{}\n{}", text.trim_end(), restore_text.trim_end()),
-    )?;
-    Ok(Some(StepDisposition::Stopped))
+        attempt,
+        &warning,
+        stream_capture,
+    )
+    .map(Some)
 }
 
 fn handle_workflow_read_only_guard(

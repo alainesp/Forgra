@@ -219,6 +219,7 @@ fn auto_answered_question_follows_pending_output_and_records_step_answer() {
             &mut stream_capture,
             &mut formatter,
             &mut batcher,
+            None,
         )
         .unwrap();
     }

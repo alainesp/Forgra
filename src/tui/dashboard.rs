@@ -7922,31 +7922,87 @@ fn dashboard_action_row_label_spans(
     label_budget: usize,
     palette: ThemePalette,
 ) -> Vec<Span<'static>> {
-    let styled_spans = task_label_spans(labels, definitions, label_colors, palette);
-    let label_segments = styled_spans
-        .iter()
-        .map(|span| DashboardStyledTextSegment::new(span.content.as_ref().to_owned(), span.style))
-        .collect::<Vec<_>>();
-    let full_width = dashboard_styled_segments_display_width(&label_segments);
-    if full_width == 0 || label_budget == 0 {
+    let chips = task_label_chips(labels, definitions, label_colors, palette);
+    if chips.is_empty() || label_budget == 0 {
         return Vec::new();
     }
+    let full_width =
+        chips.iter().map(|c| display_width(&c.text)).sum::<usize>() + chips.len().saturating_sub(1);
     if full_width <= label_budget {
-        return styled_spans;
+        let mut spans = Vec::new();
+        for chip in &chips {
+            if !spans.is_empty() {
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::styled(chip.text.clone(), chip.style));
+        }
+        return spans;
     }
     if label_budget <= 1 {
         return Vec::new();
     }
-    let truncated =
-        dashboard_truncated_label_spans(label_segments, label_budget, palette.muted_style());
-    let text = truncated
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect::<String>();
-    if text.strip_suffix('…').unwrap_or(&text).is_empty() {
+    if chips.len() > 1 {
+        let mut used = 0usize;
+        let mut complete = 0usize;
+        for (index, chip) in chips.iter().enumerate() {
+            let chip_width = display_width(&chip.text);
+            let candidate = if index == 0 {
+                chip_width
+            } else {
+                used + 1 + chip_width
+            };
+            if candidate < label_budget {
+                used = candidate;
+                complete = index + 1;
+            } else {
+                break;
+            }
+        }
+        if complete > 0 {
+            let mut spans = Vec::new();
+            for chip in &chips[..complete] {
+                if !spans.is_empty() {
+                    spans.push(Span::raw(" "));
+                }
+                spans.push(Span::styled(chip.text.clone(), chip.style));
+            }
+            if used + 2 <= label_budget {
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::styled("…".to_owned(), palette.muted_style()));
+            return spans;
+        }
+    }
+    let first = &chips[0];
+    let target_width = label_budget.saturating_sub(1);
+    let content_budget = if first.padded {
+        target_width.saturating_sub(1)
+    } else {
+        target_width
+    };
+    let mut prefix = String::new();
+    let mut used_width = 0usize;
+    for ch in first.label.chars() {
+        let mut buffer = [0; 4];
+        let char_width = display_width(ch.encode_utf8(&mut buffer));
+        if used_width.saturating_add(char_width) > content_budget {
+            break;
+        }
+        prefix.push(ch);
+        used_width = used_width.saturating_add(char_width);
+    }
+    if prefix.is_empty() {
         return Vec::new();
     }
-    truncated
+    let text = if first.padded {
+        format!(" {prefix}")
+    } else {
+        prefix
+    };
+    vec![
+        Span::styled(text, first.style),
+        Span::styled("…".to_owned(), palette.muted_style()),
+    ]
 }
 
 fn dashboard_status_line(
@@ -8045,54 +8101,6 @@ fn dashboard_status_metadata(
         }
     }
     segments
-}
-
-fn dashboard_truncated_label_spans(
-    segments: Vec<DashboardStyledTextSegment>,
-    max_width: usize,
-    ellipsis_style: Style,
-) -> Vec<Span<'static>> {
-    if max_width == 0 {
-        return Vec::new();
-    }
-    if dashboard_styled_segments_display_width(&segments) <= max_width {
-        return segments
-            .into_iter()
-            .filter(|segment| !segment.text.is_empty())
-            .map(|segment| Span::styled(segment.text, segment.style))
-            .collect();
-    }
-    let ellipsis = "…";
-    let ellipsis_width = display_width(ellipsis);
-    if max_width <= ellipsis_width {
-        return vec![Span::styled(
-            ellipsis.chars().take(max_width).collect::<String>(),
-            ellipsis_style,
-        )];
-    }
-    let target_width = max_width.saturating_sub(ellipsis_width);
-    let mut spans = Vec::new();
-    let mut used_width = 0usize;
-    'segments: for segment in segments {
-        let mut text = String::new();
-        for ch in segment.text.chars() {
-            let mut buffer = [0; 4];
-            let char_width = display_width(ch.encode_utf8(&mut buffer));
-            if used_width.saturating_add(char_width) > target_width {
-                if !text.is_empty() {
-                    spans.push(Span::styled(text, segment.style));
-                }
-                break 'segments;
-            }
-            text.push(ch);
-            used_width = used_width.saturating_add(char_width);
-        }
-        if !text.is_empty() {
-            spans.push(Span::styled(text, segment.style));
-        }
-    }
-    spans.push(Span::styled(ellipsis.to_owned(), ellipsis_style));
-    spans
 }
 
 fn dashboard_truncated_styled_spans(
@@ -11641,7 +11649,7 @@ mod tests {
             let card_area = dashboard_card_hit_area(&app, card.selection);
             let action_y = card_area.y + 4;
             let row = dashboard_buffer_row_text(&buffer, action_y, card_area.x, card_area.width);
-            assert!(row.contains("Review unknown"), "{view:?}: {row}");
+            assert!(row.contains(" Review  unknown"), "{view:?}: {row}");
             assert!(!row.contains('#'), "{view:?}: {row}");
             assert!(!row.contains("labels "), "{view:?}: {row}");
             let status_row =
@@ -11650,11 +11658,20 @@ mod tests {
 
             let review_byte = row.find("Review").unwrap();
             let review_col = row[..review_byte].chars().count();
-            assert_eq!(review_col, 3, "{view:?}: {row}");
+            assert_eq!(review_col, 4, "{view:?}: {row}");
             let review_x = card_area.x + review_col as u16;
-            let review_cell = &buffer[(review_x, action_y)];
-            assert_eq!(review_cell.fg, Color::Yellow, "{view:?}");
-            assert!(review_cell.modifier.contains(Modifier::BOLD), "{view:?}");
+            for pill_x in [review_x - 1, review_x, review_x + 5, review_x + 6] {
+                let pill_cell = &buffer[(pill_x, action_y)];
+                assert_eq!(pill_cell.bg, Color::Yellow, "{view:?} x={pill_x}");
+                assert_eq!(pill_cell.fg, app.palette.text, "{view:?} x={pill_x}");
+                assert!(
+                    pill_cell.modifier.contains(Modifier::BOLD),
+                    "{view:?} x={pill_x}"
+                );
+            }
+            let separator_cell = &buffer[(review_x + 7, action_y)];
+            assert_eq!(separator_cell.bg, Color::Reset, "{view:?}");
+            assert_eq!(separator_cell.symbol(), " ", "{view:?}");
             let unknown_byte = row.find("unknown").unwrap();
             let unknown_col = row[..unknown_byte].chars().count();
             let unknown_x = card_area.x + unknown_col as u16;
@@ -11663,6 +11680,7 @@ mod tests {
                 app.palette.muted,
                 "{view:?}"
             );
+            assert_eq!(buffer[(unknown_x, action_y)].bg, Color::Reset, "{view:?}");
 
             let first_action_x = app
                 .layout
@@ -11753,32 +11771,44 @@ mod tests {
         let row = dashboard_buffer_row_text(&buffer, action_y, card_area.x, card_area.width);
         let review_byte = row.find("Review").unwrap();
         let review_x = card_area.x + row[..review_byte].chars().count() as u16;
-        assert!(
-            action_hits
-                .iter()
-                .all(|(area, _)| !(review_x >= area.x && review_x < area.right())),
-            "label cell must not be an action hit"
-        );
-        assert!(
-            app.layout
-                .main_content_hits
-                .iter()
-                .any(|hit| matches!(hit.kind, MainContentHitKind::DashboardCard(sel) if sel == card.selection)
-                    && review_x >= hit.area.x
-                    && review_x < hit.area.right()
-                    && action_y >= hit.area.y
-                    && action_y < hit.area.bottom()),
-            "label cell falls through to the card hit"
-        );
+        for pill_x in [review_x - 1, review_x, review_x + 6] {
+            assert!(
+                action_hits
+                    .iter()
+                    .all(|(area, _)| !(pill_x >= area.x && pill_x < area.right())),
+                "label pill cell at {pill_x} must not be an action hit"
+            );
+            assert!(
+                app.layout
+                    .main_content_hits
+                    .iter()
+                    .any(|hit| matches!(hit.kind, MainContentHitKind::DashboardCard(sel) if sel == card.selection)
+                        && pill_x >= hit.area.x
+                        && pill_x < hit.area.right()
+                        && action_y >= hit.area.y
+                        && action_y < hit.area.bottom()),
+                "label pill cell at {pill_x} falls through to the card hit"
+            );
+        }
     }
 
     #[test]
     fn dashboard_action_row_label_spans_respect_budget_edges() {
         let palette = ThemePalette::default();
-        let definitions = vec![ConfiguredLabel {
-            name: "review".to_owned(),
-            color: Color::Yellow,
-        }];
+        let definitions = vec![
+            ConfiguredLabel {
+                name: "review".to_owned(),
+                color: Color::Yellow,
+            },
+            ConfiguredLabel {
+                name: "界x".to_owned(),
+                color: Color::Yellow,
+            },
+            ConfiguredLabel {
+                name: "plain".to_owned(),
+                color: Color::Reset,
+            },
+        ];
         let joined = |spans: &[Span<'static>]| {
             spans
                 .iter()
@@ -11792,16 +11822,97 @@ mod tests {
                 &labels,
                 &definitions,
                 &no_colors,
-                14,
+                16,
                 palette
             )),
-            "Review unknown"
+            " Review  unknown"
         );
+        for budget in 10..=15 {
+            let truncated = dashboard_action_row_label_spans(
+                &labels,
+                &definitions,
+                &no_colors,
+                budget,
+                palette,
+            );
+            assert_eq!(joined(&truncated), " Review  …", "budget {budget}");
+            assert_eq!(truncated[0].content.as_ref(), " Review ");
+            assert_eq!(truncated[0].style.bg, Some(Color::Yellow));
+            assert_eq!(truncated[0].style.fg, Some(palette.text));
+            assert!(truncated[0].style.add_modifier.contains(Modifier::BOLD));
+            assert_eq!(truncated[1].content.as_ref(), " ");
+            assert_eq!(truncated[1].style.bg, None);
+            assert_eq!(truncated[2].style, palette.muted_style());
+            assert_eq!(truncated[2].style.bg, None);
+        }
+        let tight = dashboard_action_row_label_spans(&labels, &definitions, &no_colors, 9, palette);
+        assert_eq!(joined(&tight), " Review …");
+        assert_eq!(tight[0].content.as_ref(), " Review ");
+        assert_eq!(tight.last().unwrap().style, palette.muted_style());
+
         let truncated =
             dashboard_action_row_label_spans(&labels, &definitions, &no_colors, 8, palette);
-        assert_eq!(joined(&truncated), "Review …");
-        assert_eq!(truncated[0].style.fg, Some(Color::Yellow));
+        assert_eq!(joined(&truncated), " Review…");
+        assert_eq!(truncated[0].content.as_ref(), " Review");
+        assert_eq!(truncated[0].style.bg, Some(Color::Yellow));
+        assert_eq!(truncated[0].style.fg, Some(palette.text));
         assert!(truncated[0].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(truncated[1].content.as_ref(), "…");
+        assert_eq!(truncated[1].style, palette.muted_style());
+        assert_eq!(truncated[1].style.bg, None);
+
+        assert_eq!(
+            joined(&dashboard_action_row_label_spans(
+                &labels,
+                &definitions,
+                &no_colors,
+                3,
+                palette
+            )),
+            " R…"
+        );
+        assert!(
+            dashboard_action_row_label_spans(&labels, &definitions, &no_colors, 2, palette)
+                .is_empty(),
+            "padded budget 2 must hide labels, never emit a lone colored space"
+        );
+
+        let padded_wide = vec!["界x".to_owned()];
+        assert_eq!(
+            joined(&dashboard_action_row_label_spans(
+                &padded_wide,
+                &definitions,
+                &no_colors,
+                4,
+                palette
+            )),
+            " 界…"
+        );
+        assert!(
+            dashboard_action_row_label_spans(&padded_wide, &definitions, &no_colors, 3, palette)
+                .is_empty()
+        );
+
+        let reset_labels = vec!["plain".to_owned()];
+        let reset_full =
+            dashboard_action_row_label_spans(&reset_labels, &definitions, &no_colors, 5, palette);
+        assert_eq!(joined(&reset_full), "plain");
+        assert_eq!(reset_full[0].style.fg, Some(palette.text));
+        assert_eq!(reset_full[0].style.bg, None);
+        assert!(reset_full[0].style.add_modifier.contains(Modifier::BOLD));
+        let reset_truncated =
+            dashboard_action_row_label_spans(&reset_labels, &definitions, &no_colors, 4, palette);
+        assert_eq!(joined(&reset_truncated), "pla…");
+        assert_eq!(reset_truncated[0].content.as_ref(), "pla");
+        assert_eq!(reset_truncated[0].style.fg, Some(palette.text));
+        assert_eq!(reset_truncated[0].style.bg, None);
+        assert!(
+            reset_truncated[0]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(reset_truncated[1].style, palette.muted_style());
 
         let one = vec!["a".to_owned()];
         assert_eq!(
@@ -11821,10 +11932,23 @@ mod tests {
         assert!(
             dashboard_action_row_label_spans(&two, &definitions, &no_colors, 1, palette).is_empty()
         );
-        let wide = vec!["界x".to_owned()];
+        // Unpadded muted wide label: no configured definition matches here
+        // because definitions now include 界x as padded; use a fresh
+        // unconfigured wide label instead.
+        let muted_wide = vec!["界yy".to_owned()];
         assert!(
-            dashboard_action_row_label_spans(&wide, &definitions, &no_colors, 2, palette)
+            dashboard_action_row_label_spans(&muted_wide, &definitions, &no_colors, 2, palette)
                 .is_empty()
+        );
+        assert_eq!(
+            joined(&dashboard_action_row_label_spans(
+                &muted_wide,
+                &definitions,
+                &no_colors,
+                3,
+                palette
+            )),
+            "界…"
         );
         let wide_only = vec!["界".to_owned()];
         assert_eq!(
@@ -11846,6 +11970,8 @@ mod tests {
             dashboard_action_row_label_spans(&muted_labels, &definitions, &no_colors, 5, palette);
         assert_eq!(joined(&muted), "unkn…");
         assert_eq!(muted[0].style.fg, Some(palette.muted));
+        assert_eq!(muted[0].style.bg, None);
+        assert_eq!(muted[1].style, palette.muted_style());
     }
 
     #[test]
@@ -11877,7 +12003,7 @@ mod tests {
         let segments = dashboard_action_segments(&card.actions, app.icon_mode, 40);
         assert!(segments.is_empty());
         let line = app.dashboard_action_line(&card, 40, &segments);
-        assert_eq!(joined(&line), "  Review unknown");
+        assert_eq!(joined(&line), "   Review  unknown");
 
         card.actions = vec![
             DashboardCardAction::Favorite(false),
@@ -11889,7 +12015,8 @@ mod tests {
         let text = joined(&line);
         let segment_text = dashboard_action_segment(DashboardCardAction::Cleanup, app.icon_mode);
         assert!(text.ends_with(&segment_text), "{text}");
-        assert!(text.contains("Review"), "{text}");
+        assert!(text.contains(" Review "), "{text}");
+        assert!(text.contains(" …"), "{text}");
         assert!(text.contains('…'), "{text}");
         let prefix = &text[..text.len() - segment_text.len()];
         assert_eq!(display_width(prefix), first_x, "{text}");
@@ -11915,7 +12042,7 @@ mod tests {
         drop(guard);
         assert_eq!(cold, warm);
         let text = dashboard_buffer_text(&cold);
-        assert!(text.contains("Review unknown"), "{text}");
+        assert!(text.contains(" Review  unknown"), "{text}");
         assert!(!text.contains("#Review"), "{text}");
         assert!(!text.contains("labels "), "{text}");
     }
@@ -11993,16 +12120,21 @@ mod tests {
             let spans = &line.spans;
             let bug = spans
                 .iter()
-                .find(|span| span.content.as_ref() == "bug")
+                .find(|span| span.content.as_ref() == " bug ")
                 .expect("bug span");
             assert_eq!(bug.style.bg, Some(Color::Rgb(0, 117, 202)));
+            assert_eq!(bug.style.fg, Some(contrasting_rgb_foreground(0, 117, 202)));
             assert_eq!(bug.style.fg, Some(Color::Rgb(255, 255, 255)));
             assert!(bug.style.add_modifier.contains(Modifier::BOLD));
             let help = spans
                 .iter()
-                .find(|span| span.content.as_ref() == "help-wanted")
+                .find(|span| span.content.as_ref() == " help-wanted ")
                 .expect("help-wanted span");
             assert_eq!(help.style.bg, Some(Color::Rgb(162, 238, 239)));
+            assert_eq!(
+                help.style.fg,
+                Some(contrasting_rgb_foreground(162, 238, 239))
+            );
             assert_eq!(help.style.fg, Some(Color::Rgb(0, 0, 0)));
             assert!(help.style.add_modifier.contains(Modifier::BOLD));
             let unknown = spans
@@ -12011,6 +12143,7 @@ mod tests {
                 .expect("unknown span");
             assert_eq!(unknown.style.bg, None);
             assert_eq!(unknown.style.fg, Some(app.palette.muted));
+            assert!(!unknown.style.add_modifier.contains(Modifier::BOLD));
             for span in spans.iter().filter(|span| span.content.as_ref() == " ") {
                 assert_eq!(span.style.bg, None);
             }
@@ -12046,16 +12179,22 @@ mod tests {
         };
         let labels = vec!["help-wanted".to_owned()];
         let truncated =
-            dashboard_action_row_label_spans(&labels, &definitions, &colors, 6, palette);
-        assert_eq!(joined(&truncated), "help-…");
+            dashboard_action_row_label_spans(&labels, &definitions, &colors, 7, palette);
+        assert_eq!(joined(&truncated), " help-…");
+        assert_eq!(truncated[0].content.as_ref(), " help-");
         assert_eq!(truncated[0].style.bg, Some(Color::Rgb(162, 238, 239)));
+        assert_eq!(
+            truncated[0].style.fg,
+            Some(contrasting_rgb_foreground(162, 238, 239))
+        );
+        assert!(truncated[0].style.add_modifier.contains(Modifier::BOLD));
         let ellipsis = truncated.last().unwrap();
         assert_eq!(ellipsis.content.as_ref(), "…");
         assert_eq!(ellipsis.style, palette.muted_style());
         assert_eq!(ellipsis.style.bg, None);
 
         let two_labels = vec!["bug".to_owned(), "help-wanted".to_owned()];
-        for budget in [4, 5] {
+        for budget in [5, 6, 7] {
             let truncated = dashboard_action_row_label_spans(
                 &two_labels,
                 &definitions,
@@ -12073,20 +12212,29 @@ mod tests {
                 &two_labels,
                 &definitions,
                 &colors,
-                5,
+                7,
                 palette
             )),
-            "bug …"
+            " bug  …"
         );
         assert_eq!(
             joined(&dashboard_action_row_label_spans(
                 &two_labels,
                 &definitions,
                 &colors,
-                4,
+                6,
                 palette
             )),
-            "bug…"
+            " bug …"
+        );
+        let budget5 =
+            dashboard_action_row_label_spans(&two_labels, &definitions, &colors, 5, palette);
+        assert_eq!(joined(&budget5), " bug…");
+        assert_eq!(budget5[0].content.as_ref(), " bug");
+        assert_eq!(budget5[0].style.bg, Some(Color::Rgb(0, 117, 202)));
+        assert!(
+            dashboard_action_row_label_spans(&two_labels, &definitions, &colors, 2, palette)
+                .is_empty()
         );
     }
 

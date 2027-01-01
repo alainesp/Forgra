@@ -2,29 +2,59 @@ use super::*;
 
 #[test]
 fn task_label_spans_use_configured_colors_and_muted_unknowns() {
-    let palette = ThemePalette::default();
-    let definitions = vec![crate::labels::ConfiguredLabel {
-        name: "review".to_owned(),
-        color: Color::Yellow,
-    }];
+    let definitions = vec![
+        crate::labels::ConfiguredLabel {
+            name: "review".to_owned(),
+            color: Color::Yellow,
+        },
+        crate::labels::ConfiguredLabel {
+            name: "plain".to_owned(),
+            color: Color::Reset,
+        },
+    ];
     let labels = vec![
         "Review".to_owned(),
         "unknown".to_owned(),
         "#Review".to_owned(),
     ];
 
-    let spans = task_label_spans(&labels, &definitions, &Default::default(), palette);
+    for palette in [
+        ThemePalette::default(),
+        ThemePalette::dark(),
+        ThemePalette::light(),
+        ThemePalette::high_contrast(),
+    ] {
+        let spans = task_label_spans(&labels, &definitions, &Default::default(), palette);
 
-    assert_eq!(spans[0].content.as_ref(), "Review");
-    assert_eq!(spans[0].style.fg, Some(Color::Yellow));
-    assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
-    assert_eq!(spans[1].content.as_ref(), " ");
-    assert_eq!(spans[2].content.as_ref(), "unknown");
-    assert_eq!(spans[2].style.fg, Some(palette.muted));
-    assert_eq!(spans[3].content.as_ref(), " ");
-    assert_eq!(spans[4].content.as_ref(), "Review");
-    assert_eq!(spans[4].style.fg, Some(Color::Yellow));
-    assert!(spans[4].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[0].content.as_ref(), " Review ");
+        assert_eq!(spans[0].style.fg, Some(palette.text));
+        assert_eq!(spans[0].style.bg, Some(Color::Yellow));
+        assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[1].content.as_ref(), " ");
+        assert_eq!(spans[1].style.bg, None);
+        assert_eq!(spans[2].content.as_ref(), "unknown");
+        assert_eq!(spans[2].style.fg, Some(palette.muted));
+        assert_eq!(spans[2].style.bg, None);
+        assert!(!spans[2].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[3].content.as_ref(), " ");
+        assert_eq!(spans[3].style.bg, None);
+        assert_eq!(spans[4].content.as_ref(), " Review ");
+        assert_eq!(spans[4].style.fg, Some(palette.text));
+        assert_eq!(spans[4].style.bg, Some(Color::Yellow));
+        assert!(spans[4].style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    let palette = ThemePalette::default();
+    let reset_spans = task_label_spans(
+        &["plain".to_owned()],
+        &definitions,
+        &Default::default(),
+        palette,
+    );
+    assert_eq!(reset_spans[0].content.as_ref(), "plain");
+    assert_eq!(reset_spans[0].style.fg, Some(palette.text));
+    assert_eq!(reset_spans[0].style.bg, None);
+    assert!(reset_spans[0].style.add_modifier.contains(Modifier::BOLD));
 }
 
 #[test]
@@ -58,20 +88,48 @@ fn task_label_spans_use_captured_github_colors_with_contrasting_foregrounds() {
         let spans = task_label_spans(&labels, &definitions, &colors, palette);
         // bug, space, dark, space, BLACK, space, pale, space, white, space, unknown
         assert_eq!(spans.len(), 11);
+        assert_eq!(spans[0].content.as_ref(), " bug ");
         assert_eq!(spans[0].style.bg, Some(Color::Rgb(215, 58, 74)));
         // #d73a4a luminance ≈0.17968 sits just above the 0.17912878 crossover.
+        assert_eq!(
+            spans[0].style.fg,
+            Some(contrasting_rgb_foreground(215, 58, 74))
+        );
         assert_eq!(spans[0].style.fg, Some(Color::Rgb(0, 0, 0)));
         assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[2].content.as_ref(), " dark ");
         assert_eq!(spans[2].style.bg, Some(Color::Rgb(0, 117, 202)));
+        assert_eq!(
+            spans[2].style.fg,
+            Some(contrasting_rgb_foreground(0, 117, 202))
+        );
         assert_eq!(spans[2].style.fg, Some(Color::Rgb(255, 255, 255)));
+        assert!(spans[2].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[4].content.as_ref(), " BLACK ");
         assert_eq!(spans[4].style.bg, Some(Color::Rgb(0, 0, 0)));
+        assert_eq!(spans[4].style.fg, Some(contrasting_rgb_foreground(0, 0, 0)));
         assert_eq!(spans[4].style.fg, Some(Color::Rgb(255, 255, 255)));
+        assert!(spans[4].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[6].content.as_ref(), " pale ");
         assert_eq!(spans[6].style.bg, Some(Color::Rgb(162, 238, 239)));
+        assert_eq!(
+            spans[6].style.fg,
+            Some(contrasting_rgb_foreground(162, 238, 239))
+        );
         assert_eq!(spans[6].style.fg, Some(Color::Rgb(0, 0, 0)));
+        assert!(spans[6].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[8].content.as_ref(), " white ");
         assert_eq!(spans[8].style.bg, Some(Color::Rgb(255, 255, 255)));
+        assert_eq!(
+            spans[8].style.fg,
+            Some(contrasting_rgb_foreground(255, 255, 255))
+        );
         assert_eq!(spans[8].style.fg, Some(Color::Rgb(0, 0, 0)));
+        assert!(spans[8].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[10].content.as_ref(), "unknown");
         assert_eq!(spans[10].style.fg, Some(palette.muted));
         assert_eq!(spans[10].style.bg, None);
+        assert!(!spans[10].style.add_modifier.contains(Modifier::BOLD));
         for separator in [&spans[1], &spans[3], &spans[5], &spans[7], &spans[9]] {
             assert_eq!(separator.content.as_ref(), " ");
             assert_eq!(separator.style.bg, None);
@@ -90,10 +148,12 @@ fn task_label_spans_use_captured_github_colors_with_contrasting_foregrounds() {
         &broken_colors,
         ThemePalette::default(),
     );
+    assert_eq!(spans[0].content.as_ref(), "broken");
     assert_eq!(spans[0].style.bg, None);
     assert_eq!(spans[0].style.fg, Some(ThemePalette::default().muted));
-    assert_eq!(spans[2].style.bg, None);
-    assert_eq!(spans[2].style.fg, Some(Color::Yellow));
+    assert_eq!(spans[2].content.as_ref(), " bug ");
+    assert_eq!(spans[2].style.bg, Some(Color::Yellow));
+    assert_eq!(spans[2].style.fg, Some(ThemePalette::default().text));
     assert!(spans[2].style.add_modifier.contains(Modifier::BOLD));
 }
 

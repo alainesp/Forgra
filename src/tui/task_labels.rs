@@ -70,26 +70,57 @@ pub(in crate::tui) fn task_title_display(text: &str) -> String {
     truncate_display_width(&compact_display_name(text), TASK_TITLE_DISPLAY_WIDTH)
 }
 
-pub(in crate::tui) fn task_label_spans(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct TaskLabelChip {
+    pub(in crate::tui) label: String,
+    pub(in crate::tui) text: String,
+    pub(in crate::tui) style: Style,
+    pub(in crate::tui) padded: bool,
+}
+
+pub(in crate::tui) fn task_label_chips(
     labels: &[String],
     definitions: &[ConfiguredLabel<Color>],
     label_colors: &std::collections::BTreeMap<String, String>,
     palette: ThemePalette,
-) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
+) -> Vec<TaskLabelChip> {
+    let mut chips = Vec::new();
     for label in labels {
         let normalized = task_label_text(label);
         let display = sanitize_plain_text(&normalized);
         if display.is_empty() {
             continue;
         }
+        let (style, padded) =
+            task_label_presentation(&normalized, definitions, label_colors, palette);
+        let text = if padded {
+            format!(" {display} ")
+        } else {
+            display.clone()
+        };
+        chips.push(TaskLabelChip {
+            label: display,
+            text,
+            style,
+            padded,
+        });
+    }
+    chips
+}
+
+pub(in crate::tui) fn task_label_spans(
+    labels: &[String],
+    definitions: &[ConfiguredLabel<Color>],
+    label_colors: &std::collections::BTreeMap<String, String>,
+    palette: ThemePalette,
+) -> Vec<Span<'static>> {
+    let chips = task_label_chips(labels, definitions, label_colors, palette);
+    let mut spans = Vec::with_capacity(chips.len().saturating_mul(2).saturating_sub(1));
+    for chip in chips {
         if !spans.is_empty() {
             spans.push(Span::raw(" "));
         }
-        spans.push(Span::styled(
-            display,
-            task_label_style(&normalized, definitions, label_colors, palette),
-        ));
+        spans.push(Span::styled(chip.text, chip.style));
     }
     spans
 }
@@ -121,22 +152,37 @@ fn task_label_text(label: &str) -> String {
     })
 }
 
-fn task_label_style(
+fn task_label_presentation(
     label: &str,
     definitions: &[ConfiguredLabel<Color>],
     label_colors: &std::collections::BTreeMap<String, String>,
     palette: ThemePalette,
-) -> Style {
+) -> (Style, bool) {
     if let Some((r, g, b)) = crate::connectors::lookup_label_color_rgb(label_colors, label) {
-        return Style::default()
-            .fg(contrasting_rgb_foreground(r, g, b))
-            .bg(Color::Rgb(r, g, b))
-            .add_modifier(Modifier::BOLD);
+        return (
+            Style::default()
+                .fg(contrasting_rgb_foreground(r, g, b))
+                .bg(Color::Rgb(r, g, b))
+                .add_modifier(Modifier::BOLD),
+            true,
+        );
     }
-    configured_label_color(definitions, label).map_or_else(
-        || palette.muted_style(),
-        |color| Style::default().fg(*color).add_modifier(Modifier::BOLD),
-    )
+    match configured_label_color(definitions, label) {
+        Some(Color::Reset) => (
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD),
+            false,
+        ),
+        Some(&color) => (
+            Style::default()
+                .fg(palette.text)
+                .bg(color)
+                .add_modifier(Modifier::BOLD),
+            true,
+        ),
+        None => (palette.muted_style(), false),
+    }
 }
 
 pub(in crate::tui) fn composed_task_display_name(

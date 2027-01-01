@@ -291,7 +291,7 @@ fn backlog_detail_unwraps_remote_issue_and_toggles_raw() {
     assert!(text.contains("Submitting the login form panics"), "{text}");
     assert!(text.contains("Remote issue"), "{text}");
     assert!(text.contains("gh#42"), "{text}");
-    assert!(text.contains("bug"), "{text}");
+    assert!(text.contains(" bug "), "{text}");
     assert!(text.contains("[u] Open"), "{text}");
     assert!(text.contains("[p] Raw"), "{text}");
     assert!(text.contains("Raw tracker labels:"), "{text}");
@@ -355,6 +355,28 @@ fn backlog_detail_unwraps_remote_issue_and_toggles_raw() {
     assert_eq!(
         app.status_message.as_deref(),
         Some("no issue description to copy")
+    );
+
+    // Configured label_definitions render as padded action-button pills.
+    app.label_definitions = vec![crate::labels::ConfiguredLabel {
+        name: "review".to_owned(),
+        color: Color::Yellow,
+    }];
+    app.backlog_items[0].labels = vec!["bug".to_owned(), "review".to_owned()];
+    let configured_buffer = render_to_buffer(&mut app, 120, 35);
+    let configured_text = buffer_to_text(&configured_buffer);
+    assert!(configured_text.contains(" review "), "{configured_text}");
+    let has_configured_pill = (0..configured_buffer.area.height).any(|y| {
+        (0..configured_buffer.area.width).any(|x| {
+            let cell = &configured_buffer[(x, y)];
+            cell.bg == Color::Yellow
+                && cell.fg == app.palette.text
+                && cell.modifier.contains(Modifier::BOLD)
+        })
+    });
+    assert!(
+        has_configured_pill,
+        "configured label chip should be a padded pill with palette.text on configured background"
     );
 }
 

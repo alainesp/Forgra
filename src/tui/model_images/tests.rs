@@ -1460,6 +1460,161 @@ fn linked_image_uses_checked_full_size_destination() {
     assert!(destination.viewer_path(None).is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn rooted_windows_drive_table_embeds_project_and_deduplicate_links() {
+    let (temp, store) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let record = load_interactive_sessions(root).unwrap().remove(0);
+    let scope = Scope::Session(record.id, None);
+    let shots = root.join("ui-diff").join("58255925");
+    fs::create_dir_all(&shots).unwrap();
+    let before = shots.join("before.png");
+    let after = shots.join("after.png");
+    fs::write(&before, sample(ImageFormat::Png)).unwrap();
+    let mut different = Cursor::new(vec![]);
+    DynamicImage::new_rgb8(4, 2)
+        .write_to(&mut different, ImageFormat::Png)
+        .unwrap();
+    fs::write(&after, different.into_inner()).unwrap();
+    let raw = |path: &Utf8Path| path.as_str().replace('\\', "/");
+    let before_raw = raw(&before);
+    let after_raw = raw(&after);
+    let before_rooted = format!("/{before_raw}");
+    let after_rooted = format!("/{after_raw}");
+    let before_url = url::Url::from_file_path(&before).unwrap();
+    let after_url = url::Url::from_file_path(&after).unwrap();
+    let text = format!(
+        "| # | Before | After |\n| --- | --- | --- |\n| 01 | ![01 before]({before_rooted}) | ![01 after]({after_rooted}) |\n\n[before]({before_raw}) [before file]({before_url}) [after file]({after_url}) [after]({after_raw})"
+    );
+    let capture = store.markdown("reply".into(), &text);
+    assert_eq!(capture.current.len(), 2);
+    let mut slots = Slots::default();
+    slots.collect_message(&[(0, doc(&capture.text))], Some("reply"), Some(7), 3);
+    slots
+        .receipts
+        .extend(capture.current.iter().map(|&id| (3, id)));
+    let catalog = Arc::new(scope.load(root).unwrap());
+    let mut images = Images::new(ModelImages::Blocks);
+    images
+        .catalogs
+        .insert(slots.index(scope.clone()), Ok(catalog));
+    let layout = images.project(&slots, scope.clone(), Rect::new(0, 0, 80, 25), 3);
+    let [before_embed, after_embed, links @ ..] = &layout.placements[..] else {
+        panic!("Expected table embeds and deduplicated links");
+    };
+    let mut digests = Vec::new();
+    for placement in [before_embed, after_embed] {
+        assert!(placement.label.is_none(), "{placement:?}");
+        let key = placement.key.as_ref().expect("saved preview");
+        assert!(!key.source.current_file());
+        let (_, digest, _) = key.source.decode().expect("decodable saved preview");
+        assert!(matches!(&placement.action, Action::Open(..)));
+        digests.push(digest);
+    }
+    assert_ne!(digests[0], digests[1]);
+    assert_eq!(links.len(), 4);
+    let mut expected = Vec::new();
+    for placement in links {
+        assert!(placement.label.is_none());
+        if let Some(key) = &placement.key {
+            assert!(key.source.current_file());
+        }
+        let Action::Open(source, Some(digest)) = &placement.action else {
+            panic!("Expected checked current-file link: {:?}", placement.action);
+        };
+        assert!(source.current_file());
+        assert!(digests.contains(digest));
+        expected.push(digest.clone());
+    }
+    assert_eq!(expected[0], digests[0]);
+    assert_eq!(expected[1], digests[0]);
+    assert_eq!(expected[2], digests[1]);
+    assert_eq!(expected[3], digests[1]);
+    assert_eq!(
+        links[0].key.as_ref().unwrap().source.decode().unwrap().1,
+        digests[0]
+    );
+    assert!(links[1].key.is_none(), "file link deduplicates raw link");
+    assert_eq!(
+        links[2].key.as_ref().unwrap().source.decode().unwrap().1,
+        digests[1]
+    );
+    assert!(links[3].key.is_none(), "raw link deduplicates file link");
+
+    // External unsupported formats using `/C:/...` report unsupported image format,
+    // while in-workspace unsupported formats stay ordinary navigation links.
+    let external = tempfile::tempdir().unwrap();
+    let ext_svg = Utf8Path::from_path(external.path())
+        .unwrap()
+        .join("icon.svg");
+    let local_svg = root.join("icon.svg");
+    fs::write(&ext_svg, "<svg/>").unwrap();
+    fs::write(&local_svg, "<svg/>").unwrap();
+    let svg_text = format!("[ext](/{}) [local](/{})", raw(&ext_svg), raw(&local_svg));
+    let mut svg_slots = Slots::default();
+    svg_slots.collect_message(&[(0, doc(&svg_text))], Some("svgs"), Some(7), 4);
+    let svg_catalog = Arc::new(scope.load(root).unwrap());
+    images
+        .catalogs
+        .insert(svg_slots.index(scope.clone()), Ok(svg_catalog));
+    let svg_layout = images.project(&svg_slots, scope, Rect::new(0, 0, 80, 25), 4);
+    assert_eq!(svg_layout.placements.len(), 1);
+    assert_eq!(
+        svg_layout.placements[0].label.as_deref(),
+        Some("[image unavailable: Unsupported image format]")
+    );
+    assert!(matches!(
+        &svg_layout.placements[0].action,
+        Action::Notice(reason) if reason == "Unsupported image format"
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn previously_unavailable_ambiguous_rooted_entry_stays_unavailable() {
+    let (temp, store) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let record = load_interactive_sessions(root).unwrap().remove(0);
+    let scope = Scope::Session(record.id, None);
+    let shots = root.join("ui-diff").join("58255925");
+    fs::create_dir_all(&shots).unwrap();
+    let before = shots.join("before.png");
+    fs::write(&before, sample(ImageFormat::Png)).unwrap();
+    let dest = format!("/{}", before.as_str().replace('\\', "/"));
+    let id = image_history::tests::seed_ambiguous_rooted_entry(&store, "legacy reply", &dest);
+    let text = format!("| # | Before |\n| --- | --- |\n| 01 | ![01 before]({dest}) |");
+    let mut slots = Slots::default();
+    slots.collect_message(&[(0, doc(&text))], Some("legacy reply"), Some(7), 1);
+    slots.receipts.push((1, id));
+    let catalog = Arc::new(scope.load(root).unwrap());
+    let mut images = Images::new(ModelImages::Blocks);
+    images
+        .catalogs
+        .insert(slots.index(scope.clone()), Ok(catalog));
+    let layout = {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        images.project(&slots, scope.clone(), Rect::new(0, 0, 80, 25), 1)
+    };
+    assert_eq!(layout.placements.len(), 1);
+    let placement = &layout.placements[0];
+    assert_eq!(
+        placement.label.as_deref(),
+        Some("[image unavailable: Ambiguous rooted path]")
+    );
+    assert!(placement.key.is_none());
+    assert!(
+        matches!(&placement.action, Action::Notice(reason) if reason == "Ambiguous rooted path")
+    );
+    let reloaded = scope.load(root).unwrap();
+    assert_eq!(reloaded.entries.len(), 1);
+    assert!(!reloaded.entries[0].available);
+    assert_eq!(
+        reloaded.entries[0].failure.as_deref(),
+        Some("Ambiguous rooted path")
+    );
+}
+
 #[test]
 fn local_image_links_structured_and_wrapped_paragraphs() {
     use crate::artifacts::TranscriptEvent;

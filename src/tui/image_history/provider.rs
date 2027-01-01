@@ -376,10 +376,16 @@ pub(super) fn generation_path(destination: &str) -> Option<Utf8PathBuf> {
         let path = url::Url::parse(destination).ok()?.to_file_path().ok()?;
         return Utf8PathBuf::from_path_buf(path).ok();
     }
+    let rooted_drive = crate::tui::markdown::navigation::is_rooted_windows_drive_path(destination);
     let decoded = percent_encoding::percent_decode_str(destination)
         .decode_utf8()
         .ok()?;
-    Some(Utf8PathBuf::from(decoded.into_owned()))
+    let decoded = if rooted_drive {
+        decoded.strip_prefix('/').unwrap_or(decoded.as_ref())
+    } else {
+        decoded.as_ref()
+    };
+    Some(Utf8PathBuf::from(decoded))
 }
 
 fn bounded(value: &Value) -> Result<String> {

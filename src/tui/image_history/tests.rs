@@ -46,6 +46,32 @@ pub(crate) fn session() -> (tempfile::TempDir, ImageStore) {
     let store = ImageStore::turn(base, record.id, index, 7, None);
     (temp, store)
 }
+#[cfg(windows)]
+pub(in crate::tui) fn seed_ambiguous_rooted_entry(
+    store: &ImageStore,
+    message: &str,
+    dest: &str,
+) -> Uuid {
+    let entry = Entry::new(message.into(), Source::Local(dest.into()));
+    let id = entry.id;
+    let saved = store
+        .publish(
+            [(entry, Some(Err(anyhow::anyhow!("Ambiguous rooted path"))))],
+            |manifest, _| {
+                manifest.current.insert(
+                    message.into(),
+                    Revision {
+                        number: 0,
+                        ids: vec![id],
+                        moved: HashMap::new(),
+                    },
+                );
+            },
+        )
+        .unwrap();
+    assert_eq!(saved.len(), 1);
+    id
+}
 fn id(event: &TranscriptEvent) -> Uuid {
     event.item_id().unwrap().parse().unwrap()
 }
@@ -1359,4 +1385,165 @@ fn current_external_images_require_local_regular_files_and_matching_formats() {
     ] {
         assert!(source(dest).viewer_path(None).is_err(), "{dest}");
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn rooted_windows_drive_table_images_capture_and_resolve() {
+    let (_temp, store) = session();
+    let shots = store.base.join("ui-diff").join("58255925");
+    fs::create_dir_all(&shots).unwrap();
+    let before = shots.join("before.png");
+    let after = shots.join("after.png");
+    fs::write(&before, sample(ImageFormat::Png)).unwrap();
+    let mut different = Cursor::new(vec![]);
+    DynamicImage::new_rgb8(4, 2)
+        .write_to(&mut different, ImageFormat::Png)
+        .unwrap();
+    fs::write(&after, different.into_inner()).unwrap();
+    let rooted = |path: &Utf8Path| format!("/{}", path.as_str().replace('\\', "/"));
+    let after_slash = after.as_str().replace('\\', "/");
+    let after_lower = format!(
+        "/{}{}",
+        after_slash[..1].to_ascii_lowercase(),
+        &after_slash[1..]
+    );
+    let text = format!(
+        "| # | Before | After |\n| --- | --- | --- |\n| 01 | ![01 before]({}) | ![01 after]({}) |",
+        rooted(&before),
+        after_lower
+    );
+    let capture = store.markdown("reply".into(), &text);
+    assert_eq!(capture.current.len(), 2);
+    assert_eq!(capture.events.len(), 2);
+    let manifest = store.manifest(&store.directory().unwrap()).unwrap();
+    assert_eq!(manifest.entries.len(), 2);
+    for id in &capture.current {
+        assert!(store.resolve(*id).is_ok());
+    }
+    for ok in [
+        "/C:/docs/shot.png",
+        "/c:/docs/shot.png",
+        "/C:/docs/icon.svg",
+        "/c:/docs/icon.svg#layer",
+    ] {
+        assert!(image_link(ok), "{ok}");
+    }
+    for bad in [
+        "/C:relative.png",
+        "%2FC:/docs/shot.png",
+        "//C:/docs/shot.png",
+        r"\C:\docs\shot.png",
+        "/C%3A/docs/icon.svg",
+        "/C:/docs/a.png:ads",
+        "/C:/docs/readme.md",
+    ] {
+        assert!(!image_link(bad), "{bad}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn rooted_windows_drive_current_images_resolve_and_reject_unsafe_forms() {
+    let (_temp, store) = session();
+    let root = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(root.path()).unwrap();
+    let record = store.session().unwrap();
+    let catalog = display::Scope::Session(record.id, None)
+        .load(&store.base)
+        .unwrap();
+    let source = |dest: &str| catalog.legacy(dest, Some(7), false).unwrap();
+    for (ext, format) in [
+        ("PNG", ImageFormat::Png),
+        ("jpeg", ImageFormat::Jpeg),
+        ("jpg", ImageFormat::Jpeg),
+        ("gif", ImageFormat::Gif),
+        ("webp", ImageFormat::WebP),
+        ("bmp", ImageFormat::Bmp),
+    ] {
+        let path = root.join(format!("shot.{ext}"));
+        fs::write(&path, sample(format)).unwrap();
+        let rooted = format!("/{}", path.as_str().replace('\\', "/"));
+        let image = source(&rooted);
+        let (_, digest, _) = image.decode().unwrap();
+        assert_eq!(image.viewer_path(Some(&digest)).unwrap().unwrap(), path);
+    }
+    let path = root.join("a.png");
+    fs::write(&path, sample(ImageFormat::Png)).unwrap();
+    let slash = path.as_str().replace('\\', "/");
+    let drive = &slash[..1];
+    let rooted = format!("/{slash}");
+    let lower_rooted = format!("/{}{}", drive.to_ascii_lowercase(), &slash[1..]);
+    let (_, digest, _) = source(&lower_rooted).decode().unwrap();
+    assert_eq!(
+        source(&lower_rooted)
+            .viewer_path(Some(&digest))
+            .unwrap()
+            .unwrap(),
+        path
+    );
+    let tail = &slash[2..];
+    for dest in [
+        format!("{rooted}:ads"),
+        format!("/{drive}%3A{tail}"),
+        format!("{drive}%3A{tail}"),
+        format!("%2F{slash}"),
+        format!("/{drive}:%2F{}", &slash[3..]),
+        format!("/{}", path.as_str()),
+        format!("//{slash}"),
+        format!(r"\{}", path.as_str()),
+        format!("/{drive}:relative.png"),
+        "/etc/passwd.png".into(),
+    ] {
+        assert!(source(&dest).decode().is_err(), "{dest}");
+        assert!(source(&dest).viewer_path(None).is_err(), "{dest}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn rooted_windows_drive_generation_path_matches_verified_codex_path() {
+    let (_temp, store) = session();
+    let home = tempfile::tempdir().unwrap();
+    let home = Utf8Path::from_path(home.path()).unwrap();
+    let thread = Uuid::new_v4();
+    let dir = home.join("generated_images").join(thread.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("chart.png");
+    fs::write(&file, sample(ImageFormat::Png)).unwrap();
+    let slash = file.as_str().replace('\\', "/");
+    let drive = &slash[..1];
+    let rooted = format!("/{slash}");
+    let lower_rooted = format!("/{}{}", drive.to_ascii_lowercase(), &slash[1..]);
+    let early = store.markdown("early".into(), &format!("![plot]({rooted})"));
+    assert!(store.resolve(early.current[0]).is_err());
+
+    let mut direct = DirectImages::default();
+    direct.bind(&thread.to_string(), "t", Some(home.to_owned()));
+    let params = json!({"threadId":thread,"turnId":"t","turn":{"id":"t"}});
+    let item = json!({"type":"imageGeneration","status":"completed",
+        "id":"a","savedPath":file,"fileId":"f"});
+    let event = direct.codex_item(&store, &params, &item, true).unwrap();
+    assert_eq!(
+        super::provider::generation_path(&rooted).as_deref(),
+        Some(file.as_path())
+    );
+    assert_eq!(
+        super::provider::generation_path(&lower_rooted).as_deref(),
+        Some(file.as_path())
+    );
+    for encoded in [format!("/{drive}%3A{}", &slash[2..]), format!("%2F{slash}")] {
+        assert_ne!(
+            super::provider::generation_path(&encoded).as_deref(),
+            Some(file.as_path()),
+            "{encoded}"
+        );
+    }
+    assert!(store.resolve(early.current[0]).is_ok());
+    fs::remove_file(&file).unwrap();
+    let reused = store.markdown("reply".into(), &format!("![plot]({lower_rooted})"));
+    assert!(store.resolve(reused.current[0]).is_ok());
+    let download = format!("See [the plot]({rooted})");
+    let copied = store.clipboard(download.clone(), vec![id(&event)]).unwrap();
+    assert_eq!(copied, download);
 }

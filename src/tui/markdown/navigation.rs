@@ -29,7 +29,16 @@ struct Local {
     end: Option<usize>,
 }
 
+pub(in crate::tui) fn is_rooted_windows_drive_path(raw: &str) -> bool {
+    cfg!(windows)
+        && matches!(
+            raw.as_bytes(),
+            [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()
+        )
+}
+
 fn decoded_local_path(raw: &str) -> Result<String> {
+    let rooted_drive = is_rooted_windows_drive_path(raw);
     let file = raw
         .get(..5)
         .is_some_and(|s| s.eq_ignore_ascii_case("file:"));
@@ -44,7 +53,7 @@ fn decoded_local_path(raw: &str) -> Result<String> {
     };
     let mut decoded = decode(raw)?.replace('\\', "/");
     ensure!(!decoded.starts_with("//"), "Remote path");
-    if file && decoded.as_bytes().get(2) == Some(&b':') {
+    if (file || rooted_drive) && decoded.as_bytes().get(2) == Some(&b':') {
         decoded.remove(0);
     }
     let drive = decoded.as_bytes().get(1) == Some(&b':');
@@ -623,6 +632,41 @@ mod tests {
             assert_eq!(link.path, Utf8Path::new("C:/docs/a.md"));
             assert_eq!(link.line, Some(2));
         }
+        #[cfg(windows)]
+        {
+            for (raw, path, line) in [
+                ("/C:/docs/a.md#L2", "C:/docs/a.md", Some(2)),
+                ("/c:/docs/a.md:2", "c:/docs/a.md", Some(2)),
+                ("/C:/docs/a%20b.md", "C:/docs/a b.md", None),
+            ] {
+                let link = local(raw).unwrap();
+                assert_eq!(link.path, Utf8Path::new(path), "{raw}");
+                assert_eq!(link.line, line, "{raw}");
+            }
+            for raw in [
+                "/etc/passwd",
+                "/ui-diff/a.png",
+                "/C:relative.md",
+                r"\C:\docs\a.md",
+                r"/C:\docs\a.md",
+                "%2FC:/docs/a.md",
+                "/C%3A/docs/a.md",
+                "/%43:/docs/a.md",
+                "/C:%2Fdocs/a.md",
+                "//C:/docs/a.md",
+                "/C:/docs/a.md:ads",
+            ] {
+                assert!(local(raw).is_err(), "{raw}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            assert!(!is_rooted_windows_drive_path("/C:/docs/a.md"));
+            assert_eq!(
+                decoded_local_path("/C:/docs/a.md").unwrap(),
+                "/C:/docs/a.md"
+            );
+        }
         assert_eq!(
             heading(&["# Title".into(), "## Title".into()], "title-1"),
             Some(1)
@@ -638,5 +682,84 @@ mod tests {
             heading(&["# Hello **World**".into()], "hello-world"),
             Some(0)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rooted_windows_drive_markdown_links_open_files_and_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = src.join("catalog.rs");
+        std::fs::write(&file, "fn one() {}\nfn two() {}\nfn three() {}\n").unwrap();
+        let mut app = TuiApp::new(root).unwrap();
+        let origin = app.active_tab_id().unwrap();
+
+        let file_dest = format!("/{}#L2", file.as_str().replace('\\', "/"));
+        app.follow_link(
+            Hit {
+                surface: Surface::Other,
+                id: origin,
+                dest: file_dest,
+                anchor_row: None,
+                task: None,
+            },
+            |_| unreachable!("source file should open in a TUI tab"),
+        )
+        .unwrap();
+        let active = app.active_tab_id().unwrap();
+        assert_ne!(active, origin);
+        let MainTabKind::File(opened) = &app.tab_by_id(active).unwrap().kind else {
+            panic!("Expected opened file tab");
+        };
+        assert_eq!(opened.view_mode, FileViewMode::Source);
+        assert_eq!(
+            opened.path,
+            tasks::canonical_file_manager_dir(&src)
+                .unwrap()
+                .join("catalog.rs")
+        );
+
+        let slash_src = src.as_str().replace('\\', "/");
+        let lower_dir_dest = format!(
+            "/{}{}",
+            slash_src[..1].to_ascii_lowercase(),
+            &slash_src[1..]
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.follow_link(
+            Hit {
+                surface: Surface::Other,
+                id: origin,
+                dest: lower_dir_dest,
+                anchor_row: None,
+                task: None,
+            },
+            move |req| {
+                tx.send(req.clone()).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        let request = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            request,
+            Request::Directory(tasks::canonical_file_manager_dir(&src).unwrap())
+        );
+
+        let err = app
+            .follow_link(
+                Hit {
+                    surface: Surface::Other,
+                    id: origin,
+                    dest: "/etc/passwd".into(),
+                    anchor_row: None,
+                    task: None,
+                },
+                |_| unreachable!("rejected path must not launch"),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("Ambiguous rooted path"), "{err:#}");
     }
 }

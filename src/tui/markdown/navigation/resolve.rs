@@ -179,6 +179,7 @@ pub(in crate::tui) fn image_path(dest: &str) -> Result<Utf8PathBuf> {
     ensure!(
         !Utf8Path::new(&decoded).is_absolute()
             || Utf8Path::new(raw).is_absolute()
+            || is_rooted_windows_drive_path(raw)
             || raw
                 .get(..8)
                 .is_some_and(|s| s.eq_ignore_ascii_case("file:///")),

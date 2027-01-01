@@ -590,7 +590,9 @@ pub(in crate::tui) fn supported(path: &Utf8Path) -> bool {
 }
 
 pub(in crate::tui) fn image_link(dest: &str) -> bool {
-    if let Some((scheme, _)) = dest.split_once(':')
+    let rooted_drive = crate::tui::markdown::navigation::is_rooted_windows_drive_path(dest);
+    if !rooted_drive
+        && let Some((scheme, _)) = dest.split_once(':')
         && scheme.len() > 1
         && !scheme.eq_ignore_ascii_case("file")
     {
@@ -603,7 +605,8 @@ pub(in crate::tui) fn image_link(dest: &str) -> bool {
         || (path.is_absolute()
             || raw
                 .get(..5)
-                .is_some_and(|s| s.eq_ignore_ascii_case("file:")))
+                .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+            || rooted_drive)
             && path.extension().is_some_and(|ext| {
                 matches!(
                     ext.to_ascii_lowercase().as_str(),

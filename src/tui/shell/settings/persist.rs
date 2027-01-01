@@ -386,6 +386,8 @@ impl TuiApp {
                 self.dashboard_frame_cache.clear();
                 if mode == DashboardTasksMode::Compact {
                     self.dashboard_inline_progress_views.clear();
+                } else {
+                    self.dashboard_progress_dialog = None;
                 }
                 self.config_warning = None;
                 self.error_message = None;

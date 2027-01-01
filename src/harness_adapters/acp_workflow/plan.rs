@@ -5,7 +5,7 @@ use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::sync::LazyLock;
 
-pub(crate) const INSTRUCTIONS: &str = "Interview the user one question at a time. Prefer native ACP elicitation requests for questions. Wait for each answer before proceeding. Reserve <forgra_plan> and </forgra_plan> for the completed plan. Once all decisions are resolved, return only the complete updated Markdown plan enclosed in these markers.";
+pub(crate) const INSTRUCTIONS: &str = "Prefer native ACP elicitation requests for questions and wait for each answer before proceeding. Reserve <forgra_plan> and </forgra_plan> strictly for the final completed Markdown plan; once all decisions are resolved, return only the complete plan enclosed in those markers.";
 
 pub(crate) enum Reply<'a> {
     Plan(&'a str),

@@ -1000,10 +1000,7 @@ impl Host for WorkflowHost<'_> {
                 }
                 self.prior =
                     (!pause.pending_permissions.is_empty()).then(|| Arc::new(Mutex::new(pause)));
-                let message = format!(
-                    "Your previous reply was unclear. Ask the next necessary question or provide the completed plan. {}",
-                    planning_instructions(self.request)
-                );
+                let message = plan_clarification_prompt(self.request);
                 self.event(TranscriptEvent::tool_output(
                     Some("acp/clarification".into()),
                     Some("Plan clarification".into()),
@@ -1162,12 +1159,33 @@ fn is_markdown_plan(request: &HarnessRequest) -> bool {
     ) && request.output_format == StepArtifactFormat::Markdown
 }
 
-fn planning_instructions(request: &HarnessRequest) -> &'static str {
-    if request.harness_role == Some(HarnessRole::Replan) {
-        "Leave all workspace files unchanged. Do not restart the interview. Use native elicitation only for a blocking question. Return the complete revised Markdown inside <forgra_plan> and </forgra_plan>."
+const REPLAN_INSTRUCTIONS: &str = "Do not restart the interview. Use native ACP elicitation only for a blocking question. Return the complete revised Markdown inside <forgra_plan> and </forgra_plan>.";
+
+fn planning_instructions(request: &HarnessRequest) -> std::borrow::Cow<'static, str> {
+    let base = if request.harness_role == Some(HarnessRole::Replan) {
+        REPLAN_INSTRUCTIONS
     } else {
         plan::INSTRUCTIONS
+    };
+    if request.harness.real_kind() == HarnessKind::Muse {
+        std::borrow::Cow::Owned(base.replace("ACP elicitation", "Muse user input"))
+    } else {
+        std::borrow::Cow::Borrowed(base)
     }
+}
+
+fn plan_clarification_prompt(request: &HarnessRequest) -> String {
+    format!(
+        "Your previous reply was unclear. Ask the next necessary question or provide the completed plan. {}",
+        planning_instructions(request)
+    )
+}
+
+fn interrupted_plan_continuation(request: &HarnessRequest) -> String {
+    format!(
+        "Continue the interrupted read-only planning turn from the saved conversation. Leave all workspace files unchanged. {}",
+        planning_instructions(request)
+    )
 }
 
 fn plan_continuation(request: &HarnessRequest, answer: &Value) -> String {
@@ -1185,15 +1203,14 @@ pub(super) fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Resul
     let markdown_plan = is_markdown_plan(request);
     let prompt = match (markdown_plan, request.permission) {
         (true, _) if request.harness_role == Some(HarnessRole::Replan) => {
-            format!("{}\n\n{prompt}", planning_instructions(request))
+            format!(
+                "Leave all workspace files unchanged. {}\n\n{prompt}",
+                planning_instructions(request)
+            )
         }
         (true, _) => format!(
-            "Prepare the implementation plan for this request. This is a read-only planning step. Leave all workspace files unchanged.\n\n{prompt}\n\n{}",
-            if request.harness.real_kind() == crate::workflows::types::HarnessKind::Muse {
-                plan::INSTRUCTIONS.replace("ACP elicitation", "Muse user input")
-            } else {
-                plan::INSTRUCTIONS.to_owned()
-            }
+            "Read-only planning step. Leave all workspace files unchanged.\n\n{prompt}\n\n## Output Contract\n{}",
+            planning_instructions(request)
         ),
         (_, PermissionPosture::ReadOnly) if request.step_id == PLAN_DIFFICULTY_INVOCATION => prompt,
         (_, PermissionPosture::ReadOnly) => format!(
@@ -1355,10 +1372,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
     {
         // The workflow prompt includes the full answer history. A resumed
         // session already has it, so do not submit those decisions again.
-        continuation = Some(format!(
-            "Continue the interrupted read-only planning turn from the saved conversation. Leave all workspace files unchanged. {}",
-            plan::INSTRUCTIONS
-        ));
+        continuation = Some(interrupted_plan_continuation(&request));
     } else if markdown_plan
         && let Some(pause) = &prior
         && !pause.consumed
@@ -1652,19 +1666,186 @@ mod tests {
     #[test]
     fn acp_replan_retains_markdown_contract_after_blocking_question() {
         let (_temp, cwd) = crate::test_support::temp_utf8_dir();
-        let mut request = extraction_request(cwd);
+        let mut request = extraction_request(cwd.clone());
         request.harness_role = Some(HarnessRole::Replan);
         request.output_format = StepArtifactFormat::Markdown;
         let (prompt, planning) = workflow_prompt(&request, "Original".into()).unwrap();
         assert!(planning && prompt.contains("Original"));
-        for message in [prompt, plan_continuation(&request, &json!("Use option A"))] {
-            assert!(message.contains("<forgra_plan>"));
-            assert!(!message.contains("Interview the user"));
+        for message in [
+            prompt.clone(),
+            plan_continuation(&request, &json!("Use option A")),
+            plan_clarification_prompt(&request),
+            interrupted_plan_continuation(&request),
+        ] {
+            assert!(
+                message.contains("Do not restart the interview."),
+                "{message}"
+            );
+            assert!(
+                message.contains("only for a blocking question"),
+                "{message}"
+            );
+            assert!(message.contains("<forgra_plan>"), "{message}");
+            assert!(message.contains("</forgra_plan>"), "{message}");
+            assert!(!message.contains("Prefer native"), "{message}");
+            assert!(!message.contains("## Output Contract"), "{message}");
+            assert!(!message.contains("one question at a time"), "{message}");
+            assert!(!message.contains("Interview the user"), "{message}");
         }
+        assert_eq!(
+            prompt
+                .matches("Leave all workspace files unchanged.")
+                .count(),
+            1,
+            "{prompt}"
+        );
+        let interrupted = interrupted_plan_continuation(&request);
+        assert_eq!(
+            interrupted
+                .matches("Leave all workspace files unchanged.")
+                .count(),
+            1,
+            "{interrupted}"
+        );
+        let mut muse_request = request.clone();
+        muse_request.harness = HarnessKind::Muse;
+        let (muse_prompt, _) = workflow_prompt(&muse_request, "Original".into()).unwrap();
+        assert!(
+            muse_prompt.contains("native Muse user input"),
+            "{muse_prompt}"
+        );
+        assert!(!muse_prompt.contains("ACP elicitation"), "{muse_prompt}");
+        assert!(interrupted_plan_continuation(&muse_request).contains("native Muse user input"));
+        assert!(!interrupted_plan_continuation(&muse_request).contains("ACP elicitation"));
         assert!(matches!(
             plan::classify("<forgra_plan>Revised</forgra_plan>"),
             plan::Reply::Plan("Revised")
         ));
+    }
+
+    #[test]
+    fn acp_and_muse_plan_prompts_separate_output_contract_without_repeating_interview_rules() {
+        let (_temp, cwd) = crate::test_support::temp_utf8_dir();
+        let catalog = crate::prompt_catalog::PromptCatalog::load_from_owner(&cwd).unwrap();
+        let rendered = catalog
+            .render(
+                "workflow.plan_implement_review.plan",
+                None,
+                &crate::prompt_catalog::PromptValues::new()
+                    .with("user_prompt", "Build the requested feature.")
+                    .with("input_json", "{}"),
+            )
+            .unwrap();
+        for harness in [
+            HarnessKind::Antigravity,
+            HarnessKind::OpenCode,
+            HarnessKind::Claude,
+            HarnessKind::Copilot,
+            HarnessKind::Muse,
+        ] {
+            let mut request = extraction_request(cwd.clone());
+            request.harness = harness;
+            request.harness_role = Some(HarnessRole::WorkflowPlan);
+            request.output_format = StepArtifactFormat::Markdown;
+            let (prompt, planning) = workflow_prompt(&request, rendered.clone()).unwrap();
+            assert!(planning, "{harness:?}");
+            assert!(
+                prompt.starts_with(
+                    "Read-only planning step. Leave all workspace files unchanged.\n\n"
+                ),
+                "{harness:?}: {prompt}"
+            );
+            let user_idx = prompt.find("## User Prompt").unwrap();
+            let interview_idx = prompt.find("## Interview Instructions").unwrap();
+            let contract_idx = prompt.find("## Output Contract").unwrap();
+            assert!(
+                user_idx < interview_idx && interview_idx < contract_idx,
+                "{harness:?}: {prompt}"
+            );
+            assert!(prompt.contains("design tree"), "{harness:?}: {prompt}");
+            assert!(
+                prompt.contains("one question at a time"),
+                "{harness:?}: {prompt}"
+            );
+            assert!(
+                prompt.contains("recommended answer"),
+                "{harness:?}: {prompt}"
+            );
+            assert!(
+                prompt.contains("Explore the codebase instead"),
+                "{harness:?}: {prompt}"
+            );
+            assert!(
+                !prompt.contains("Ask the questions one at a time."),
+                "{harness:?}: {prompt}"
+            );
+            assert!(!prompt.contains("one-by-one"), "{harness:?}: {prompt}");
+            let contract = &prompt[contract_idx..];
+            if harness.real_kind() == HarnessKind::Muse {
+                assert!(
+                    contract.contains("Prefer native Muse user input requests"),
+                    "{harness:?}: {contract}"
+                );
+                assert!(
+                    !contract.contains("ACP elicitation"),
+                    "{harness:?}: {contract}"
+                );
+            } else {
+                assert!(
+                    contract.contains("Prefer native ACP elicitation requests"),
+                    "{harness:?}: {contract}"
+                );
+            }
+            assert!(
+                contract.contains("wait for each answer before proceeding"),
+                "{harness:?}: {contract}"
+            );
+            assert!(
+                contract.contains("<forgra_plan>"),
+                "{harness:?}: {contract}"
+            );
+            assert!(
+                contract.contains("</forgra_plan>"),
+                "{harness:?}: {contract}"
+            );
+            assert!(
+                !contract.contains("one question at a time"),
+                "{harness:?}: {contract}"
+            );
+            assert!(
+                !contract.contains("Interview the user"),
+                "{harness:?}: {contract}"
+            );
+            assert_eq!(
+                prompt.matches("one question at a time").count(),
+                1,
+                "{harness:?}: {prompt}"
+            );
+            for follow_up in [
+                plan_continuation(&request, &json!("Use option A")),
+                plan_clarification_prompt(&request),
+                interrupted_plan_continuation(&request),
+            ] {
+                assert!(
+                    !follow_up.contains("one question at a time"),
+                    "{harness:?}: {follow_up}"
+                );
+                assert!(
+                    follow_up
+                        .matches("Leave all workspace files unchanged.")
+                        .count()
+                        <= 1,
+                    "{harness:?}: {follow_up}"
+                );
+            }
+            assert_eq!(
+                interrupted_plan_continuation(&request)
+                    .matches("Leave all workspace files unchanged.")
+                    .count(),
+                1,
+                "{harness:?}"
+            );
+        }
     }
 
     #[test]

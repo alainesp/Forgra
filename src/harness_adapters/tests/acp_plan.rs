@@ -273,6 +273,24 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
     let prompts = requests(&shim, "session/prompt");
     assert_eq!(prompts.len(), 6);
     assert!(prompts[0].to_string().contains("<forgra_plan>"));
+    let initial_prompt = prompts[0]["params"]["prompt"][0]["text"]
+        .as_str()
+        .expect("initial session/prompt text");
+    assert!(
+        initial_prompt.starts_with("Read-only planning step. Leave all workspace files unchanged."),
+        "{initial_prompt}"
+    );
+    let interview_idx = initial_prompt.find("## Interview Instructions").unwrap();
+    let contract_idx = initial_prompt.find("## Output Contract").unwrap();
+    assert!(interview_idx < contract_idx, "{initial_prompt}");
+    let contract = &initial_prompt[contract_idx..];
+    assert!(contract.contains("<forgra_plan>"), "{initial_prompt}");
+    assert!(contract.contains("</forgra_plan>"), "{initial_prompt}");
+    assert_eq!(
+        initial_prompt.matches("one question at a time").count(),
+        1,
+        "{initial_prompt}"
+    );
     assert!(prompts[2].to_string().contains("Summary only"));
     assert!(prompts[3].to_string().contains("preview.toml"));
     assert_eq!(

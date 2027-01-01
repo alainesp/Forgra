@@ -461,7 +461,62 @@ fn task_branch_delivery_commits_without_touching_target_checkout() {
 
     assert_eq!(
         generated_task_branch(&metadata, "Apply on task branch"),
+        "forgra/task-aaaaaaaa-apply-on-task-branch"
+    );
+}
+
+#[test]
+fn generated_task_branch_uses_commit_subject_not_user_prompt_or_title() {
+    let (_temp, root) = temp_utf8_dir();
+    let task_id = Uuid::parse_str("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa").unwrap();
+    let noisy_prompt = "Remote issue ABC-123: investigate this preamble\nFix the actual bug";
+    let make_metadata = |root: &Utf8Path| {
+        let mut metadata = TaskMetadata::new(
+            "workflow",
+            root.to_path_buf(),
+            Some(crate::workflows::types::WorkflowInput {
+                user_prompt: noisy_prompt.to_owned(),
+                target: root.to_path_buf(),
+                input: None,
+                image_attachments: Vec::new(),
+            }),
+            TaskKind::Workflow,
+            1,
+        );
+        metadata.id = task_id;
+        metadata.title = "Metadata title must not be slugged".to_owned();
+        metadata
+    };
+
+    let local = make_metadata(&root);
+    assert_eq!(
+        generated_task_branch(&local, "Apply on task branch"),
+        "forgra/task-aaaaaaaa-apply-on-task-branch"
+    );
+    assert_eq!(
+        generated_task_branch(&local, "修正バグ"),
         "forgra/task-aaaaaaaa"
+    );
+    assert_eq!(generated_task_branch(&local, "..."), "forgra/task-aaaaaaaa");
+
+    let mut tracker = make_metadata(&root);
+    tracker.tracker_source = Some(TrackerItemSource {
+        connector_id: Some("linear".to_owned()),
+        provider: TrackerProvider::Linear,
+        remote_id: "issue-id".to_owned(),
+        remote_key: "ABC-123".to_owned(),
+        url: "https://linear.app/acme/issue/ABC-123".to_owned(),
+        original_labels: Vec::new(),
+        labels: Vec::new(),
+        label_colors: Default::default(),
+    });
+    assert_eq!(
+        generated_task_branch(&tracker, "Fix the UI bug"),
+        "forgra/linear-abc-123-fix-the-ui-bug"
+    );
+    assert_eq!(
+        generated_task_branch(&tracker, "修正バグ"),
+        "forgra/linear-abc-123"
     );
 }
 

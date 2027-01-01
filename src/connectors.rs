@@ -1579,6 +1579,14 @@ mod tests {
         );
         assert_eq!(
             tracker_branch_name_for_task(task_id, None, "Fix"),
+            "forgra/task-aaaaaaaa-fix"
+        );
+        assert_eq!(
+            tracker_branch_name_for_task(task_id, None, "..."),
+            "forgra/task-aaaaaaaa"
+        );
+        assert_eq!(
+            tracker_branch_name_for_task(task_id, None, "修正バグ"),
             "forgra/task-aaaaaaaa"
         );
 

@@ -465,6 +465,72 @@ fn enqueue_task_pr_rejects_incomplete_subtask_group_parent() {
 }
 
 #[test]
+fn enqueue_task_delivery_from_metadata_legacy_tracker_pr_defers_branch() {
+    let (_temp, root) = temp_git_repo();
+    let mut config = crate::connectors::ConnectorConfig {
+        default_code_host: Some("github".to_owned()),
+        ..Default::default()
+    };
+    config.code_hosts.insert(
+        "github".to_owned(),
+        crate::connectors::CodeHostConnectorConfig {
+            enabled: true,
+            provider: crate::connectors::CodeHostProvider::GitHub,
+            repo: Some(repo_slug("owner/repo")),
+            pr_mode: crate::github::GitHubPrMode::PullRequest,
+            base_branch: Some("main".to_owned()),
+        },
+    );
+    crate::connectors::save_connector_config(&root, &config).unwrap();
+
+    let (store, mut metadata) = completed_task_delivery_fixture(&root, "legacy pr\n");
+    metadata.git_delivery = None;
+    metadata.title = "Metadata title must not pin the branch".to_owned();
+    metadata.input = Some(crate::workflows::types::WorkflowInput {
+        user_prompt: "Remote issue preamble must not pin the branch\nActual change".to_owned(),
+        target: root.clone(),
+        input: None,
+        image_attachments: Vec::new(),
+    });
+    metadata.tracker_source = Some(TrackerItemSource {
+        connector_id: Some("linear-main".to_owned()),
+        provider: TrackerProvider::Linear,
+        remote_id: "issue-1".to_owned(),
+        remote_key: "ENG-42".to_owned(),
+        url: "https://linear.app/acme/issue/ENG-42".to_owned(),
+        original_labels: Vec::new(),
+        labels: Vec::new(),
+        label_colors: Default::default(),
+    });
+    store.replace_metadata(&metadata).unwrap();
+
+    let item_id = enqueue_task_delivery_from_metadata(
+        &root,
+        &metadata,
+        crate::artifacts::FINAL_PATCH_SELECTOR,
+    )
+    .unwrap();
+
+    let items = QueueStore::new(root).list_items().unwrap();
+    let delivery = items
+        .iter()
+        .find(|item| item.id == item_id)
+        .expect("delivery item");
+    let QueueItemKind::TaskDelivery { destination, .. } = &delivery.kind else {
+        panic!("expected task delivery item, got {:?}", delivery.kind);
+    };
+    let QueueTaskDeliveryDestination::PullRequest {
+        branch,
+        base_branch,
+    } = destination
+    else {
+        panic!("expected pull request destination, got {destination:?}");
+    };
+    assert_eq!(*branch, None);
+    assert_eq!(base_branch.as_deref(), Some("main"));
+}
+
+#[test]
 fn enqueue_git_items_write_initial_logs() {
     let (_temp, root) = temp_git_repo();
     let git_id = enqueue_git_command(&root, vec!["status".to_owned()], false).unwrap();

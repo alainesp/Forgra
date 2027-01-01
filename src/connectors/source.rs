@@ -92,23 +92,23 @@ pub fn tracker_branch_name_for_task(
     source: Option<&TrackerItemSource>,
     title: &str,
 ) -> String {
-    if let Some(source) = source {
+    let prefix = if let Some(source) = source {
         let remote = branch_slug(&source.remote_key);
         let remote = if remote.is_empty() {
             "item".to_owned()
         } else {
             remote
         };
-        let slug = branch_slug(title);
-        let prefix = format!("forgra/{}-{remote}", source.provider.id());
-        if slug.is_empty() {
-            prefix
-        } else {
-            format!("{prefix}-{slug}")
-        }
+        format!("forgra/{}-{remote}", source.provider.id())
     } else {
         let id = task_id.to_string();
         format!("forgra/task-{}", &id[..8])
+    };
+    let slug = branch_slug(title);
+    if slug.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}-{slug}")
     }
 }
 

@@ -26,10 +26,9 @@ use crate::conflict_resolution_prompt::{
 };
 use crate::connectors::{
     CodeHostClosedIssueLink, CodeHostProvider, ConnectorConfig, DEFAULT_GITHUB_CONNECTOR_ID,
-    TrackerItemSource, TrackerProvider, default_code_host, default_code_host_pr_mode,
-    load_connector_config, remove_backlog_items_for_closed_github_issue,
-    tracker_branch_name_for_task, tracker_pr_body_with_github_closing_issue,
-    update_connector_state,
+    TrackerItemSource, TrackerProvider, default_code_host, load_connector_config,
+    remove_backlog_items_for_closed_github_issue, tracker_branch_name_for_task,
+    tracker_pr_body_with_github_closing_issue, update_connector_state,
 };
 use crate::git::{
     GitCommandOutput, GitRepo, GitStatusEntry, ReplayPatch, existing_task_process_cwd,
@@ -2808,53 +2807,27 @@ pub fn enqueue_task_delivery_from_metadata(
     metadata: &TaskMetadata,
     step: impl Into<String>,
 ) -> Result<Uuid> {
-    let step = step.into();
-    if let Some(delivery) = metadata.git_delivery.map(TaskDeliveryOptions::normalized) {
-        return enqueue_task_delivery(
-            base,
-            metadata.id,
-            step,
-            QueueTaskDeliveryDestination::from_task_delivery_options(delivery),
-            metadata.status == TaskStatus::CompletedPendingDelivery,
-        );
-    }
-
-    let tracker_source = metadata.tracker_source();
-    if tracker_source.is_some()
-        && default_code_host_pr_mode(base)? == Some(GitHubPrMode::PullRequest)
-    {
-        let title = metadata
-            .input
-            .as_ref()
-            .and_then(|input| {
-                input
-                    .user_prompt
-                    .lines()
-                    .find(|line| !line.trim().is_empty())
-            })
-            .unwrap_or(&metadata.workflow_id);
-        let branch = tracker_branch_name_for_task(metadata.id, tracker_source.as_ref(), title);
-        let base_branch =
-            default_code_host(base)?.and_then(|code_host| code_host.config.base_branch);
-        enqueue_task_delivery(
-            base,
-            metadata.id,
-            step,
+    let destination =
+        if let Some(delivery) = metadata.git_delivery.map(TaskDeliveryOptions::normalized) {
+            QueueTaskDeliveryDestination::from_task_delivery_options(delivery)
+        } else if metadata.tracker_source().is_some()
+            && let Some(code_host) = default_code_host(base)?
+            && code_host.config.pr_mode == GitHubPrMode::PullRequest
+        {
             QueueTaskDeliveryDestination::PullRequest {
-                branch: Some(branch),
-                base_branch,
-            },
-            metadata.status == TaskStatus::CompletedPendingDelivery,
-        )
-    } else {
-        enqueue_task_delivery(
-            base,
-            metadata.id,
-            step,
-            QueueTaskDeliveryDestination::current_branch_default_push(),
-            metadata.status == TaskStatus::CompletedPendingDelivery,
-        )
-    }
+                branch: None,
+                base_branch: code_host.config.base_branch,
+            }
+        } else {
+            QueueTaskDeliveryDestination::current_branch_default_push()
+        };
+    enqueue_task_delivery(
+        base,
+        metadata.id,
+        step.into(),
+        destination,
+        metadata.status == TaskStatus::CompletedPendingDelivery,
+    )
 }
 
 pub fn enqueue_task_pr(
@@ -4976,25 +4949,16 @@ impl QueueExecutor {
             select_task_pr_base_branch(requested_base_branch, configured_base_branch, || {
                 Ok(api.repository(&github_repo)?.default_branch)
             })?;
-        let branch_title = metadata
-            .input
-            .as_ref()
-            .and_then(|input| {
-                input
-                    .user_prompt
-                    .lines()
-                    .find(|line| !line.trim().is_empty())
-            })
-            .unwrap_or(&rehearsal.commit_message.subject);
         let tracker_source = metadata.tracker_source();
         let closing_issue = github_closing_issue_for_pr(
             tracker_source.as_ref(),
             metadata.github_source.as_ref(),
             &github_repo,
         );
-        let branch = requested_branch.unwrap_or_else(|| {
-            tracker_branch_name_for_task(metadata.id, tracker_source.as_ref(), branch_title)
-        });
+        let branch = requested_branch
+            .map(|branch| branch.trim().to_owned())
+            .filter(|branch| !branch.is_empty())
+            .unwrap_or_else(|| generated_task_branch(metadata, &rehearsal.commit_message.subject));
 
         self.set_phase(item, QueuePhase::RunningGit)?;
         let detach = run_git_checked_at(&rehearsal.worktree_path, ["checkout", "--detach", "HEAD"]);
@@ -6415,9 +6379,17 @@ impl QueueExecutor {
         self.set_phase(item, QueuePhase::Staging)?;
         rehearsal_repo.stage_all()?;
         let files = changed_or_staged_files(&rehearsal_repo)?;
-        let preferred_message = workflow_final_commit_message(store, metadata)?;
-        let commit_message = self
-            .prepare_commit_message(
+        let persisted_message = item
+            .generated_commit_message
+            .clone()
+            .and_then(|message| normalize_commit_message(message).ok());
+        let commit_message = if let Some(message) = persisted_message {
+            self.store
+                .append_log(item.id, "reusing persisted queue commit message")?;
+            message
+        } else {
+            let preferred_message = workflow_final_commit_message(store, metadata)?;
+            self.prepare_commit_message(
                 item,
                 &rehearsal_repo,
                 &files,
@@ -6427,7 +6399,8 @@ impl QueueExecutor {
                 &rehearsal_process_cwd,
                 true,
             )
-            .await?;
+            .await?
+        };
 
         let rehearsed_patch = GitRepo::diff_binary(&rehearsal_worktree)?;
         if is_blank_patch(&rehearsed_patch) {
@@ -8132,18 +8105,12 @@ fn task_delivery_source(metadata: &TaskMetadata) -> String {
     }
 }
 
-fn generated_task_branch(metadata: &TaskMetadata, fallback_title: &str) -> String {
-    let title = metadata
-        .input
-        .as_ref()
-        .and_then(|input| {
-            input
-                .user_prompt
-                .lines()
-                .find(|line| !line.trim().is_empty())
-        })
-        .unwrap_or(fallback_title);
-    tracker_branch_name_for_task(metadata.id, metadata.tracker_source().as_ref(), title)
+pub(crate) fn generated_task_branch(metadata: &TaskMetadata, commit_subject: &str) -> String {
+    tracker_branch_name_for_task(
+        metadata.id,
+        metadata.tracker_source().as_ref(),
+        commit_subject,
+    )
 }
 
 fn resolve_legacy_github_issue_close_target(
@@ -8298,6 +8265,15 @@ fn normalize_commit_message(message: QueueCommitMessage) -> Result<QueueCommitMe
     crate::workflows::types::validate_commit_message_contract(&message)
         .map_err(anyhow::Error::msg)?;
     Ok(message)
+}
+
+pub(crate) fn valid_workflow_commit_subject(
+    store: &ArtifactStore,
+    metadata: &TaskMetadata,
+) -> Option<String> {
+    let message = workflow_final_commit_message(store, metadata).ok()??;
+    let message = normalize_commit_message(message).ok()?;
+    Some(message.subject)
 }
 
 fn truncate_for_prompt(text: &str, limit: usize) -> String {

@@ -704,3 +704,294 @@ async fn task_branch_push_without_pr_does_not_close_github_issue() {
     assert!(updated.git_commit.is_some());
     assert!(updated.github_issue_closure.is_none());
 }
+
+fn noisy_delivery_fixture(
+    root: &Utf8Path,
+    content: &str,
+    tracker_source: Option<TrackerItemSource>,
+) -> (ArtifactStore, TaskMetadata) {
+    let (store, mut metadata) = completed_task_delivery_fixture(root, content);
+    metadata.git_commit = None;
+    metadata.pull_request = None;
+    metadata.title = "Title must not slugify".to_owned();
+    metadata.input = Some(crate::workflows::types::WorkflowInput {
+        user_prompt: "Remote issue preamble must not slugify into a branch\nActual change"
+            .to_owned(),
+        target: root.to_path_buf(),
+        input: None,
+        image_attachments: Vec::new(),
+    });
+    metadata.tracker_source = tracker_source;
+    store.replace_metadata(&metadata).unwrap();
+    (store, metadata)
+}
+
+fn linear_tracker_source() -> TrackerItemSource {
+    TrackerItemSource {
+        connector_id: Some("linear-main".to_owned()),
+        provider: TrackerProvider::Linear,
+        remote_id: "issue-1".to_owned(),
+        remote_key: "ENG-42".to_owned(),
+        url: "https://linear.app/acme/issue/ENG-42".to_owned(),
+        original_labels: Vec::new(),
+        labels: Vec::new(),
+        label_colors: Default::default(),
+    }
+}
+
+fn save_github_code_host_pr_config(root: &Utf8Path) {
+    let mut config = crate::connectors::ConnectorConfig {
+        default_code_host: Some("github".to_owned()),
+        ..Default::default()
+    };
+    config.code_hosts.insert(
+        "github".to_owned(),
+        crate::connectors::CodeHostConnectorConfig {
+            enabled: true,
+            provider: crate::connectors::CodeHostProvider::GitHub,
+            repo: Some(repo_slug("owner/repo")),
+            pr_mode: crate::github::GitHubPrMode::PullRequest,
+            base_branch: Some("main".to_owned()),
+        },
+    );
+    crate::connectors::save_connector_config(root, &config).unwrap();
+}
+
+fn write_task_delivery_item(
+    root: &Utf8Path,
+    task_id: Uuid,
+    destination: QueueTaskDeliveryDestination,
+) -> Uuid {
+    let item = QueueItem::new(
+        QueueItemKind::TaskDelivery {
+            task_id,
+            step: crate::artifacts::FINAL_PATCH_SELECTOR.to_owned(),
+            destination,
+        },
+        QueueItemSource::Task { task_id },
+    );
+    let item_id = item.id;
+    QueueStore::new(root.to_path_buf())
+        .write_item(&item)
+        .unwrap();
+    item_id
+}
+
+fn assert_remote_branch(root: &Utf8Path, branch: &str) {
+    let listed = crate::git::run_git_at(root, ["ls-remote", "origin", branch]).unwrap();
+    assert!(
+        listed.contains(&format!("refs/heads/{branch}")),
+        "remote branches:\n{listed}"
+    );
+}
+
+fn assert_local_branch(root: &Utf8Path, branch: &str) {
+    let ref_name = format!("refs/heads/{branch}");
+    let verified = crate::git::run_git_at(root, ["rev-parse", "--verify", &ref_name]).unwrap();
+    assert!(!verified.trim().is_empty());
+}
+
+#[tokio::test]
+async fn task_branch_delivery_uses_commit_subject_for_local_and_tracker_branches() {
+    for tracker_source in [None, Some(linear_tracker_source())] {
+        let (_temp, root) = temp_git_repo();
+        configure_local_origin(&root);
+        let (store, metadata) = noisy_delivery_fixture(&root, "branch subject\n", tracker_source);
+        let task_id = metadata.id;
+        let expected = match &metadata.tracker_source {
+            Some(_) => "forgra/linear-eng-42-fix-the-branch-delivery".to_owned(),
+            None => format!(
+                "forgra/task-{}-fix-the-branch-delivery",
+                &task_id.to_string()[..8]
+            ),
+        };
+
+        write_task_delivery_item(
+            &root,
+            task_id,
+            QueueTaskDeliveryDestination::TaskBranch { push: true },
+        );
+        let executor = QueueExecutor::new(
+            root.clone(),
+            commit_message_adapters("Fix the branch delivery", None),
+        );
+
+        let report = executor.drain().await.unwrap();
+
+        assert!(report.blocked.is_none(), "{report:?}");
+        let updated = store.read_metadata().unwrap();
+        let commit = updated.git_commit.expect("task branch commit");
+        assert_eq!(commit.branch.as_deref(), Some(expected.as_str()));
+        assert_eq!(commit.subject.as_deref(), Some("Fix the branch delivery"));
+        assert_local_branch(&root, &expected);
+        assert_remote_branch(&root, &expected);
+    }
+}
+
+#[tokio::test]
+async fn pull_request_delivery_with_none_branch_uses_commit_subject() {
+    for (tracker_source, requested_branch) in [
+        (None, None),
+        (Some(linear_tracker_source()), None),
+        (None, Some("   ".to_owned())),
+    ] {
+        let (_temp, root) = temp_git_repo();
+        configure_local_origin(&root);
+        save_github_code_host_pr_config(&root);
+        let (store, metadata) = noisy_delivery_fixture(&root, "pr subject\n", tracker_source);
+        let task_id = metadata.id;
+        let expected = match &metadata.tracker_source {
+            Some(_) => "forgra/linear-eng-42-create-the-pull-request".to_owned(),
+            None => format!(
+                "forgra/task-{}-create-the-pull-request",
+                &task_id.to_string()[..8]
+            ),
+        };
+
+        write_task_delivery_item(
+            &root,
+            task_id,
+            QueueTaskDeliveryDestination::PullRequest {
+                branch: requested_branch,
+                base_branch: None,
+            },
+        );
+        let api = Arc::new(ReusingGitHubApiForQueue::default());
+        let executor = QueueExecutor::new(
+            root.clone(),
+            commit_message_adapters("Create the pull request", None),
+        )
+        .with_github_api(api.clone());
+
+        let report = executor.drain().await.unwrap();
+
+        assert!(report.blocked.is_none(), "{report:?}");
+        let updated = store.read_metadata().unwrap();
+        let commit = updated.git_commit.expect("pr commit");
+        assert_eq!(commit.branch.as_deref(), Some(expected.as_str()));
+        assert_eq!(commit.subject.as_deref(), Some("Create the pull request"));
+        let pull_request = updated.pull_request.expect("pull request link");
+        assert_eq!(pull_request.branch, expected);
+        assert!(api.pulls.lock().unwrap().contains_key(&expected));
+        assert_remote_branch(&root, &expected);
+    }
+}
+
+#[tokio::test]
+async fn pull_request_delivery_honors_explicit_branch() {
+    let (_temp, root) = temp_git_repo();
+    configure_local_origin(&root);
+    save_github_code_host_pr_config(&root);
+    let (store, metadata) = noisy_delivery_fixture(&root, "explicit pr\n", None);
+    let task_id = metadata.id;
+
+    write_task_delivery_item(
+        &root,
+        task_id,
+        QueueTaskDeliveryDestination::PullRequest {
+            branch: Some("  forgra/explicit-branch  ".to_owned()),
+            base_branch: None,
+        },
+    );
+    let api = Arc::new(ReusingGitHubApiForQueue::default());
+    let executor = QueueExecutor::new(
+        root.clone(),
+        commit_message_adapters("Subject must not override explicit", None),
+    )
+    .with_github_api(api.clone());
+
+    let report = executor.drain().await.unwrap();
+
+    assert!(report.blocked.is_none(), "{report:?}");
+    let updated = store.read_metadata().unwrap();
+    assert_eq!(
+        updated.git_commit.expect("pr commit").branch.as_deref(),
+        Some("forgra/explicit-branch")
+    );
+    assert_eq!(
+        updated.pull_request.expect("pull request link").branch,
+        "forgra/explicit-branch"
+    );
+    assert!(
+        api.pulls
+            .lock()
+            .unwrap()
+            .contains_key("forgra/explicit-branch")
+    );
+    assert_remote_branch(&root, "forgra/explicit-branch");
+}
+
+#[tokio::test]
+async fn task_branch_retry_reuses_persisted_commit_message_and_branch() {
+    let (_temp, root) = temp_git_repo();
+    let remote = configure_local_origin(&root);
+    let (store, metadata) = noisy_delivery_fixture(&root, "retry branch\n", None);
+    let task_id = metadata.id;
+    let expected = format!(
+        "forgra/task-{}-retry-the-branch-delivery",
+        &task_id.to_string()[..8]
+    );
+
+    let item_id = write_task_delivery_item(
+        &root,
+        task_id,
+        QueueTaskDeliveryDestination::TaskBranch { push: true },
+    );
+
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "queue_commit_message".to_owned(),
+        vec![FakeAction::json(json!({
+            "subject": "Retry the branch delivery",
+            "body": null
+        }))],
+    )]));
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, fake.clone());
+
+    // Break the push remote so the first attempt blocks after the commit
+    // message has been generated and persisted on the queue item.
+    let broken = root.join(".forgra").join("missing-origin.git");
+    crate::git::run_git_checked_at(&root, ["remote", "set-url", "origin", broken.as_str()])
+        .unwrap();
+    let first = QueueExecutor::new(root.clone(), adapters.clone())
+        .drain()
+        .await
+        .unwrap();
+    assert!(first.blocked.is_some(), "{first:?}");
+    let blocked_item = QueueStore::new(root.clone()).read_item(item_id).unwrap();
+    assert_eq!(
+        blocked_item
+            .generated_commit_message
+            .expect("persisted commit message")
+            .subject,
+        "Retry the branch delivery"
+    );
+    assert_eq!(fake.calls(), ["queue_commit_message"]);
+
+    crate::git::run_git_checked_at(&root, ["remote", "set-url", "origin", remote.as_str()])
+        .unwrap();
+    QueueStore::new(root.clone()).retry_item(item_id).unwrap();
+
+    let second = QueueExecutor::new(root.clone(), adapters)
+        .drain()
+        .await
+        .unwrap();
+
+    assert!(second.blocked.is_none(), "{second:?}");
+    assert_eq!(fake.calls(), ["queue_commit_message"]);
+    let updated = store.read_metadata().unwrap();
+    assert_eq!(
+        updated
+            .git_commit
+            .expect("task branch commit")
+            .branch
+            .as_deref(),
+        Some(expected.as_str())
+    );
+    assert_remote_branch(&root, &expected);
+    let logs = QueueStore::new(root.clone()).read_logs(item_id).unwrap();
+    assert!(
+        logs.contains("reusing persisted queue commit message"),
+        "{logs}"
+    );
+}

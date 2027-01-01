@@ -701,38 +701,50 @@ fn run_github_command(command: GithubCommand) -> Result<()> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct PrCreateOutput {
+    queue_item_id: Uuid,
+    branch: Option<String>,
+}
+
+fn create_task_pr(base: &Utf8Path, task_id: Uuid) -> Result<PrCreateOutput> {
+    let store = ArtifactStore::find_from(base, task_id)?;
+    let metadata = store.read_metadata()?;
+    let code_host = crate::connectors::default_code_host(base)?;
+    let queue_item_id = enqueue_task_pr(
+        base,
+        task_id,
+        crate::artifacts::FINAL_PATCH_SELECTOR,
+        None,
+        code_host.and_then(|code_host| code_host.config.base_branch),
+    )?;
+    let branch = crate::queue::valid_workflow_commit_subject(&store, &metadata)
+        .map(|subject| crate::queue::generated_task_branch(&metadata, &subject));
+    Ok(PrCreateOutput {
+        queue_item_id,
+        branch,
+    })
+}
+
+fn format_pr_create_text(output: &PrCreateOutput) -> String {
+    match &output.branch {
+        Some(branch) => format!(
+            "queued task PR item {} on branch {branch}",
+            output.queue_item_id
+        ),
+        None => format!(
+            "queued task PR item {} (branch will be derived from commit subject at delivery)",
+            output.queue_item_id
+        ),
+    }
+}
+
 fn run_task_pr_command(command: TaskPrCommand) -> Result<()> {
     let base = current_state_base()?;
     match command {
         TaskPrCommand::Create(args) => {
-            let store = ArtifactStore::find_from(&base, args.task_id)?;
-            let metadata = store.read_metadata()?;
-            let code_host = crate::connectors::default_code_host(&base)?;
-            let tracker_source = metadata.tracker_source();
-            let branch = crate::connectors::tracker_branch_name_for_task(
-                metadata.id,
-                tracker_source.as_ref(),
-                &metadata.title,
-            );
-            let item_id = enqueue_task_pr(
-                &base,
-                args.task_id,
-                crate::artifacts::FINAL_PATCH_SELECTOR,
-                Some(branch.clone()),
-                code_host.and_then(|code_host| code_host.config.base_branch),
-            )?;
-            #[derive(Serialize)]
-            struct PrCreateOutput {
-                queue_item_id: Uuid,
-                branch: String,
-            }
-            let output = PrCreateOutput {
-                queue_item_id: item_id,
-                branch,
-            };
-            print_value_or_text(args.json, &output, || {
-                format!("queued task PR item {item_id} on branch {}", output.branch)
-            })
+            let output = create_task_pr(&base, args.task_id)?;
+            print_value_or_text(args.json, &output, || format_pr_create_text(&output))
         }
     }
 }
@@ -1399,12 +1411,16 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    use crate::artifacts::TaskKind;
+    use crate::artifacts::{StepStatus, StepTaskMetadata, TaskKind};
+    use crate::connectors::{TrackerItemSource, TrackerProvider};
     use crate::queue::{
         QueueCommitMessage, QueueItemKind, QueueItemSource, QueueItemStatus, QueuePhase,
         QueueStore, QueueTaskDeliveryDestination,
     };
     use crate::test_support::{temp_git_repo, temp_utf8_dir};
+    use crate::workflows::types::{
+        CommitMessage, FinalWorkflowResult, RunTestsResult, Step, StepMode, ToolSpec, WorkflowGraph,
+    };
 
     static CLI_CWD_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1870,6 +1886,264 @@ mod tests {
 
         assert!(format!("{patchless_error:#}").contains("deliverable final.patch"));
         assert!(QueueStore::new(root).list_items().unwrap().is_empty());
+    }
+
+    enum PrCreateCommitArtifact<'a> {
+        None,
+        Git(&'a str),
+        FinalizeResult(&'a str),
+        SubtaskGroup,
+    }
+
+    fn pr_create_task_fixture(
+        root: &Utf8Path,
+        artifact: PrCreateCommitArtifact<'_>,
+        tracker_source: Option<TrackerItemSource>,
+    ) -> (ArtifactStore, TaskMetadata) {
+        let kind = match artifact {
+            PrCreateCommitArtifact::SubtaskGroup => TaskKind::SubtaskGroup {
+                title: "parent".to_owned(),
+            },
+            _ => TaskKind::Workflow,
+        };
+        let mut metadata = TaskMetadata::new(
+            "workflow",
+            root.to_path_buf(),
+            Some(WorkflowInput {
+                user_prompt: "Remote preamble must not slugify\nActual change".to_owned(),
+                target: root.to_path_buf(),
+                input: None,
+                image_attachments: Vec::new(),
+            }),
+            kind,
+            1,
+        );
+        metadata.status = TaskStatus::Completed;
+        metadata.title = "Title must not slugify".to_owned();
+        metadata.tracker_source = tracker_source;
+        let store = ArtifactStore::create(root, &metadata).unwrap();
+        std::fs::create_dir_all(store.final_patch_path().parent().unwrap()).unwrap();
+        std::fs::write(
+            store.final_patch_path(),
+            "diff --git a/README.md b/README.md\n",
+        )
+        .unwrap();
+        match artifact {
+            PrCreateCommitArtifact::None | PrCreateCommitArtifact::SubtaskGroup => {}
+            PrCreateCommitArtifact::Git(subject) => {
+                let graph = WorkflowGraph::new(vec![
+                    Step::tool::<RunTestsResult>(
+                        "tests",
+                        ToolSpec::RunTests { commands: vec![] },
+                        Vec::new(),
+                        StepMode::ReadOnly,
+                    )
+                    .unwrap(),
+                    Step::git_tool(
+                        "git",
+                        "tests",
+                        Vec::new(),
+                        "Write the commit message.",
+                        vec!["tests".to_owned()],
+                        std::time::Duration::from_secs(15),
+                    )
+                    .unwrap(),
+                ])
+                .unwrap();
+                let mut git_step = StepTaskMetadata::pending(graph.step("git").unwrap());
+                git_step.artifact = Some("git-output.json".to_owned());
+                git_step.status = StepStatus::Completed;
+                git_step.attempts = 1;
+                metadata.set_test_graph(graph);
+                metadata.steps = vec![git_step];
+                std::fs::write(
+                    store.root().join("git-output.json"),
+                    serde_json::json!({ "subject": subject, "body": null }).to_string(),
+                )
+                .unwrap();
+            }
+            PrCreateCommitArtifact::FinalizeResult(subject) => {
+                let graph = WorkflowGraph::builder()
+                    .steps(vec![
+                        Step::tool::<serde_json::Value>(
+                            "patch",
+                            ToolSpec::CollectPatch,
+                            Vec::new(),
+                            StepMode::ReadOnly,
+                        )
+                        .unwrap(),
+                        Step::tool::<CommitMessage>(
+                            "commit",
+                            ToolSpec::CollectPatch,
+                            Vec::new(),
+                            StepMode::ReadOnly,
+                        )
+                        .unwrap(),
+                        Step::tool::<FinalWorkflowResult>(
+                            "finalize",
+                            ToolSpec::FinalizeResult {
+                                patch_artifact: "patch".to_owned(),
+                                commit_intent_artifact: "commit".to_owned(),
+                                tests_artifact: None,
+                                summary_artifact: None,
+                            },
+                            vec!["patch".to_owned(), "commit".to_owned()],
+                            StepMode::ReadOnly,
+                        )
+                        .unwrap(),
+                    ])
+                    .final_step("finalize")
+                    .build()
+                    .unwrap();
+                let mut final_step = StepTaskMetadata::pending(graph.step("finalize").unwrap());
+                final_step.artifact = Some("finalize-output.json".to_owned());
+                final_step.status = StepStatus::Completed;
+                final_step.attempts = 1;
+                metadata.set_test_graph(graph);
+                metadata.steps = vec![final_step];
+                std::fs::write(
+                    store.root().join("finalize-output.json"),
+                    serde_json::json!({
+                        "changed_files": ["README.md"],
+                        "patch_artifact": "final.patch",
+                        "commit_message": { "subject": subject, "body": null },
+                        "summary": "Done",
+                        "test_summary": "Passed"
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+        }
+        store.replace_metadata(&metadata).unwrap();
+        (store, metadata)
+    }
+
+    fn enqueued_pr_branch(root: &Utf8Path) -> Option<String> {
+        let items = QueueStore::new(root.to_path_buf()).list_items().unwrap();
+        let delivery = items
+            .iter()
+            .find(|item| matches!(item.kind, QueueItemKind::TaskDelivery { .. }))
+            .expect("task delivery item");
+        let QueueItemKind::TaskDelivery { destination, .. } = &delivery.kind else {
+            panic!("expected task delivery item");
+        };
+        let QueueTaskDeliveryDestination::PullRequest { branch, .. } = destination else {
+            panic!("expected pull request destination, got {destination:?}");
+        };
+        branch.clone()
+    }
+
+    #[test]
+    fn task_pr_create_cli_defers_branch_and_reports_git_subject_proposal() {
+        let linear = TrackerItemSource {
+            connector_id: Some("linear-main".to_owned()),
+            provider: TrackerProvider::Linear,
+            remote_id: "issue-1".to_owned(),
+            remote_key: "ENG-42".to_owned(),
+            url: "https://linear.app/acme/issue/ENG-42".to_owned(),
+            original_labels: Vec::new(),
+            labels: Vec::new(),
+            label_colors: Default::default(),
+        };
+        let cases = [
+            (
+                PrCreateCommitArtifact::Git("Fix the CLI branch"),
+                None,
+                Some("fix-the-cli-branch"),
+            ),
+            (
+                PrCreateCommitArtifact::Git("Fix the CLI branch"),
+                Some(linear),
+                Some("fix-the-cli-branch"),
+            ),
+            (PrCreateCommitArtifact::Git("修正バグ"), None, None),
+            (
+                PrCreateCommitArtifact::FinalizeResult("Finalize branch slug"),
+                None,
+                Some("finalize-branch-slug"),
+            ),
+        ];
+
+        for (artifact, tracker_source, expected_slug) in cases {
+            let (_temp, root) = temp_git_repo();
+            let (_store, metadata) = pr_create_task_fixture(&root, artifact, tracker_source);
+            let expected_branch = match (&metadata.tracker_source, expected_slug) {
+                (Some(_), Some(slug)) => format!("forgra/linear-eng-42-{slug}"),
+                (Some(_), None) => "forgra/linear-eng-42".to_owned(),
+                (None, Some(slug)) => {
+                    format!("forgra/task-{}-{slug}", &metadata.id.to_string()[..8])
+                }
+                (None, None) => format!("forgra/task-{}", &metadata.id.to_string()[..8]),
+            };
+
+            let output = create_task_pr(&root, metadata.id).unwrap();
+
+            assert_eq!(enqueued_pr_branch(&root), None);
+            assert_eq!(output.branch.as_deref(), Some(expected_branch.as_str()));
+            assert_eq!(
+                serde_json::to_value(&output).unwrap(),
+                serde_json::json!({
+                    "queue_item_id": output.queue_item_id,
+                    "branch": expected_branch,
+                })
+            );
+            assert_eq!(
+                format_pr_create_text(&output),
+                format!(
+                    "queued task PR item {} on branch {expected_branch}",
+                    output.queue_item_id
+                )
+            );
+            // Exercise the CLI command entrypoint; deduplication keeps the deferred branch.
+            with_current_dir(&root, || {
+                run_task_pr_command(TaskPrCommand::Create(TaskIdJsonArgs {
+                    task_id: metadata.id,
+                    json: false,
+                }))
+                .unwrap()
+            });
+            assert_eq!(enqueued_pr_branch(&root), None);
+        }
+    }
+
+    #[test]
+    fn task_pr_create_cli_defers_branch_without_valid_commit_message() {
+        for artifact in [
+            PrCreateCommitArtifact::None,
+            PrCreateCommitArtifact::Git("Fix the CLI branch."),
+            PrCreateCommitArtifact::SubtaskGroup,
+        ] {
+            let (_temp, root) = temp_git_repo();
+            let (_store, metadata) = pr_create_task_fixture(&root, artifact, None);
+
+            let output = create_task_pr(&root, metadata.id).unwrap();
+
+            assert_eq!(enqueued_pr_branch(&root), None);
+            assert_eq!(output.branch, None);
+            assert_eq!(
+                serde_json::to_value(&output).unwrap(),
+                serde_json::json!({
+                    "queue_item_id": output.queue_item_id,
+                    "branch": serde_json::Value::Null,
+                })
+            );
+            assert_eq!(
+                format_pr_create_text(&output),
+                format!(
+                    "queued task PR item {} (branch will be derived from commit subject at delivery)",
+                    output.queue_item_id
+                )
+            );
+            with_current_dir(&root, || {
+                run_task_pr_command(TaskPrCommand::Create(TaskIdJsonArgs {
+                    task_id: metadata.id,
+                    json: true,
+                }))
+                .unwrap()
+            });
+            assert_eq!(enqueued_pr_branch(&root), None);
+        }
     }
 
     #[test]

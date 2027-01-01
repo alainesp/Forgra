@@ -8,6 +8,7 @@ use super::schedule::format_datetime;
 use super::types::{AutomationRuleConfig, AutomationTriggerConfig, AutomationWorkflowActionConfig};
 use crate::artifacts::{AutomationTaskSource, AutomationTrackerIssueIdentity};
 use crate::connectors::TrackerItemSource;
+use crate::github::GitHubTaskSource;
 use crate::remote_tracker_prompt::{
     RemoteIssueField, untrusted_issue_field_block, untrusted_issue_placeholder_block,
     with_trusted_remote_issue_preamble,
@@ -21,6 +22,7 @@ pub(super) enum AutomationCandidate {
     },
     TrackerIssue {
         source: TrackerItemSource,
+        github: Option<GitHubTaskSource>,
         title: String,
         body: Option<String>,
     },
@@ -158,6 +160,7 @@ fn candidate_prompt_values(
             source,
             title,
             body,
+            ..
         } => {
             let labels = source.original_labels.join(", ");
             (
@@ -404,6 +407,7 @@ mod tests {
         );
         let candidate = AutomationCandidate::TrackerIssue {
             source: source.clone(),
+            github: None,
             title: "Fix".to_owned(),
             body: None,
         };
@@ -438,6 +442,7 @@ mod tests {
     ) -> AutomationCandidate {
         AutomationCandidate::TrackerIssue {
             source,
+            github: None,
             title: title.to_owned(),
             body: body.map(str::to_owned),
         }

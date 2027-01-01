@@ -2493,6 +2493,14 @@ impl TuiApp {
                 Plain,
             ),
         );
+        push_panel_warning(
+            &mut warnings,
+            panel_warning(
+                Source::QueueNotice,
+                self.queue_notice_warning.as_deref(),
+                Plain,
+            ),
+        );
         warnings.retain(|warning| {
             warning.provider_check.is_some()
                 || self

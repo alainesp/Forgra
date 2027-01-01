@@ -312,14 +312,16 @@ impl AutomationOperator {
         remote_push_after_task_delivery: bool,
         report: &mut AutomationRunReport,
     ) -> Result<()> {
-        match QueueExecutor::new(self.base.clone(), adapters)
-            .with_options(QueueExecutorOptions {
+        let executor =
+            QueueExecutor::new(self.base.clone(), adapters).with_options(QueueExecutorOptions {
                 remote_push_after_task_delivery,
                 ..QueueExecutorOptions::default()
-            })
-            .drain()
-            .await
-        {
+            });
+        let executor = match self.tracker_clients.github_api() {
+            Some(api) => executor.with_github_api(api),
+            None => executor,
+        };
+        match executor.drain().await {
             Ok(queue) => report.queue = Some(queue),
             Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => {
                 report.errors.push(AutomationRuleError::new(
@@ -358,8 +360,11 @@ impl AutomationOperator {
             AutomationCandidate::Schedule { due_at } => {
                 Some(next_schedule_due_after(rule, due_at, now)?)
             }
-            AutomationCandidate::TrackerIssue { source, .. } => {
+            AutomationCandidate::TrackerIssue { source, github, .. } => {
                 options = options.with_tracker_source(source);
+                if let Some(github) = github {
+                    options = options.with_github_source(github);
+                }
                 None
             }
         };
@@ -789,6 +794,7 @@ mod tests {
                 labels: vec!["needs-review".to_owned()],
                 label_colors: Default::default(),
             },
+            github: None,
             title: "Fix tracker issue".to_owned(),
             body: Some("Body".to_owned()),
         };
@@ -825,6 +831,326 @@ mod tests {
                 .fired_keys
                 .contains("tracker_issue:nightly:tracker-main:linear:issue-1")
         );
+    }
+
+    #[test]
+    fn operator_prepares_github_tracker_launch_with_github_source() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let operator = AutomationOperator::new(root.clone());
+        let mut rule = schedule_rule(
+            AutomationTriggerConfig::TrackerIssue {
+                connector_id: "github-main".to_owned(),
+                labels_any: Vec::new(),
+                labels_all: Vec::new(),
+                labels_none: Vec::new(),
+            },
+            "{{issue.title}}",
+        );
+        rule.action.workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.into();
+        let github = crate::github::GitHubTaskSource {
+            repo: crate::github::GitHubRepo::parse("owner/repo").unwrap(),
+            issue_id: 42,
+            issue_number: 7,
+            issue_url: "https://github.com/owner/repo/issues/7".to_owned(),
+            original_labels: vec!["bug".to_owned()],
+            labels: vec!["bug".to_owned()],
+            label_colors: Default::default(),
+        };
+        let candidate = AutomationCandidate::TrackerIssue {
+            source: TrackerItemSource::from_github_task_source(
+                Some("github-main".to_owned()),
+                &github,
+            ),
+            github: Some(github.clone()),
+            title: "Fix GitHub issue".to_owned(),
+            body: Some("Body".to_owned()),
+        };
+        let mut state = AutomationState::new();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let key = candidate.fire_key(&rule);
+        let request = operator
+            .launch_request(&rule, candidate, &key, now)
+            .unwrap();
+        let launch = prepare_automation_launch(&root, &mut state, request).unwrap();
+        let tasks = load_task_metadata(&root).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].metadata.id, launch.task_id);
+        assert_eq!(
+            tasks[0].metadata.tracker_source.as_ref().unwrap().provider,
+            TrackerProvider::GitHub
+        );
+        assert_eq!(tasks[0].metadata.github_source, Some(github));
+    }
+
+    #[tokio::test]
+    async fn automation_cycle_closes_github_issue_after_current_branch_remote_push() {
+        use crate::artifacts::{
+            ArtifactStore, StepStatus, StepTaskMetadata, StepUsageMetrics, TaskGitCommit, TaskKind,
+        };
+        use crate::connectors::{
+            ConnectorConfig, TrackerConnectorConfig, load_connector_state, save_connector_config,
+        };
+        use crate::github::{
+            CreateGitHubIssueRequest, CreateGitHubPullRequestRequest, GitHubApi, GitHubIssue,
+            GitHubIssueComment, GitHubPullRequest, GitHubRepo, GitHubRepository, GitHubTaskSource,
+        };
+        use crate::workflows::types::{HarnessKind, StepMode};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct RecordingGitHubApi {
+            closed_issues: Mutex<Vec<(GitHubRepo, u64)>>,
+            issue_comments: Mutex<Vec<(GitHubRepo, u64, String)>>,
+        }
+
+        impl GitHubApi for RecordingGitHubApi {
+            fn list_open_issues(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
+                Ok(Vec::new())
+            }
+
+            fn create_issue(
+                &self,
+                _repo: &GitHubRepo,
+                _request: &CreateGitHubIssueRequest,
+            ) -> Result<GitHubIssue> {
+                anyhow::bail!("not used")
+            }
+
+            fn repository(&self, _repo: &GitHubRepo) -> Result<GitHubRepository> {
+                anyhow::bail!("not used")
+            }
+
+            fn list_open_pull_requests_for_branch(
+                &self,
+                _repo: &GitHubRepo,
+                _branch: &str,
+            ) -> Result<Vec<GitHubPullRequest>> {
+                anyhow::bail!("not used")
+            }
+
+            fn create_pull_request(
+                &self,
+                _repo: &GitHubRepo,
+                _request: &CreateGitHubPullRequestRequest,
+            ) -> Result<GitHubPullRequest> {
+                anyhow::bail!("not used")
+            }
+
+            fn update_pull_request(
+                &self,
+                _repo: &GitHubRepo,
+                _number: u64,
+                _request: &CreateGitHubPullRequestRequest,
+            ) -> Result<GitHubPullRequest> {
+                anyhow::bail!("not used")
+            }
+
+            fn close_issue(&self, repo: &GitHubRepo, issue_number: u64) -> Result<GitHubIssue> {
+                self.closed_issues
+                    .lock()
+                    .unwrap()
+                    .push((repo.clone(), issue_number));
+                Ok(GitHubIssue {
+                    id: 77,
+                    number: issue_number,
+                    title: "Closed issue".to_owned(),
+                    body: None,
+                    html_url: format!(
+                        "https://github.com/{}/{}/issues/{issue_number}",
+                        repo.owner, repo.name
+                    ),
+                    labels: Vec::new(),
+                    pull_request: None,
+                })
+            }
+
+            fn create_issue_comment(
+                &self,
+                repo: &GitHubRepo,
+                issue_number: u64,
+                body: &str,
+            ) -> Result<GitHubIssueComment> {
+                self.issue_comments.lock().unwrap().push((
+                    repo.clone(),
+                    issue_number,
+                    body.to_owned(),
+                ));
+                Ok(GitHubIssueComment {
+                    id: 5077,
+                    html_url: format!(
+                        "https://github.com/{}/{}/issues/{issue_number}#issuecomment-5077",
+                        repo.owner, repo.name
+                    ),
+                })
+            }
+        }
+
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        crate::git::GitRepo::require(&root)
+            .unwrap()
+            .ensure_forgra_excluded()
+            .unwrap();
+        let origin = root.join(".forgra").join("origin.git");
+        crate::git::run_git_checked_at(&root, ["init", "--bare", origin.as_str()]).unwrap();
+        crate::git::run_git_checked_at(&root, ["remote", "add", "origin", origin.as_str()])
+            .unwrap();
+        let branch = crate::git::run_git_at(&root, ["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned();
+        let repo_slug = GitHubRepo::parse("owner/repo").unwrap();
+
+        let mut connector_config = ConnectorConfig::default();
+        connector_config.trackers.insert(
+            "github-main".to_owned(),
+            TrackerConnectorConfig {
+                enabled: true,
+                provider: TrackerProvider::GitHub,
+                sync_interval_minutes: 15,
+                default_workflow_id: "ask".to_owned(),
+                auto_start_label: None,
+                repo: Some(repo_slug.clone()),
+                team: None,
+                team_id: None,
+                default_issue_create_labels: Vec::new(),
+                default_create_labels: Vec::new(),
+                site_url: None,
+                project_key: None,
+                sync_jql: None,
+                issue_type: None,
+                create_fields: Default::default(),
+            },
+        );
+        save_connector_config(&root, &connector_config).unwrap();
+        write_json(
+            forgra_root(&root).join("config.json"),
+            &serde_json::json!({
+                "automation": {
+                    "enabled": true,
+                }
+            }),
+        )
+        .unwrap();
+
+        let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
+        metadata.status = TaskStatus::Completed;
+        let github = GitHubTaskSource {
+            repo: repo_slug.clone(),
+            issue_id: 77,
+            issue_number: 19,
+            issue_url: "https://github.com/owner/repo/issues/19".to_owned(),
+            original_labels: Vec::new(),
+            labels: Vec::new(),
+            label_colors: Default::default(),
+        };
+        metadata.tracker_source = Some(TrackerItemSource::from_github_task_source(
+            Some("github-main".to_owned()),
+            &github,
+        ));
+        metadata.github_source = Some(github);
+        let store = ArtifactStore::create(&root, &metadata).unwrap();
+        let patch = crate::git::run_git_at(&root, ["diff", "HEAD"]).unwrap();
+        assert!(patch.is_empty());
+        // Create a real patch updating README.md so TaskDelivery applies, commits, and queues RemotePush.
+        let old_blob = crate::git::run_git_at(&root, ["rev-parse", "HEAD:README.md"])
+            .unwrap()
+            .trim()
+            .to_owned();
+        let new_file = root.join(".forgra").join("new-readme.txt");
+        std::fs::write(&new_file, "automation delivered\n").unwrap();
+        let new_blob = crate::git::run_git_at(&root, ["hash-object", "-w", new_file.as_str()])
+            .unwrap()
+            .trim()
+            .to_owned();
+        std::fs::remove_file(&new_file).unwrap();
+        let patch = format!(
+            "diff --git a/README.md b/README.md\nindex {old_blob}..{new_blob} 100644\n--- a/README.md\t\n+++ b/README.md\t\n@@ -1 +1 @@\n-initial\n+automation delivered\n"
+        );
+        let patch_rel = store
+            .write_patch_artifacts("implement", patch.as_bytes())
+            .unwrap();
+        metadata.steps = vec![StepTaskMetadata {
+            id: "implement".to_owned(),
+            harness: Some(HarnessKind::FakeCodex),
+            mode: StepMode::Mutating,
+            status: StepStatus::Completed,
+            attempts: 1,
+            worktree: None,
+            artifact: None,
+            patch: patch_rel,
+            pending_question: None,
+            auxiliary_artifacts: Vec::new(),
+            warnings: Vec::new(),
+            latest_harness_invocation: None,
+            usage: StepUsageMetrics::default(),
+            request_usage: Vec::new(),
+            eta_threshold_reached: false,
+            explanation_usage: Vec::new(),
+            retry_state: Default::default(),
+            error: None,
+            accumulated_elapsed_ms: 0,
+            started_at: None,
+            completed_at: None,
+        }];
+        let task_id = metadata.id;
+        store.replace_metadata(&metadata).unwrap();
+        crate::queue::enqueue_task_commit(&root, task_id, crate::artifacts::FINAL_PATCH_SELECTOR)
+            .unwrap();
+
+        let fake = Arc::new(crate::harness_adapters::FakeHarnessAdapter::with_actions([
+            (
+                "queue_commit_message".to_owned(),
+                vec![crate::harness_adapters::FakeAction::json(
+                    serde_json::json!({
+                        "subject": "Deliver GitHub issue 19",
+                        "body": null
+                    }),
+                )],
+            ),
+        ]));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::Codex, fake);
+
+        let api = Arc::new(RecordingGitHubApi::default());
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let report = AutomationOperator::new(root.clone())
+            .with_github_api(api.clone())
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap();
+
+        assert!(report.errors.is_empty(), "{report:?}");
+        let queue = report.queue.expect("queue report");
+        assert!(queue.blocked.is_none(), "{queue:?}");
+        assert!(queue.warnings.is_empty(), "{queue:?}");
+        assert_eq!(queue.processed, 3, "{queue:?}");
+        assert_eq!(
+            api.closed_issues.lock().unwrap().as_slice(),
+            &[(repo_slug.clone(), 19)]
+        );
+        let updated = store.read_metadata().unwrap();
+        let TaskGitCommit { sha, .. } = updated.git_commit.expect("delivered commit");
+        let closure = updated.github_issue_closure.expect("issue closure");
+        assert_eq!(closure.issue_number, 19);
+        assert_eq!(closure.commit_sha, sha);
+        assert_eq!(closure.branch, branch);
+        assert_eq!(
+            closure.comment_url.as_deref(),
+            Some("https://github.com/owner/repo/issues/19#issuecomment-5077")
+        );
+        let comments = api.issue_comments.lock().unwrap().clone();
+        assert_eq!(comments.len(), 1);
+        assert!(comments[0].2.contains(&sha), "{}", comments[0].2);
+        assert!(comments[0].2.contains(&branch), "{}", comments[0].2);
+        assert!(
+            comments[0].2.contains(&task_id.to_string()),
+            "{}",
+            comments[0].2
+        );
+        let state = load_connector_state(&root, "github-main").unwrap();
+        let link = state.closed_issue_links.get(&task_id).expect("closed link");
+        assert_eq!(link.issue_number, 19);
+        assert_eq!(link.comment_url, closure.comment_url);
     }
 
     #[tokio::test]

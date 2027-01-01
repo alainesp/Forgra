@@ -89,6 +89,7 @@ pub struct TuiApp {
     pub(super) repository_index_projection: ProjectionStore<RepositoryIndexProjection>,
     pub(super) branch_reload_generation: u64,
     pub(super) queue_warning: Option<String>,
+    pub(super) queue_notice_warning: Option<String>,
     pub(super) backlog_warning: Option<String>,
     pub(super) interactive_session_warning: Option<String>,
     pub(super) crash_warning: Option<String>,
@@ -696,6 +697,7 @@ impl TuiApp {
             repository_index_projection: ProjectionStore::default(),
             branch_reload_generation: 0,
             queue_warning,
+            queue_notice_warning: None,
             backlog_warning,
             interactive_session_warning,
             crash_warning,
@@ -995,6 +997,7 @@ impl TuiApp {
     fn warning_source_message(&self, source: WarningSource) -> Option<&str> {
         match source {
             WarningSource::Queue => self.queue_warning.as_deref(),
+            WarningSource::QueueNotice => self.queue_notice_warning.as_deref(),
             WarningSource::Git => self.git_warning.as_deref(),
             WarningSource::Config => self.config_warning.as_deref(),
             WarningSource::UiState => self.ui_state_warning.as_deref(),

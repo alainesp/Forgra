@@ -62,6 +62,7 @@ fn queue_phase_label(phase: QueuePhase) -> &'static str {
         QueuePhase::GeneratingCommitMessage => "commit message generation",
         QueuePhase::Tests => "tests",
         QueuePhase::Committing => "commit",
+        QueuePhase::ClosingIssue => "closing issue",
         QueuePhase::Completed => "completion",
     }
 }

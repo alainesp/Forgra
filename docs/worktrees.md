@@ -165,7 +165,7 @@ For a direct queued Git operation, work in the **target** checkout. Resolve and 
 
 ### Follow-up push
 
-When `git.remote_push_after_task_delivery` is enabled in `.forgra/tui.json` (the default), the TUI or automation worker adds a `RemotePush` after eligible current-branch delivery unless a task snapshot overrides it. A push failure blocks only that push item; retry does not replay the completed delivery. Task-branch and PR destinations own their branch push and do not receive the follow-up item.
+When `git.remote_push_after_task_delivery` is enabled in `.forgra/tui.json` (the default), the TUI or automation worker adds a `RemotePush` after eligible current-branch delivery unless a task snapshot overrides it. A push failure blocks only that push item; retry does not replay the completed delivery. Task-branch and PR destinations own their branch push and do not receive the follow-up item. After a successful current-branch `RemotePush` for a task linked to a GitHub issue, Forgra closes the originating GitHub issue non-blockingly (see [Connectors](connectors.md#github-publication)) and cleans up any matching pending Backlog entry.
 
 ## Retention and cleanup
 

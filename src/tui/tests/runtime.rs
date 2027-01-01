@@ -1,6 +1,86 @@
 use super::*;
 
 #[test]
+fn queue_finished_warnings_surface_as_queue_notice_and_survive_projection_refresh() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_panel_warnings(&mut app);
+    app.dismissed_warnings.insert(
+        WarningSource::QueueNotice,
+        "previously dismissed".to_owned(),
+    );
+    let warning = "Pushed commit abc1234, but failed to close GitHub issue owner/repo#42: boom";
+    app.handle_tui_message(TuiMessage::QueueFinished {
+        result: Ok(crate::queue::QueueDrainReport {
+            processed: 1,
+            blocked: None,
+            busy: None,
+            reworked_task_ids: Vec::new(),
+            warnings: vec![warning.to_owned()],
+        }),
+    });
+
+    assert_eq!(app.queue_notice_warning.as_deref(), Some(warning));
+    assert!(
+        !app.dismissed_warnings
+            .contains_key(&WarningSource::QueueNotice)
+    );
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("queue drained with warnings")
+    );
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("failed to close GitHub issue"), "{text}");
+    }
+
+    // Survives both a synchronous lightweight refresh and a blocker-free QueueProjection publish.
+    app.refresh_queue_lightweight();
+    assert_eq!(app.queue_notice_warning.as_deref(), Some(warning));
+    let generation = app
+        .queue_projection
+        .begin_refresh()
+        .expect("queue projection generation");
+    app.handle_tui_message(TuiMessage::Projection(
+        super::super::messages::TuiProjectionMessage::Queue {
+            generation,
+            result: Ok(super::super::projections::QueueProjectionSnapshot::default()),
+        },
+    ));
+    assert_eq!(app.queue_notice_warning.as_deref(), Some(warning));
+
+    // Dismissing hides the notice without UI-thread I/O; a subsequent warning re-surfaces it.
+    app.dismiss_warnings(&[super::super::shell::WarningIdentity {
+        source: WarningSource::QueueNotice,
+        message: warning.to_owned(),
+        provider_check: None,
+    }]);
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let text = buffer_to_text(&buffer);
+        assert!(!text.contains("failed to close GitHub issue"), "{text}");
+    }
+    app.handle_tui_message(TuiMessage::QueueFinished {
+        result: Ok(crate::queue::QueueDrainReport {
+            processed: 1,
+            blocked: None,
+            busy: None,
+            reworked_task_ids: Vec::new(),
+            warnings: vec![warning.to_owned()],
+        }),
+    });
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("failed to close GitHub issue"), "{text}");
+    }
+}
+
+#[test]
 fn clean_tui_owner_drop_does_not_write_synthetic_crash_report() {
     let (_temp, root) = temp_root();
     let first = TuiOwnerLock::acquire(&root, &root)

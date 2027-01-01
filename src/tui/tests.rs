@@ -344,6 +344,7 @@ fn clear_panel_warnings(app: &mut TuiApp) {
     app.project_warning = None;
     app.project_registry_warning = None;
     app.queue_warning = None;
+    app.queue_notice_warning = None;
     app.backlog_warning = None;
     app.interactive_session_warning = None;
     app.crash_warning = None;

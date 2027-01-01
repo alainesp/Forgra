@@ -2558,6 +2558,9 @@ fn preserve_user_owned_metadata_fields(metadata: &mut TaskMetadata, current: Tas
     }
     metadata.labels = current.labels;
     metadata.favorite = current.favorite;
+    if metadata.github_issue_closure.is_none() {
+        metadata.github_issue_closure = current.github_issue_closure;
+    }
 }
 
 fn read_text_or_empty(path: &Utf8Path, description: &str) -> Result<String> {

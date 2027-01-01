@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
+use crate::github::GitHubRepo;
 use crate::skills::PinnedSkillSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1245,6 +1246,21 @@ impl TaskDeliveryOptions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGitHubIssueClosure {
+    pub repo: GitHubRepo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_id: Option<u64>,
+    pub issue_number: u64,
+    pub issue_url: String,
+    pub commit_sha: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_url: Option<String>,
+    pub closed_at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockedWorktreeRecovery {
@@ -1297,6 +1313,8 @@ pub struct TaskMetadata {
     pub tracker_source: Option<crate::connectors::TrackerItemSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_source: Option<GitHubTaskSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_issue_closure: Option<TaskGitHubIssueClosure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_source: Option<AutomationTaskSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1393,6 +1411,7 @@ impl TaskMetadata {
             favorite: false,
             tracker_source: None,
             github_source: None,
+            github_issue_closure: None,
             automation_source: None,
             runtime_options: None,
             created_at: now,
@@ -1869,6 +1888,92 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn github_issue_closure_is_backward_compatible_and_round_trips() {
+        // Legacy JSON without the optional field deserializes.
+        let mut metadata =
+            TaskMetadata::new("ask", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);
+        let legacy = serde_json::to_value(&metadata).unwrap();
+        assert!(legacy.get("github_issue_closure").is_none(), "{legacy}");
+        let parsed: TaskMetadata = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.github_issue_closure.is_none());
+
+        let closure = TaskGitHubIssueClosure {
+            repo: GitHubRepo::parse("owner/repo").unwrap(),
+            issue_id: Some(101),
+            issue_number: 7,
+            issue_url: "https://github.com/owner/repo/issues/7".to_owned(),
+            commit_sha: "abc123".to_owned(),
+            branch: "main".to_owned(),
+            comment_url: Some("https://github.com/owner/repo/issues/7#issuecomment-1".to_owned()),
+            closed_at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+        };
+        metadata.github_issue_closure = Some(closure.clone());
+        let value = serde_json::to_value(&metadata).unwrap();
+        assert!(value.get("github_issue_closure").is_some(), "{value}");
+        let round_tripped: TaskMetadata = serde_json::from_value(value).unwrap();
+        assert_eq!(round_tripped.github_issue_closure, Some(closure));
+
+        // Connector state without closed_issue_links also deserializes.
+        let state_value = serde_json::json!({
+            "version": 1,
+            "ignored_remote_ids": [],
+            "started_item_links": {},
+            "created_item_links": {}
+        });
+        let state: crate::connectors::ConnectorState = serde_json::from_value(state_value).unwrap();
+        assert!(state.closed_issue_links.is_empty());
+        let mut state_with_link = state.clone();
+        state_with_link.closed_issue_links.insert(
+            metadata.id,
+            crate::connectors::CodeHostClosedIssueLink {
+                provider: crate::connectors::CodeHostProvider::GitHub,
+                repo: GitHubRepo::parse("owner/repo").unwrap(),
+                task_id: metadata.id,
+                issue_id: Some(101),
+                issue_number: 7,
+                issue_url: "https://github.com/owner/repo/issues/7".to_owned(),
+                commit_sha: "abc123".to_owned(),
+                branch: "main".to_owned(),
+                comment_url: None,
+                closed_at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+            },
+        );
+        let state_json = serde_json::to_value(&state_with_link).unwrap();
+        let state_round_tripped: crate::connectors::ConnectorState =
+            serde_json::from_value(state_json).unwrap();
+        assert_eq!(state_round_tripped.closed_issue_links.len(), 1);
+    }
+
+    #[test]
+    fn github_issue_closure_survives_runtime_metadata_preservation() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut metadata =
+            TaskMetadata::new("ask", root.to_path_buf(), None, TaskKind::Workflow, 1);
+        let closure = TaskGitHubIssueClosure {
+            repo: GitHubRepo::parse("owner/repo").unwrap(),
+            issue_id: Some(101),
+            issue_number: 7,
+            issue_url: "https://github.com/owner/repo/issues/7".to_owned(),
+            commit_sha: "abc123".to_owned(),
+            branch: "main".to_owned(),
+            comment_url: None,
+            closed_at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+        };
+        let store = crate::artifacts::ArtifactStore::create(&root, &metadata).unwrap();
+        metadata.github_issue_closure = Some(closure.clone());
+        store.replace_metadata(&metadata).unwrap();
+        // A stale runtime copy without the closure must not drop it.
+        let mut stale = store.read_metadata().unwrap();
+        stale.github_issue_closure = None;
+        stale.title = "Updated title".to_owned();
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut stale)
+            .unwrap();
+        let persisted = store.read_metadata().unwrap();
+        assert_eq!(persisted.github_issue_closure, Some(closure));
+    }
 
     #[test]
     fn task_metadata_rejects_removed_generation_and_round_trips_supported_variants() {

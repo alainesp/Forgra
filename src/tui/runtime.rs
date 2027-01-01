@@ -2136,6 +2136,7 @@ mod redraw_scheduler_tests {
                 blocked: None,
                 busy: None,
                 reworked_task_ids: Vec::new(),
+                warnings: Vec::new(),
             }),
         };
 
@@ -2160,6 +2161,7 @@ mod redraw_scheduler_tests {
                     diagnostic: "pid 123, age 1s".to_owned(),
                 }),
                 reworked_task_ids: Vec::new(),
+                warnings: Vec::new(),
             }),
         };
 

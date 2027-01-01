@@ -8,12 +8,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::artifacts::{
-    ArtifactStore, TaskKind, TaskMetadata, TaskStatus, task_metadata_path, tasks_root, write_json,
+    ArtifactStore, TaskKind, TaskMetadata, TaskStatus, forgra_root, task_metadata_path, tasks_root,
+    write_json,
 };
-use crate::github::{GitHubBacklogSource, GitHubRepo, GitHubTaskSource};
+use crate::github::{GitHubBacklogSource, GitHubRepo, GitHubTaskSource, parse_github_issue_url};
 use crate::workflows::types::{HarnessImageAttachment, WorkflowInput};
 
-use super::config::TrackerProvider;
+use super::config::{DEFAULT_GITHUB_CONNECTOR_ID, TrackerProvider, normalize_connector_id};
 use super::source::TrackerItemSource;
 use super::state::{ConnectorState, load_connector_state, open_connector_lock};
 
@@ -178,6 +179,92 @@ pub(crate) fn link_created_issue(
         );
     }
     Ok(())
+}
+
+pub(crate) fn remove_backlog_items_for_closed_github_issue(
+    base: &Utf8Path,
+    connector_id: &str,
+    repo: &GitHubRepo,
+    remote_id: Option<&str>,
+    issue_number: u64,
+) -> Result<usize> {
+    let connector_id =
+        normalize_connector_id(connector_id).unwrap_or_else(|| connector_id.trim().to_owned());
+    let remote_id = remote_id.map(str::trim).filter(|id| !id.is_empty());
+    let mut candidates = Vec::new();
+    for_each_backlog_task(base, |metadata| {
+        if closed_github_issue_matches(&metadata, &connector_id, repo, remote_id, issue_number) {
+            candidates.push(metadata.id);
+        }
+    })?;
+    let mut removed = 0_usize;
+    for id in candidates {
+        let did_remove = ArtifactStore::with_locked_backlog_task(base, id, |root, metadata| {
+            if !closed_github_issue_matches(&metadata, &connector_id, repo, remote_id, issue_number)
+            {
+                return Ok(false);
+            }
+            fs::remove_dir_all(root).with_context(|| format!("removing {root}"))?;
+            remove_backlog_attachment_dir_if_exists(base, id)?;
+            Ok(true)
+        })?;
+        if did_remove {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn remove_backlog_attachment_dir_if_exists(base: &Utf8Path, id: Uuid) -> Result<()> {
+    let attachments = forgra_root(base)
+        .join("backlog")
+        .join("attachments")
+        .join(id.to_string());
+    match fs::remove_dir_all(&attachments) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("removing {attachments}")),
+    }
+}
+
+fn closed_github_issue_matches(
+    metadata: &TaskMetadata,
+    connector_id: &str,
+    repo: &GitHubRepo,
+    remote_id: Option<&str>,
+    issue_number: u64,
+) -> bool {
+    let tracker = metadata.tracker_source.as_ref();
+    let github = metadata.github_source.as_ref();
+    if let Some(tracker) = tracker {
+        if !tracker.is_github_issue() || tracker.connector_state_id() != connector_id {
+            return false;
+        }
+    } else if connector_id != DEFAULT_GITHUB_CONNECTOR_ID {
+        return false;
+    }
+    let repo_matches = if let Some(github) = github {
+        github.repo.matches(repo) && github.issue_number == issue_number
+    } else if let Some(tracker) = tracker {
+        parse_github_issue_url(&tracker.url).is_some_and(|(parsed_repo, parsed_number)| {
+            parsed_repo.matches(repo) && parsed_number == issue_number
+        })
+    } else {
+        false
+    };
+    if !repo_matches {
+        return false;
+    }
+    if let Some(remote_id) = remote_id {
+        let tracker_matches = tracker.is_some_and(|source| source.remote_id == remote_id);
+        let github_matches = github.is_some_and(|source| source.issue_id.to_string() == remote_id);
+        tracker_matches || github_matches
+    } else {
+        let key = issue_number.to_string();
+        let tracker_matches = tracker.is_some_and(|source| source.remote_key == key);
+        let github_matches = github.is_some_and(|source| source.issue_number == issue_number);
+        tracker_matches || github_matches
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -443,6 +530,112 @@ mod tests {
         metadata.id = id;
         metadata.status = status;
         metadata
+    }
+
+    #[test]
+    fn remove_backlog_items_for_closed_github_issue_only_removes_matching_pending() {
+        let (_temp, root) = temp_utf8_dir();
+        let created_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let repo = crate::github::GitHubRepo::parse("acme/project").unwrap();
+        let make_item = |id: Uuid, remote_id: &str, number: u64| {
+            let mut item = backlog_item(id, created_at, "Title");
+            item.source = Some(TrackerItemSource {
+                connector_id: Some("github-work".to_owned()),
+                provider: TrackerProvider::GitHub,
+                remote_id: remote_id.to_owned(),
+                remote_key: number.to_string(),
+                url: format!("https://github.com/acme/project/issues/{number}"),
+                original_labels: Vec::new(),
+                labels: Vec::new(),
+                label_colors: Default::default(),
+            });
+            item.github = Some(GitHubBacklogSource {
+                repo: repo.clone(),
+                issue_id: remote_id.parse().unwrap(),
+                issue_number: number,
+                issue_url: format!("https://github.com/acme/project/issues/{number}"),
+                original_labels: Vec::new(),
+                synced_at: created_at,
+            });
+            item
+        };
+        let matching_id = Uuid::new_v4();
+        let tracker_only_id = Uuid::new_v4();
+        let other_connector_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let running_id = Uuid::new_v4();
+        let mut tracker_only_item = make_item(tracker_only_id, "202", 9);
+        tracker_only_item.github = None;
+        let mut other_connector_item = make_item(other_connector_id, "101", 7);
+        other_connector_item.source.as_mut().unwrap().connector_id =
+            Some("github-other".to_owned());
+        seed_backlog(
+            &root,
+            vec![
+                make_item(matching_id, "101", 7),
+                tracker_only_item,
+                other_connector_item,
+                make_item(other_id, "102", 8),
+            ],
+        )
+        .unwrap();
+        // A non-Backlog copy with the same source must survive.
+        let mut running_item = make_item(running_id, "101", 7);
+        running_item.id = running_id;
+        seed_backlog(&root, vec![running_item]).unwrap();
+        let running_store = ArtifactStore::find_from(&root, running_id).unwrap();
+        let mut running_metadata = running_store.read_metadata().unwrap();
+        running_metadata.status = TaskStatus::Running;
+        running_store.replace_metadata(&running_metadata).unwrap();
+        let attachments = crate::artifacts::forgra_root(&root)
+            .join("backlog")
+            .join("attachments")
+            .join(matching_id.to_string());
+        fs::create_dir_all(&attachments).unwrap();
+        fs::write(attachments.join("note.txt"), "hi").unwrap();
+
+        let removed = remove_backlog_items_for_closed_github_issue(
+            &root,
+            " github-work ",
+            &repo,
+            Some("101"),
+            7,
+        )
+        .unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(
+            !crate::artifacts::task_root(&root, matching_id)
+                .try_exists()
+                .unwrap()
+        );
+        assert!(!attachments.try_exists().unwrap());
+        assert!(
+            crate::artifacts::task_root(&root, other_connector_id)
+                .try_exists()
+                .unwrap()
+        );
+        assert!(
+            crate::artifacts::task_root(&root, other_id)
+                .try_exists()
+                .unwrap()
+        );
+        assert!(
+            crate::artifacts::task_root(&root, running_id)
+                .try_exists()
+                .unwrap()
+        );
+
+        // Tracker-only Backlog item also matches by remote_key when remote_id is omitted.
+        let removed_by_key =
+            remove_backlog_items_for_closed_github_issue(&root, "github-work", &repo, None, 9)
+                .unwrap();
+        assert_eq!(removed_by_key, 1);
+        assert!(
+            !crate::artifacts::task_root(&root, tracker_only_id)
+                .try_exists()
+                .unwrap()
+        );
     }
 
     #[test]

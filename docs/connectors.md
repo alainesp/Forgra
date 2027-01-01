@@ -139,6 +139,7 @@ Automatic start never grants remote text authority: prepared prompts retain the 
 | `started_item_links` | Auto-started remote items and their task IDs or failures. |
 | `created_item_links` | Local Backlog IDs mapped to created issues. |
 | `created_pr_links` | Task IDs mapped to created or updated GitHub PRs. |
+| `closed_issue_links` | Task IDs mapped to GitHub issues closed by a direct push, with commit SHA, branch, and closing comment URL when recorded. |
 | `last_sync` | Last provider status, counts, timestamp, and error (`synced_at`, `provider`, `ok`, `error`, `imported`, `updated`, `removed`, `auto_started`); the state file also persists `version` (`1`). |
 | `warnings` | Durable connector warnings. |
 
@@ -158,5 +159,6 @@ The queue records the local branch before applying the patch. A separate push it
 - Branch pushes always use git remote `origin`. If its effective GitHub push URL names a different repository from the selected PR API repository, publication blocks before pushing. Non-GitHub or unparseable push URLs remain allowed for local/fake/offline remotes.
 - Pull-request delivery commits in the isolated resolver worktree, pushes with `--force-with-lease`, and creates or updates the open PR for that branch without mutating the target checkout.
 - PR bodies include the workflow commit-message body when present, Forgra task ID, and tracker URL. `Closes #<issue>` is included only for a known GitHub source repository matching the PR target.
+- A successful current-branch `RemotePush` for a task linked to a GitHub issue automatically closes the originating issue as completed (`PATCH` with `state_reason: completed`, followed by a brief comment referencing the pushed commit SHA, branch, and Forgra task ID). Closure is skipped, with an informational queue log entry, when the originating GitHub tracker connector is disabled, and skipped with a warning when the push remote's `github.com` URL names a different repository. Forgra records closure state on the task and in `closed_issue_links`, removes any matching pending local Backlog entry, and surfaces close or comment failures as non-blocking warnings on the queue item and in the TUI Warnings banner without failing the push. Task-branch pushes without a pull request and manual Git panel or command pushes do not close issues.
 
 TUI workflow delivery settings snapshot branching, push, and PR choices into task metadata. PR implies task-branch delivery and push; selecting current-branch delivery or disabling push disables PR. The separate TUI remote-push setting affects eligible current-branch delivery only.

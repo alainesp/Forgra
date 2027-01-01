@@ -67,6 +67,46 @@ impl GitHubRepo {
     pub fn slug(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.owner.eq_ignore_ascii_case(&other.owner) && self.name.eq_ignore_ascii_case(&other.name)
+    }
+}
+
+pub fn parse_github_issue_url(url: &str) -> Option<(GitHubRepo, u64)> {
+    let trimmed = url.trim();
+    let rest = ["https://github.com/", "http://github.com/"]
+        .into_iter()
+        .find_map(|prefix| {
+            trimmed
+                .get(..prefix.len())
+                .filter(|head| head.eq_ignore_ascii_case(prefix))
+                .map(|_| &trimmed[prefix.len()..])
+        })?;
+    let path = rest.split(['?', '#']).next()?.trim_end_matches('/');
+    let mut parts = path.split('/');
+    let owner = parts.next()?;
+    let name = parts.next()?;
+    let kind = parts.next()?;
+    let number = parts.next()?;
+    if kind != "issues" || parts.next().is_some() || owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    let issue_number: u64 = number.parse().ok()?;
+    if issue_number == 0 {
+        return None;
+    }
+    let repo = GitHubRepo::parse(&format!("{owner}/{name}")).ok()?;
+    if repo.name.is_empty() {
+        return None;
+    }
+    Some((repo, issue_number))
+}
+
+pub fn format_direct_push_close_comment(task_id: Uuid, commit_sha: &str, branch: &str) -> String {
+    format!(
+        "Closed via direct push to `{branch}` in commit {commit_sha}.\n\nForgra task: `{task_id}`"
+    )
 }
 
 impl<'de> Deserialize<'de> for GitHubRepo {
@@ -238,6 +278,12 @@ pub struct GitHubPullRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubIssueComment {
+    pub id: u64,
+    pub html_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHubRepository {
     pub default_branch: String,
 }
@@ -281,6 +327,13 @@ pub trait GitHubApi: Send + Sync {
         number: u64,
         request: &CreateGitHubPullRequestRequest,
     ) -> Result<GitHubPullRequest>;
+    fn close_issue(&self, repo: &GitHubRepo, issue_number: u64) -> Result<GitHubIssue>;
+    fn create_issue_comment(
+        &self,
+        repo: &GitHubRepo,
+        issue_number: u64,
+        body: &str,
+    ) -> Result<GitHubIssueComment>;
 }
 
 const GH_NOT_FOUND_MESSAGE: &str = "GitHub CLI ('gh') was not found on PATH. \
@@ -652,6 +705,37 @@ impl GitHubApi for GhGitHubClient {
         )?;
         parse_gh_json(&output, "update GitHub pull request")
     }
+
+    fn close_issue(&self, repo: &GitHubRepo, issue_number: u64) -> Result<GitHubIssue> {
+        let endpoint = format!("{}/issues/{issue_number}", repo_endpoint(repo));
+        let body = json!({
+            "state": "closed",
+            "state_reason": "completed",
+        });
+        let output =
+            self.run_gh_api("close GitHub issue", "PATCH", &endpoint, false, Some(&body))?;
+        parse_gh_json(&output, "close GitHub issue")
+    }
+
+    fn create_issue_comment(
+        &self,
+        repo: &GitHubRepo,
+        issue_number: u64,
+        body: &str,
+    ) -> Result<GitHubIssueComment> {
+        let endpoint = format!("{}/issues/{issue_number}/comments", repo_endpoint(repo));
+        let payload = json!({
+            "body": body,
+        });
+        let output = self.run_gh_api(
+            "comment on GitHub issue",
+            "POST",
+            &endpoint,
+            false,
+            Some(&payload),
+        )?;
+        parse_gh_json(&output, "comment on GitHub issue")
+    }
 }
 
 fn github_link_value_has_next_page(value: &str) -> bool {
@@ -932,7 +1016,7 @@ fn original_issue_labels(issue: &GitHubIssue) -> Vec<String> {
         .collect()
 }
 
-fn issue_source(repo: &GitHubRepo, issue: &GitHubIssue) -> Result<GitHubTaskSource> {
+pub(crate) fn issue_source(repo: &GitHubRepo, issue: &GitHubIssue) -> Result<GitHubTaskSource> {
     let original_labels = original_issue_labels(issue);
     let (labels, label_colors) = sanitize_tracker_labels_with_colors(
         issue
@@ -1205,6 +1289,10 @@ mod tests {
         created_label_colors: BTreeMap<String, String>,
         pull_requests: Mutex<Vec<GitHubPullRequest>>,
         on_create: Option<Box<dyn Fn() + Send + Sync>>,
+        pub(super) closed_issues: Mutex<Vec<(GitHubRepo, u64)>>,
+        pub(super) issue_comments: Mutex<Vec<(GitHubRepo, u64, String)>>,
+        pub(super) close_issue_error: Option<String>,
+        pub(super) create_issue_comment_error: Option<String>,
     }
 
     impl GitHubApi for FakeGitHubApi {
@@ -1276,6 +1364,50 @@ mod tests {
             Ok(GitHubPullRequest {
                 number,
                 html_url: format!("https://github.com/owner/repo/pull/{number}"),
+            })
+        }
+
+        fn close_issue(&self, repo: &GitHubRepo, issue_number: u64) -> Result<GitHubIssue> {
+            if let Some(error) = &self.close_issue_error {
+                bail!("{error}");
+            }
+            self.closed_issues
+                .lock()
+                .unwrap()
+                .push((repo.clone(), issue_number));
+            Ok(GitHubIssue {
+                id: 1000 + issue_number,
+                number: issue_number,
+                title: "Closed issue".to_owned(),
+                body: None,
+                html_url: format!(
+                    "https://github.com/{}/{}/issues/{}",
+                    repo.owner, repo.name, issue_number
+                ),
+                labels: Vec::new(),
+                pull_request: None,
+            })
+        }
+
+        fn create_issue_comment(
+            &self,
+            repo: &GitHubRepo,
+            issue_number: u64,
+            body: &str,
+        ) -> Result<GitHubIssueComment> {
+            if let Some(error) = &self.create_issue_comment_error {
+                bail!("{error}");
+            }
+            self.issue_comments
+                .lock()
+                .unwrap()
+                .push((repo.clone(), issue_number, body.to_owned()));
+            Ok(GitHubIssueComment {
+                id: 5000 + issue_number,
+                html_url: format!(
+                    "https://github.com/{}/{}/issues/{issue_number}#issuecomment-1",
+                    repo.owner, repo.name
+                ),
             })
         }
     }
@@ -1555,6 +1687,122 @@ mod tests {
         assert_eq!(update_stdin["title"], json!("Ship it"));
         assert_eq!(update_stdin["base"], json!("main"));
         assert!(update_stdin.get("head").is_none(), "{update_stdin}");
+    }
+
+    #[test]
+    fn gh_close_issue_sends_patch_with_completed_state_reason_over_stdin() {
+        let closed = github_issue_value(42);
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [gh_response(0, serde_json::to_string(&closed).unwrap(), "")]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let issue = client.close_issue(&repo, 42).unwrap();
+
+        assert_eq!(issue.number, 42);
+        let requests = gh_requests(&exe);
+        assert_eq!(requests.len(), 1);
+        let args = gh_args(&requests[0]);
+        assert!(args.contains(&"PATCH".to_owned()), "{args:?}");
+        assert!(
+            args.contains(&"Accept: application/vnd.github+json".to_owned()),
+            "{args:?}"
+        );
+        assert!(
+            args.contains(&"X-GitHub-Api-Version: 2026-03-10".to_owned()),
+            "{args:?}"
+        );
+        assert_eq!(args.last().unwrap(), "repos/owner/repo/issues/42");
+        assert_eq!(requests[0]["gh_prompt_disabled"], json!(true));
+        let stdin: Value = serde_json::from_str(requests[0]["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(stdin["state"], json!("closed"));
+        assert_eq!(stdin["state_reason"], json!("completed"));
+    }
+
+    #[test]
+    fn gh_create_issue_comment_sends_post_body_over_stdin() {
+        let comment = json!({
+            "id": 123,
+            "html_url": "https://github.com/owner/repo/issues/42#issuecomment-123",
+            "body": "Closing comment",
+            "user": { "login": "forgra" }
+        });
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [gh_response(0, serde_json::to_string(&comment).unwrap(), "")]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let created = client
+            .create_issue_comment(&repo, 42, "Closing comment")
+            .unwrap();
+
+        assert_eq!(created.id, 123);
+        assert_eq!(
+            created.html_url,
+            "https://github.com/owner/repo/issues/42#issuecomment-123"
+        );
+        let requests = gh_requests(&exe);
+        assert_eq!(requests.len(), 1);
+        let args = gh_args(&requests[0]);
+        assert!(args.contains(&"POST".to_owned()), "{args:?}");
+        assert_eq!(args.last().unwrap(), "repos/owner/repo/issues/42/comments");
+        let stdin: Value = serde_json::from_str(requests[0]["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(stdin["body"], json!("Closing comment"));
+    }
+
+    #[test]
+    fn gh_close_issue_and_comment_redact_errors_and_preserve_auth_hints() {
+        let (_temp, _exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(1, String::new(), "failed GITHUB_TOKEN=supersecretvalue"),
+                gh_response(4, String::new(), "You are not logged into any GitHub hosts."),
+            ]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let close_error = format!("{:#}", client.close_issue(&repo, 42).unwrap_err());
+        assert!(close_error.contains("[REDACTED]"), "{close_error}");
+        assert!(!close_error.contains("supersecretvalue"), "{close_error}");
+
+        let comment_error = format!(
+            "{:#}",
+            client.create_issue_comment(&repo, 42, "body").unwrap_err()
+        );
+        assert!(comment_error.contains("gh auth login"), "{comment_error}");
+    }
+
+    #[test]
+    fn parse_github_issue_url_and_repo_matches_case_insensitively() {
+        let (repo, number) =
+            parse_github_issue_url("https://github.com/Owner/Repo/issues/42").unwrap();
+        assert_eq!(number, 42);
+        assert!(repo.matches(&GitHubRepo::parse("owner/repo").unwrap()));
+        assert!(!repo.matches(&GitHubRepo::parse("owner/other").unwrap()));
+        let (mixed_repo, mixed_number) =
+            parse_github_issue_url("https://GitHub.com/Owner/Repo/issues/42/#issuecomment-9")
+                .unwrap();
+        assert_eq!(mixed_number, 42);
+        assert!(mixed_repo.matches(&repo));
+        assert_eq!(
+            parse_github_issue_url("https://github.com/owner/repo/issues/42?foo=bar"),
+            Some((GitHubRepo::parse("owner/repo").unwrap(), 42))
+        );
+        assert_eq!(
+            parse_github_issue_url("https://github.com/owner/repo/issues/0"),
+            None
+        );
+        assert_eq!(
+            parse_github_issue_url("https://github.com/owner/repo/pull/42"),
+            None
+        );
+        assert_eq!(parse_github_issue_url("not a url"), None);
+        let task_id = Uuid::new_v4();
+        assert_eq!(
+            format_direct_push_close_comment(task_id, "abc123", "feature/x"),
+            format!(
+                "Closed via direct push to `feature/x` in commit abc123.\n\nForgra task: `{task_id}`"
+            )
+        );
     }
 
     #[test]

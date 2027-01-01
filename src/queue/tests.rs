@@ -21,7 +21,7 @@ use serde_json::json;
 use crate::connectors::{TrackerProvider, load_connector_state};
 use crate::github::{
     CreateGitHubIssueRequest, CreateGitHubPullRequestRequest, GitHubApi, GitHubIssue,
-    GitHubPullRequest, GitHubRepo, GitHubRepository,
+    GitHubIssueComment, GitHubPullRequest, GitHubRepo, GitHubRepository,
 };
 use crate::harness_adapters::{FakeAction, FakeHarnessAdapter};
 use crate::test_support::{commit_all, dead_test_pid, temp_git_repo, temp_utf8_dir};
@@ -47,6 +47,10 @@ struct ReusingGitHubApiForQueue {
     pulls: Mutex<BTreeMap<String, GitHubPullRequest>>,
     creates: AtomicUsize,
     updates: AtomicUsize,
+    closed_issues: Mutex<Vec<(GitHubRepo, u64)>>,
+    issue_comments: Mutex<Vec<(GitHubRepo, u64, String)>>,
+    close_issue_error: Option<String>,
+    create_issue_comment_error: Option<String>,
 }
 
 impl GitHubApi for ReusingGitHubApiForQueue {
@@ -116,6 +120,50 @@ impl GitHubApi for ReusingGitHubApiForQueue {
             .expect("fake PR lock")
             .insert(request.head.clone(), pr.clone());
         Ok(pr)
+    }
+
+    fn close_issue(&self, repo: &GitHubRepo, issue_number: u64) -> Result<GitHubIssue> {
+        if let Some(error) = &self.close_issue_error {
+            bail!("{error}");
+        }
+        self.closed_issues
+            .lock()
+            .expect("fake closed issues lock")
+            .push((repo.clone(), issue_number));
+        Ok(GitHubIssue {
+            id: 1000 + issue_number,
+            number: issue_number,
+            title: "Closed issue".to_owned(),
+            body: None,
+            html_url: format!(
+                "https://github.com/{}/{}/issues/{}",
+                repo.owner, repo.name, issue_number
+            ),
+            labels: Vec::new(),
+            pull_request: None,
+        })
+    }
+
+    fn create_issue_comment(
+        &self,
+        repo: &GitHubRepo,
+        issue_number: u64,
+        body: &str,
+    ) -> Result<GitHubIssueComment> {
+        if let Some(error) = &self.create_issue_comment_error {
+            bail!("{error}");
+        }
+        self.issue_comments
+            .lock()
+            .expect("fake issue comments lock")
+            .push((repo.clone(), issue_number, body.to_owned()));
+        Ok(GitHubIssueComment {
+            id: 5000 + issue_number,
+            html_url: format!(
+                "https://github.com/{}/{}/issues/{issue_number}#issuecomment-1",
+                repo.owner, repo.name
+            ),
+        })
     }
 }
 

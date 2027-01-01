@@ -8,9 +8,11 @@ use crate::connectors::{
     JiraIssue, LinearIssue, SharedJiraApi, SharedLinearApi, TrackerConnectorConfig,
     TrackerItemSource, TrackerProvider, jira_description_plain_text, jira_issue_source,
     jira_site_url, jira_sync_jql, linear_issue_source, load_connector_config, real_jira_api,
-    real_linear_api, sanitize_tracker_labels_with_colors,
+    real_linear_api,
 };
-use crate::github::{GitHubIssue, SharedGitHubApi, infer_repo_from_origin, real_github_api};
+use crate::github::{
+    GitHubIssue, GitHubRepo, SharedGitHubApi, infer_repo_from_origin, issue_source, real_github_api,
+};
 use crate::launch_manifest::LaunchStorageError;
 
 #[derive(Clone, Default)]
@@ -34,6 +36,10 @@ impl AutomationTrackerClients {
     pub(super) fn with_jira_api(mut self, api: SharedJiraApi) -> Self {
         self.jira_api = Some(api);
         self
+    }
+
+    pub(super) fn github_api(&self) -> Option<SharedGitHubApi> {
+        self.github_api.clone()
     }
 
     pub(super) fn list_candidates(
@@ -91,7 +97,7 @@ impl AutomationTrackerClients {
             .with_context(|| format!("listing GitHub issues for {}", repo.slug()))?
             .into_iter()
             .filter(|issue| issue.pull_request.is_none())
-            .map(|issue| github_issue_candidate(connector_id, issue))
+            .map(|issue| github_issue_candidate(connector_id, &repo, issue))
             .collect()
     }
 
@@ -138,30 +144,16 @@ impl AutomationTrackerClients {
     }
 }
 
-fn github_issue_candidate(connector_id: &str, issue: GitHubIssue) -> Result<AutomationCandidate> {
-    let original_labels = issue
-        .labels
-        .iter()
-        .map(|label| label.name.clone())
-        .collect::<Vec<_>>();
-    let (labels, label_colors) = sanitize_tracker_labels_with_colors(
-        issue
-            .labels
-            .iter()
-            .map(|label| (label.name.as_str(), label.color.as_deref())),
-        "github-label",
-    )?;
+fn github_issue_candidate(
+    connector_id: &str,
+    repo: &GitHubRepo,
+    issue: GitHubIssue,
+) -> Result<AutomationCandidate> {
+    let github = issue_source(repo, &issue)?;
+    let source = TrackerItemSource::from_github_task_source(Some(connector_id.to_owned()), &github);
     Ok(AutomationCandidate::TrackerIssue {
-        source: TrackerItemSource {
-            connector_id: Some(connector_id.to_owned()),
-            provider: TrackerProvider::GitHub,
-            remote_id: issue.id.to_string(),
-            remote_key: issue.number.to_string(),
-            url: issue.html_url,
-            original_labels,
-            labels,
-            label_colors,
-        },
+        source,
+        github: Some(github),
         title: issue.title,
         body: issue.body,
     })
@@ -170,6 +162,7 @@ fn github_issue_candidate(connector_id: &str, issue: GitHubIssue) -> Result<Auto
 fn linear_issue_candidate(connector_id: &str, issue: LinearIssue) -> Result<AutomationCandidate> {
     Ok(AutomationCandidate::TrackerIssue {
         source: linear_issue_source(connector_id, &issue)?,
+        github: None,
         title: issue.title,
         body: issue.description,
     })
@@ -188,6 +181,7 @@ fn jira_issue_candidate(
         .map(jira_description_plain_text);
     Ok(AutomationCandidate::TrackerIssue {
         source: jira_issue_source(connector_id, site_url, &issue)?,
+        github: None,
         title,
         body,
     })
@@ -203,8 +197,8 @@ mod tests {
         JiraIssueFields, LinearApi, LinearIssueLabel, LinearTeam, save_connector_config,
     };
     use crate::github::{
-        CreateGitHubIssueRequest, CreateGitHubPullRequestRequest, GitHubApi, GitHubLabel,
-        GitHubPullRequest, GitHubRepo, GitHubRepository,
+        CreateGitHubIssueRequest, CreateGitHubPullRequestRequest, GitHubApi, GitHubIssueComment,
+        GitHubLabel, GitHubPullRequest, GitHubRepo, GitHubRepository,
     };
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
@@ -279,6 +273,15 @@ mod tests {
         let source = candidates[0].tracker_source().unwrap();
         assert_eq!(source.remote_id, "10");
         assert_eq!(source.connector_id.as_deref(), Some("github-main"));
+        let AutomationCandidate::TrackerIssue { github, .. } = &candidates[0] else {
+            panic!("expected tracker issue candidate")
+        };
+        let github = github.as_ref().expect("github source populated");
+        assert_eq!(github.repo, GitHubRepo::parse("owner/repo").unwrap());
+        assert_eq!(github.issue_id, 10);
+        assert_eq!(github.issue_number, 42);
+        assert_eq!(github.issue_url, "https://github.com/owner/repo/issues/42");
+        assert!(clients.github_api().is_some());
         assert_eq!(source.original_labels, ["Needs Review"]);
     }
 
@@ -308,7 +311,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(api.requested_teams.lock().unwrap().as_slice(), ["ENG"]);
-        let source = candidates[0].tracker_source().unwrap();
+        let AutomationCandidate::TrackerIssue { source, github, .. } = &candidates[0] else {
+            panic!("expected tracker issue")
+        };
+        assert!(github.is_none());
         assert_eq!(source.remote_key, "ENG-1");
         assert_eq!(source.original_labels, ["Needs Review"]);
     }
@@ -347,12 +353,14 @@ mod tests {
         assert_eq!(api.queries.lock().unwrap().as_slice(), ["project = FGR"]);
         let AutomationCandidate::TrackerIssue {
             source,
+            github,
             title,
             body,
         } = &candidates[0]
         else {
             panic!("expected tracker issue")
         };
+        assert!(github.is_none());
         assert_eq!(source.remote_key, "FGR-1");
         assert_eq!(title, "Fix Jira issue");
         assert_eq!(body.as_deref(), Some("Body"));
@@ -426,6 +434,19 @@ mod tests {
             _number: u64,
             _request: &CreateGitHubPullRequestRequest,
         ) -> Result<GitHubPullRequest> {
+            bail!("not used")
+        }
+
+        fn close_issue(&self, _repo: &GitHubRepo, _issue_number: u64) -> Result<GitHubIssue> {
+            bail!("not used")
+        }
+
+        fn create_issue_comment(
+            &self,
+            _repo: &GitHubRepo,
+            _issue_number: u64,
+            _body: &str,
+        ) -> Result<GitHubIssueComment> {
             bail!("not used")
         }
     }

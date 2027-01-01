@@ -14,9 +14,10 @@ use uuid::Uuid;
 
 use crate::artifacts::{
     ArtifactStore, StepTaskMetadata, TaskDeliveryBranchMode, TaskDeliveryOptions, TaskGitCommit,
-    TaskKind, TaskMetadata, TaskPullRequest, TaskStatus, forgra_root, quarantine_corrupt_json,
-    read_execution_task_metadata_or_quarantine, read_json, remove_file_if_exists,
-    task_metadata_path, tasks_root, utf8_path_buf, write_atomic_bytes, write_json,
+    TaskGitHubIssueClosure, TaskKind, TaskMetadata, TaskPullRequest, TaskStatus, forgra_root,
+    quarantine_corrupt_json, read_execution_task_metadata_or_quarantine, read_json,
+    remove_file_if_exists, task_metadata_path, tasks_root, utf8_path_buf, write_atomic_bytes,
+    write_json,
 };
 use crate::codex_process_pool::CodexProcessPool;
 use crate::conflict_resolution_prompt::{
@@ -24,8 +25,11 @@ use crate::conflict_resolution_prompt::{
     task_conflict_context,
 };
 use crate::connectors::{
-    TrackerItemSource, default_code_host, default_code_host_pr_mode, tracker_branch_name_for_task,
-    tracker_pr_body_with_github_closing_issue,
+    CodeHostClosedIssueLink, CodeHostProvider, ConnectorConfig, DEFAULT_GITHUB_CONNECTOR_ID,
+    TrackerItemSource, TrackerProvider, default_code_host, default_code_host_pr_mode,
+    load_connector_config, remove_backlog_items_for_closed_github_issue,
+    tracker_branch_name_for_task, tracker_pr_body_with_github_closing_issue,
+    update_connector_state,
 };
 use crate::git::{
     GitCommandOutput, GitRepo, GitStatusEntry, ReplayPatch, existing_task_process_cwd,
@@ -34,7 +38,8 @@ use crate::git::{
 };
 use crate::github::{
     GitHubPrMode, GitHubRepo, GitHubTaskSource, SharedGitHubApi, UpsertGitHubPullRequest,
-    create_or_update_pull_request, parse_github_remote_url, real_github_api,
+    create_or_update_pull_request, format_direct_push_close_comment, infer_repo_from_origin,
+    parse_github_issue_url, parse_github_remote_url, real_github_api,
 };
 use crate::harness_adapters::{
     HarnessAdapterMap, HarnessExecution, HarnessExecutionControl, HarnessExecutionOutput,
@@ -239,6 +244,7 @@ pub enum QueuePhase {
     GeneratingCommitMessage,
     Tests,
     Committing,
+    ClosingIssue,
     Completed,
 }
 
@@ -259,6 +265,8 @@ pub struct QueueDrainReport {
     pub busy: Option<QueueDrainBusy>,
     #[serde(rename = "reworked_task_ids")]
     pub reworked_task_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -424,6 +432,15 @@ enum PushBranch {
 struct RemoteBranch {
     remote: String,
     branch_ref: String,
+}
+
+#[derive(Debug, Clone)]
+struct GitHubIssueCloseTarget {
+    connector_id: String,
+    repo: GitHubRepo,
+    issue_id: Option<u64>,
+    issue_number: u64,
+    issue_url: String,
 }
 
 impl RemoteBranch {
@@ -3772,7 +3789,6 @@ impl QueueExecutor {
         self
     }
 
-    #[cfg(test)]
     pub fn with_github_api(mut self, api: SharedGitHubApi) -> Self {
         self.github_api = Some(api);
         self
@@ -3956,7 +3972,11 @@ impl QueueExecutor {
             if let Some(hook) = &self.before_execute_item {
                 hook(&item);
             }
-            let execution = crate::git::with_queue_git_context(self.execute_item(&mut item)).await;
+            let mut item_warnings = Vec::new();
+            let execution = crate::git::with_queue_git_context(
+                self.execute_item(&mut item, &mut item_warnings),
+            )
+            .await;
             let status = match execution {
                 Ok(()) if item.status == QueueItemStatus::Cancelled => QueueItemStatus::Cancelled,
                 Ok(()) if item.status == QueueItemStatus::Reworked => QueueItemStatus::Reworked,
@@ -3983,6 +4003,9 @@ impl QueueExecutor {
                 }
             };
             self.finish_item(&mut item, status)?;
+            if status == QueueItemStatus::Succeeded {
+                report.warnings.extend(item_warnings);
+            }
             let reworked_task_id = if status == QueueItemStatus::Reworked {
                 match &item.kind {
                     QueueItemKind::TaskDelivery { task_id, .. } => Some(*task_id),
@@ -4070,7 +4093,11 @@ impl QueueExecutor {
         Ok(())
     }
 
-    async fn execute_item(&self, item: &mut QueueItem) -> Result<()> {
+    async fn execute_item(
+        &self,
+        item: &mut QueueItem,
+        report_warnings: &mut Vec<String>,
+    ) -> Result<()> {
         match item.kind.clone() {
             QueueItemKind::RemoteSync {
                 reason,
@@ -4096,7 +4123,8 @@ impl QueueExecutor {
                 self.execute_selected_paths_commit(item, paths).await
             }
             QueueItemKind::RemotePush { task_id, .. } => {
-                self.execute_remote_push(item, task_id).await
+                self.execute_remote_push(item, task_id, report_warnings)
+                    .await
             }
         }
     }
@@ -4196,7 +4224,12 @@ impl QueueExecutor {
         Err(anyhow!("remote rebase conflicted"))
     }
 
-    async fn execute_remote_push(&self, item: &mut QueueItem, task_id: Uuid) -> Result<()> {
+    async fn execute_remote_push(
+        &self,
+        item: &mut QueueItem,
+        task_id: Uuid,
+        report_warnings: &mut Vec<String>,
+    ) -> Result<()> {
         self.set_phase(item, QueuePhase::Pushing)?;
         let store = self.task_delivery_store_or_block(item, task_id)?;
         let metadata = store.read_metadata()?;
@@ -4257,7 +4290,357 @@ impl QueueExecutor {
             item.error = Some(format!("git push failed: {detail}"));
             bail!("git push failed");
         }
+        if let PushBranch::Resolved(branch) = &target.branch {
+            let branch_name = branch
+                .branch_ref
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&branch.branch_ref);
+            report_warnings.extend(self.maybe_close_github_issue_after_push(
+                item,
+                &repo,
+                &store,
+                &metadata,
+                &branch.remote,
+                branch_name,
+                &commit.sha,
+            ));
+        }
         Ok(())
+    }
+
+    fn record_issue_close_warning(&self, item: &mut QueueItem, warning: String) -> String {
+        let redacted = redact_secrets(&warning);
+        item.warnings.push(redacted.clone());
+        let _ = self.store.append_log(item.id, redacted.clone());
+        let _ = self.store.write_item(item);
+        redacted
+    }
+
+    fn log_if_github_issue_already_closed(
+        &self,
+        item: &QueueItem,
+        metadata: &TaskMetadata,
+        target: &GitHubIssueCloseTarget,
+    ) -> bool {
+        let Some(closure) = &metadata.github_issue_closure else {
+            return false;
+        };
+        if !closure.repo.matches(&target.repo) || closure.issue_number != target.issue_number {
+            return false;
+        }
+        let _ = self.store.append_log(
+            item.id,
+            format!(
+                "GitHub issue {}#{} was already closed by Forgra",
+                target.repo.slug(),
+                target.issue_number
+            ),
+        );
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_close_github_issue_after_push(
+        &self,
+        item: &mut QueueItem,
+        repo: &GitRepo,
+        store: &ArtifactStore,
+        metadata: &TaskMetadata,
+        remote: &str,
+        branch_name: &str,
+        commit_sha: &str,
+    ) -> Vec<String> {
+        let tracker = metadata.tracker_source.as_ref();
+        if tracker.is_some_and(|source| !source.is_github_issue()) {
+            return Vec::new();
+        }
+        if tracker.is_none() && metadata.github_source.is_none() {
+            return Vec::new();
+        }
+        let connector_id = tracker
+            .map(TrackerItemSource::connector_state_id)
+            .unwrap_or_else(|| DEFAULT_GITHUB_CONNECTOR_ID.to_owned());
+        let direct_target = metadata
+            .github_source
+            .as_ref()
+            .map(|github| GitHubIssueCloseTarget {
+                connector_id: connector_id.clone(),
+                repo: github.repo.clone(),
+                issue_id: Some(github.issue_id),
+                issue_number: github.issue_number,
+                issue_url: github.issue_url.clone(),
+            });
+        if let Some(target) = &direct_target
+            && self.log_if_github_issue_already_closed(item, metadata, target)
+        {
+            return Vec::new();
+        }
+
+        let config = match load_connector_config(self.store.base()) {
+            Ok(config) => config,
+            Err(error) => {
+                let subject = direct_target
+                    .as_ref()
+                    .map(|target| format!("{}#{}", target.repo.slug(), target.issue_number))
+                    .unwrap_or_else(|| format!("for task {}", metadata.id));
+                let warning = format!(
+                    "Skipped closing GitHub issue {subject}: reading connector config failed: {error:#}"
+                );
+                return vec![self.record_issue_close_warning(item, warning)];
+            }
+        };
+        let target = match direct_target {
+            Some(target) => target,
+            None => {
+                let tracker = tracker.expect("tracker_source present when github_source is absent");
+                let Some(resolved) =
+                    resolve_legacy_github_issue_close_target(&config, repo, &connector_id, tracker)
+                else {
+                    let warning = format!(
+                        "Skipped closing GitHub issue for task {}: could not resolve GitHub repository or issue number from tracker source '{}'",
+                        metadata.id,
+                        redact_secrets(&tracker.url)
+                    );
+                    return vec![self.record_issue_close_warning(item, warning)];
+                };
+                if self.log_if_github_issue_already_closed(item, metadata, &resolved) {
+                    return Vec::new();
+                }
+                resolved
+            }
+        };
+
+        let slug = target.repo.slug();
+        if github_connector_is_disabled(&config, &target.connector_id) {
+            let _ = self.store.append_log(
+                item.id,
+                format!(
+                    "skipped closing GitHub issue {slug}#{} because connector '{}' is disabled",
+                    target.issue_number, target.connector_id
+                ),
+            );
+            return Vec::new();
+        }
+        if let Ok(push_url) = run_git_at(&repo.root, ["remote", "get-url", "--push", "--", remote])
+            && let Ok(pushed_repo) = parse_github_remote_url(push_url.trim())
+            && !pushed_repo.matches(&target.repo)
+        {
+            let warning = format!(
+                "Skipped closing GitHub issue {slug}#{}: push remote '{remote}' points to {}.",
+                target.issue_number,
+                pushed_repo.slug()
+            );
+            return vec![self.record_issue_close_warning(item, warning)];
+        }
+
+        let _ = self.set_phase(item, QueuePhase::ClosingIssue);
+        let short_sha: String = commit_sha.chars().take(7).collect();
+        let api = match self.github_api() {
+            Ok(api) => api,
+            Err(error) => {
+                let warning = format!(
+                    "Pushed commit {short_sha}, but failed to close GitHub issue {slug}#{}: {error:#}",
+                    target.issue_number
+                );
+                return vec![self.record_issue_close_warning(item, warning)];
+            }
+        };
+        let closed_issue = match api.close_issue(&target.repo, target.issue_number) {
+            Ok(issue) => issue,
+            Err(error) => {
+                let warning = format!(
+                    "Pushed commit {short_sha}, but failed to close GitHub issue {slug}#{}: {error:#}",
+                    target.issue_number
+                );
+                return vec![self.record_issue_close_warning(item, warning)];
+            }
+        };
+
+        let mut warnings = Vec::new();
+        self.record_github_issue_closure(
+            item,
+            store,
+            metadata.id,
+            &target,
+            &closed_issue,
+            commit_sha,
+            branch_name,
+            &mut warnings,
+        );
+        self.post_github_issue_close_comment(
+            item,
+            store,
+            api.as_ref(),
+            metadata.id,
+            &target,
+            commit_sha,
+            branch_name,
+            &mut warnings,
+        );
+        warnings
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_github_issue_closure(
+        &self,
+        item: &mut QueueItem,
+        store: &ArtifactStore,
+        task_id: Uuid,
+        target: &GitHubIssueCloseTarget,
+        closed_issue: &crate::github::GitHubIssue,
+        commit_sha: &str,
+        branch_name: &str,
+        warnings: &mut Vec<String>,
+    ) {
+        let slug = target.repo.slug();
+        let issue_url = if closed_issue.html_url.trim().is_empty() {
+            target.issue_url.clone()
+        } else {
+            closed_issue.html_url.clone()
+        };
+        let closure = TaskGitHubIssueClosure {
+            repo: target.repo.clone(),
+            issue_id: target
+                .issue_id
+                .or_else(|| (closed_issue.id != 0).then_some(closed_issue.id)),
+            issue_number: target.issue_number,
+            issue_url: issue_url.clone(),
+            commit_sha: commit_sha.to_owned(),
+            branch: branch_name.to_owned(),
+            comment_url: None,
+            closed_at: OffsetDateTime::now_utc(),
+        };
+        if let Err(error) = store.mutate_current_metadata(|current| {
+            current.github_issue_closure = Some(closure.clone());
+            current.touch();
+            Ok(true)
+        }) {
+            let warning = format!(
+                "Closed GitHub issue {slug}#{} but failed to record closure in task metadata: {error:#}",
+                target.issue_number
+            );
+            warnings.push(self.record_issue_close_warning(item, warning));
+        }
+        let link = CodeHostClosedIssueLink {
+            provider: CodeHostProvider::GitHub,
+            repo: target.repo.clone(),
+            task_id,
+            issue_id: closure.issue_id,
+            issue_number: target.issue_number,
+            issue_url: closure.issue_url.clone(),
+            commit_sha: commit_sha.to_owned(),
+            branch: branch_name.to_owned(),
+            comment_url: None,
+            closed_at: closure.closed_at,
+        };
+        if let Err(error) =
+            update_connector_state(self.store.base(), &target.connector_id, |state| {
+                state.closed_issue_links.insert(task_id, link);
+            })
+        {
+            let warning = format!(
+                "Closed GitHub issue {slug}#{} but failed to record closure in connector state: {error:#}",
+                target.issue_number
+            );
+            warnings.push(self.record_issue_close_warning(item, warning));
+        }
+        let remote_id_string = target.issue_id.map(|id| id.to_string());
+        match remove_backlog_items_for_closed_github_issue(
+            self.store.base(),
+            &target.connector_id,
+            &target.repo,
+            remote_id_string.as_deref(),
+            target.issue_number,
+        ) {
+            Ok(0) => {}
+            Ok(count) => {
+                let _ = self.store.append_log(
+                    item.id,
+                    format!(
+                        "removed {count} pending Backlog item(s) for closed GitHub issue {slug}#{}",
+                        target.issue_number
+                    ),
+                );
+            }
+            Err(error) => {
+                let warning = format!(
+                    "Closed GitHub issue {slug}#{} but failed to remove pending Backlog item: {error:#}",
+                    target.issue_number
+                );
+                warnings.push(self.record_issue_close_warning(item, warning));
+            }
+        }
+        let _ = self.store.append_log(
+            item.id,
+            format!(
+                "closed GitHub issue {slug}#{}: {issue_url}",
+                target.issue_number
+            ),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_github_issue_close_comment(
+        &self,
+        item: &mut QueueItem,
+        store: &ArtifactStore,
+        api: &dyn crate::github::GitHubApi,
+        task_id: Uuid,
+        target: &GitHubIssueCloseTarget,
+        commit_sha: &str,
+        branch_name: &str,
+        warnings: &mut Vec<String>,
+    ) {
+        let slug = target.repo.slug();
+        let comment_body = format_direct_push_close_comment(task_id, commit_sha, branch_name);
+        match api.create_issue_comment(&target.repo, target.issue_number, &comment_body) {
+            Ok(comment) => {
+                if let Err(error) = store.mutate_current_metadata(|current| {
+                    if let Some(current_closure) = &mut current.github_issue_closure
+                        && current_closure.repo.matches(&target.repo)
+                        && current_closure.issue_number == target.issue_number
+                    {
+                        current_closure.comment_url = Some(comment.html_url.clone());
+                        current.touch();
+                        return Ok(true);
+                    }
+                    Ok(false)
+                }) {
+                    let warning = format!(
+                        "Closed GitHub issue {slug}#{} but failed to record closing comment in task metadata: {error:#}",
+                        target.issue_number
+                    );
+                    warnings.push(self.record_issue_close_warning(item, warning));
+                }
+                if let Err(error) =
+                    update_connector_state(self.store.base(), &target.connector_id, |state| {
+                        if let Some(existing) = state.closed_issue_links.get_mut(&task_id) {
+                            existing.comment_url = Some(comment.html_url.clone());
+                        }
+                    })
+                {
+                    let warning = format!(
+                        "Closed GitHub issue {slug}#{} but failed to record closing comment in connector state: {error:#}",
+                        target.issue_number
+                    );
+                    warnings.push(self.record_issue_close_warning(item, warning));
+                }
+                let _ = self.store.append_log(
+                    item.id,
+                    format!(
+                        "commented on GitHub issue {slug}#{}: {}",
+                        target.issue_number, comment.html_url
+                    ),
+                );
+            }
+            Err(error) => {
+                let warning = format!(
+                    "Closed GitHub issue {slug}#{}, but posting closing comment failed: {error:#}",
+                    target.issue_number
+                );
+                warnings.push(self.record_issue_close_warning(item, warning));
+            }
+        }
     }
 
     async fn execute_task_delivery(
@@ -7761,6 +8144,64 @@ fn generated_task_branch(metadata: &TaskMetadata, fallback_title: &str) -> Strin
         })
         .unwrap_or(fallback_title);
     tracker_branch_name_for_task(metadata.id, metadata.tracker_source().as_ref(), title)
+}
+
+fn resolve_legacy_github_issue_close_target(
+    config: &ConnectorConfig,
+    repo: &GitRepo,
+    connector_id: &str,
+    tracker: &TrackerItemSource,
+) -> Option<GitHubIssueCloseTarget> {
+    let parsed_url = parse_github_issue_url(&tracker.url);
+    let issue_number = tracker
+        .remote_key
+        .trim()
+        .trim_start_matches('#')
+        .parse::<u64>()
+        .ok()
+        .filter(|number| *number > 0)
+        .or_else(|| parsed_url.as_ref().map(|(_, number)| *number))?;
+    let issue_id = tracker
+        .remote_id
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id > 0);
+    let config_repo = config
+        .trackers
+        .get(connector_id)
+        .filter(|tracker_config| tracker_config.provider == TrackerProvider::GitHub)
+        .and_then(|tracker_config| tracker_config.repo.clone());
+    let resolved_repo = config_repo
+        .or_else(|| parsed_url.map(|(parsed_repo, _)| parsed_repo))
+        .or_else(|| infer_repo_from_origin(&repo.root).ok())?;
+    Some(GitHubIssueCloseTarget {
+        connector_id: connector_id.to_owned(),
+        repo: resolved_repo,
+        issue_id,
+        issue_number,
+        issue_url: tracker.url.clone(),
+    })
+}
+
+fn github_connector_is_disabled(config: &ConnectorConfig, connector_id: &str) -> bool {
+    if let Some(tracker_config) = config
+        .trackers
+        .get(connector_id)
+        .filter(|tracker_config| tracker_config.provider == TrackerProvider::GitHub)
+    {
+        return !tracker_config.enabled;
+    }
+    let mut has_github_tracker = false;
+    for tracker_config in config.trackers.values() {
+        if tracker_config.provider == TrackerProvider::GitHub {
+            has_github_tracker = true;
+            if tracker_config.enabled {
+                return false;
+            }
+        }
+    }
+    has_github_tracker
 }
 
 fn github_closing_issue_for_pr(

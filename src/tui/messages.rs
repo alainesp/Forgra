@@ -695,6 +695,11 @@ impl TuiApp {
                         }
                         let reworked_count =
                             self.enqueue_queue_reworked_tasks(&report.reworked_task_ids);
+                        let has_queue_warnings = !report.warnings.is_empty();
+                        if has_queue_warnings {
+                            self.queue_notice_warning = Some(report.warnings.join("; "));
+                            self.dismissed_warnings.remove(&WarningSource::QueueNotice);
+                        }
                         if let Some(busy) = report.busy {
                             self.status_message = Some(busy.status_text());
                         } else if let Some(blocked) = report.blocked {
@@ -704,6 +709,8 @@ impl TuiApp {
                         } else if reworked_count > 0 {
                             self.status_message =
                                 Some(format!("queue reworked {reworked_count} task(s)"));
+                        } else if has_queue_warnings && !self.display_unavailable() {
+                            self.status_message = Some("queue drained with warnings".to_owned());
                         } else if !self.display_unavailable() {
                             self.status_message = Some("queue drained".to_owned());
                         }

@@ -188,6 +188,24 @@ pub struct TrackerStartedTaskLink {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CodeHostClosedIssueLink {
+    pub provider: CodeHostProvider,
+    pub repo: GitHubRepo,
+    #[serde(rename = "task_id")]
+    pub task_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_id: Option<u64>,
+    pub issue_number: u64,
+    pub issue_url: String,
+    pub commit_sha: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_url: Option<String>,
+    pub closed_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CodeHostPullRequestLink {
     pub provider: CodeHostProvider,
     pub repo: GitHubRepo,

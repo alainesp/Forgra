@@ -1497,6 +1497,16 @@ impl TuiApp {
                 .as_ref()
                 .map(|pull_request| pull_request.created_at.unix_timestamp_nanos())
                 .hash(&mut hasher);
+            run.metadata
+                .github_issue_closure
+                .as_ref()
+                .map(|closure| {
+                    (
+                        closure.closed_at.unix_timestamp_nanos(),
+                        closure.comment_url.is_some(),
+                    )
+                })
+                .hash(&mut hasher);
             run.metadata.steps.len().hash(&mut hasher);
             for step in &run.metadata.steps {
                 step.id.hash(&mut hasher);

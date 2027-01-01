@@ -161,6 +161,7 @@ pub(in crate::tui) struct RowHit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::tui) enum WarningSource {
     Queue,
+    QueueNotice,
     Git,
     Config,
     UiState,

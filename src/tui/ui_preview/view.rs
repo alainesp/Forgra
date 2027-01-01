@@ -379,22 +379,23 @@ impl TuiApp {
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        let header_height = 1u16.min(inner.height);
-        let header = Rect {
-            height: header_height,
-            ..inner
-        };
+        let footer_height = 1u16.min(inner.height);
         let body = Rect {
-            y: inner.y + header_height,
-            height: inner.height.saturating_sub(header_height),
+            height: inner.height.saturating_sub(footer_height),
             ..inner
         };
+        let footer = Rect {
+            y: inner.y + body.height,
+            height: footer_height,
+            ..inner
+        };
+        let has_changes = record.as_ref().is_some_and(|r| !r.changes.is_empty());
         let mut zoom_rect = None;
         let mut rerun_rect = None;
         let mut cancel_rect = None;
         let mut close_rect = None;
         {
-            let row = header;
+            let row = footer;
             let mut x = row.x;
             let mut button = |label: &str, out: &mut Option<Rect>| {
                 let width = (display_width(label) as u16).min(row.width.saturating_sub(x - row.x));
@@ -417,14 +418,20 @@ impl TuiApp {
                 2..=4 => button("[ Re-run ]", &mut rerun_rect),
                 _ => {}
             }
-            if status_kind == 2 {
+            if status_kind == 2 && has_changes {
                 let zoom_label = format!("[z: {}]", zoom.label());
                 button(&zoom_label, &mut zoom_rect);
             }
             if has_destination {
                 button("[ Back to Dialog ]", &mut close_rect);
             }
-            let hint = "[l] Sidebar  [r] Re-run  [b]/[a] Open image  Enter: source";
+            let hint = match status_kind {
+                0 => "[c]/[Esc] Cancel",
+                1 => "[Esc] Close",
+                2 if has_changes => "[l] Sidebar  [r] Re-run  [b]/[a] Open image  Enter: source",
+                2..=4 => "[r] Re-run  [Esc] Close",
+                _ => "",
+            };
             if x < row.right() {
                 frame.render_widget(
                     Paragraph::new(Span::styled(
@@ -466,7 +473,7 @@ impl TuiApp {
             }
             3 | 4 => {
                 let text =
-                    format!("{status_message}\n\nUse [ Re-run ] above (or press r) to try again.");
+                    format!("{status_message}\n\nUse [ Re-run ] below (or press r) to try again.");
                 frame.render_widget(
                     Paragraph::new(text)
                         .style(Style::default().fg(palette.warning))
@@ -622,15 +629,13 @@ impl TuiApp {
             Source(usize),
         }
         let mut rows: Vec<MetaRow> = Vec::new();
+        rows.push(MetaRow::Text(String::new(), Style::default()));
         rows.push(MetaRow::Text(
             truncate_line(&change.title, width),
             Style::default()
                 .fg(palette.text)
                 .add_modifier(Modifier::BOLD),
         ));
-        for line in wrap_words(&record.summary, width) {
-            rows.push(MetaRow::Text(line, Style::default().fg(palette.muted)));
-        }
         rows.push(MetaRow::Text(String::new(), Style::default()));
         for line in wrap_words(&change.description, width) {
             rows.push(MetaRow::Text(line, Style::default().fg(palette.text)));

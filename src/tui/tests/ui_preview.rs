@@ -108,6 +108,24 @@ fn ui_preview_panel_top_row(buffer: &Buffer) -> (u16, String) {
         .expect("UI Preview panel top border row")
 }
 
+fn ui_preview_panel_bottom_row(buffer: &Buffer) -> (u16, String) {
+    let (top_y, _) = ui_preview_panel_top_row(buffer);
+    let left = text_position_in_row(buffer, "┌", top_y)
+        .expect("UI Preview panel left border column")
+        .0;
+    let right = text_position_in_row(buffer, "┐", top_y)
+        .expect("UI Preview panel right border column")
+        .0;
+    (0..buffer.area.height)
+        .find_map(|y| {
+            let row = buffer_row_text(buffer, y, 0, buffer.area.width);
+            let at_left = text_position_in_row(buffer, "└", y).is_some_and(|(x, _)| x == left);
+            let at_right = text_position_in_row(buffer, "┘", y).is_some_and(|(x, _)| x == right);
+            (at_left && at_right).then_some((y, row))
+        })
+        .expect("UI Preview panel bottom border row")
+}
+
 fn install_ready_preview(app: &mut TuiApp, record: UiPreviewRecord) -> u64 {
     let profile = UiPreviewRunProfile {
         harness: record.usage.harness,
@@ -833,12 +851,34 @@ fn ui_preview_ready_top_border_shows_model_cost_and_time() {
         app.palette.muted,
         "cost/time must use muted style"
     );
-    // The single-row action bar sits directly under the border.
-    let header = buffer_row_text(&buffer, top_y + 1, 0, buffer.area.width);
-    assert!(header.contains("[ Re-run ]"), "{header}");
-    assert!(!header.contains("1 UI change"), "{header}");
-    let below = buffer_row_text(&buffer, top_y + 2, 0, buffer.area.width);
-    assert!(!below.contains("[ Re-run ]"), "{below}");
+    // The single-row action bar sits on the last inner row, directly above
+    // the panel bottom border.
+    let (bottom_y, bottom) = ui_preview_panel_bottom_row(&buffer);
+    assert!(bottom.contains('└') && bottom.contains('┘'), "{bottom}");
+    let bar = buffer_row_text(&buffer, bottom_y - 1, 0, buffer.area.width);
+    assert!(bar.contains("[ Re-run ]"), "{bar}");
+    assert!(bar.contains("[z: Side-by-side]"), "{bar}");
+    assert!(
+        bar.contains("[l] Sidebar  [r] Re-run  [b]/[a] Open image  Enter: source"),
+        "{bar}"
+    );
+    let above = buffer_row_text(&buffer, top_y + 1, 0, buffer.area.width);
+    assert!(!above.contains("[ Re-run ]"), "{above}");
+    assert!(!above.contains("[z: Side-by-side]"), "{above}");
+    assert!(above.contains("UI Changes (1)"), "{above}");
+    assert!(!above.contains("1 UI change"), "{above}");
+    let detail_x = text_position_in_row(&buffer, "┐", top_y + 1)
+        .expect("sidebar corner")
+        .0
+        + 1;
+    let panel_right = text_position_in_row(&buffer, "┐", top_y)
+        .expect("panel right")
+        .0;
+    let detail_above = buffer_row_text(&buffer, top_y + 1, detail_x, panel_right - detail_x);
+    assert!(
+        detail_above.trim().is_empty(),
+        "detail column above title must be blank: {detail_above:?}"
+    );
     assert!(
         buffer_to_text(&buffer).contains("UI Changes (1)"),
         "sidebar count missing"
@@ -879,8 +919,14 @@ fn ui_preview_top_border_across_loading_failed_cancelled_and_restoring() {
     let (top_y, top) = ui_preview_panel_top_row(&buffer);
     assert!(top.contains("─ Codex / gpt-test / Medium ─"), "{top}");
     assert!(top.contains("14s"), "{top}");
+    let (bottom_y, _) = ui_preview_panel_bottom_row(&buffer);
+    let bar = buffer_row_text(&buffer, bottom_y - 1, 0, buffer.area.width);
+    assert!(bar.contains("[ Cancel ]"), "{bar}");
+    assert!(bar.contains("[c]/[Esc] Cancel"), "{bar}");
+    assert!(!bar.contains("[l] Sidebar"), "{bar}");
+    assert!(!bar.contains("[ Re-run ]"), "{bar}");
     let header = buffer_row_text(&buffer, top_y + 1, 0, buffer.area.width);
-    assert!(header.contains("[ Cancel ]"), "{header}");
+    assert!(!header.contains("[ Cancel ]"), "{header}");
     let text = buffer_to_text(&buffer);
     assert!(text.contains("Preparing isolated worktrees…"), "{text}");
     assert!(
@@ -907,9 +953,24 @@ fn ui_preview_top_border_across_loading_failed_cancelled_and_restoring() {
     let (top_y, top) = ui_preview_panel_top_row(&buffer);
     assert!(top.contains("Codex / gpt-test / Medium"), "{top}");
     assert!(top.contains("1m23s"), "{top}");
+    let (bottom_y, _) = ui_preview_panel_bottom_row(&buffer);
+    let bar = buffer_row_text(&buffer, bottom_y - 1, 0, buffer.area.width);
+    assert!(bar.contains("[ Re-run ]"), "{bar}");
+    assert!(bar.contains("[r] Re-run  [Esc] Close"), "{bar}");
+    assert!(!bar.contains("[l] Sidebar"), "{bar}");
+    assert!(!bar.contains("[z:"), "{bar}");
     let header = buffer_row_text(&buffer, top_y + 1, 0, buffer.area.width);
-    assert!(header.contains("[ Re-run ]"), "{header}");
-    assert!(buffer_to_text(&buffer).contains("render exploded"));
+    assert!(!header.contains("[ Re-run ]"), "{header}");
+    let failed_text = buffer_to_text(&buffer);
+    assert!(failed_text.contains("render exploded"), "{failed_text}");
+    assert!(
+        failed_text.contains("Use [ Re-run ] below (or press r) to try again."),
+        "{failed_text}"
+    );
+    assert!(
+        !failed_text.contains("Use [ Re-run ] above (or press r) to try again."),
+        "{failed_text}"
+    );
     drop(_guard);
 
     // Cancelled after a run does the same.
@@ -924,6 +985,13 @@ fn ui_preview_top_border_across_loading_failed_cancelled_and_restoring() {
     let (_top_y, top) = ui_preview_panel_top_row(&buffer);
     assert!(top.contains("Codex / gpt-test / Medium"), "{top}");
     assert!(top.contains("42s"), "{top}");
+    let (bottom_y, _) = ui_preview_panel_bottom_row(&buffer);
+    let bar = buffer_row_text(&buffer, bottom_y - 1, 0, buffer.area.width);
+    assert!(bar.contains("[ Re-run ]"), "{bar}");
+    assert!(bar.contains("[r] Re-run  [Esc] Close"), "{bar}");
+    assert!(!bar.contains("[l] Sidebar"), "{bar}");
+    assert!(!bar.contains("[z:"), "{bar}");
+    assert!(buffer_to_text(&buffer).contains("Use [ Re-run ] below (or press r) to try again."));
     drop(_guard);
 
     // Restoring omits both border labels.
@@ -935,6 +1003,12 @@ fn ui_preview_top_border_across_loading_failed_cancelled_and_restoring() {
     assert!(!top.contains("Codex"), "{top}");
     assert!(!top.contains("0s"), "{top}");
     assert!(!top.contains('$'), "{top}");
+    let (bottom_y, _) = ui_preview_panel_bottom_row(&buffer);
+    let bar = buffer_row_text(&buffer, bottom_y - 1, 0, buffer.area.width);
+    assert!(bar.contains("[Esc] Close"), "{bar}");
+    assert!(!bar.contains("[ Re-run ]"), "{bar}");
+    assert!(!bar.contains("[ Cancel ]"), "{bar}");
+    assert!(!bar.contains("[l] Sidebar"), "{bar}");
     assert!(buffer_to_text(&buffer).contains("Restoring preview…"));
     drop(_guard);
 
@@ -951,7 +1025,20 @@ fn ui_preview_top_border_across_loading_failed_cancelled_and_restoring() {
     let (_top_y, top) = ui_preview_panel_top_row(&buffer);
     assert!(!top.contains("Codex"), "{top}");
     assert!(!top.contains("0s"), "{top}");
-    assert!(buffer_to_text(&buffer).contains("Saved UI preview is unavailable"));
+    let (bottom_y, _) = ui_preview_panel_bottom_row(&buffer);
+    let bar = buffer_row_text(&buffer, bottom_y - 1, 0, buffer.area.width);
+    assert!(bar.contains("[ Re-run ]"), "{bar}");
+    assert!(bar.contains("[r] Re-run  [Esc] Close"), "{bar}");
+    assert!(!bar.contains("[l] Sidebar"), "{bar}");
+    let failed_text = buffer_to_text(&buffer);
+    assert!(
+        failed_text.contains("Saved UI preview is unavailable"),
+        "{failed_text}"
+    );
+    assert!(
+        failed_text.contains("Use [ Re-run ] below (or press r) to try again."),
+        "{failed_text}"
+    );
     drop(_guard);
 }
 
@@ -1234,6 +1321,18 @@ fn ui_preview_timed_out_message_uses_one_hour_and_renders_without_io() {
         failed_cold_text.contains("[ Re-run ]"),
         "{failed_cold_text}"
     );
+    let (bottom_y, _) = ui_preview_panel_bottom_row(&failed_cold);
+    let bar = buffer_row_text(&failed_cold, bottom_y - 1, 0, failed_cold.area.width);
+    assert!(bar.contains("[ Re-run ]"), "{bar}");
+    assert!(bar.contains("[r] Re-run  [Esc] Close"), "{bar}");
+    assert!(
+        failed_cold_text.contains("Use [ Re-run ] below (or press r) to try again."),
+        "{failed_cold_text}"
+    );
+    assert!(
+        !failed_cold_text.contains("Use [ Re-run ] above (or press r) to try again."),
+        "{failed_cold_text}"
+    );
     let failed_warm = render_to_text(&mut app, 120, 40);
     assert!(
         failed_warm.contains("UI preview timed out after 1 hour."),
@@ -1253,4 +1352,485 @@ fn ui_preview_timed_out_message_uses_one_hour_and_renders_without_io() {
     let (_, one_hour_top) = ui_preview_panel_top_row(&one_hour);
     assert!(one_hour_top.contains("1h00m"), "{one_hour_top}");
     drop(_guard);
+}
+
+#[test]
+fn ui_preview_detail_spacing_summary_removal_hidden_narrow_and_zero_changes() {
+    let (_temp, root) = temp_root();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/ui.rs"), "line\n").unwrap();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.skip_onboarding();
+    let record = preview_record(&root);
+    let tab_id = install_ready_preview(&mut app, record);
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // Wide layout, cold and warm: blank row above the title and between the
+    // title and description, sidebar flush with the panel top, and no
+    // overall record summary in the per-change detail pane.
+    let _guard = super::super::guarded_fs::forbid_io();
+    for _pass in 0..2 {
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let (top_y, _) = ui_preview_panel_top_row(&buffer);
+        let detail_x = text_position_in_row(&buffer, "┐", top_y + 1)
+            .expect("sidebar corner")
+            .0
+            + 1;
+        let panel_right = text_position_in_row(&buffer, "┐", top_y)
+            .expect("panel right")
+            .0;
+        let detail_row = |y: u16| buffer_row_text(&buffer, y, detail_x, panel_right - detail_x);
+        let above = buffer_row_text(&buffer, top_y + 1, 0, buffer.area.width);
+        assert!(above.contains("UI Changes (1)"), "{above}");
+        assert!(
+            detail_row(top_y + 1).trim().is_empty(),
+            "top_y+1 detail: {:?}",
+            detail_row(top_y + 1)
+        );
+        let title_row = buffer_row_text(&buffer, top_y + 2, 0, buffer.area.width);
+        assert!(title_row.contains("1. New header button"), "{title_row}");
+        assert!(
+            detail_row(top_y + 2)
+                .trim_start()
+                .starts_with("New header button"),
+            "top_y+2 detail: {:?}",
+            detail_row(top_y + 2)
+        );
+        assert!(
+            detail_row(top_y + 3).trim().is_empty(),
+            "top_y+3 detail: {:?}",
+            detail_row(top_y + 3)
+        );
+        assert!(
+            detail_row(top_y + 4)
+                .trim_start()
+                .starts_with("Adds a Preview button to the header."),
+            "top_y+4 detail: {:?}",
+            detail_row(top_y + 4)
+        );
+        assert!(
+            !buffer_to_text(&buffer).contains("Header gains a button."),
+            "record summary leaked into per-change detail"
+        );
+    }
+    drop(_guard);
+
+    // Hidden sidebar (`l`): the same blank lines frame the title.
+    app.handle_ui_preview_tab_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), &tx);
+    let _guard = super::super::guarded_fs::forbid_io();
+    for _pass in 0..2 {
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let (top_y, top) = ui_preview_panel_top_row(&buffer);
+        let left = text_position_in_row(&buffer, "┌", top_y)
+            .expect("panel left")
+            .0;
+        let right = text_position_in_row(&buffer, "┐", top_y)
+            .expect("panel right")
+            .0;
+        let inner_x = left + 1;
+        let inner_w = right - left - 1;
+        let inner_row = |y: u16| buffer_row_text(&buffer, y, inner_x, inner_w);
+        assert!(!top.contains("UI Changes"), "{top}");
+        assert!(
+            inner_row(top_y + 1).trim().is_empty(),
+            "{:?}",
+            inner_row(top_y + 1)
+        );
+        assert!(
+            inner_row(top_y + 2)
+                .trim_start()
+                .starts_with("New header button"),
+            "{:?}",
+            inner_row(top_y + 2)
+        );
+        assert!(
+            inner_row(top_y + 3).trim().is_empty(),
+            "{:?}",
+            inner_row(top_y + 3)
+        );
+        assert!(
+            inner_row(top_y + 4)
+                .trim_start()
+                .starts_with("Adds a Preview button to the header."),
+            "{:?}",
+            inner_row(top_y + 4)
+        );
+        assert!(!buffer_to_text(&buffer).contains("Header gains a button."));
+    }
+    drop(_guard);
+
+    // Narrow stacked layout (sidebar restored): list strip on top, then the
+    // same blank/title/blank framing inside the detail pane below it.
+    app.handle_ui_preview_tab_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), &tx);
+    assert_eq!(app.active_tab_id(), Some(tab_id));
+    let _guard = super::super::guarded_fs::forbid_io();
+    for _pass in 0..2 {
+        let buffer = render_to_buffer(&mut app, 50, 24);
+        let (top_y, _) = ui_preview_panel_top_row(&buffer);
+        let left = text_position_in_row(&buffer, "┌", top_y)
+            .expect("panel left")
+            .0;
+        let right = text_position_in_row(&buffer, "┐", top_y)
+            .expect("panel right")
+            .0;
+        let inner_x = left + 1;
+        let inner_w = right - left - 1;
+        let inner_row = |y: u16| buffer_row_text(&buffer, y, inner_x, inner_w);
+        assert!(
+            inner_row(top_y + 4).trim().is_empty(),
+            "{:?}",
+            inner_row(top_y + 4)
+        );
+        assert!(
+            inner_row(top_y + 5)
+                .trim_start()
+                .starts_with("New header button"),
+            "{:?}",
+            inner_row(top_y + 5)
+        );
+        assert!(
+            inner_row(top_y + 6).trim().is_empty(),
+            "{:?}",
+            inner_row(top_y + 6)
+        );
+        assert!(
+            inner_row(top_y + 7)
+                .trim_start()
+                .starts_with("Adds a Preview button to the header."),
+            "{:?}",
+            inner_row(top_y + 7)
+        );
+        assert!(!buffer_to_text(&buffer).contains("Header gains a button."));
+    }
+    drop(_guard);
+
+    // Zero changes: the overall summary is still shown, the zoom button is
+    // hidden, and the bottom bar keeps Re-run with its Close hint.
+    let mut empty_app = TuiApp::new(root.clone()).unwrap();
+    empty_app.skip_onboarding();
+    let mut empty_record = preview_record(&root);
+    empty_record.changes.clear();
+    let empty_tab_id = install_ready_preview(&mut empty_app, empty_record);
+    let _guard = super::super::guarded_fs::forbid_io();
+    for _pass in 0..2 {
+        let buffer = render_to_buffer(&mut empty_app, 140, 40);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("Header gains a button."), "{text}");
+        assert!(text.contains("1 changed file(s) reviewed"), "{text}");
+        let (bottom_y, _) = ui_preview_panel_bottom_row(&buffer);
+        let bar = buffer_row_text(&buffer, bottom_y - 1, 0, buffer.area.width);
+        assert!(bar.contains("[ Re-run ]"), "{bar}");
+        assert!(bar.contains("[r] Re-run  [Esc] Close"), "{bar}");
+        assert!(!bar.contains("[z:"), "{bar}");
+        assert!(!text.contains("[z:"), "{text}");
+    }
+    match &empty_app.tabs[empty_app.tab_index_by_id(empty_tab_id).unwrap()].kind {
+        MainTabKind::UiPreview(tab) => {
+            assert!(tab.zoom_rect.is_none(), "zoom hit rect must stay None");
+            assert!(tab.rerun_rect.is_some(), "rerun hit rect must be set");
+        }
+        _ => panic!("expected UI preview tab"),
+    }
+    drop(_guard);
+}
+
+#[test]
+fn ui_preview_wheel_over_top_blank_row_scrolls_detail_without_changing_selection() {
+    let (_temp, root) = temp_root();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/ui.rs"), "line\n").unwrap();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.skip_onboarding();
+    let mut record = preview_record(&root);
+    record.changes[0].description = "Alpha bravo charlie delta echo foxtrot golf hotel \
+         india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform. "
+        .repeat(8);
+    let mut second = record.changes[0].clone();
+    second.title = "Second header change".into();
+    record.changes.push(second);
+    let tab_id = install_ready_preview(&mut app, record);
+
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let (top_y, _) = ui_preview_panel_top_row(&buffer);
+    let meta_area = match &app.tabs[app.tab_index_by_id(tab_id).unwrap()].kind {
+        MainTabKind::UiPreview(tab) => tab.meta_area.expect("meta area"),
+        _ => panic!("expected UI preview tab"),
+    };
+    assert_eq!(meta_area.y, top_y + 1, "meta area starts at the blank row");
+    let detail_x = text_position_in_row(&buffer, "┐", top_y + 1)
+        .expect("sidebar corner")
+        .0
+        + 1;
+    let panel_right = text_position_in_row(&buffer, "┐", top_y)
+        .expect("panel right")
+        .0;
+    let detail_at = |y: u16| buffer_row_text(&buffer, y, detail_x, panel_right - detail_x);
+    assert!(
+        detail_at(top_y + 1).trim().is_empty(),
+        "{:?}",
+        detail_at(top_y + 1)
+    );
+    assert!(
+        detail_at(top_y + 2)
+            .trim_start()
+            .starts_with("New header button"),
+        "{:?}",
+        detail_at(top_y + 2)
+    );
+    drop(_guard);
+
+    // Wheel over the blank row (inside meta_area) scrolls the detail pane
+    // only; the sidebar selection stays on the first change.
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: meta_area.x + 1,
+        row: meta_area.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    match &app.tabs[app.tab_index_by_id(tab_id).unwrap()].kind {
+        MainTabKind::UiPreview(tab) => {
+            assert_eq!(tab.detail_scroll, 1, "wheel must scroll detail by one row");
+            assert_eq!(tab.selected_change, 0, "wheel must not change selection");
+        }
+        _ => panic!("expected UI preview tab"),
+    }
+
+    // Warm render: row 0 (the blank line) has scrolled off cleanly and the
+    // title is now the first visible detail row.
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let _again = render_to_buffer(&mut app, 140, 40);
+    let (top_y, _) = ui_preview_panel_top_row(&buffer);
+    let above = buffer_row_text(&buffer, top_y + 1, 0, buffer.area.width);
+    assert!(above.contains("UI Changes (2)"), "{above}");
+    let detail_x = text_position_in_row(&buffer, "┐", top_y + 1)
+        .expect("sidebar corner")
+        .0
+        + 1;
+    let panel_right = text_position_in_row(&buffer, "┐", top_y)
+        .expect("panel right")
+        .0;
+    let first_detail = buffer_row_text(&buffer, top_y + 1, detail_x, panel_right - detail_x);
+    assert!(
+        first_detail.trim_start().starts_with("New header button"),
+        "blank row must scroll off: {first_detail:?}"
+    );
+    match &app.tabs[app.tab_index_by_id(tab_id).unwrap()].kind {
+        MainTabKind::UiPreview(tab) => assert_eq!(tab.selected_change, 0),
+        _ => panic!("expected UI preview tab"),
+    }
+    drop(_guard);
+}
+
+#[test]
+fn ui_preview_bottom_bar_mouse_clicks_and_tight_height() {
+    let (_temp, root) = temp_root();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/ui.rs"), "line\n").unwrap();
+
+    // Zoom and Back-to-Dialog clicks at their rendered bottom-bar coords.
+    {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.skip_onboarding();
+        let tab_id = install_ready_preview(&mut app, preview_record(&root));
+        let dialog = CompletionResultDialog {
+            fix_approval: None,
+            fix_origin: None,
+            history: None,
+            task_id: Uuid::new_v4(),
+            step_id: "implement".into(),
+            title: "Implement".into(),
+            difficulty: None,
+            execution: Some(1),
+            origin: None,
+            preview_available: true,
+            result: CompletionResult::Implementation(
+                ImplementationResult {
+                    summary: "s".into(),
+                    validation_summary: "v".into(),
+                    changed_files: vec!["src/ui.rs".into()],
+                    file_line_stats: None,
+                    patch_artifact: None,
+                },
+                ImplementationPresentation::Cumulative,
+            ),
+            plan_reading: PlanReading::default(),
+            body_scroll: 0,
+        };
+        let tab_index = app.tab_index_by_id(tab_id).unwrap();
+        if let MainTabKind::UiPreview(tab) = &mut app.tabs[tab_index].kind {
+            tab.destination = Some(Box::new(ImplementReturn {
+                opened: Instant::now(),
+                pane: u64::MAX,
+                tab: u64::MAX,
+                owner: None,
+                owner_task: None,
+                reading: None,
+                dialog: ImplementDialog::Preview(Box::new(dialog)),
+            }));
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (log_tx, _log_rx) = mpsc::unbounded_channel();
+
+        let _guard = super::super::guarded_fs::forbid_io();
+        // Very short panes render disk-free and keep the bar on the last row.
+        for height in [12u16, 10, 8] {
+            let buffer = render_to_buffer(&mut app, 140, height);
+            let (bottom_y, _) = ui_preview_panel_bottom_row(&buffer);
+            let bar = buffer_row_text(&buffer, bottom_y - 1, 0, buffer.area.width);
+            assert!(bar.contains("[ Re-run ]"), "height {height}: {bar}");
+        }
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let _warm = render_to_buffer(&mut app, 140, 40);
+        let (bottom_y, _) = ui_preview_panel_bottom_row(&buffer);
+        let bar_y = bottom_y - 1;
+        let (zoom_x, _) = text_position_in_row(&buffer, "[z: Side-by-side]", bar_y)
+            .expect("zoom button on bottom bar");
+        drop(_guard);
+
+        app.handle_mouse_event_with_channels(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: zoom_x + 1,
+                row: bar_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &log_tx,
+        )
+        .unwrap();
+        match &app.tabs[app.tab_index_by_id(tab_id).unwrap()].kind {
+            MainTabKind::UiPreview(tab) => {
+                assert_eq!(
+                    tab.zoom,
+                    UiPreviewZoom::BeforeOnly,
+                    "zoom click must cycle zoom"
+                )
+            }
+            _ => panic!("expected UI preview tab"),
+        }
+
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let (bottom_y, _) = ui_preview_panel_bottom_row(&buffer);
+        let bar_y = bottom_y - 1;
+        let bar = buffer_row_text(&buffer, bar_y, 0, buffer.area.width);
+        assert!(bar.contains("[z: Before only]"), "{bar}");
+        assert!(bar.contains("[ Back to Dialog ]"), "{bar}");
+        let (back_x, _) =
+            text_position_in_row(&buffer, "[ Back to Dialog ]", bar_y).expect("back button");
+        drop(_guard);
+
+        app.handle_mouse_event_with_channels(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: back_x + 1,
+                row: bar_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(
+            app.tab_by_id(tab_id).is_none(),
+            "Back to Dialog click must close the preview tab"
+        );
+    }
+
+    // Cancel click on a Loading preview sets the cancelled status message.
+    {
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.skip_onboarding();
+        let tab = UiPreviewTab::new(
+            Uuid::new_v4(),
+            UiPreviewSourceSpec::CurrentChanges {
+                repo_root: root.clone(),
+                custom_instructions: None,
+            },
+            None,
+            test_run_profile(),
+        );
+        let tab_id = app.push_tab(MainTabKind::UiPreview(Box::new(tab)));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (log_tx, _log_rx) = mpsc::unbounded_channel();
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let (bottom_y, _) = ui_preview_panel_bottom_row(&buffer);
+        let bar_y = bottom_y - 1;
+        let (cancel_x, _) =
+            text_position_in_row(&buffer, "[ Cancel ]", bar_y).expect("cancel button");
+        drop(_guard);
+        app.handle_mouse_event_with_channels(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: cancel_x + 1,
+                row: bar_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("UI preview cancelled"),
+            "cancel click must report cancellation"
+        );
+        match &app.tabs[app.tab_index_by_id(tab_id).unwrap()].kind {
+            MainTabKind::UiPreview(tab) => {
+                assert!(matches!(tab.status, UiPreviewTabStatus::Loading { .. }));
+            }
+            _ => panic!("expected UI preview tab"),
+        }
+    }
+
+    // Re-run click on a Ready preview restarts it as Loading with a new id.
+    {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.skip_onboarding();
+        let tab_id = install_ready_preview(&mut app, preview_record(&root));
+        let old_preview_id = match &app.tabs[app.tab_index_by_id(tab_id).unwrap()].kind {
+            MainTabKind::UiPreview(tab) => tab.preview_id,
+            _ => panic!("expected UI preview tab"),
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (log_tx, _log_rx) = mpsc::unbounded_channel();
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let (bottom_y, _) = ui_preview_panel_bottom_row(&buffer);
+        let bar_y = bottom_y - 1;
+        let (rerun_x, _) =
+            text_position_in_row(&buffer, "[ Re-run ]", bar_y).expect("rerun button");
+        drop(_guard);
+        let _enter = runtime.enter();
+        app.handle_mouse_event_with_channels(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rerun_x + 1,
+                row: bar_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &log_tx,
+        )
+        .unwrap();
+        match &app.tabs[app.tab_index_by_id(tab_id).unwrap()].kind {
+            MainTabKind::UiPreview(tab) => {
+                assert!(
+                    matches!(tab.status, UiPreviewTabStatus::Loading { .. }),
+                    "rerun click must restart the preview"
+                );
+                assert_ne!(
+                    tab.preview_id, old_preview_id,
+                    "rerun must mint a new preview id"
+                );
+            }
+            _ => panic!("expected UI preview tab"),
+        }
+    }
 }

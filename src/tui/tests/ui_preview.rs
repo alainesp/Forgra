@@ -456,6 +456,7 @@ struct FakeUiPreviewAdapter {
     calls: Arc<AtomicUsize>,
     write_images: bool,
     stream_forever: bool,
+    expected_timeout: Duration,
 }
 
 #[async_trait]
@@ -466,6 +467,16 @@ impl HarnessAdapter for FakeUiPreviewAdapter {
         assert!(request.execution.workspace.verified_implementation);
         assert_eq!(request.mode, StepMode::Mutating);
         assert_eq!(request.permission, PermissionPosture::WorkspaceWrite);
+        assert_eq!(
+            request.execution.idle_recovery.policy,
+            crate::harness_adapters::HarnessIdleRecoveryPolicy::default()
+        );
+        assert_eq!(
+            request.execution.idle_recovery.policy.idle_timeout,
+            Duration::from_secs(600)
+        );
+        assert_eq!(request.execution.idle_recovery.policy.max_recoveries, 1);
+        assert_eq!(request.timeout, self.expected_timeout);
         if self.stream_forever {
             let sender = request.execution.output.event_sender.clone();
             loop {
@@ -545,6 +556,7 @@ fn ui_preview_runner_end_to_end_caches_reuses_cleans_worktrees_and_enforces_time
             calls: calls.clone(),
             write_images: true,
             stream_forever: false,
+            expected_timeout: Duration::from_secs(30),
         }),
     );
 
@@ -630,6 +642,7 @@ fn ui_preview_runner_end_to_end_caches_reuses_cleans_worktrees_and_enforces_time
             calls: calls.clone(),
             write_images: false,
             stream_forever: true,
+            expected_timeout: Duration::from_millis(120),
         }),
     );
     let slow_id = Uuid::new_v4();
@@ -1084,6 +1097,18 @@ fn ui_preview_model_and_right_candidates_build_step_down_labels() {
         owned(&["1m23s"])
     );
     assert_eq!(
+        ui_preview_right_candidates(Some(3_599_000), None, IconMode::Unicode),
+        owned(&["59m59s"])
+    );
+    assert_eq!(
+        ui_preview_right_candidates(Some(3_600_000), None, IconMode::Unicode),
+        owned(&["1h00m"])
+    );
+    assert_eq!(
+        ui_preview_right_candidates(Some(3_605_000), None, IconMode::Unicode),
+        owned(&["1h00m"])
+    );
+    assert_eq!(
         ui_preview_right_candidates(Some(3_905_000), None, IconMode::Unicode),
         owned(&["1h05m"])
     );
@@ -1102,4 +1127,130 @@ fn ui_preview_model_and_right_candidates_build_step_down_labels() {
         fit_centered_model_header(&codex, 5, IconMode::Unicode),
         None
     );
+}
+
+#[test]
+fn ui_preview_timeout_is_one_hour() {
+    assert_eq!(crate::ui_preview_store::UI_PREVIEW_TIMEOUT_SECS, 3600);
+    assert_eq!(
+        super::super::ui_preview::PREVIEW_TIMEOUT,
+        Duration::from_secs(3600)
+    );
+    assert_eq!(
+        super::super::ui_preview::format_timeout_label(3600),
+        "1 hour"
+    );
+    assert_eq!(
+        super::super::ui_preview::format_timeout_label(7200),
+        "2 hours"
+    );
+    assert_eq!(
+        super::super::ui_preview::format_timeout_label(600),
+        "10 minutes"
+    );
+    assert_eq!(
+        super::super::ui_preview::format_timeout_label(60),
+        "1 minute"
+    );
+    assert_eq!(
+        super::super::ui_preview::format_timeout_label(1),
+        "1 second"
+    );
+    assert_eq!(
+        super::super::ui_preview::format_timeout_label(30),
+        "30 seconds"
+    );
+}
+
+#[test]
+fn ui_preview_timed_out_message_uses_one_hour_and_renders_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.skip_onboarding();
+    let preview_id = Uuid::new_v4();
+    let tab = UiPreviewTab::new(
+        preview_id,
+        UiPreviewSourceSpec::CurrentChanges {
+            repo_root: root,
+            custom_instructions: None,
+        },
+        None,
+        test_run_profile(),
+    );
+    let tab_id = app.push_tab(MainTabKind::UiPreview(Box::new(tab)));
+    app.activate_tab_by_id(tab_id);
+
+    let _guard = super::super::guarded_fs::forbid_io();
+    // Cold and warm loading frames render disk-free.
+    let loading_cold = render_to_text(&mut app, 120, 40);
+    assert!(
+        loading_cold.contains("Preparing isolated worktrees"),
+        "{loading_cold}"
+    );
+    let loading_warm = render_to_text(&mut app, 120, 40);
+    assert!(
+        loading_warm.contains("Preparing isolated worktrees"),
+        "{loading_warm}"
+    );
+
+    app.ui_preview_finished(
+        preview_id,
+        super::super::ui_preview::UiPreviewRunOutcome::TimedOut,
+    );
+    let status = match &app.tabs[app.tab_index_by_id(tab_id).unwrap()].kind {
+        MainTabKind::UiPreview(tab) => tab.status.clone(),
+        _ => panic!("expected UI preview tab"),
+    };
+    let UiPreviewTabStatus::Failed {
+        message,
+        profile,
+        elapsed_ms,
+    } = status
+    else {
+        panic!("expected Failed status after timeout");
+    };
+    assert_eq!(profile, Some(test_run_profile()));
+    assert!(elapsed_ms.is_some());
+    assert!(
+        message.contains("UI preview timed out after 1 hour."),
+        "{message}"
+    );
+    assert!(!message.contains("10 minutes"), "{message}");
+
+    // Cold and warm timed-out frames render disk-free with the 1-hour
+    // message, preserved top-border run info, and the Re-run action visible.
+    let failed_cold = render_to_buffer(&mut app, 120, 40);
+    let (_, failed_top) = ui_preview_panel_top_row(&failed_cold);
+    assert!(
+        failed_top.contains("Codex / gpt-test / Medium"),
+        "{failed_top}"
+    );
+    let failed_cold_text = buffer_to_text(&failed_cold);
+    assert!(
+        failed_cold_text.contains("UI preview timed out after 1 hour."),
+        "{failed_cold_text}"
+    );
+    assert!(
+        failed_cold_text.contains("[ Re-run ]"),
+        "{failed_cold_text}"
+    );
+    let failed_warm = render_to_text(&mut app, 120, 40);
+    assert!(
+        failed_warm.contains("UI preview timed out after 1 hour."),
+        "{failed_warm}"
+    );
+    assert!(failed_warm.contains("[ Re-run ]"), "{failed_warm}");
+    assert!(!failed_warm.contains("10 minutes"), "{failed_warm}");
+
+    // A 1-hour timed-out snapshot renders 1h00m cleanly on the top border.
+    let tab_index = app.tab_index_by_id(tab_id).unwrap();
+    if let MainTabKind::UiPreview(tab) = &mut app.tabs[tab_index].kind
+        && let UiPreviewTabStatus::Failed { elapsed_ms, .. } = &mut tab.status
+    {
+        *elapsed_ms = Some(3_600_000);
+    }
+    let one_hour = render_to_buffer(&mut app, 120, 40);
+    let (_, one_hour_top) = ui_preview_panel_top_row(&one_hour);
+    assert!(one_hour_top.contains("1h00m"), "{one_hour_top}");
+    drop(_guard);
 }

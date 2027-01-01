@@ -18,6 +18,28 @@ pub(super) use view::{ui_preview_model_candidates, ui_preview_right_candidates};
 
 pub(super) const PREVIEW_TIMEOUT: Duration =
     Duration::from_secs(crate::ui_preview_store::UI_PREVIEW_TIMEOUT_SECS);
+
+pub(super) fn format_timeout_label(secs: u64) -> String {
+    if secs >= 3600 && secs.is_multiple_of(3600) {
+        let hours = secs / 3600;
+        if hours == 1 {
+            "1 hour".to_owned()
+        } else {
+            format!("{hours} hours")
+        }
+    } else if secs >= 60 && secs.is_multiple_of(60) {
+        let minutes = secs / 60;
+        if minutes == 1 {
+            "1 minute".to_owned()
+        } else {
+            format!("{minutes} minutes")
+        }
+    } else if secs == 1 {
+        "1 second".to_owned()
+    } else {
+        format!("{secs} seconds")
+    }
+}
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(250);
 
 pub(super) enum UiPreviewRunOutcome {
@@ -281,7 +303,10 @@ impl TuiApp {
             }
             UiPreviewRunOutcome::TimedOut => {
                 tab.status = UiPreviewTabStatus::Failed {
-                    message: "UI preview timed out after 10 minutes. Try a narrower target or the Custom instructions picker choice.".into(),
+                    message: format!(
+                        "UI preview timed out after {}. Try a narrower target or the Custom instructions picker choice.",
+                        format_timeout_label(crate::ui_preview_store::UI_PREVIEW_TIMEOUT_SECS),
+                    ),
                     profile,
                     elapsed_ms,
                 };
@@ -737,12 +762,11 @@ fn build_ui_preview_request(
     workspace.catalog_root = Some(base.to_owned());
     workspace.verified_implementation = true;
     workspace.extra_writable_roots = vec![dirs.output_dir.clone(), dirs.before_dir.clone()];
-    let mut execution = HarnessExecution::new(
+    let execution = HarnessExecution::new(
         HarnessExecutionControl::new(token, 1),
         HarnessExecutionOutput::default(),
         workspace,
     );
-    execution.idle_recovery.policy.max_recoveries = 0;
     let schema = crate::structured_output::normalize_schema(serde_json::to_value(
         schemars::schema_for!(UiChangesPreviewResult),
     )?)?;

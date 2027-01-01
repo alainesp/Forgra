@@ -21,7 +21,7 @@ use crate::ui_preview_types::{
 };
 use crate::workflows::types::HarnessKind;
 
-pub const UI_PREVIEW_TIMEOUT_SECS: u64 = 600;
+pub const UI_PREVIEW_TIMEOUT_SECS: u64 = 60 * 60;
 pub const UI_PREVIEW_MAX_RETAINED: usize = 20;
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const DIFF_TEXT_LIMIT: usize = 192 * 1024;

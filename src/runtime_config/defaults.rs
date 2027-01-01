@@ -207,7 +207,7 @@ pub(crate) fn save(base: &Utf8Path, path: &Path, replace: bool) -> Result<bool> 
     validate(&config, &tui)?;
     let parsed = harness::parse_forgra_config(&config)?;
     let mut root = unique_value(&mut serde_json::Deserializer::from_str(&config))?;
-    harness::persist_classification(&mut root, &parsed)?;
+    harness::persist_expanded_roles(&mut root, &parsed)?;
     let snapshot = portable(
         &root,
         &unique_value(&mut serde_json::Deserializer::from_str(&tui))?,
@@ -361,10 +361,14 @@ mod tests {
         let saved: Value = serde_json::from_str(&original).unwrap();
         assert_eq!(
             saved["config"],
-            json!({"harnesses":{"enabled":[]},"roles":{"ask":"a","explain":"b","implement_xhigh":"a","review_xhigh":"b","classification":"classification"},"harness_profiles":{"classification":{"harness":"codex"},
+            json!({"harnesses":{"enabled":[]},"roles":{"ask":"a","explain":"b","implement_xhigh":"implement_xhigh","review_xhigh":"review_xhigh","classification":"classification","ui_preview":"ui_preview","labeling":"labeling"},"harness_profiles":{"classification":{"harness":"codex"},
                 "a":{"harness":"codex","approval_policy":"full_access","codex_sandbox":"danger_full_access"},
-                "b":{"harness":"opencode","approval_policy":"auto"},
-                "c":{"harness":"codex","codex_sandbox":"workspace_write"}
+                "b":{"harness":"opencode"},
+                "c":{"harness":"codex","codex_sandbox":"workspace_write"},
+                "ui_preview":{"harness":"codex"},
+                "labeling":{"harness":"codex"},
+                "implement_xhigh":{"harness":"codex","approval_policy":"full_access","codex_sandbox":"danger_full_access"},
+                "review_xhigh":{"harness":"opencode","approval_policy":"auto"}
             }})
         );
         assert_eq!(
@@ -396,8 +400,115 @@ mod tests {
         assert!(save(&base, &path, true).unwrap());
         assert_eq!(
             serde_json::from_str::<Value>(&fs::read_to_string(path).unwrap()).unwrap(),
-            json!({"version":1,"config":{"roles":{"classification":"classification"},"harness_profiles":{"classification":{"harness":"codex"}}},"tui":{}})
+            json!({"version":1,"config":{"roles":{"classification":"classification","explain":"explain","ui_preview":"ui_preview","labeling":"labeling","implement_xhigh":"implement_xhigh","review_xhigh":"review_xhigh"},"harness_profiles":{"classification":{"harness":"codex"},"explain":{"harness":"codex"},"ui_preview":{"harness":"codex"},"labeling":{"harness":"codex"},"implement_xhigh":{"harness":"codex"},"review_xhigh":{"harness":"codex"}}},"tui":{}})
         );
+    }
+
+    #[test]
+    fn global_defaults_export_expands_copied_roles_and_import_expands_legacy_snapshot() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join(".forgra/defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(
+            harness::config_path(&base),
+            r#"{"roles":{"ask":"a","plan":"p","implement_medium":"m"},
+                "harness_profiles":{
+                    "a":{"harness":"opencode","model":"ask/model","opencode_agent":"private","approval_policy":"full_access"},
+                    "p":{"harness":"codex","model":"plan-model","approval_policy":"full_access","codex_sandbox":"workspace_write"},
+                    "m":{"harness":"codex","model":"impl-model","effort":"medium","approval_policy":"full_access","codex_sandbox":"danger_full_access"}
+                }}"#,
+        )
+        .unwrap();
+        write_atomic_text(tui_document::tui_config_path(&base), "{}").unwrap();
+        assert!(save(&base, &path, true).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let roles = &saved["config"]["roles"];
+        for role in ["classification", "explain", "ui_preview", "labeling"] {
+            assert!(roles.get(role).is_some(), "{role}: {saved}");
+        }
+        let profiles = &saved["config"]["harness_profiles"];
+        // Explain copies Ask stripped of read-only permissions (and portable
+        // form drops opencode_agent); Classification and Labeling strip too.
+        assert_eq!(profiles["explain"]["model"], "ask/model");
+        assert!(
+            profiles["explain"].get("approval_policy").is_none(),
+            "{profiles}"
+        );
+        assert!(
+            profiles["explain"].get("opencode_agent").is_none(),
+            "{profiles}"
+        );
+        assert_eq!(profiles["classification"]["model"], "plan-model");
+        assert!(
+            profiles["classification"].get("approval_policy").is_none(),
+            "{profiles}"
+        );
+        assert!(
+            profiles["classification"].get("codex_sandbox").is_none(),
+            "{profiles}"
+        );
+        assert_eq!(profiles["labeling"]["model"], "plan-model");
+        assert!(
+            profiles["labeling"].get("approval_policy").is_none(),
+            "{profiles}"
+        );
+        assert!(
+            profiles["labeling"].get("codex_sandbox").is_none(),
+            "{profiles}"
+        );
+        // UiPreview is writable and preserves the copied permissions.
+        assert_eq!(profiles["ui_preview"]["model"], "impl-model");
+        assert_eq!(profiles["ui_preview"]["approval_policy"], "full_access");
+        assert_eq!(
+            profiles["ui_preview"]["codex_sandbox"],
+            "danger_full_access"
+        );
+
+        // An older version-1 snapshot without the copied roles imports and
+        // expands cleanly on load.
+        let (_dst_project, dst) = temp_utf8_dir();
+        let legacy = home.join("legacy-defaults.json").into_std_path_buf();
+        fs::write(
+            &legacy,
+            json!({"version": 1, "config": {
+                "roles": {"ask": "a", "plan": "p", "implement_medium": "m"},
+                "harness_profiles": {
+                    "a": {"harness": "opencode", "model": "ask/model"},
+                    "p": {"harness": "codex", "model": "plan-model", "approval_policy": "full_access"},
+                    "m": {"harness": "codex", "model": "impl-model", "approval_policy": "auto"}
+                }
+            }, "tui": {}})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(initialize(&dst, &legacy).unwrap());
+        let config = harness::load_validated_forgra_config(&dst).unwrap();
+        use crate::workflows::types::HarnessRole;
+        for role in [
+            HarnessRole::Classification,
+            HarnessRole::Explain,
+            HarnessRole::UiPreview,
+            HarnessRole::Labeling,
+        ] {
+            assert!(config.roles.contains_key(&role), "{role:?}");
+        }
+        assert_eq!(
+            harness::profile_for_role_or_default(&config, HarnessRole::Explain)
+                .model
+                .as_deref(),
+            Some("ask/model")
+        );
+        assert_eq!(
+            harness::profile_for_role_or_default(&config, HarnessRole::UiPreview)
+                .model
+                .as_deref(),
+            Some("impl-model")
+        );
+        for role in [HarnessRole::Classification, HarnessRole::Labeling] {
+            let copied = harness::profile_for_role_or_default(&config, role);
+            assert_eq!(copied.model.as_deref(), Some("plan-model"), "{role:?}");
+            assert!(copied.approval_policy.is_none(), "{role:?}");
+        }
     }
 
     #[test]

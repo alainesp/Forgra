@@ -401,16 +401,7 @@ impl TuiApp {
                 }
                 SettingsTableRow::GeneralRole { role_index } => {
                     let info = &settings_roles()[role_index];
-                    let role_label = if self.follows_ask(info.role) {
-                        "explain (Follow Ask)".to_owned()
-                    } else if self.follows_implement_medium(info.role) {
-                        "ui_preview (Follow Implement Medium)".to_owned()
-                    } else if self.follows_classification(info.role) {
-                        "labeling (Follow Classification)".to_owned()
-                    } else {
-                        info.id.to_owned()
-                    };
-                    builder.push_cell(layout.general.cells[0], &role_label, Style::default());
+                    builder.push_cell(layout.general.cells[0], info.id, Style::default());
                     if let Some(display) = displays.get(role_index) {
                         let selected_role = pane_focused
                             && self.settings.selection == SettingsSelection::Role(role_index);

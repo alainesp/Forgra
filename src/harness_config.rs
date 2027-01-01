@@ -433,6 +433,35 @@ pub fn load_forgra_config(base: &Utf8Path) -> (ForgraConfig, Option<String>) {
     }
 }
 
+fn expand_copied_role(
+    roles: &mut BTreeMap<HarnessRole, String>,
+    harness_profiles: &mut BTreeMap<String, HarnessProfile>,
+    legacy_fast_profile: Option<&str>,
+    role: HarnessRole,
+    source_role: HarnessRole,
+) {
+    let explicit = roles.remove(&role);
+    let mut copy = explicit
+        .as_ref()
+        .and_then(|name| harness_profiles.get(name).cloned())
+        .or_else(|| {
+            roles
+                .get(&source_role)
+                .and_then(|name| harness_profiles.get(name).cloned())
+        })
+        .unwrap_or_else(|| default_profile_for_role(source_role));
+    if role.read_only_role() {
+        clear_read_only_permissions(&mut copy);
+    }
+    let name = explicit
+        .filter(|name| {
+            !roles.values().any(|other| other == name) && legacy_fast_profile != Some(name.as_str())
+        })
+        .unwrap_or_else(|| unused_profile_name(harness_profiles, role));
+    harness_profiles.insert(name.clone(), copy);
+    roles.insert(role, name);
+}
+
 pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
     let raw: RawForgraConfig = serde_json::from_str(text)?;
     let harnesses = parse_harnesses_config(raw.harnesses)?;
@@ -465,21 +494,13 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
         roles.insert(role, profile_name);
     }
     // Split before difficulty expansion so a shared mapping cannot displace a trusted role.
-    let role = HarnessRole::Classification;
-    let explicit = roles.remove(&role);
-    let mut copy = explicit
-        .as_ref()
-        .or_else(|| roles.get(&HarnessRole::WorkflowPlan))
-        .map(|name| harness_profiles[name].clone())
-        .unwrap_or_else(|| default_profile_for_role(HarnessRole::WorkflowPlan));
-    clear_read_only_permissions(&mut copy);
-    let name = explicit
-        .filter(|name| {
-            !roles.values().any(|other| other == name) && legacy_fast_profile.as_ref() != Some(name)
-        })
-        .unwrap_or_else(|| unused_profile_name(&harness_profiles, role));
-    harness_profiles.insert(name.clone(), copy);
-    roles.insert(role, name);
+    expand_copied_role(
+        &mut roles,
+        &mut harness_profiles,
+        legacy_fast_profile.as_deref(),
+        HarnessRole::Classification,
+        HarnessRole::WorkflowPlan,
+    );
 
     // Expand in memory before trust evaluation. Each difficulty owns a distinct
     // profile, including when explicit mappings share a profile with another role.
@@ -509,6 +530,22 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
             harness_profiles.insert(name.clone(), profile);
             roles.insert(role, name);
         }
+    }
+    // Run after difficulty expansion so legacy `roles.implement` populates
+    // `implement_medium` before `ui_preview` copies it, and after
+    // `Classification` so `labeling` copies the materialized profile.
+    for (role, source_role) in [
+        (HarnessRole::Explain, HarnessRole::WorkflowAsk),
+        (HarnessRole::UiPreview, HarnessRole::ImplementMedium),
+        (HarnessRole::Labeling, HarnessRole::Classification),
+    ] {
+        expand_copied_role(
+            &mut roles,
+            &mut harness_profiles,
+            legacy_fast_profile.as_deref(),
+            role,
+            source_role,
+        );
     }
     validate_automation_config(&raw.automation)?;
     validate_queue_config(&raw.queue)?;
@@ -986,17 +1023,28 @@ fn unused_profile_name(profiles: &BTreeMap<String, HarnessProfile>, role: Harnes
     name
 }
 
-pub(crate) fn persist_classification(
+const COPIED_ROLES: [HarnessRole; 4] = [
+    HarnessRole::Classification,
+    HarnessRole::Explain,
+    HarnessRole::UiPreview,
+    HarnessRole::Labeling,
+];
+
+pub(crate) fn persist_expanded_roles(
     root: &mut serde_json::Value,
     config: &ForgraConfig,
 ) -> Result<()> {
-    let role = HarnessRole::Classification;
-    let name = &config.roles[&role];
-    write_role_profile_to_root(root, role, name, &config.harness_profiles[name])
-}
-
-fn persist_expanded_roles(root: &mut serde_json::Value, config: &ForgraConfig) -> Result<()> {
-    persist_classification(root, config)?;
+    for role in COPIED_ROLES {
+        let Some(name) = config.roles.get(&role) else {
+            continue;
+        };
+        let Some(profile) = config.harness_profiles.get(name) else {
+            continue;
+        };
+        if role.read_only_role() || root["roles"][role_id(role)].as_str() != Some(name.as_str()) {
+            write_role_profile_to_root(root, role, name, profile)?;
+        }
+    }
     for (legacy, family) in DIFFICULTY_ROLES {
         required_config_object(root, "roles")?.remove(role_id(legacy));
         for role in family {
@@ -1008,15 +1056,6 @@ fn persist_expanded_roles(root: &mut serde_json::Value, config: &ForgraConfig) -
         }
     }
     Ok(())
-}
-
-pub(crate) fn follow_ask(base: &Utf8Path) -> Result<()> {
-    let path = config_path(base);
-    let (mut root, config) = read_mutable_config_root(&path)?;
-    persist_expanded_roles(&mut root, &config)?;
-    remove_config_object_field(&mut root, "roles", "explain")?;
-    remove_config_object_field(&mut root, "remembered_opencode", "explain")?;
-    write_config_root(&path, &root)
 }
 
 pub fn update_role_profile(
@@ -1912,11 +1951,12 @@ pub fn profile_name_for_role_or_default(config: &ForgraConfig, role: HarnessRole
 }
 
 pub fn profile_for_role_or_default(config: &ForgraConfig, role: HarnessRole) -> HarnessProfile {
+    // Parsed configs already hold independent copies of every copied role, so
+    // the fallback arms below apply only to direct in-memory
+    // `ForgraConfig::default()` builders that never went through parsing.
     let source = match role {
         HarnessRole::Explain if !config.roles.contains_key(&role) => HarnessRole::WorkflowAsk,
         HarnessRole::UiPreview if !config.roles.contains_key(&role) => HarnessRole::ImplementMedium,
-        // Parsed projects already have an independent copy. In-memory callers
-        // can also build a project directly from ForgraConfig::default().
         HarnessRole::Classification if !config.roles.contains_key(&role) => {
             HarnessRole::WorkflowPlan
         }
@@ -3067,14 +3107,15 @@ mod tests {
             assert!(load_validated_forgra_config(&root).is_err(), "{invalid}");
             assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
         }
-        // Unconfigured labeling inherits Classification in memory (never
-        // force-persisted by parsing) with write permissions cleared.
+        // Unconfigured labeling copies Classification once in memory on load
+        // (parsing never writes to disk) with write permissions cleared.
         let config = parse_forgra_config(
             r#"{"harness_profiles":{"p":{"harness":"codex","model":"m1","approval_policy":"full_access","codex_sandbox":"danger_full_access"}},
                 "roles":{"plan":"p"}}"#,
         )
         .unwrap();
-        assert!(!config.roles.contains_key(&HarnessRole::Labeling));
+        assert!(config.roles.contains_key(&HarnessRole::Labeling));
+        assert!(config.roles.contains_key(&HarnessRole::Classification));
         let labeling = profile_for_role_or_default(&config, HarnessRole::Labeling);
         let classification = profile_for_role_or_default(&config, HarnessRole::Classification);
         assert_eq!(labeling.harness, classification.harness);
@@ -3101,6 +3142,21 @@ mod tests {
         assert!(saved.roles.contains_key(&HarnessRole::Labeling));
         assert_eq!(
             profile_for_role_or_default(&saved, HarnessRole::Labeling)
+                .model
+                .as_deref(),
+            Some("m2")
+        );
+        update_role_profile(&root, HarnessRole::Classification, |profile| {
+            profile.model = Some("class-model".to_owned());
+        })
+        .unwrap();
+        update_role_profile(&root, HarnessRole::WorkflowPlan, |profile| {
+            profile.model = Some("plan-model".to_owned());
+        })
+        .unwrap();
+        let after = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(
+            profile_for_role_or_default(&after, HarnessRole::Labeling)
                 .model
                 .as_deref(),
             Some("m2")
@@ -3979,7 +4035,7 @@ mod tests {
     }
 
     #[test]
-    fn explain_inherits_ask_by_default_and_follow_ask_removes_mapping() {
+    fn explain_copies_ask_once_and_stays_independent() {
         let (_temp, root) = temp_utf8_dir();
         let catalog = HarnessCatalog::with_static_fallbacks();
         let resolve = || {
@@ -3990,25 +4046,42 @@ mod tests {
         assert_eq!(defaults.model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(defaults.effort.as_deref(), Some("low"));
         assert!(!config_path(&root).exists());
+
+        // A customized Ask with no Explain mapping copies once on load, with
+        // read-only permissions stripped, and editing Ask never changes it.
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = r#"{"roles":{"ask":"a"},"harness_profiles":{"a":{"harness":"opencode","model":"example/model","opencode_agent":"custom","approval_policy":"full_access"}}}"#;
+        fs::write(&path, raw).unwrap();
+        let copied = resolve();
+        assert_eq!(copied.model.as_deref(), Some("example/model"));
+        assert!(copied.opencode_agent.is_none() && copied.approval_policy.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        let config = load_validated_forgra_config(&root).unwrap();
+        assert!(config.roles.contains_key(&HarnessRole::Explain));
+        let explain_raw_before = profile_for_role_or_default(&config, HarnessRole::Explain);
         update_role_profile(&root, HarnessRole::WorkflowAsk, |p| {
-            p.harness = HarnessKind::OpenCode;
-            p.model = Some("example/model".into());
-            p.opencode_agent = Some("custom".into());
-            p.approval_policy = Some(ApprovalPolicy::FullAccess);
+            p.model = Some("changed/model".into());
         })
         .unwrap();
-        let inherited = resolve();
-        assert_eq!(inherited.model.as_deref(), Some("example/model"));
-        assert!(inherited.opencode_agent.is_none() && inherited.approval_policy.is_none());
+        let config = load_validated_forgra_config(&root).unwrap();
+        assert!(config.roles.contains_key(&HarnessRole::Explain));
+        assert_eq!(
+            profile_for_role_or_default(&config, HarnessRole::Explain),
+            explain_raw_before
+        );
+        assert_eq!(
+            profile_for_role_or_default(&config, HarnessRole::WorkflowAsk)
+                .model
+                .as_deref(),
+            Some("changed/model")
+        );
         update_role_profile(&root, HarnessRole::Explain, |p| {
             p.effort = Some("low".into())
         })
         .unwrap();
         assert_eq!(resolve().effort.as_deref(), Some("low"));
-        follow_ask(&root).unwrap();
-        assert_eq!(resolve(), inherited);
-        let config = load_validated_forgra_config(&root).unwrap();
-        assert!(!config.roles.contains_key(&HarnessRole::Explain));
+        assert_eq!(resolve().model.as_deref(), Some("example/model"));
     }
 
     #[test]
@@ -4115,21 +4188,7 @@ mod tests {
                 .map(|info| config.roles[&info.role].clone())
                 .collect();
             assert_eq!(names.len(), 18, "{primary:?}");
-            follow_ask(&root).unwrap();
-            let after = load_validated_forgra_config(&root).unwrap();
-            assert!(!after.roles.contains_key(&Explain), "{primary:?}");
-            let ask_effective = effective_profile_for_role(&after, &catalog, WorkflowAsk);
-            let explain_effective = effective_profile_for_role(&after, &catalog, Explain);
-            assert_eq!(
-                explain_effective.harness, ask_effective.harness,
-                "{primary:?}"
-            );
-            assert_eq!(explain_effective.model, ask_effective.model, "{primary:?}");
-            assert_eq!(
-                explain_effective.effort, ask_effective.effort,
-                "{primary:?}"
-            );
-            assert!(explain_effective.approval_policy.is_none(), "{primary:?}");
+            assert!(config.roles.contains_key(&Explain), "{primary:?}");
         }
         // Shared with a role processed before Explain (Ask) and with a role
         // processed after Explain (Plan): each role is reset under its own
@@ -4400,11 +4459,7 @@ mod tests {
             let config = load_validated_forgra_config(&root).unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), raw);
             assert_eq!(config.roles[&Classification], "classification_1");
-            if first == Explain {
-                follow_ask(&root).unwrap();
-            } else {
-                update_role_profile(&root, first, |p| p.model = Some("edited".into())).unwrap();
-            }
+            update_role_profile(&root, first, |p| p.model = Some("edited".into())).unwrap();
             let config = load_validated_forgra_config(&root).unwrap();
             for role in [Classification, WorkflowPlan] {
                 let profile = profile_for_role(&config, role).unwrap();
@@ -4415,6 +4470,234 @@ mod tests {
                 assert_eq!(profile.effort, None);
                 assert!(profile.codex_service_tier.is_some());
                 assert_eq!(profile.approval_policy.is_some(), role == WorkflowPlan);
+            }
+        }
+    }
+
+    #[test]
+    fn copied_roles_copy_once_on_load_and_persist_independently_on_first_edit() {
+        use HarnessRole::*;
+        // UiPreview <- ImplementMedium via legacy roles.implement, with an
+        // unrelated profile already occupying the `ui_preview` name.
+        {
+            let (_temp, root) = temp_utf8_dir();
+            let path = config_path(&root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let raw = r#"{"roles":{"implement":"impl"},"harness_profiles":{"impl":{"harness":"codex","model":"m-impl","effort":"medium","codex_service_tier":"fast","codex_sandbox":"workspace_write","approval_policy":"full_access"},"ui_preview":{"harness":"agy","model":"untouched"}}}"#;
+            fs::write(&path, raw).unwrap();
+            let before = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+            assert_eq!(before.roles[&UiPreview], "ui_preview_1");
+            let preview = profile_for_role(&before, UiPreview).unwrap();
+            assert_eq!(preview.model.as_deref(), Some("m-impl"));
+            assert_eq!(preview.effort.as_deref(), Some("medium"));
+            assert_eq!(preview.approval_policy, Some(ApprovalPolicy::FullAccess));
+            assert_eq!(
+                preview.codex_sandbox,
+                Some(CodexSandboxMode::WorkspaceWrite)
+            );
+            assert_eq!(
+                before.harness_profiles["ui_preview"].model.as_deref(),
+                Some("untouched")
+            );
+            update_role_profile(&root, ImplementMedium, |p| {
+                p.model = Some("m-edited".into());
+            })
+            .unwrap();
+            let after = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(
+                profile_for_role(&after, UiPreview)
+                    .unwrap()
+                    .model
+                    .as_deref(),
+                Some("m-impl")
+            );
+            assert_eq!(
+                profile_for_role(&after, UiPreview).unwrap().approval_policy,
+                Some(ApprovalPolicy::FullAccess)
+            );
+            assert_eq!(
+                profile_for_role(&after, ImplementMedium)
+                    .unwrap()
+                    .model
+                    .as_deref(),
+                Some("m-edited")
+            );
+            assert_eq!(
+                after.harness_profiles["ui_preview"].model.as_deref(),
+                Some("untouched")
+            );
+        }
+        // UiPreview <- direct ImplementMedium (OpenCode) preserves writable
+        // opencode_agent and approval_policy when ImplementMedium is edited first.
+        {
+            let (_temp, root) = temp_utf8_dir();
+            let path = config_path(&root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let raw = r#"{"roles":{"implement_medium":"impl_oc"},"harness_profiles":{"impl_oc":{"harness":"opencode","model":"oc/impl","effort":"high","opencode_agent":"builder","approval_policy":"full_access"}}}"#;
+            fs::write(&path, raw).unwrap();
+            let before = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+            let preview_before = profile_for_role(&before, UiPreview).unwrap().clone();
+            assert_eq!(preview_before.harness, HarnessKind::OpenCode);
+            assert_eq!(preview_before.model.as_deref(), Some("oc/impl"));
+            assert_eq!(preview_before.opencode_agent.as_deref(), Some("builder"));
+            assert_eq!(
+                preview_before.approval_policy,
+                Some(ApprovalPolicy::FullAccess)
+            );
+            update_role_profile(&root, ImplementMedium, |p| {
+                p.model = Some("oc/changed".into());
+                p.opencode_agent = Some("other".into());
+            })
+            .unwrap();
+            let after = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(
+                profile_for_role(&after, UiPreview).unwrap(),
+                &preview_before
+            );
+            assert_eq!(
+                profile_for_role(&after, ImplementMedium)
+                    .unwrap()
+                    .model
+                    .as_deref(),
+                Some("oc/changed")
+            );
+        }
+        // Plan -> Classification -> Labeling chain: editing Plan first persists
+        // both Classification and Labeling at Plan's pre-edit profile with
+        // read-only permissions stripped and avoids colliding with unrelated
+        // profiles named `explain` or `labeling`.
+        {
+            let (_temp, root) = temp_utf8_dir();
+            let path = config_path(&root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let raw = r#"{"roles":{"plan":"planp","ask":"askp"},"harness_profiles":{"planp":{"harness":"codex","model":"plan-before","effort":"high","codex_service_tier":"fast","approval_policy":"full_access","codex_sandbox":"danger_full_access"},"askp":{"harness":"codex","model":"ask-before"},"explain":{"harness":"agy","model":"untouched-explain"},"labeling":{"harness":"agy","model":"untouched-labeling"}}}"#;
+            fs::write(&path, raw).unwrap();
+            let before = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+            assert_eq!(before.roles[&Explain], "explain_1");
+            assert_eq!(before.roles[&Labeling], "labeling_1");
+            let labeling_before = profile_for_role(&before, Labeling).unwrap().clone();
+            assert_eq!(labeling_before.model.as_deref(), Some("plan-before"));
+            assert!(labeling_before.approval_policy.is_none());
+            assert!(labeling_before.codex_sandbox.is_none());
+            update_role_profile(&root, WorkflowPlan, |p| {
+                p.model = Some("plan-after".into());
+            })
+            .unwrap();
+            let after = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(
+                profile_for_role(&after, Classification),
+                Some(&labeling_before)
+            );
+            assert_eq!(profile_for_role(&after, Labeling), Some(&labeling_before));
+            assert_eq!(
+                profile_for_role(&after, WorkflowPlan)
+                    .unwrap()
+                    .model
+                    .as_deref(),
+                Some("plan-after")
+            );
+            assert_eq!(
+                after.harness_profiles["explain"].model.as_deref(),
+                Some("untouched-explain")
+            );
+            assert_eq!(
+                after.harness_profiles["labeling"].model.as_deref(),
+                Some("untouched-labeling")
+            );
+        }
+        // Sharing a profile solely with legacy `fast` still splits Explain and
+        // UiPreview off so the legacy profile stays untouched.
+        {
+            let (_temp, root) = temp_utf8_dir();
+            let path = config_path(&root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let raw = r#"{"roles":{"explain":"fast_p","fast":"fast_p"},"harness_profiles":{"fast_p":{"harness":"codex","model":"fast-m","approval_policy":"full_access"}}}"#;
+            fs::write(&path, raw).unwrap();
+            let before = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(before.roles[&Explain], "explain");
+            let explain = profile_for_role(&before, Explain).unwrap();
+            assert!(explain.approval_policy.is_none());
+            assert_eq!(
+                before.harness_profiles["fast_p"].approval_policy,
+                Some(ApprovalPolicy::FullAccess)
+            );
+            let raw_ui = r#"{"roles":{"ui_preview":"fast_p","fast":"fast_p"},"harness_profiles":{"fast_p":{"harness":"codex","model":"fast-m","approval_policy":"full_access"}}}"#;
+            fs::write(&path, raw_ui).unwrap();
+            let before_ui = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(before_ui.roles[&UiPreview], "ui_preview");
+            let preview = profile_for_role(&before_ui, UiPreview).unwrap();
+            assert_eq!(preview.approval_policy, Some(ApprovalPolicy::FullAccess));
+            update_role_profile(&root, UiPreview, |p| {
+                p.model = Some("preview-edited".into());
+            })
+            .unwrap();
+            let after_ui = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(
+                after_ui.harness_profiles["fast_p"].model.as_deref(),
+                Some("fast-m")
+            );
+        }
+        // Explain <- Ask with a shared profile split off and legacy `fast`
+        // pinning the shared name; Labeling <- Classification on first edit.
+        {
+            let (_temp, root) = temp_utf8_dir();
+            let path = config_path(&root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let raw = r#"{"roles":{"ask":"shared","explain":"shared","plan":"planp","classification":"classp","fast":"shared"},"harness_profiles":{"shared":{"harness":"opencode","model":"shared/model","effort":"low","opencode_agent":"custom","approval_policy":"full_access"},"planp":{"harness":"codex","model":"plan-model"},"classp":{"harness":"codex","model":"class-model","effort":"medium","codex_service_tier":"fast","approval_policy":"full_access","codex_sandbox":"danger_full_access"}}}"#;
+            fs::write(&path, raw).unwrap();
+            let before = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+            assert_eq!(before.legacy_fast_profile.as_deref(), Some("shared"));
+            assert_ne!(before.roles[&Explain], before.roles[&WorkflowAsk]);
+            let explain = profile_for_role(&before, Explain).unwrap();
+            assert_eq!(explain.model.as_deref(), Some("shared/model"));
+            assert!(explain.opencode_agent.is_none());
+            assert!(explain.approval_policy.is_none());
+            assert_eq!(
+                before.harness_profiles["shared"].opencode_agent.as_deref(),
+                Some("custom")
+            );
+            let labeling_before = profile_for_role(&before, Labeling).unwrap().clone();
+            assert_eq!(labeling_before.model.as_deref(), Some("class-model"));
+            assert!(labeling_before.approval_policy.is_none());
+            assert!(labeling_before.codex_sandbox.is_none());
+            assert!(before.roles.contains_key(&Labeling));
+            // Editing Classification first persists Labeling at its pre-edit copy.
+            update_role_profile(&root, Classification, |p| {
+                p.model = Some("class-edited".into());
+            })
+            .unwrap();
+            let after = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(
+                profile_for_role(&after, Labeling).unwrap().clone(),
+                labeling_before
+            );
+            assert_eq!(
+                profile_for_role(&after, Classification)
+                    .unwrap()
+                    .model
+                    .as_deref(),
+                Some("class-edited")
+            );
+            assert_eq!(
+                profile_for_role(&after, Explain).unwrap().model.as_deref(),
+                Some("shared/model")
+            );
+        }
+        // Reading missing roles and a missing file never writes to disk.
+        {
+            let (_temp, root) = temp_utf8_dir();
+            let path = config_path(&root);
+            let (config, warning) = load_forgra_config(&root);
+            assert!(warning.is_none());
+            assert_eq!(config, ForgraConfig::default());
+            assert!(!path.exists());
+            let parsed = parse_forgra_config("{}").unwrap();
+            for role in [Classification, Explain, UiPreview, Labeling] {
+                assert!(parsed.roles.contains_key(&role), "{role:?}");
             }
         }
     }
@@ -4570,7 +4853,7 @@ mod tests {
         fs::write(&path, raw).unwrap();
         let before = load_validated_forgra_config(&root).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), raw);
-        assert_eq!(before.roles.len(), 9);
+        assert_eq!(before.roles.len(), 12);
         assert_eq!(
             profile_for_role(&before, ImplementLow).unwrap().harness,
             HarnessKind::Antigravity

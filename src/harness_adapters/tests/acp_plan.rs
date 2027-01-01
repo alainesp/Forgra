@@ -24,6 +24,11 @@ fn prepare(
     crate::harness_config::update_role_profile(target, HarnessRole::Classification, |profile| {
         profile.harness = HarnessKind::Antigravity;
     })?;
+    // Labeling copies Classification only once on load; editing Classification
+    // no longer mutates it, so configure its harness explicitly.
+    crate::harness_config::update_role_profile(target, HarnessRole::Labeling, |profile| {
+        profile.harness = HarnessKind::Antigravity;
+    })?;
     let shim = HarnessCliShim::new(ShimMode::AcpQuestions);
     fs::write(
         shim.record_path.with_extension("script"),

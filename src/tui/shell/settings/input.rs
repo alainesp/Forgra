@@ -992,18 +992,6 @@ impl TuiApp {
                             self.enable_harness_in_settings(role, selected, harness);
                             return;
                         }
-                        if entries.get(selected) == Some(&HarnessChoice::FollowAsk) {
-                            match crate::harness_config::follow_ask(&self.state_dir) {
-                                Ok(()) => {
-                                    self.invalidate_config_inputs();
-                                    (self.forgra_config, self.error_message) =
-                                        load_forgra_config(&self.state_dir);
-                                    self.status_message = Some("Explain follows Ask".into());
-                                }
-                                Err(error) => self.error_message = Some(format!("{error:#}")),
-                            }
-                            return;
-                        }
                         if let Some(HarnessChoice::Provider(harness)) =
                             entries.get(selected).copied()
                         {

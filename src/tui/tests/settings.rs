@@ -906,7 +906,8 @@ fn settings_task_labeling_defaults_enabled_toggles_and_stays_editable_when_class
     );
     let text = render_to_text(&mut app, 180, 50);
     assert!(text.contains("Task labeling"), "{text}");
-    assert!(text.contains("labeling (Follow Classi"), "{text}");
+    assert!(text.contains("labeling"), "{text}");
+    assert!(!text.contains("(Follow"), "{text}");
     assert!(
         text.contains("Selects labels from Settings for local tasks after Plan."),
         "{text}"
@@ -959,14 +960,19 @@ fn settings_task_labeling_defaults_enabled_toggles_and_stays_editable_when_class
     assert!(app.forgra_config.labeling.enabled);
     assert_eq!(app.status_message.as_deref(), Some("Task labeling enabled"));
 
-    // Editing the labeling role persists it independently and drops the
-    // `(Follow Classification)` suffix without mutating classification.
+    // Editing the labeling role persists it independently without mutating
+    // classification, and Settings never renders a `(Follow ...)` suffix.
+    let class_before = app.effective_role_profile(HarnessRole::Classification);
     let mut profile = app.effective_role_profile(HarnessRole::Labeling);
     profile.model = Some("gpt-5.3-luna".to_owned());
     app.save_role_profile(HarnessRole::Labeling, profile);
     assert!(app.forgra_config.roles.contains_key(&HarnessRole::Labeling));
+    assert_eq!(
+        app.effective_role_profile(HarnessRole::Classification),
+        class_before
+    );
     let text = render_to_text(&mut app, 180, 50);
-    assert!(!text.contains("labeling (Follow Classi"), "{text}");
+    assert!(!text.contains("(Follow"), "{text}");
 
     // Non-owner cannot toggle Task labeling.
     app.workspace_owner = None;
@@ -974,6 +980,120 @@ fn settings_task_labeling_defaults_enabled_toggles_and_stays_editable_when_class
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(app.settings.popover.is_none());
     assert!(app.forgra_config.labeling.enabled);
+}
+
+#[test]
+fn settings_general_never_renders_follow_and_explain_harness_picker_is_disk_free() {
+    let explain_index = settings_roles()
+        .iter()
+        .position(|info| info.role == HarnessRole::Explain)
+        .expect("explain role index");
+    for legacy in [false, true] {
+        let (_temp, root) = temp_root();
+        if legacy {
+            write_forgra_config(
+                &root,
+                r#"{"roles":{"ask":"a","plan":"p"},"harness_profiles":{"a":{"harness":"agy","model":"ask-model"},"p":{"harness":"codex","model":"plan-model"}}}"#,
+            );
+        }
+        let mut app = test_app(root.clone());
+        app.open_core_tab(MainView::Settings);
+        // Guard both cold and warm Settings renders (wide and narrow) as well
+        // as opening and rendering Explain's Harness popover.
+        let _guard = super::super::guarded_fs::forbid_io();
+        for pass in 0..2 {
+            for (width, height) in [(180, 50), (80, 24)] {
+                let text = render_to_text(&mut app, width, height);
+                if width >= 180 {
+                    for role in ["explain", "ui_preview", "classification", "labeling"] {
+                        assert!(
+                            text.contains(role),
+                            "{role} missing on pass {pass} at {width}x{height}: {text}"
+                        );
+                    }
+                }
+                assert!(
+                    !text.contains("(Follow"),
+                    "pass {pass} at {width}x{height}: {text}"
+                );
+            }
+        }
+        // Explain's Harness picker omits Follow Ask and preselects Explain's
+        // effective provider (including a non-default provider copied from Ask).
+        app.settings.selection = SettingsSelection::Role(explain_index);
+        app.settings.selected_column = SettingsColumn::Harness;
+        app.open_settings_popover_for_column();
+        let expected = if legacy {
+            HarnessKind::Antigravity
+        } else {
+            HarnessKind::Codex
+        };
+        let actual = app.effective_role_profile(HarnessRole::Explain).harness;
+        assert_eq!(actual, expected);
+        let entries = app.settings_harness_choices(HarnessRole::Explain);
+        let selected = match &app.settings.popover {
+            Some(SettingsPopover::Harness { selected }) => *selected,
+            other => panic!("expected Harness popover, got {other:?}"),
+        };
+        assert_eq!(
+            entries.get(selected).copied(),
+            Some(HarnessChoice::Provider(expected))
+        );
+        let text = render_to_text(&mut app, 180, 50);
+        assert!(!text.contains("Follow Ask"), "{text}");
+        assert!(!text.contains("(Follow"), "{text}");
+    }
+}
+
+#[test]
+fn settings_effort_edit_on_copied_role_preserves_unset_model() {
+    let role_index = |target| {
+        settings_roles()
+            .iter()
+            .position(|info| info.role == target)
+            .expect("settings role index")
+    };
+    let (_temp, root) = temp_root();
+    // Ask and Implement (Medium) have no explicit model/effort, so copied
+    // Explain and UI Preview start with model: None. Editing only effort must
+    // preserve model: None instead of pinning preset models (and keep writable
+    // permissions on UI Preview without mutating Implement Medium).
+    write_forgra_config(
+        &root,
+        r#"{"roles":{"ask":"a","implement_medium":"m"},"harness_profiles":{"a":{"harness":"codex"},"m":{"harness":"codex","approval_policy":"full_access"}}}"#,
+    );
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    for (role, effort) in [
+        (HarnessRole::Explain, "high"),
+        (HarnessRole::UiPreview, "medium"),
+    ] {
+        let raw_before =
+            crate::harness_config::profile_for_role_or_default(&app.forgra_config, role);
+        assert_eq!(raw_before.model, None, "{role:?}");
+        app.settings.selection = SettingsSelection::Role(role_index(role));
+        app.settings.selected_column = SettingsColumn::Effort;
+        app.settings.popover = Some(SettingsPopover::Effort {
+            value: effort.to_owned(),
+            selected_entry: None,
+        });
+        app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let (config, _) = crate::harness_config::load_forgra_config(&root);
+        let raw_after = crate::harness_config::profile_for_role_or_default(&config, role);
+        assert_eq!(raw_after.model, None, "{role:?}");
+        assert_eq!(raw_after.effort.as_deref(), Some(effort), "{role:?}");
+    }
+    let (config, _) = crate::harness_config::load_forgra_config(&root);
+    assert_eq!(
+        crate::harness_config::profile_for_role_or_default(&config, HarnessRole::UiPreview)
+            .approval_policy,
+        Some(ApprovalPolicy::FullAccess)
+    );
+    assert_eq!(
+        crate::harness_config::profile_for_role_or_default(&config, HarnessRole::ImplementMedium)
+            .effort,
+        None
+    );
 }
 
 #[test]

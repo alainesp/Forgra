@@ -4,7 +4,6 @@ use super::*;
 pub(in crate::tui) enum HarnessChoice {
     Provider(HarnessKind),
     Enable(HarnessKind),
-    FollowAsk,
 }
 
 impl TuiApp {
@@ -76,9 +75,6 @@ impl TuiApp {
                     choices.push(HarnessChoice::Enable(*harness));
                 }
             }
-        }
-        if role == HarnessRole::Explain {
-            choices.push(HarnessChoice::FollowAsk);
         }
         choices
     }
@@ -159,27 +155,7 @@ impl TuiApp {
         effective_profile_for_role(&self.forgra_config, &self.model_catalog, role)
     }
 
-    pub(super) fn follows_ask(&self, role: HarnessRole) -> bool {
-        role == HarnessRole::Explain && !self.forgra_config.roles.contains_key(&role)
-    }
-
-    /// Unconfigured UI Preview inherits Implement (Medium) in memory until
-    /// the first Settings edit persists `ui_preview` independently.
-    pub(super) fn follows_implement_medium(&self, role: HarnessRole) -> bool {
-        role == HarnessRole::UiPreview && !self.forgra_config.roles.contains_key(&role)
-    }
-
-    pub(super) fn follows_classification(&self, role: HarnessRole) -> bool {
-        role == HarnessRole::Labeling && !self.forgra_config.roles.contains_key(&role)
-    }
-
     pub(super) fn settings_edit_profile(&self, role: HarnessRole) -> HarnessProfile {
-        if self.follows_ask(role)
-            || self.follows_implement_medium(role)
-            || self.follows_classification(role)
-        {
-            return self.effective_role_profile(role);
-        }
         profile_for_role_or_default(&self.forgra_config, role)
     }
 

@@ -171,7 +171,9 @@ fn global_defaults_round_trip_ui_preview_role_and_inherit_implement_medium() {
     assert_eq!(profile.model.as_deref(), Some("gpt-preview"));
     assert_eq!(profile.effort.as_deref(), Some("high"));
 
-    // Without persisted defaults, UI Preview inherits Implement (Medium).
+    // Without persisted defaults, UI Preview copies Implement (Medium) once
+    // on load, renders without any `(Follow ...)` suffix, and does not change
+    // when Implement (Medium) is subsequently edited.
     let (_home2, home2) = temp_root();
     let (_dst2, dst2) = temp_git_root();
     write_forgra_config(
@@ -184,11 +186,22 @@ fn global_defaults_round_trip_ui_preview_role_and_inherit_implement_medium() {
         })
         .to_string(),
     );
-    let app = TuiApp::new_with_defaults(
+    let mut app = TuiApp::new_with_defaults(
         dst2,
         Some(home2.join(".forgra/defaults.json").into_std_path_buf()),
     )
     .unwrap();
     let inherited = app.effective_role_profile(HarnessRole::UiPreview);
     assert_eq!(inherited.model.as_deref(), Some("gpt-impl"));
+    app.open_core_tab(MainView::Settings);
+    let text = render_to_text(&mut app, 180, 50);
+    assert!(text.contains("ui_preview"), "{text}");
+    assert!(!text.contains("(Follow"), "{text}");
+    let mut impl_profile = app.effective_role_profile(HarnessRole::ImplementMedium);
+    impl_profile.model = Some("gpt-changed".to_owned());
+    app.save_role_profile(HarnessRole::ImplementMedium, impl_profile);
+    let after = app.effective_role_profile(HarnessRole::UiPreview);
+    assert_eq!(after.model.as_deref(), Some("gpt-impl"));
+    let text = render_to_text(&mut app, 180, 50);
+    assert!(!text.contains("(Follow"), "{text}");
 }

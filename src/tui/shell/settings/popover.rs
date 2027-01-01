@@ -204,7 +204,6 @@ impl TuiApp {
                         HarnessChoice::Enable(harness) => {
                             format!("Enable {}", harness.display_name())
                         }
-                        HarnessChoice::FollowAsk => "Follow Ask".into(),
                         HarnessChoice::Provider(harness) => harness.display_name().to_owned(),
                     })
                     .collect::<Vec<_>>();
@@ -580,11 +579,7 @@ impl TuiApp {
         self.settings.popover = match self.settings.selected_column {
             SettingsColumn::Harness => {
                 let entries = self.settings_harness_choices(role);
-                let target = if self.follows_ask(role) {
-                    HarnessChoice::FollowAsk
-                } else {
-                    HarnessChoice::Provider(profile.harness)
-                };
+                let target = HarnessChoice::Provider(profile.harness);
                 let selected = entries
                     .iter()
                     .position(|entry| *entry == target)

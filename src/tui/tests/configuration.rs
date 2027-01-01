@@ -7,15 +7,24 @@ fn task_label_spans_use_configured_colors_and_muted_unknowns() {
         name: "review".to_owned(),
         color: Color::Yellow,
     }];
-    let labels = vec!["Review".to_owned(), "unknown".to_owned()];
+    let labels = vec![
+        "Review".to_owned(),
+        "unknown".to_owned(),
+        "#Review".to_owned(),
+    ];
 
     let spans = task_label_spans(&labels, &definitions, palette);
 
-    assert_eq!(spans[0].content.as_ref(), "#Review");
+    assert_eq!(spans[0].content.as_ref(), "Review");
     assert_eq!(spans[0].style.fg, Some(Color::Yellow));
     assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
-    assert_eq!(spans[2].content.as_ref(), "#unknown");
+    assert_eq!(spans[1].content.as_ref(), " ");
+    assert_eq!(spans[2].content.as_ref(), "unknown");
     assert_eq!(spans[2].style.fg, Some(palette.muted));
+    assert_eq!(spans[3].content.as_ref(), " ");
+    assert_eq!(spans[4].content.as_ref(), "Review");
+    assert_eq!(spans[4].style.fg, Some(Color::Yellow));
+    assert!(spans[4].style.add_modifier.contains(Modifier::BOLD));
 }
 
 #[test]

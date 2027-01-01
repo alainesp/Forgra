@@ -1644,14 +1644,6 @@ impl TuiApp {
                 self.palette,
             ),
         ];
-        if !card.labels.is_empty() {
-            lines.push(dashboard_label_line(
-                &card.labels,
-                &self.label_definitions,
-                content_width,
-                self.palette,
-            ));
-        }
         let action_segments =
             dashboard_action_segments(&card.actions, self.icon_mode, content_width);
         lines.push(self.dashboard_action_line(card, content_width, &action_segments));
@@ -2193,8 +2185,30 @@ impl TuiApp {
                 self.palette.muted_style(),
             )]);
         }
+        let padding = usize::from(DASHBOARD_CARD_HORIZONTAL_PADDING);
+        let gap = usize::from(DASHBOARD_CARD_GAP);
+        let label_budget = if segments.is_empty() {
+            line_width.saturating_sub(padding)
+        } else {
+            segments[0]
+                .x_offset
+                .saturating_sub(padding)
+                .saturating_sub(gap)
+        };
+        let label_spans = dashboard_action_row_label_spans(
+            &card.labels,
+            &self.label_definitions,
+            label_budget,
+            self.palette,
+        );
         let mut spans = Vec::new();
         let mut cursor = 0_usize;
+        if !label_spans.is_empty() {
+            let label_width = usize::from(spans_width(&label_spans));
+            spans.push(Span::raw(dashboard_card_padding()));
+            spans.extend(label_spans);
+            cursor = padding + label_width;
+        }
         for segment in segments {
             if cursor >= line_width {
                 break;
@@ -5048,7 +5062,7 @@ impl TuiApp {
         let inner = inner_panel_rect(area);
         let action_y = inner
             .y
-            .saturating_add(dashboard_card_action_line_index(card) as u16);
+            .saturating_add(dashboard_card_action_line_index() as u16);
         if action_y >= inner.y.saturating_add(inner.height) {
             return;
         }
@@ -5097,7 +5111,7 @@ impl TuiApp {
             return;
         };
         let inner = inner_panel_rect(area);
-        let static_lines = dashboard_card_static_lines(card);
+        let static_lines = dashboard_card_static_lines();
         if inner.width == 0 || inner.height <= static_lines as u16 {
             return;
         }
@@ -5264,18 +5278,18 @@ fn dashboard_card_outer_width(card: &DashboardCard, available_width: u16, mode: 
 fn dashboard_card_outer_height(card: &DashboardCard, width: u16, mode: IconMode) -> u16 {
     let content_width = dashboard_card_content_line_width(width.saturating_sub(2));
     let step_lines = dashboard_step_summary_line_count(&card.steps, content_width, mode);
-    let content_height = (dashboard_card_static_lines(card) + step_lines).min(usize::from(
+    let content_height = (dashboard_card_static_lines() + step_lines).min(usize::from(
         u16::MAX.saturating_sub(DASHBOARD_CARD_BORDER_HEIGHT),
     )) as u16;
     content_height + DASHBOARD_CARD_BORDER_HEIGHT
 }
 
-fn dashboard_card_static_lines(card: &DashboardCard) -> usize {
-    DASHBOARD_CARD_STATIC_LINES + usize::from(!card.labels.is_empty())
+fn dashboard_card_static_lines() -> usize {
+    DASHBOARD_CARD_STATIC_LINES
 }
 
-fn dashboard_card_action_line_index(card: &DashboardCard) -> usize {
-    dashboard_card_static_lines(card).saturating_sub(1)
+fn dashboard_card_action_line_index() -> usize {
+    DASHBOARD_CARD_STATIC_LINES - 1
 }
 
 fn dashboard_card_content_width(card: &DashboardCard, mode: IconMode) -> usize {
@@ -5316,27 +5330,12 @@ fn dashboard_card_content_width(card: &DashboardCard, mode: IconMode) -> usize {
             + usize::from(DASHBOARD_CARD_GAP)
                 .saturating_mul(non_favorite_action_count.saturating_sub(1))
     };
-    let labels_width = if card.labels.is_empty() {
-        0
-    } else {
-        padding
-            + display_width("labels ")
-            + card
-                .labels
-                .iter()
-                .map(|label| display_width(&display_label(label)) + 1)
-                .sum::<usize>()
-                .saturating_sub(1)
-    };
     let step_width = if card.steps.is_empty() {
         0
     } else {
         dashboard_step_strip_width(&card.steps, mode)
     };
-    status_width
-        .max(action_width)
-        .max(labels_width)
-        .max(step_width)
+    status_width.max(action_width).max(step_width)
 }
 
 #[derive(Debug, Clone)]
@@ -7848,26 +7847,36 @@ fn render_dashboard_title_favorite(
     );
 }
 
-fn dashboard_label_line(
+fn dashboard_action_row_label_spans(
     labels: &[String],
     definitions: &[ConfiguredLabel<Color>],
-    width: u16,
+    label_budget: usize,
     palette: ThemePalette,
-) -> Line<'static> {
-    let mut segments = vec![
-        DashboardStyledTextSegment::new(dashboard_card_padding(), palette.muted_style()),
-        DashboardStyledTextSegment::new("labels ", palette.muted_style()),
-    ];
-    for span in task_label_spans(labels, definitions, palette) {
-        segments.push(DashboardStyledTextSegment::new(
-            span.content.into_owned(),
-            span.style,
-        ));
+) -> Vec<Span<'static>> {
+    let styled_spans = task_label_spans(labels, definitions, palette);
+    let label_segments = styled_spans
+        .iter()
+        .map(|span| DashboardStyledTextSegment::new(span.content.as_ref().to_owned(), span.style))
+        .collect::<Vec<_>>();
+    let full_width = dashboard_styled_segments_display_width(&label_segments);
+    if full_width == 0 || label_budget == 0 {
+        return Vec::new();
     }
-    Line::from(dashboard_truncated_styled_spans(
-        segments,
-        usize::from(width),
-    ))
+    if full_width <= label_budget {
+        return styled_spans;
+    }
+    if label_budget <= 1 {
+        return Vec::new();
+    }
+    let truncated = dashboard_truncated_styled_spans(label_segments, label_budget);
+    let text = truncated
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+    if text.strip_suffix('…').unwrap_or(&text).is_empty() {
+        return Vec::new();
+    }
+    truncated
 }
 
 fn dashboard_status_line(
@@ -8007,6 +8016,9 @@ fn dashboard_truncated_styled_spans(
             let char_width = display_width(ch.encode_utf8(&mut buffer));
             if used_width.saturating_add(char_width) > target_width {
                 ellipsis_style = segment.style;
+                if !text.is_empty() {
+                    spans.push(Span::styled(text, segment.style));
+                }
                 break 'segments;
             }
             text.push(ch);
@@ -8958,15 +8970,21 @@ mod tests {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
-        let mut run = plan_review_test_run(&root, &["plan", "implement"]);
+        // Include the optional replan/refactor steps so the card keeps enough
+        // spare bottom-border width beside the centered badge for both counts.
+        let mut run = plan_review_test_run(
+            &root,
+            &[
+                "plan",
+                "replan",
+                "implement",
+                "refactor",
+                "tests",
+                "review",
+                "git",
+            ],
+        );
         run.metadata.status = TaskStatus::Running;
-        // Leave enough spare width beside the centered badge for the label.
-        run.metadata.labels = vec![
-            "implementation-work".into(),
-            "verification-suite".into(),
-            "review-and-delivery".into(),
-            "documentation".into(),
-        ];
         run.metadata
             .record_step_execution_start("plan", 1, OffsetDateTime::UNIX_EPOCH);
         run.metadata.step_executions[0].difficulty = Some(PlanClassification::Classified {
@@ -11440,6 +11458,333 @@ mod tests {
             assert!(text.split_whitespace().any(|s| s == "tests"), "{text}");
         }
         assert_eq!(step_display_name("tests"), "Tests");
+    }
+
+    #[test]
+    fn dashboard_card_labels_share_action_row_in_dashboard_and_archived() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.dashboard_max_age_hours = 1;
+        app.dashboard_max_age_hours_config = Some(1);
+        app.label_definitions = vec![ConfiguredLabel {
+            name: "review".to_owned(),
+            color: Color::Yellow,
+        }];
+        let steps = ["plan", "implement", "tests", "review", "git"];
+        let mut recent = plan_review_test_run(&root, &steps);
+        recent.metadata.labels = vec!["Review".to_owned(), "unknown".to_owned()];
+        let recent_id = recent.metadata.id;
+        let mut archived = plan_review_test_run(&root, &steps);
+        archived.metadata.labels = vec!["Review".to_owned(), "unknown".to_owned()];
+        archived.metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::hours(2);
+        let archived_id = archived.metadata.id;
+        app.recent_tasks = vec![recent, archived];
+
+        for (view, task_id) in [
+            (MainView::Dashboard, recent_id),
+            (MainView::ArchivedTasks, archived_id),
+        ] {
+            let card = match view {
+                MainView::Dashboard => app
+                    .dashboard_cards()
+                    .into_iter()
+                    .find(|card| card.task_id == Some(task_id))
+                    .expect("dashboard card"),
+                _ => app
+                    .archived_task_cards()
+                    .into_iter()
+                    .find(|card| card.task_id == Some(task_id))
+                    .expect("archived card"),
+            };
+            let mut unlabeled = card.clone();
+            unlabeled.labels.clear();
+            let mode = app.icon_mode;
+            assert_eq!(
+                dashboard_card_content_width(&card, mode),
+                dashboard_card_content_width(&unlabeled, mode),
+                "{view:?}"
+            );
+            assert_eq!(
+                dashboard_card_outer_width(&card, 200, mode),
+                dashboard_card_outer_width(&unlabeled, 200, mode),
+                "{view:?}"
+            );
+            assert_eq!(
+                dashboard_card_outer_height(&card, 80, mode),
+                dashboard_card_outer_height(&unlabeled, 80, mode),
+                "{view:?}"
+            );
+            assert_eq!(dashboard_card_static_lines(), 4);
+            assert_eq!(dashboard_card_action_line_index(), 3);
+
+            app.open_core_tab(view);
+            let buffer = render_dashboard_test_buffer(&mut app, 140, 40);
+            let card_area = dashboard_card_hit_area(&app, card.selection);
+            let action_y = card_area.y + 4;
+            let row = dashboard_buffer_row_text(&buffer, action_y, card_area.x, card_area.width);
+            assert!(row.contains("Review unknown"), "{view:?}: {row}");
+            assert!(!row.contains('#'), "{view:?}: {row}");
+            assert!(!row.contains("labels "), "{view:?}: {row}");
+            let status_row =
+                dashboard_buffer_row_text(&buffer, card_area.y + 3, card_area.x, card_area.width);
+            assert!(!status_row.contains("Review"), "{view:?}: {status_row}");
+
+            let review_byte = row.find("Review").unwrap();
+            let review_col = row[..review_byte].chars().count();
+            assert_eq!(review_col, 3, "{view:?}: {row}");
+            let review_x = card_area.x + review_col as u16;
+            let review_cell = &buffer[(review_x, action_y)];
+            assert_eq!(review_cell.fg, Color::Yellow, "{view:?}");
+            assert!(review_cell.modifier.contains(Modifier::BOLD), "{view:?}");
+            let unknown_byte = row.find("unknown").unwrap();
+            let unknown_col = row[..unknown_byte].chars().count();
+            let unknown_x = card_area.x + unknown_col as u16;
+            assert_eq!(
+                buffer[(unknown_x, action_y)].fg,
+                app.palette.muted,
+                "{view:?}"
+            );
+
+            let first_action_x = app
+                .layout
+                .main_content_hits
+                .iter()
+                .filter_map(|hit| match hit.kind {
+                    MainContentHitKind::DashboardAction { action, .. }
+                        if !matches!(action, DashboardCardAction::Favorite(_))
+                            && hit.area.y == action_y
+                            && hit.area.x >= card_area.x
+                            && hit.area.x < card_area.right() =>
+                    {
+                        Some(hit.area.x)
+                    }
+                    _ => None,
+                })
+                .min()
+                .expect("action hit");
+            let gap = (first_action_x - card_area.x) as usize - (unknown_col + "unknown".len());
+            assert!(gap >= 2, "{view:?}: gap {gap} in {row}");
+        }
+    }
+
+    #[test]
+    fn dashboard_action_hits_align_with_labels_on_action_row() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.icon_mode = IconMode::Ascii;
+        app.label_definitions = vec![ConfiguredLabel {
+            name: "review".to_owned(),
+            color: Color::Yellow,
+        }];
+        let mut run = plan_review_test_run(&root, &["plan", "implement", "tests", "review", "git"]);
+        run.metadata.labels = vec!["Review".to_owned(), "unknown".to_owned()];
+        let run_id = run.metadata.id;
+        app.recent_tasks = vec![run];
+        let card = app
+            .dashboard_cards()
+            .into_iter()
+            .find(|card| card.task_id == Some(run_id))
+            .expect("dashboard card");
+
+        app.open_core_tab(MainView::Dashboard);
+        let buffer = render_dashboard_test_buffer(&mut app, 140, 40);
+        let card_area = dashboard_card_hit_area(&app, card.selection);
+        let action_y = card_area.y + 4;
+        let action_hits = app
+            .layout
+            .main_content_hits
+            .iter()
+            .filter_map(|hit| match hit.kind {
+                MainContentHitKind::DashboardAction { action, .. }
+                    if !matches!(action, DashboardCardAction::Favorite(_))
+                        && hit.area.y == action_y
+                        && hit.area.x >= card_area.x
+                        && hit.area.x < card_area.right() =>
+                {
+                    Some((hit.area, action))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!action_hits.is_empty());
+        for (area, action) in &action_hits {
+            let text: String = (area.x..area.right())
+                .map(|x| buffer[(x, area.y)].symbol().to_string())
+                .collect();
+            assert_eq!(text, dashboard_action_segment(*action, app.icon_mode));
+        }
+
+        let step_ys = app
+            .layout
+            .main_content_hits
+            .iter()
+            .filter_map(|hit| match hit.kind {
+                MainContentHitKind::DashboardStepOutput { selection, .. }
+                    if selection == card.selection =>
+                {
+                    Some(hit.area.y)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!step_ys.is_empty());
+        assert_eq!(*step_ys.iter().min().unwrap(), card_area.y + 5);
+
+        let row = dashboard_buffer_row_text(&buffer, action_y, card_area.x, card_area.width);
+        let review_byte = row.find("Review").unwrap();
+        let review_x = card_area.x + row[..review_byte].chars().count() as u16;
+        assert!(
+            action_hits
+                .iter()
+                .all(|(area, _)| !(review_x >= area.x && review_x < area.right())),
+            "label cell must not be an action hit"
+        );
+        assert!(
+            app.layout
+                .main_content_hits
+                .iter()
+                .any(|hit| matches!(hit.kind, MainContentHitKind::DashboardCard(sel) if sel == card.selection)
+                    && review_x >= hit.area.x
+                    && review_x < hit.area.right()
+                    && action_y >= hit.area.y
+                    && action_y < hit.area.bottom()),
+            "label cell falls through to the card hit"
+        );
+    }
+
+    #[test]
+    fn dashboard_action_row_label_spans_respect_budget_edges() {
+        let palette = ThemePalette::default();
+        let definitions = vec![ConfiguredLabel {
+            name: "review".to_owned(),
+            color: Color::Yellow,
+        }];
+        let joined = |spans: &[Span<'static>]| {
+            spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+        let labels = vec!["Review".to_owned(), "unknown".to_owned()];
+        assert_eq!(
+            joined(&dashboard_action_row_label_spans(
+                &labels,
+                &definitions,
+                14,
+                palette
+            )),
+            "Review unknown"
+        );
+        let truncated = dashboard_action_row_label_spans(&labels, &definitions, 8, palette);
+        assert_eq!(joined(&truncated), "Review …");
+        assert_eq!(truncated[0].style.fg, Some(Color::Yellow));
+        assert!(truncated[0].style.add_modifier.contains(Modifier::BOLD));
+
+        let one = vec!["a".to_owned()];
+        assert_eq!(
+            joined(&dashboard_action_row_label_spans(
+                &one,
+                &definitions,
+                1,
+                palette
+            )),
+            "a"
+        );
+        let two = vec!["ab".to_owned()];
+        assert!(dashboard_action_row_label_spans(&two, &definitions, 0, palette).is_empty());
+        assert!(dashboard_action_row_label_spans(&two, &definitions, 1, palette).is_empty());
+        let wide = vec!["界x".to_owned()];
+        assert!(dashboard_action_row_label_spans(&wide, &definitions, 2, palette).is_empty());
+        let wide_only = vec!["界".to_owned()];
+        assert_eq!(
+            joined(&dashboard_action_row_label_spans(
+                &wide_only,
+                &definitions,
+                2,
+                palette
+            )),
+            "界"
+        );
+        assert!(dashboard_action_row_label_spans(&[], &definitions, 10, palette).is_empty());
+
+        let muted_labels = vec!["unknownlong".to_owned()];
+        let muted = dashboard_action_row_label_spans(&muted_labels, &definitions, 5, palette);
+        assert_eq!(joined(&muted), "unkn…");
+        assert_eq!(muted[0].style.fg, Some(palette.muted));
+    }
+
+    #[test]
+    fn dashboard_action_line_renders_labels_for_favorite_only_and_narrow_cards() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.icon_mode = IconMode::Ascii;
+        app.label_definitions = vec![ConfiguredLabel {
+            name: "review".to_owned(),
+            color: Color::Yellow,
+        }];
+        let mut run = plan_review_test_run(&root, &["plan", "implement", "tests", "review", "git"]);
+        run.metadata.labels = vec!["Review".to_owned(), "unknown".to_owned()];
+        app.recent_tasks = vec![run];
+        let mut card = app
+            .dashboard_cards()
+            .into_iter()
+            .next()
+            .expect("dashboard card");
+        let joined = |line: &Line<'static>| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+
+        card.actions = vec![DashboardCardAction::Favorite(false)];
+        let segments = dashboard_action_segments(&card.actions, app.icon_mode, 40);
+        assert!(segments.is_empty());
+        let line = app.dashboard_action_line(&card, 40, &segments);
+        assert_eq!(joined(&line), "  Review unknown");
+
+        card.actions = vec![
+            DashboardCardAction::Favorite(false),
+            DashboardCardAction::Cleanup,
+        ];
+        let segments = dashboard_action_segments(&card.actions, app.icon_mode, 24);
+        let first_x = segments[0].x_offset;
+        let line = app.dashboard_action_line(&card, 24, &segments);
+        let text = joined(&line);
+        let segment_text = dashboard_action_segment(DashboardCardAction::Cleanup, app.icon_mode);
+        assert!(text.ends_with(&segment_text), "{text}");
+        assert!(text.contains("Review"), "{text}");
+        assert!(text.contains('…'), "{text}");
+        let prefix = &text[..text.len() - segment_text.len()];
+        assert_eq!(display_width(prefix), first_x, "{text}");
+        assert_eq!(display_width(&text), 24, "{text}");
+    }
+
+    #[test]
+    fn dashboard_labeled_cards_repaint_without_filesystem_access() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.label_definitions = vec![ConfiguredLabel {
+            name: "review".to_owned(),
+            color: Color::Yellow,
+        }];
+        let mut run = plan_review_test_run(&root, &["plan", "implement", "tests", "review", "git"]);
+        run.metadata.labels = vec!["Review".to_owned(), "unknown".to_owned()];
+        app.recent_tasks = vec![run];
+        app.open_core_tab(MainView::Dashboard);
+        let guard = crate::tui::guarded_fs::forbid_io();
+        let cold = render_dashboard_test_buffer(&mut app, 140, 40);
+        let warm = render_dashboard_test_buffer(&mut app, 140, 40);
+        drop(guard);
+        assert_eq!(cold, warm);
+        let text = dashboard_buffer_text(&cold);
+        assert!(text.contains("Review unknown"), "{text}");
+        assert!(!text.contains("#Review"), "{text}");
+        assert!(!text.contains("labels "), "{text}");
     }
 
     fn numbered_rework_test_task(
@@ -14476,13 +14821,8 @@ mod tests {
         app.onboarding = None;
         app.set_side_panel_visible(false);
         app.dashboard_tasks_mode = DashboardTasksMode::ExpandedProgress;
-        let mut run = plan_review_test_run(&root, &["plan", "implement"]);
+        let mut run = plan_review_test_run(&root, &["plan", "implement", "tests", "review", "git"]);
         run.metadata.status = TaskStatus::Running;
-        run.metadata.labels = vec![
-            "implementation-work".into(),
-            "verification-suite".into(),
-            "review-and-delivery".into(),
-        ];
         run.metadata
             .record_step_execution_start("plan", 1, OffsetDateTime::UNIX_EPOCH);
         run.metadata.step_executions[0].difficulty = Some(PlanClassification::Classified {

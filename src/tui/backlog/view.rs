@@ -1,4 +1,5 @@
 use super::*;
+use crate::labels::display_label;
 
 const BACKLOG_ITEM_CONTENT_ROWS: usize = 2;
 const BACKLOG_ITEM_SEPARATOR_ROWS: usize = 1;

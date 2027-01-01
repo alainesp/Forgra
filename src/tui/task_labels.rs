@@ -76,17 +76,28 @@ pub(in crate::tui) fn task_label_spans(
     palette: ThemePalette,
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
-    for (index, label) in labels.iter().enumerate() {
-        if index > 0 {
+    for label in labels {
+        let normalized = task_label_text(label);
+        let display = sanitize_plain_text(&normalized);
+        if display.is_empty() {
+            continue;
+        }
+        if !spans.is_empty() {
             spans.push(Span::raw(" "));
         }
-        let display = sanitize_plain_text(&display_label(label));
         spans.push(Span::styled(
             display,
-            task_label_style(label, definitions, palette),
+            task_label_style(&normalized, definitions, palette),
         ));
     }
     spans
+}
+
+fn task_label_text(label: &str) -> String {
+    normalize_label(label).unwrap_or_else(|_| {
+        let trimmed = label.trim();
+        trimmed.strip_prefix('#').unwrap_or(trimmed).to_owned()
+    })
 }
 
 fn task_label_style(

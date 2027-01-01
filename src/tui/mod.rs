@@ -75,7 +75,7 @@ mod deps {
         normalized_optional_value, profile_for_role_or_default, update_role_profile_with_split,
     };
     pub(super) use crate::labels::{
-        ConfiguredLabel, configured_label_color, display_label, display_labels, labels_match_text,
+        ConfiguredLabel, configured_label_color, display_labels, labels_match_text,
         normalize_label, parse_label_tokens, set_labels as set_task_labels,
     };
     pub(super) use crate::project_environment::{

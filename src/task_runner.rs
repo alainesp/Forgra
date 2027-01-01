@@ -4547,9 +4547,7 @@ impl TaskRunner {
         let plan_preflight_runs = workflow_plan_preflight_applies(step) && !continuing_provider;
         let implement_preflight_runs =
             workflow_implement_preflight_applies(step) || delivery_rework.is_some();
-        // Fix restored and checked the exact saved index and HEAD before dispatch.
-        let mut preflight_before_attempt =
-            implement_preflight_runs && !continuing_provider && !options.fix_only;
+        let mut preflight_before_attempt = implement_preflight_runs && !continuing_provider;
         let mut lifecycle_refresh_before_step = workflow_lifecycle_refresh_applies(step)
             && delivery_rework.is_none()
             && !continuing_provider;
@@ -14645,11 +14643,13 @@ fn catalog_step_prompt(
             continue;
         }
         let rendered = render_required_artifact(store, &metadata, required_step)?;
-        let _ = write!(
-            required_artifacts,
-            "\n## {}\n{}\n",
-            required_step.id, rendered
-        );
+        if id == "workflow.plan_implement_review.git" {
+            let _ = write!(
+                required_artifacts,
+                "\n## {}\n{}\n",
+                required_step.id, rendered
+            );
+        }
         match crate::artifacts::configuration_id(&required_step.id) {
             "plan" => values.insert("plan", rendered),
             "implement" => {
@@ -14674,7 +14674,6 @@ fn catalog_step_prompt(
             _ => {}
         }
     }
-    values.insert("required_artifacts", required_artifacts.clone());
     if matches!(
         id,
         "workflow.plan_implement_review.implement" | "workflow.plan_implement_review.refactor"
@@ -15340,12 +15339,6 @@ fn retry_prompt_for_invalid_output(
     let metadata = store.read_metadata()?;
     let catalog = PromptCatalog::load_for_target(&metadata.target)?;
     let id = match format {
-        StepArtifactFormat::Json
-            if is_mutating_no_diff_error(error)
-                && metadata.workflow_id != "plan_implement_review" =>
-        {
-            "callsite.task.mutating_no_diff_retry"
-        }
         StepArtifactFormat::Json => "callsite.task.invalid_json_retry",
         StepArtifactFormat::Markdown => "callsite.task.invalid_markdown_retry",
     };

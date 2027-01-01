@@ -218,16 +218,7 @@ pub(super) async fn recover(
                 .map(str::to_owned)
         }
         Some(Checkpoint { step_id, .. }) => {
-            verify_saved_tests(
-                &base,
-                source,
-                &m,
-                &step_id,
-                control,
-                Some((runner, ask, review)),
-                progress,
-            )
-            .await
+            verify_saved_tests(&base, source, &m, &step_id, control, progress).await
         }
         Some(LiveAnswerChannelClosed { .. }) => {
             bail!("Use Resume to reopen the interrupted conversation.")
@@ -608,7 +599,6 @@ pub(super) async fn verify_saved_tests(
     m: &TaskMetadata,
     step_id: &str,
     control: &TaskControl,
-    repair: Option<(&TaskRunner, &ArtifactStore, Reviewer<'_>)>,
     progress: Progress<'_>,
 ) -> Result<String> {
     let token = &control.cancellation_token;
@@ -665,12 +655,15 @@ pub(super) async fn verify_saved_tests(
         ensure!(guard.detect_warning("Fix verification", step_id, 1)?.is_none(), "Verification changed tracked or untracked files. Discarded the rehearsal.");
         checkout.validate(m)?;
         ensure!(!token.is_cancelled(), "Fix cancelled");
-        if !tests.passed {
-            let (runner, ask, review) = repair.context("The failed checks still reproduce.")?;
-            progress("Fixing");
-            return repair::attempt(runner, ask, store, m, &repo, &path, settings, step, &failed, &checkout, control, review, progress).await;
-        }
-        ensure!(serde_json::to_value(store.read_metadata()?)? == serde_json::to_value(m)?, "Source changed during verification");
+        ensure!(
+            serde_json::to_value(store.read_metadata()?)? == serde_json::to_value(m)?,
+            "Source changed during verification"
+        );
+        ensure!(
+            tests.passed,
+            "The failed checks still reproduce.\n\n{}",
+            checks_summary(&tests)
+        );
         Ok(format!("The previously failed checks passed without edits. The original Tests checkpoint still requires your decision.\n\n{}", checks_summary(&tests)))
     }.await;
     repo.discard_restore_destination(&path, m.id, &name)?;
@@ -910,7 +903,8 @@ mod cleanup_tests {
     };
     use crate::git::GitRepo;
     use crate::workflows::types::{
-        HarnessKind, ImplementationResult, PermissionPosture, Step, StepMode, WorkflowGraph,
+        HarnessKind, ImplementationResult, PermissionPosture, RunTestsResult, Step, StepMode,
+        TestCommandResult, ToolSpec, WorkflowGraph,
     };
 
     #[test]
@@ -1036,6 +1030,156 @@ mod cleanup_tests {
                 .exists()
         );
         assert!(saved.folder.join("src/build_helpers.rs").is_file());
+        Ok(())
+    }
+
+    fn test_shell_command(message: &str, exit_code: u8) -> Vec<String> {
+        #[cfg(windows)]
+        {
+            vec![
+                "cmd.exe".into(),
+                "/C".into(),
+                format!("echo {message} & exit /b {exit_code}"),
+            ]
+        }
+        #[cfg(not(windows))]
+        {
+            vec![
+                "sh".into(),
+                "-c".into(),
+                format!("echo {message}; exit {exit_code}"),
+            ]
+        }
+    }
+
+    fn blocked_tests_store(
+        command: Vec<String>,
+    ) -> Result<(
+        crate::test_support::TestTempDir,
+        Utf8PathBuf,
+        ArtifactStore,
+        TaskMetadata,
+    )> {
+        let (temp, target) = crate::test_support::temp_git_repo();
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests {
+                commands: vec![command.clone()],
+            },
+            Vec::new(),
+            StepMode::ReadOnly,
+        )?;
+        let mut metadata = TaskMetadata::new(
+            "plan_implement_review",
+            target.clone(),
+            None,
+            TaskKind::Workflow,
+            1,
+        );
+        metadata.status = TaskStatus::Blocked;
+        metadata.set_test_graph(WorkflowGraph::new(vec![tests.clone()])?);
+        let mut step_meta = StepTaskMetadata::pending(&tests);
+        step_meta.status = StepStatus::Blocked;
+        metadata.steps = vec![step_meta];
+        metadata.runtime_options = Some(crate::task_options::TaskOptions::default());
+        let store = ArtifactStore::create(&target, &metadata)?;
+        store.write_artifact(
+            "tests",
+            &serde_json::to_value(RunTestsResult {
+                passed: false,
+                summary: "tests failed".into(),
+                commands: vec![TestCommandResult {
+                    command,
+                    status_code: Some(1),
+                    success: false,
+                    stdout: "recorded failure".into(),
+                    stderr: String::new(),
+                }],
+            })?,
+            &serde_json::json!({"type": "object"}),
+        )?;
+        metadata = store.read_metadata()?;
+        let repo = GitRepo::require(&target)?;
+        let worktree = repo.create_worktree(metadata.id, TASK_WORKTREE_STEP_ID)?;
+        let snapshot = tempfile::Builder::new()
+            .prefix("blocked-worktree-")
+            .tempdir_in(store.root())?;
+        let directory = utf8_path_buf(snapshot.path().to_owned(), "blocked tests snapshot")?;
+        crate::git::recovery::capture(&worktree, &directory, metadata.id)?;
+        let _kept = snapshot.keep();
+        metadata.worktree_recovery = Some(BlockedWorktreeRecovery {
+            folder: directory.join("files"),
+            steps: vec!["tests".into()],
+            pending_release: None,
+            release_step: None,
+            restore_step: None,
+            restore_in_progress: false,
+        });
+        store.replace_metadata(&metadata)?;
+        Ok((temp, target, store, metadata))
+    }
+
+    #[tokio::test]
+    async fn verify_saved_tests_persistent_failure_leaves_checkpoint_unchanged() -> Result<()> {
+        let (_temp, _target, store, metadata) =
+            blocked_tests_store(test_shell_command("persistent-failure", 1))?;
+        let before = store.read_metadata()?;
+        let before_artifact = store.read_artifact("tests")?;
+        let control = TaskControl::default();
+        let progress = |_step: &'static str| {};
+        let base = store.storage_base()?;
+
+        let error = verify_saved_tests(&base, &store, &metadata, "tests", &control, &progress)
+            .await
+            .expect_err("persistent failure should still reproduce");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("The failed checks still reproduce."),
+            "{message}"
+        );
+        assert!(message.contains("persistent-failure"), "{message}");
+
+        let after = store.read_metadata()?;
+        assert_eq!(
+            serde_json::to_value(&before)?,
+            serde_json::to_value(&after)?,
+            "persistent failure must not stage or publish a rework"
+        );
+        assert_eq!(after.step_executions.len(), before.step_executions.len());
+        assert_eq!(store.read_artifact("tests")?, before_artifact);
+        assert!(!store.root().join("history").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_saved_tests_transient_failure_leaves_checkpoint_unchanged() -> Result<()> {
+        let (_temp, _target, store, metadata) =
+            blocked_tests_store(test_shell_command("transient-pass", 0))?;
+        let before = store.read_metadata()?;
+        let before_artifact = store.read_artifact("tests")?;
+        let control = TaskControl::default();
+        let progress = |_step: &'static str| {};
+        let base = store.storage_base()?;
+
+        let summary =
+            verify_saved_tests(&base, &store, &metadata, "tests", &control, &progress).await?;
+        assert!(
+            summary.contains(
+                "The previously failed checks passed without edits. The original Tests checkpoint still requires your decision."
+            ),
+            "{summary}"
+        );
+        assert!(summary.contains("Passed"), "{summary}");
+
+        let after = store.read_metadata()?;
+        assert_eq!(
+            serde_json::to_value(&before)?,
+            serde_json::to_value(&after)?,
+            "transient failure must leave the saved checkpoint unchanged"
+        );
+        assert_eq!(after.step_executions.len(), before.step_executions.len());
+        assert_eq!(store.read_artifact("tests")?, before_artifact);
+        assert!(!store.root().join("history").exists());
         Ok(())
     }
 }

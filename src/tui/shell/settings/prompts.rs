@@ -55,13 +55,12 @@ const TASK_LIFECYCLE_PROMPT_ORDER: &[&str] = &[
     "callsite.task.plan_revision",
     "callsite.task.question_answers",
     "callsite.task.implementation_retry",
-    "callsite.task.mutating_no_diff_retry",
     "callsite.task.tests_rework",
     "callsite.task.review_rework",
     "callsite.task.retry_feedback",
 ];
 
-const CONTEXT_PROMPT_ORDER: &[&str] = &["context.remote_tracker", "context.required_artifacts"];
+const CONTEXT_PROMPT_ORDER: &[&str] = &["context.remote_tracker"];
 
 const TRANSPORT_PROMPT_ORDER: &[&str] = &[
     "transport.skill",
@@ -2935,6 +2934,132 @@ mod tests {
         let text = render_prompt_settings_text(&mut app, 72, 18, 1, 1);
         assert!(text.contains("Shared (1)"));
         assert!(!text.contains("Workflows ("));
+    }
+
+    #[test]
+    fn prompt_settings_omit_retired_prompts_and_surface_their_overrides_as_orphaned() {
+        use crate::prompt_catalog::{
+            PROMPT_OVERRIDES_VERSION, PromptOverride, PromptOverridesFile,
+        };
+
+        let (_temp, root) = temp_git_repo();
+        let retired = [
+            "context.required_artifacts",
+            "callsite.task.mutating_no_diff_retry",
+            "tui.task.repair",
+        ];
+
+        let mut default_app = TuiApp::new(root.clone()).unwrap();
+        default_app.open_prompt_settings();
+        assert!(
+            default_app.error_message.is_none(),
+            "{:?}",
+            default_app.error_message
+        );
+        let default_presentation = default_app.prompt_presentation();
+        let context = default_presentation
+            .groups
+            .iter()
+            .find(|group| group.category == "Context")
+            .expect("Context group");
+        assert_eq!(
+            context
+                .entries
+                .iter()
+                .map(|(id, _)| id.persisted_id())
+                .collect::<Vec<_>>(),
+            ["context.remote_tracker"]
+        );
+        let tui = default_presentation
+            .groups
+            .iter()
+            .find(|group| group.category == "TUI")
+            .expect("TUI group");
+        assert!(
+            tui.entries
+                .iter()
+                .any(|(id, _)| id.persisted_id() == "tui.task.why"),
+            "TUI should expose tui.task.why"
+        );
+        assert!(
+            default_presentation
+                .groups
+                .iter()
+                .all(|group| group.category != "Orphaned"),
+            "default catalog should have no Orphaned group"
+        );
+        for id in retired {
+            assert!(
+                default_presentation.groups.iter().all(|group| {
+                    group
+                        .entries
+                        .iter()
+                        .all(|(row_id, _)| row_id.persisted_id() != id)
+                }),
+                "{id} must not appear in default Prompt Settings"
+            );
+        }
+
+        let path = PromptCatalog::load_for_target(&root).unwrap().path();
+        let overrides = retired
+            .iter()
+            .map(|id| {
+                (
+                    (*id).to_owned(),
+                    PromptOverride {
+                        template: format!("retired override for {id}"),
+                        base_hash: "retired-default".to_owned(),
+                        acknowledged_warnings: Vec::new(),
+                    },
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        crate::artifacts::write_json(
+            &path,
+            &PromptOverridesFile {
+                version: PROMPT_OVERRIDES_VERSION,
+                overrides,
+            },
+        )
+        .unwrap();
+        let raw_before: serde_json::Value = crate::artifacts::read_json(&path).unwrap();
+
+        let mut app = TuiApp::new(root).unwrap();
+        app.open_prompt_settings();
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+
+        let presentation = app.prompt_presentation();
+        for id in retired {
+            assert!(
+                presentation.groups.iter().all(|group| {
+                    group.category == "Orphaned"
+                        || group
+                            .entries
+                            .iter()
+                            .all(|(row_id, _)| row_id.persisted_id() != id)
+                }),
+                "{id} must not appear as an active prompt"
+            );
+        }
+        let orphaned = presentation
+            .groups
+            .iter()
+            .find(|group| group.category == "Orphaned")
+            .expect("Orphaned group");
+        for id in retired {
+            assert!(
+                orphaned.entries.iter().any(|(row_id, entry)| {
+                    row_id == &PromptFamilyRowId::Orphan(id.to_owned())
+                        && entry.status == PromptEntryStatus::Orphaned
+                }),
+                "{id} should appear under Orphaned"
+            );
+        }
+        let raw_after: serde_json::Value = crate::artifacts::read_json(&path).unwrap();
+        assert_eq!(
+            raw_after, raw_before,
+            "opening settings must not rewrite prompts.json"
+        );
     }
 
     #[test]

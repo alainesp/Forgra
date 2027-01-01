@@ -538,3 +538,63 @@ fn workflow_implement_retry_context_uses_stored_failure_retry_note() {
     .unwrap();
     assert_eq!(fresh, "approved plan");
 }
+
+#[test]
+fn mutating_no_diff_retry_uses_invalid_json_retry_for_all_workflows() {
+    for workflow_id in ["plan_implement_review", "ask"] {
+        let (_temp, target) = temp_git_repo();
+        let catalog = PromptCatalog::load_for_target(&target).unwrap();
+        let snapshot = catalog.snapshot_for_workflow(workflow_id);
+        assert!(
+            !snapshot
+                .templates
+                .contains_key("callsite.task.mutating_no_diff_retry"),
+            "{workflow_id}"
+        );
+        assert!(
+            snapshot
+                .templates
+                .contains_key("callsite.task.invalid_json_retry"),
+            "{workflow_id}"
+        );
+        let mut metadata = TaskMetadata::new(
+            workflow_id,
+            target.clone(),
+            Some(workflow_input(&target, "test")),
+            TaskKind::Workflow,
+            1,
+        );
+        metadata.prompt_snapshot = Some(Box::new(snapshot));
+        let store = ArtifactStore::create(&target, &metadata).unwrap();
+        let error =
+            anyhow!("mutating step 'implement' completed without producing any worktree changes");
+
+        let rendered = retry_prompt_for_invalid_output(
+            &store,
+            "original prompt",
+            StepArtifactFormat::Json,
+            &error,
+            "{\"rejected\":true}".to_owned(),
+        )
+        .unwrap();
+
+        assert!(
+            rendered.contains("original prompt"),
+            "{workflow_id}: {rendered}"
+        );
+        assert!(
+            rendered.contains("completed without producing any worktree changes"),
+            "{workflow_id}: {rendered}"
+        );
+        assert!(
+            rendered.contains("{\"rejected\":true}"),
+            "{workflow_id}: {rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "Verify git status --short in this worktree. Correct changed_files to [] if no edits are needed, or complete the missing edits. Return only valid JSON."
+            ),
+            "{workflow_id}: {rendered}"
+        );
+    }
+}

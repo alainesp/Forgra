@@ -1,8 +1,8 @@
 use super::*;
 use crate::artifacts::BlockedWorktreeRecovery;
 
-// Run the normal Implement adapter and rework transition on a private artifact
-// store. Nothing in the original execution tree is a writable input.
+// Stage conflict resolution on a private artifact store. Nothing in the
+// original execution tree is a writable input.
 fn copy_execution(source: &Utf8Path, destination: &Utf8Path) -> Result<()> {
     ensure!(
         fs::symlink_metadata(source)?.file_type().is_dir(),
@@ -213,203 +213,6 @@ fn publish(
     source.sync_parent_subtask(next)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn attempt(
-    runner: &TaskRunner,
-    ask: &ArtifactStore,
-    source: &ArtifactStore,
-    original: &TaskMetadata,
-    repo: &GitRepo,
-    path: &Utf8Path,
-    settings: GraphExecutionSettings,
-    tests: &Step,
-    failed: &[Vec<String>],
-    checkout: &Checkout,
-    control: &TaskControl,
-    review: Reviewer<'_>,
-    progress: Progress<'_>,
-) -> Result<String> {
-    let token = &control.cancellation_token;
-    ensure!(
-        original.workflow_id == "plan_implement_review"
-            && original.kind == TaskKind::Workflow
-            && matches!(original.status, TaskStatus::Blocked | TaskStatus::Failed),
-        "Tests require manual recovery for this workflow."
-    );
-    let head = repo.head_sha()?;
-    let mut before = GitRepo::diff_binary_without_index_mutation(path)?;
-    let scope = GitRepo::patch_touched_paths_from_bytes(&before);
-    if GitRepo::head_sha_at(path)? != head {
-        GitRepo::reset_worktree_to(path, &head)?;
-        if !crate::git::is_blank_patch(&before) {
-            let (apply, _) =
-                GitRepo::replay_patch_at(path, &head, ReplayPatch::Bytes(&before), &scope)?;
-            ensure!(
-                apply.success,
-                "Saved Tests changes conflict with current HEAD."
-            );
-            validate_workflow_conflict_resolution(path, &head, &scope)?;
-        }
-        before = GitRepo::diff_binary_without_index_mutation(path)?;
-    }
-    let cwd = &mirrored_task_process_cwd(&repo.root, path, &original.target)?;
-    let (stage, mut m) = stage_task(ask, source, original)?;
-    stage.write_final_patch(&before)?;
-    let graph = m.runtime_graph().context("Missing runtime graph")?;
-    let feedback = PromptCatalog::load_from_owner(&source.storage_base()?)?.render(
-        "tui.task.repair",
-        None,
-        &PromptValues::new().with(
-            "source_prompt",
-            format!(
-                "The saved checks failed again. Changes outside {scope:?} require user review."
-            ),
-        ),
-    )?;
-    let result = prepare_task_test_rework(
-        &stage,
-        &mut m,
-        &graph,
-        TaskTestReworkRequest::ManualCheckpointRejection {
-            tests_step: &tests.id,
-            feedback: &feedback,
-        },
-    )?;
-    ensure!(
-        matches!(result, TaskTestReworkOutcome::Applied(_)),
-        "No Tests rework is available"
-    );
-    let graph = m.runtime_graph().context("Missing Rework graph")?;
-    let id = m.active_implementation().to_owned();
-    ensure!(
-        id != original.active_implementation(),
-        "Missing numbered Rework"
-    );
-    let mut step = graph.step(&id).context("Missing Rework step")?.clone();
-    step.retries.process_retries = 0;
-    step.retries.structured_repair_retries = 0;
-    let mut options = execution_options(settings, &m, cwd)?;
-    m.step_mut(&id)?.worktree = Some(path.to_owned());
-    stage.set_task_status(&mut m, TaskStatus::Running)?;
-    ensure!(!token.is_cancelled(), "Fix cancelled");
-    let disposition = runner
-        .execute_harness_step(
-            &step,
-            &graph,
-            &stage,
-            &mut m,
-            repo,
-            path,
-            cwd,
-            control,
-            &mut options,
-            &mut 0,
-        )
-        .await?;
-    let manual = matches!(disposition, StepDisposition::WaitingForUser);
-    ensure!(
-        matches!(
-            disposition,
-            StepDisposition::WaitingForUser | StepDisposition::Continue
-        ) && step_has_successful_artifact(&stage, &m, &step),
-        "Implement did not produce a verified result"
-    );
-    GitRepo::ensure_head_at(path, &head, "Fix implementation")?;
-    let reviewed = review_extra(path, &scope, &step, review, token).await?;
-    progress("Verifying");
-    let guard = ReadOnlyWorktreeGuard::capture(path)?;
-    ensure!(guard.baseline_patch != before, "Implement made no changes");
-    let artifact = stage.read_artifact(&id)?;
-    let summary = artifact["summary"]
-        .as_str()
-        .context("Missing repair summary")?;
-    let paths = GitRepo::patch_touched_paths_from_bytes(&guard.baseline_patch);
-    let changes = format!("{id}. {summary}\n\nChanged paths: {paths:?}");
-    let result = run_test_commands(
-        cwd,
-        failed,
-        token,
-        &options.project_environment,
-        TestRunOptions::workflow(step_timeout_or_default(tests)),
-        |_| Ok(()),
-    )
-    .await
-    .with_context(|| format!("Verification failed for {changes}"))?;
-    ensure!(
-        result.passed
-            && guard
-                .detect_warning("Fix verification", &tests.id, 1)?
-                .is_none(),
-        "Repair failed verification. The saved checkout was preserved.\n\nAttempted {changes}\n\n{}",
-        checks_summary(&result)
-    );
-    GitRepo::ensure_head_at(path, &head, "Fix verification")?;
-    ensure!(
-        GitRepo::extra_changes(path, &scope)?.map(|change| change.digest) == reviewed,
-        "Repair changed during verification."
-    );
-    let temp = tempfile::Builder::new()
-        .prefix("blocked-worktree-")
-        .tempdir_in(source.root())?;
-    let next = utf8_path_buf(temp.path().to_owned(), "verified repair")?;
-    ensure!(
-        crate::git::recovery::capture_files(path, &next)?.trim() == head,
-        "Repair HEAD changed during capture"
-    );
-    let mut recovery = checkout.saved.clone();
-    recovery.folder = next.join("files");
-    recovery.steps.push(id.clone());
-    if manual {
-        (_, m) = mark_checkpoint_dismissed(ask.root(), m.id, &id, CheckpointSource::Command)?;
-        m.set_status(TaskStatus::Blocked);
-        ensure!(
-            matches!(
-                actionable_blocked_task_recovery(&stage, &m),
-                Some(ActionableBlockedTaskRecovery::Checkpoint { .. })
-            ),
-            "Cannot reopen implementation approval"
-        );
-    } else {
-        m.set_status(TaskStatus::Stopped);
-    }
-    m.worktree_recovery = Some(recovery);
-    m.step_mut(&id)?.worktree = None;
-    ensure!(
-        m.step_executions.len() == original.step_executions.len() + 1,
-        "Unexpected additional executions"
-    );
-    let patch = if m.no_change().is_some() && !stage.final_patch_path().try_exists()? {
-        Vec::new()
-    } else {
-        fs::read(stage.final_patch_path())?
-    };
-    ensure!(
-        patch == guard.baseline_patch,
-        "The verified repair changed."
-    );
-    let record = stage
-        .latest_test_rework(&id)?
-        .context("Missing Tests history")?;
-    let history = stage.test_rework_path(record.index)?;
-    let history = history.strip_prefix(stage.root())?.to_owned();
-    let report = format!("Verified {changes}\n\n{}", checks_summary(&result));
-    m.parent_subtask.clone_from(&original.parent_subtask);
-    let _verified = temp.keep();
-    publish(
-        source,
-        &stage,
-        original,
-        &m,
-        repo,
-        &head,
-        token,
-        Some(&patch),
-        Some(history),
-        || checkout.validate(original),
-    )?;
-    Ok(report)
-}
-
 fn stage_task(
     ask: &ArtifactStore,
     source: &ArtifactStore,
@@ -542,7 +345,7 @@ fn replay_input(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::task_runner) async fn resolve(
+pub(super) async fn resolve(
     runner: &TaskRunner,
     ask: &ArtifactStore,
     source: &ArtifactStore,

@@ -2405,11 +2405,82 @@ fn run_fake_gh() {
         .collect::<Vec<_>>()
         .join(",");
     let prompt_disabled = env::var("GH_PROMPT_DISABLED").is_ok_and(|value| value == "1");
+    let cwd = env::current_dir()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_default();
+    let body_file = args
+        .iter()
+        .position(|arg| arg == "--body-file")
+        .and_then(|index| args.get(index + 1));
+    let body_file_contents = body_file.map(|value| {
+        let path = Path::new(value);
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            Path::new(&cwd).join(path)
+        };
+        std::fs::read_to_string(&resolved).unwrap_or_default()
+    });
+    let mut attach_records: Vec<String> = Vec::new();
+    let mut attach_index = 0usize;
+    while attach_index < args.len() {
+        if args[attach_index] == "--attach" {
+            if let Some(value) = args.get(attach_index + 1) {
+                let file_part = value.split('#').next().unwrap_or(value);
+                let resolved = {
+                    let path = Path::new(file_part);
+                    if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        Path::new(&cwd).join(path)
+                    }
+                };
+                let filename = resolved
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file_part.to_owned());
+                let (exists, size, magic) = match std::fs::read(&resolved) {
+                    Ok(bytes) => {
+                        let magic = bytes
+                            .iter()
+                            .take(8)
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>();
+                        (true, format!("{}", bytes.len()), magic)
+                    }
+                    Err(_) => (false, "null".to_owned(), String::new()),
+                };
+                attach_records.push(format!(
+                    "{{\"path\":{},\"filename\":{},\"exists\":{},\"size\":{},\"magic\":\"{}\"}}",
+                    json_string(file_part),
+                    json_string(&filename),
+                    exists,
+                    size,
+                    magic
+                ));
+            }
+            attach_index += 1;
+        }
+        attach_index += 1;
+    }
+    attach_records.sort();
+    let attachments_json = attach_records.join(",");
+    let body_file_json = body_file
+        .map(|value| json_string(value))
+        .unwrap_or_else(|| "null".to_owned());
+    let body_contents_json = body_file_contents
+        .as_ref()
+        .map(|contents| json_string(contents))
+        .unwrap_or_else(|| "null".to_owned());
     let line = format!(
-        "{{\"args\":[{}],\"stdin\":{},\"gh_prompt_disabled\":{}}}\n",
+        "{{\"args\":[{}],\"stdin\":{},\"gh_prompt_disabled\":{},\"cwd\":{},\"body_file\":{},\"body_file_contents\":{},\"attachments\":[{}]}}\n",
         args_json,
         json_string(&stdin_text),
-        prompt_disabled
+        prompt_disabled,
+        json_string(&cwd),
+        body_file_json,
+        body_contents_json,
+        attachments_json
     );
     let mut requests = OpenOptions::new()
         .create(true)

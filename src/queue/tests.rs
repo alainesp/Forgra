@@ -21,7 +21,8 @@ use serde_json::json;
 use crate::connectors::{TrackerProvider, load_connector_state};
 use crate::github::{
     CreateGitHubIssueRequest, CreateGitHubPullRequestRequest, GitHubApi, GitHubIssue,
-    GitHubIssueComment, GitHubPullRequest, GitHubRepo, GitHubRepository,
+    GitHubIssueComment, GitHubPullRequest, GitHubPullRequestAttachmentOutcome,
+    GitHubPullRequestWithAttachmentsRequest, GitHubRepo, GitHubRepository,
 };
 use crate::harness_adapters::{FakeAction, FakeHarnessAdapter};
 use crate::test_support::{commit_all, dead_test_pid, temp_git_repo, temp_utf8_dir};
@@ -52,6 +53,32 @@ struct ReusingGitHubApiForQueue {
     issue_comments: Mutex<Vec<(GitHubRepo, u64, String)>>,
     close_issue_error: Option<String>,
     create_issue_comment_error: Option<String>,
+    live_bodies: Mutex<BTreeMap<u64, String>>,
+    attach_requests: Mutex<Vec<GitHubPullRequestWithAttachmentsRequest>>,
+    attach_error: Option<String>,
+    partial_attachment_failure: bool,
+    disconnect_after_create: bool,
+}
+
+fn queue_rewritten_attach_body(
+    body: &str,
+    attachments: &[crate::github::GitHubPullRequestAttachment],
+    partial: bool,
+) -> String {
+    let mut rewritten = body.to_owned();
+    for (index, attachment) in attachments.iter().enumerate() {
+        if partial && index > 0 {
+            continue;
+        }
+        rewritten = rewritten.replace(
+            &format!("](./{})", attachment.filename),
+            &format!(
+                "](https://github.com/user-attachments/assets/{})",
+                attachment.filename
+            ),
+        );
+    }
+    rewritten
 }
 
 impl GitHubApi for ReusingGitHubApiForQueue {
@@ -102,6 +129,10 @@ impl GitHubApi for ReusingGitHubApiForQueue {
             .lock()
             .expect("fake PR body lock")
             .push(request.body.clone());
+        self.live_bodies
+            .lock()
+            .expect("fake live body lock")
+            .insert(pr.number, request.body.clone());
         self.pulls
             .lock()
             .expect("fake PR lock")
@@ -120,6 +151,10 @@ impl GitHubApi for ReusingGitHubApiForQueue {
             .lock()
             .expect("fake PR body lock")
             .push(request.body.clone());
+        self.live_bodies
+            .lock()
+            .expect("fake live body lock")
+            .insert(number, request.body.clone());
         let pr = GitHubPullRequest {
             number,
             html_url: format!("https://github.com/owner/repo/pull/{number}"),
@@ -129,6 +164,115 @@ impl GitHubApi for ReusingGitHubApiForQueue {
             .expect("fake PR lock")
             .insert(request.head.clone(), pr.clone());
         Ok(pr)
+    }
+
+    fn get_pull_request_body(&self, _repo: &GitHubRepo, number: u64) -> Result<Option<String>> {
+        Ok(self
+            .live_bodies
+            .lock()
+            .expect("fake live body lock")
+            .get(&number)
+            .cloned())
+    }
+
+    fn create_pull_request_with_attachments(
+        &self,
+        _repo: &GitHubRepo,
+        request: &GitHubPullRequestWithAttachmentsRequest,
+    ) -> Result<GitHubPullRequestAttachmentOutcome> {
+        self.attach_requests
+            .lock()
+            .expect("fake attach lock")
+            .push(request.clone());
+        if self.disconnect_after_create {
+            let number = self.creates.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            let pr = GitHubPullRequest {
+                number,
+                html_url: format!("https://github.com/owner/repo/pull/{number}"),
+            };
+            self.live_bodies
+                .lock()
+                .expect("fake live body lock")
+                .insert(
+                    number,
+                    queue_rewritten_attach_body(&request.body, &request.attachments, false),
+                );
+            self.pulls
+                .lock()
+                .expect("fake PR lock")
+                .insert(request.head.clone(), pr);
+            bail!("simulated disconnect after PR creation");
+        }
+        if let Some(error) = &self.attach_error {
+            bail!("{error}");
+        }
+        let number = self.creates.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+        let pr = GitHubPullRequest {
+            number,
+            html_url: format!("https://github.com/owner/repo/pull/{number}"),
+        };
+        self.live_bodies
+            .lock()
+            .expect("fake live body lock")
+            .insert(
+                number,
+                queue_rewritten_attach_body(
+                    &request.body,
+                    &request.attachments,
+                    self.partial_attachment_failure,
+                ),
+            );
+        self.pulls
+            .lock()
+            .expect("fake PR lock")
+            .insert(request.head.clone(), pr.clone());
+        Ok(GitHubPullRequestAttachmentOutcome {
+            pr,
+            partial_attachment_warning: self.partial_attachment_failure.then(|| {
+                "simulated partial attachment failure GITHUB_TOKEN=supersecretattach".to_owned()
+            }),
+        })
+    }
+
+    fn update_pull_request_with_attachments(
+        &self,
+        _repo: &GitHubRepo,
+        number: u64,
+        request: &GitHubPullRequestWithAttachmentsRequest,
+    ) -> Result<GitHubPullRequestAttachmentOutcome> {
+        self.attach_requests
+            .lock()
+            .expect("fake attach lock")
+            .push(request.clone());
+        if let Some(error) = &self.attach_error {
+            bail!("{error}");
+        }
+        self.updates.fetch_add(1, Ordering::SeqCst);
+        self.live_bodies
+            .lock()
+            .expect("fake live body lock")
+            .insert(
+                number,
+                queue_rewritten_attach_body(
+                    &request.body,
+                    &request.attachments,
+                    self.partial_attachment_failure,
+                ),
+            );
+        let pr = GitHubPullRequest {
+            number,
+            html_url: format!("https://github.com/owner/repo/pull/{number}"),
+        };
+        self.pulls
+            .lock()
+            .expect("fake PR lock")
+            .insert(request.head.clone(), pr.clone());
+        Ok(GitHubPullRequestAttachmentOutcome {
+            pr,
+            partial_attachment_warning: self.partial_attachment_failure.then(|| {
+                "simulated partial attachment failure GITHUB_TOKEN=supersecretattach".to_owned()
+            }),
+        })
     }
 
     fn close_issue(&self, repo: &GitHubRepo, issue_number: u64) -> Result<GitHubIssue> {

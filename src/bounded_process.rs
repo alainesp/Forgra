@@ -18,6 +18,7 @@ pub(crate) const VSDEVCMD_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const REMOTE_GIT_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const GITHUB_CLI_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const GITHUB_CLI_ATTACH_TIMEOUT: Duration = Duration::from_secs(300);
 const KILLED_BLOCKING_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const KILLED_PROCESS_GROUP_EXIT_TIMEOUT: Duration = Duration::from_secs(2);

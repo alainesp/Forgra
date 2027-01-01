@@ -1,4 +1,5 @@
 use super::*;
+use crate::github::create_or_update_pull_request;
 
 #[test]
 fn queue_item_json_uses_task_delivery_and_rejects_legacy_kinds() {
@@ -598,6 +599,7 @@ fn task_pr_reuses_branch_without_leaving_it_checked_out_in_pool() {
             base_branch: "main".to_owned(),
             title: "Apply first PR".to_owned(),
             body: "first body".to_owned(),
+            attachments: None,
         },
     )
     .unwrap();
@@ -612,6 +614,7 @@ fn task_pr_reuses_branch_without_leaving_it_checked_out_in_pool() {
             base_branch: "main".to_owned(),
             title: "Apply second PR".to_owned(),
             body: "second body".to_owned(),
+            attachments: None,
         },
     )
     .unwrap();

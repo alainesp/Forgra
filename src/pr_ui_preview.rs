@@ -1,28 +1,30 @@
-//! GitHub PR UI-preview hosting and Markdown rendering.
+//! GitHub PR UI-preview Markdown rendering and `gh --attach` staging.
 //!
-//! Preview images are published to the dedicated append-only orphan
-//! branch `forgra-ui-previews` on `origin` via git plumbing (temporary
-//! index, `hash-object`/`update-index`/`write-tree`/`commit-tree`,
-//! fast-forward push with race retry — never a force-push), and embedded
-//! in the PR body as immutable `blob/<assets-commit-sha>/...?raw=true`
-//! URLs so neither the PR branch nor the target branch carries them.
+//! The `## UI Preview` section lives in the PR description body between
+//! the commit-message body and the `Forgra task:`/`Tracker:`/`Closes #`
+//! footer. Attachable images are staged as local `./<digest>.<ext>`
+//! files for `gh pr create --attach` / `gh pr edit --attach`, which
+//! upload them to GitHub's asset CDN and rewrite the inline Markdown
+//! references in place. A text-only fallback body is always available
+//! for `gh api` publication when attachment upload is unavailable.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Cursor;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use uuid::Uuid;
 
 use crate::connectors::{TrackerItemSource, tracker_pr_body_with_github_closing_issue};
-use crate::git::{GitCommandOutput, run_git_raw_with_env_at};
-use crate::github::GitHubRepo;
+use crate::github::{GitHubPullRequestAttachments, GitHubRepo};
 use crate::hashing::sha256_hex;
-use crate::log_redaction::redact_transcript_text;
 use crate::ui_preview_store::{UiPreviewImageSlot, UiPreviewRecord};
 
-pub const UI_PREVIEW_ASSETS_BRANCH: &str = "forgra-ui-previews";
+pub type StagedPrAttachment = crate::github::GitHubPullRequestAttachment;
+
 pub const GITHUB_PR_BODY_MAX_CHARS: usize = 65_536;
-const MAX_ASSET_PUSH_RETRIES: usize = 3;
+pub const MAX_GH_PR_ATTACHMENTS: usize = 50;
+pub const URL_EXPANSION_HEADROOM_PER_IMAGE: usize = 160;
 
 fn encode_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
@@ -54,261 +56,6 @@ fn github_blob_url(repo: &GitHubRepo, sha: &str, path: &str) -> String {
     )
 }
 
-fn run_git(
-    repo_root: &Utf8Path,
-    args: &[&str],
-    extra_env: &[(&str, &str)],
-) -> Result<GitCommandOutput> {
-    let mut env = vec![("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0")];
-    env.extend_from_slice(extra_env);
-    run_git_raw_with_env_at(repo_root, args, env)
-}
-
-fn git_checked(repo_root: &Utf8Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<String> {
-    let output = run_git(repo_root, args, extra_env)?;
-    ensure!(
-        output.success,
-        "git {} failed: {}",
-        args.join(" "),
-        redact_transcript_text(output.stderr.trim())
-    );
-    Ok(output.stdout.trim().to_owned())
-}
-
-struct TempGitRef {
-    repo_root: Utf8PathBuf,
-    ref_name: String,
-}
-
-impl Drop for TempGitRef {
-    fn drop(&mut self) {
-        let _ = run_git(&self.repo_root, &["update-ref", "-d", &self.ref_name], &[]);
-    }
-}
-
-struct TempDirGuard(std::path::PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Collect the unique available image assets across all changes,
-/// validating each file's presence, containment name, and digest.
-fn collect_assets<'a>(
-    record: &'a UiPreviewRecord,
-    images_dir: &Utf8Path,
-) -> Result<
-    Vec<(
-        &'a crate::ui_preview_store::UiPreviewImageAsset,
-        Utf8PathBuf,
-    )>,
-> {
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-    let mut assets = Vec::new();
-    for change in &record.changes {
-        for slot in [&change.before, &change.after] {
-            if let UiPreviewImageSlot::Available(asset) = slot {
-                if !seen.insert(asset.filename.as_str()) {
-                    continue;
-                }
-                ensure!(
-                    !asset.filename.contains('/')
-                        && !asset.filename.contains('\\')
-                        && asset.filename == format!("{}.{}", asset.digest, asset.extension),
-                    "invalid UI preview asset filename {:?}",
-                    asset.filename
-                );
-                let path = images_dir.join(&asset.filename);
-                ensure!(
-                    path.is_file(),
-                    "UI preview image {} is missing",
-                    asset.filename
-                );
-                let bytes =
-                    fs::read(&path).with_context(|| format!("reading UI preview image {path}"))?;
-                ensure!(
-                    sha256_hex(&bytes) == asset.digest,
-                    "UI preview image {} digest mismatch",
-                    asset.filename
-                );
-                assets.push((asset, path));
-            }
-        }
-    }
-    Ok(assets)
-}
-
-/// Publish all available preview images for `task_id` to
-/// `origin/forgra-ui-previews` as one append-only commit and return a
-/// `filename -> immutable blob URL` map. Returns an empty map without
-/// touching git when there are no available images. Never force-pushes;
-/// a non-fast-forward race refetches and retries up to
-/// `MAX_ASSET_PUSH_RETRIES` times.
-pub fn publish_ui_preview_assets(
-    repo_root: &Utf8Path,
-    github_repo: &GitHubRepo,
-    task_id: Uuid,
-    record: &UiPreviewRecord,
-    images_dir: &Utf8Path,
-) -> Result<BTreeMap<String, String>> {
-    publish_ui_preview_assets_inner(repo_root, github_repo, task_id, record, images_dir, |_| {})
-}
-
-fn publish_ui_preview_assets_inner<F>(
-    repo_root: &Utf8Path,
-    github_repo: &GitHubRepo,
-    task_id: Uuid,
-    record: &UiPreviewRecord,
-    images_dir: &Utf8Path,
-    mut before_push: F,
-) -> Result<BTreeMap<String, String>>
-where
-    F: FnMut(usize),
-{
-    let assets = collect_assets(record, images_dir)?;
-    if assets.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let task_dir = task_id.to_string();
-    let temp_ref = TempGitRef {
-        repo_root: repo_root.to_path_buf(),
-        ref_name: format!("refs/forgra/ui-preview-assets-{}", Uuid::new_v4()),
-    };
-    let remote_head = format!("refs/heads/{UI_PREVIEW_ASSETS_BRANCH}");
-    let mut last_error = String::new();
-    for attempt in 0..MAX_ASSET_PUSH_RETRIES {
-        // Probe origin first so transport/auth errors fail immediately rather
-        // than being mistaken for a missing branch (or reusing a stale ref).
-        let ls_remote = run_git(
-            repo_root,
-            &["ls-remote", "--heads", "origin", &remote_head],
-            &[],
-        )?;
-        if !ls_remote.success {
-            bail!(
-                "checking origin/{UI_PREVIEW_ASSETS_BRANCH} failed: {}",
-                redact_transcript_text(ls_remote.stderr.trim())
-            );
-        }
-        let parent_sha = if ls_remote.stdout.trim().is_empty() {
-            None
-        } else {
-            let fetch_spec = format!("+{remote_head}:{}", temp_ref.ref_name);
-            git_checked(
-                repo_root,
-                &["fetch", "--no-tags", "origin", &fetch_spec],
-                &[],
-            )?;
-            let verify_target = format!("{}^{{commit}}", temp_ref.ref_name);
-            Some(git_checked(
-                repo_root,
-                &["rev-parse", "--verify", &verify_target],
-                &[],
-            )?)
-        };
-        let assets_commit = build_assets_commit(
-            repo_root,
-            task_id,
-            &task_dir,
-            parent_sha.as_deref(),
-            &assets,
-        )?;
-        before_push(attempt);
-        let refspec = format!("{assets_commit}:{remote_head}");
-        let push = run_git(repo_root, &["push", "origin", &refspec], &[])?;
-        if push.success {
-            let mut urls = BTreeMap::new();
-            for (asset, _) in &assets {
-                let path = format!("{task_dir}/{}", asset.filename);
-                urls.insert(
-                    asset.filename.clone(),
-                    format!(
-                        "{}?raw=true",
-                        github_blob_url(github_repo, &assets_commit, &path)
-                    ),
-                );
-            }
-            return Ok(urls);
-        }
-        last_error = redact_transcript_text(push.stderr.trim());
-        let raced = last_error.contains("[rejected]")
-            || last_error.contains("non-fast-forward")
-            || last_error.contains("fetch first")
-            || last_error.contains("already exists");
-        if !raced {
-            bail!("pushing UI preview assets failed: {last_error}");
-        }
-    }
-    bail!("pushing UI preview assets failed after {MAX_ASSET_PUSH_RETRIES} attempts: {last_error}")
-}
-
-fn build_assets_commit(
-    repo_root: &Utf8Path,
-    task_id: Uuid,
-    task_dir: &str,
-    parent_sha: Option<&str>,
-    assets: &[(&crate::ui_preview_store::UiPreviewImageAsset, Utf8PathBuf)],
-) -> Result<String> {
-    let temp_dir = TempDirGuard(
-        std::env::temp_dir().join(format!("forgra-ui-preview-assets-{}", Uuid::new_v4())),
-    );
-    fs::create_dir_all(&temp_dir.0)
-        .with_context(|| format!("creating temp dir {}", temp_dir.0.display()))?;
-    let index = temp_dir.0.join("index").to_string_lossy().into_owned();
-    let index_env = [("GIT_INDEX_FILE", index.as_str())];
-    if let Some(parent) = parent_sha {
-        git_checked(repo_root, &["read-tree", parent], &index_env)?;
-        // Replace only this task's prior entries; earlier tasks stay.
-        let existing = git_checked(
-            repo_root,
-            &["ls-tree", "-r", "-z", "--name-only", parent, "--", task_dir],
-            &[],
-        )?;
-        for path in existing.split('\0').filter(|line| !line.is_empty()) {
-            git_checked(
-                repo_root,
-                &["update-index", "--force-remove", "--", path],
-                &index_env,
-            )?;
-        }
-    }
-    for (asset, path) in assets {
-        let blob = git_checked(repo_root, &["hash-object", "-w", "--", path.as_str()], &[])?;
-        let entry_path = format!("{task_dir}/{}", asset.filename);
-        git_checked(
-            repo_root,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                &format!("100644,{blob},{entry_path}"),
-            ],
-            &index_env,
-        )?;
-    }
-    let tree = git_checked(repo_root, &["write-tree"], &index_env)?;
-    let message = format!("Add Forgra UI preview assets for task {task_id}");
-    let mut args = vec!["commit-tree", &tree];
-    if let Some(parent) = parent_sha {
-        args.push("-p");
-        args.push(parent);
-    }
-    args.push("-m");
-    args.push(&message);
-    git_checked(
-        repo_root,
-        &args,
-        &[
-            ("GIT_AUTHOR_NAME", "Forgra"),
-            ("GIT_AUTHOR_EMAIL", "forgra@localhost"),
-            ("GIT_COMMITTER_NAME", "Forgra"),
-            ("GIT_COMMITTER_EMAIL", "forgra@localhost"),
-        ],
-    )
-}
-
 /// Sanitize untrusted model text for a Markdown table cell / `<sub>`:
 /// single line, pipes escaped, HTML escaped.
 fn sanitize_cell(text: &str) -> String {
@@ -329,7 +76,7 @@ fn sanitize_cell(text: &str) -> String {
 fn sanitize_alt(text: &str) -> String {
     text.chars()
         .map(|ch| match ch {
-            '\n' | '\r' | '[' | ']' | '\\' => ' ',
+            '\n' | '\r' | '[' | ']' | '\\' | '#' => ' ',
             '|' => '/',
             _ => ch,
         })
@@ -353,23 +100,86 @@ fn badge_sub(kind_label: &str, note: Option<&str>) -> String {
     }
 }
 
+fn attach_alt(side: &str, title: &str) -> String {
+    sanitize_alt(&format!("{side}: {title}"))
+}
+
+#[derive(Debug, Clone)]
+enum SlotDisposition {
+    Attachable { staged_filename: String },
+    Overflow,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+struct ClassifiedAsset {
+    source_path: Utf8PathBuf,
+    extension: String,
+}
+
+#[derive(Debug)]
+pub struct PreparedPrUiPreviewUpload {
+    pub body: String,
+    pub fallback_body: String,
+    pub attachments: Vec<StagedPrAttachment>,
+    pub warnings: Vec<String>,
+    staging_dir: Option<Utf8PathBuf>,
+}
+
+impl PreparedPrUiPreviewUpload {
+    pub fn working_dir(&self) -> Option<&Utf8Path> {
+        self.staging_dir.as_ref().map(|dir| dir.as_path())
+    }
+
+    pub fn github_attachments(&self) -> Option<GitHubPullRequestAttachments> {
+        if self.attachments.is_empty() {
+            return None;
+        }
+        self.working_dir().map(|dir| GitHubPullRequestAttachments {
+            working_dir: dir.to_path_buf(),
+            fallback_body: self.fallback_body.clone(),
+            files: self.attachments.clone(),
+        })
+    }
+}
+
+impl Drop for PreparedPrUiPreviewUpload {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.staging_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
 fn render_slot(
     slot: &UiPreviewImageSlot,
     side: &str,
     title: &str,
-    asset_urls: Option<&BTreeMap<String, String>>,
-    upload_failed: bool,
-) -> String {
+    dispositions: Option<&BTreeMap<String, SlotDisposition>>,
+    fallback: bool,
+) -> (String, usize) {
     match slot {
         UiPreviewImageSlot::Available(asset) => {
             let kind = asset.capture_kind.label();
             let badge = badge_sub(kind, asset.note.as_deref());
-            if upload_failed {
-                format!("_Image unavailable (upload failed)_{badge}")
-            } else if let Some(url) = asset_urls.and_then(|urls| urls.get(&asset.filename)) {
-                format!("![{side}: {}]({url}){badge}", sanitize_alt(title))
+            if fallback {
+                (format!("_Image unavailable (upload failed)_{badge}"), 0)
             } else {
-                format!("_Image unavailable (upload failed)_{badge}")
+                match dispositions.and_then(|map| map.get(&asset.filename)) {
+                    Some(SlotDisposition::Attachable { staged_filename }) => (
+                        format!(
+                            "![{}](./{}){badge}",
+                            attach_alt(side, title),
+                            staged_filename
+                        ),
+                        1,
+                    ),
+                    Some(SlotDisposition::Overflow) => (
+                        format!("_Image unavailable (PR attachment limit reached)_{badge}"),
+                        0,
+                    ),
+                    _ => (format!("_Image unavailable (upload failed)_{badge}"), 0),
+                }
             }
         }
         UiPreviewImageSlot::Unavailable {
@@ -383,10 +193,15 @@ fn render_slot(
             } else if let Some(note) = note.as_deref().filter(|n| !n.trim().is_empty()) {
                 text.push_str(&format!("<br><sub>{}</sub>", sanitize_cell(note)));
             }
-            text
+            (text, 0)
         }
-        UiPreviewImageSlot::NotApplicable => "_Not applicable_".to_owned(),
+        UiPreviewImageSlot::NotApplicable => ("_Not applicable_".to_owned(), 0),
     }
+}
+
+struct RenderedBlock {
+    text: String,
+    local_refs: usize,
 }
 
 fn render_change_block(
@@ -394,9 +209,9 @@ fn render_change_block(
     change: &crate::ui_preview_store::UiPreviewChangeRecord,
     github_repo: &GitHubRepo,
     pr_commit_sha: &str,
-    asset_urls: Option<&BTreeMap<String, String>>,
-    upload_failed: bool,
-) -> String {
+    dispositions: Option<&BTreeMap<String, SlotDisposition>>,
+    fallback: bool,
+) -> RenderedBlock {
     let mut block = format!("### {}. {}\n", index + 1, sanitize_heading(&change.title));
     let description = change.description.trim();
     if !description.is_empty() {
@@ -404,25 +219,25 @@ fn render_change_block(
     }
     let has_table = !matches!(change.before, UiPreviewImageSlot::NotApplicable)
         || !matches!(change.after, UiPreviewImageSlot::NotApplicable);
+    let mut local_refs = 0usize;
     if has_table {
+        let (before_cell, before_refs) = render_slot(
+            &change.before,
+            "Before",
+            &change.title,
+            dispositions,
+            fallback,
+        );
+        let (after_cell, after_refs) = render_slot(
+            &change.after,
+            "After",
+            &change.title,
+            dispositions,
+            fallback,
+        );
+        local_refs = before_refs + after_refs;
         block.push_str("\n| Before | After |\n| --- | --- |\n");
-        block.push_str(&format!(
-            "| {} | {} |\n",
-            render_slot(
-                &change.before,
-                "Before",
-                &change.title,
-                asset_urls,
-                upload_failed
-            ),
-            render_slot(
-                &change.after,
-                "After",
-                &change.title,
-                asset_urls,
-                upload_failed
-            )
-        ));
+        block.push_str(&format!("| {before_cell} | {after_cell} |\n"));
     }
     if !change.sources.is_empty() {
         let links: Vec<String> = change
@@ -449,7 +264,10 @@ fn render_change_block(
             .collect();
         block.push_str(&format!("\n**Sources:** {}\n", links.join(", ")));
     }
-    block.trim_end().to_owned()
+    RenderedBlock {
+        text: block.trim_end().to_owned(),
+        local_refs,
+    }
 }
 
 fn char_count(text: &str) -> usize {
@@ -460,54 +278,63 @@ fn take_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-/// Build the full PR body: commit-message body, a structured
-/// `## UI Preview` section (when the record has changes), and the
-/// `Forgra task:` / `Tracker:` / `Closes #` footer. The footer and
-/// commit body are never truncated; the preview section shrinks on a
-/// change boundary (or drops if no budget remains) to stay within
-/// GitHub's 65,536-character cap. `asset_urls = None` renders the
-/// text-only upload-failed fallback. When `stale_after_conflict` is
-/// set, includes a brief note that conflict resolution occurred after
-/// the preview was captured and refresh failed.
-#[allow(clippy::too_many_arguments)]
-pub fn format_pr_body_with_ui_preview(
+struct BodyParams<'a> {
     task_id: Uuid,
-    commit_body: Option<&str>,
-    source: Option<&TrackerItemSource>,
-    github_closing_issue: Option<&str>,
-    record: &UiPreviewRecord,
-    github_repo: &GitHubRepo,
-    pr_commit_sha: &str,
-    asset_urls: Option<&BTreeMap<String, String>>,
+    commit_body: Option<&'a str>,
+    source: Option<&'a TrackerItemSource>,
+    github_closing_issue: Option<&'a str>,
+    record: &'a UiPreviewRecord,
+    github_repo: &'a GitHubRepo,
+    pr_commit_sha: &'a str,
     stale_after_conflict: bool,
-) -> String {
+}
+
+struct RenderedBody {
+    body: String,
+    included_indexes: Vec<usize>,
+}
+
+/// Render the full PR body in either attach mode (local `./<file>`
+/// references) or text-only fallback mode. The preview section shrinks
+/// on a change boundary to stay within GitHub's 65,536-character cap;
+/// in attach mode each local reference reserves
+/// `URL_EXPANSION_HEADROOM_PER_IMAGE` extra characters for GitHub's
+/// rewritten CDN URL. The commit body and footer are never truncated.
+fn render_pr_body(
+    params: &BodyParams<'_>,
+    dispositions: Option<&BTreeMap<String, SlotDisposition>>,
+    fallback: bool,
+) -> RenderedBody {
+    let record = params.record;
     let base_body = || {
         tracker_pr_body_with_github_closing_issue(
-            task_id,
-            commit_body,
-            source,
-            github_closing_issue,
+            params.task_id,
+            params.commit_body,
+            params.source,
+            params.github_closing_issue,
         )
     };
     if record.changes.is_empty() {
-        return base_body();
+        return RenderedBody {
+            body: base_body(),
+            included_indexes: Vec::new(),
+        };
     }
-    let upload_failed = asset_urls.is_none();
     let has_available = record.changes.iter().any(|change| {
         matches!(change.before, UiPreviewImageSlot::Available(_))
             || matches!(change.after, UiPreviewImageSlot::Available(_))
     });
     let mut header = String::from("## UI Preview\n\n");
     header.push_str(record.summary.trim());
-    if stale_after_conflict {
+    if params.stale_after_conflict {
         header.push_str(
             "\n\n_Note: conflict resolution occurred after this preview was captured; refreshing the preview failed._",
         );
     }
-    if upload_failed && has_available {
+    if fallback && has_available {
         header.push_str("\n\n_Preview images could not be uploaded; showing change details only._");
     }
-    let blocks: Vec<String> = record
+    let blocks: Vec<RenderedBlock> = record
         .changes
         .iter()
         .enumerate()
@@ -515,21 +342,30 @@ pub fn format_pr_body_with_ui_preview(
             render_change_block(
                 index,
                 change,
-                github_repo,
-                pr_commit_sha,
-                asset_urls,
-                upload_failed,
+                params.github_repo,
+                params.pr_commit_sha,
+                dispositions,
+                fallback,
             )
         })
         .collect();
-    let commit_part = commit_body.map(str::trim).filter(|body| !body.is_empty());
-    let footer =
-        tracker_pr_body_with_github_closing_issue(task_id, None, source, github_closing_issue);
-    let assemble = |included: &[String], omitted: usize| -> String {
+    let commit_part = params
+        .commit_body
+        .map(str::trim)
+        .filter(|body| !body.is_empty());
+    let footer = tracker_pr_body_with_github_closing_issue(
+        params.task_id,
+        None,
+        params.source,
+        params.github_closing_issue,
+    );
+    let assemble = |included_count: usize, omitted: usize| -> (String, usize) {
         let mut section = header.clone();
-        for block in included {
+        let mut local_refs = 0usize;
+        for block in &blocks[..included_count] {
             section.push_str("\n\n");
-            section.push_str(block);
+            section.push_str(&block.text);
+            local_refs += block.local_refs;
         }
         if omitted > 0 {
             section.push_str(&format!(
@@ -542,28 +378,34 @@ pub fn format_pr_body_with_ui_preview(
         }
         parts.push(&section);
         parts.push(&footer);
-        parts.join("\n\n")
+        (parts.join("\n\n"), local_refs)
     };
-    let full = assemble(&blocks, 0);
-    if char_count(&full) <= GITHUB_PR_BODY_MAX_CHARS {
-        return full;
+    let effective_len = |text: &str, local_refs: usize| -> usize {
+        char_count(text) + local_refs * URL_EXPANSION_HEADROOM_PER_IMAGE
+    };
+    let (full, full_refs) = assemble(blocks.len(), 0);
+    if effective_len(&full, full_refs) <= GITHUB_PR_BODY_MAX_CHARS {
+        return RenderedBody {
+            body: full,
+            included_indexes: (0..blocks.len()).collect(),
+        };
     }
-    // Include as many whole change blocks as fit, then note the rest.
-    let mut included: Vec<String> = Vec::new();
-    for (index, block) in blocks.iter().enumerate() {
-        let mut candidate_blocks = included.clone();
-        candidate_blocks.push(block.clone());
-        let candidate = assemble(&candidate_blocks, blocks.len() - index - 1);
-        if char_count(&candidate) <= GITHUB_PR_BODY_MAX_CHARS {
-            included = candidate_blocks;
+    let mut included_count = 0usize;
+    for count in 1..blocks.len() {
+        let (candidate, refs) = assemble(count, blocks.len() - count);
+        if effective_len(&candidate, refs) <= GITHUB_PR_BODY_MAX_CHARS {
+            included_count = count;
         } else {
             break;
         }
     }
-    let omitted = blocks.len() - included.len();
-    let candidate = assemble(&included, omitted);
-    if char_count(&candidate) <= GITHUB_PR_BODY_MAX_CHARS {
-        return candidate;
+    let omitted = blocks.len() - included_count;
+    let (candidate, refs) = assemble(included_count, omitted);
+    if effective_len(&candidate, refs) <= GITHUB_PR_BODY_MAX_CHARS {
+        return RenderedBody {
+            body: candidate,
+            included_indexes: (0..included_count).collect(),
+        };
     }
     // Even the header alone overflows: reserve commit body + footer and
     // truncate the section itself (or drop it if no room remains), always
@@ -577,7 +419,10 @@ pub fn format_pr_body_with_ui_preview(
     );
     let min_section = char_count(&omitted_note);
     if reserved + min_section > GITHUB_PR_BODY_MAX_CHARS {
-        return base_body();
+        return RenderedBody {
+            body: base_body(),
+            included_indexes: Vec::new(),
+        };
     }
     let section = if reserved + min_section + 2 < GITHUB_PR_BODY_MAX_CHARS {
         let section_budget = GITHUB_PR_BODY_MAX_CHARS - reserved - min_section - 2;
@@ -591,20 +436,393 @@ pub fn format_pr_body_with_ui_preview(
     }
     parts.push(&section);
     parts.push(&footer);
-    parts.join("\n\n")
+    let body = parts.join("\n\n");
+    if char_count(&body) <= GITHUB_PR_BODY_MAX_CHARS {
+        RenderedBody {
+            body,
+            included_indexes: Vec::new(),
+        }
+    } else {
+        RenderedBody {
+            body: base_body(),
+            included_indexes: Vec::new(),
+        }
+    }
+}
+
+fn validate_asset(
+    asset: &crate::ui_preview_store::UiPreviewImageAsset,
+    images_dir: &Utf8Path,
+) -> Result<Utf8PathBuf> {
+    ensure!(
+        asset.digest.len() == 64
+            && asset.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && matches!(
+                asset.extension.as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+            )
+            && !asset.filename.contains('/')
+            && !asset.filename.contains('\\')
+            && asset.filename == format!("{}.{}", asset.digest, asset.extension),
+        "invalid UI preview asset filename {:?}",
+        asset.filename
+    );
+    let path = images_dir.join(&asset.filename);
+    ensure!(
+        path.is_file(),
+        "UI preview image {} is missing",
+        asset.filename
+    );
+    let bytes = fs::read(&path).with_context(|| format!("reading UI preview image {path}"))?;
+    ensure!(
+        sha256_hex(&bytes) == asset.digest,
+        "UI preview image {} digest mismatch",
+        asset.filename
+    );
+    Ok(path)
+}
+
+fn transcode_bmp_to_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Bmp)
+        .or_else(|_| image::load_from_memory(bytes))
+        .context("decoding BMP UI preview image")?;
+    let mut out = Vec::new();
+    image
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .context("encoding BMP UI preview image as PNG")?;
+    Ok(out)
+}
+
+struct SurvivingAttachment {
+    original_filename: String,
+    attachment: StagedPrAttachment,
+}
+
+fn stage_one_attachment(
+    staging_dir: &Utf8Path,
+    staged_filename: &str,
+    original_filename: &str,
+    sources: &BTreeMap<String, ClassifiedAsset>,
+) -> Result<()> {
+    let source = sources
+        .get(original_filename)
+        .with_context(|| format!("staged UI preview source {original_filename} is missing"))?;
+    let dest = staging_dir.join(staged_filename);
+    if source.extension == "bmp" {
+        let bytes = fs::read(&source.source_path)
+            .with_context(|| format!("reading UI preview image {}", source.source_path))?;
+        let png = transcode_bmp_to_png(&bytes)?;
+        fs::write(&dest, png).with_context(|| format!("writing staged UI preview image {dest}"))?;
+    } else {
+        fs::copy(&source.source_path, &dest)
+            .with_context(|| format!("copying UI preview image to {dest}"))?;
+    }
+    Ok(())
+}
+
+/// Prepare the PR body plus local staging for `gh --attach` publication.
+///
+/// Returns a `PreparedPrUiPreviewUpload` whose `body` references staged
+/// images as `./<filename>`, whose `fallback_body` is the text-only
+/// rendering for the `gh api` path, and whose staging directory (when
+/// attachments survive) holds the copied/transcoded images plus
+/// `body.md`. The staging directory is removed on drop.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_pr_ui_preview_upload(
+    repo_root: &Utf8Path,
+    task_id: Uuid,
+    commit_body: Option<&str>,
+    source: Option<&TrackerItemSource>,
+    github_closing_issue: Option<&str>,
+    record: &UiPreviewRecord,
+    images_dir: &Utf8Path,
+    github_repo: &GitHubRepo,
+    pr_commit_sha: &str,
+    stale_after_conflict: bool,
+) -> PreparedPrUiPreviewUpload {
+    let params = BodyParams {
+        task_id,
+        commit_body,
+        source,
+        github_closing_issue,
+        record,
+        github_repo,
+        pr_commit_sha,
+        stale_after_conflict,
+    };
+    if record.changes.is_empty() {
+        let body = tracker_pr_body_with_github_closing_issue(
+            task_id,
+            commit_body,
+            source,
+            github_closing_issue,
+        );
+        return PreparedPrUiPreviewUpload {
+            body: body.clone(),
+            fallback_body: body,
+            attachments: Vec::new(),
+            warnings: Vec::new(),
+            staging_dir: None,
+        };
+    }
+    let fallback_body = render_pr_body(&params, None, true).body;
+
+    // Classify every Available slot in change/slot order.
+    let mut warnings: Vec<String> = Vec::new();
+    let mut dispositions: BTreeMap<String, SlotDisposition> = BTreeMap::new();
+    let mut sources: BTreeMap<String, ClassifiedAsset> = BTreeMap::new();
+    let mut attachable_staged_names: BTreeSet<String> = BTreeSet::new();
+    let mut had_asset_failure = false;
+    for change in &record.changes {
+        for slot in [&change.before, &change.after] {
+            let UiPreviewImageSlot::Available(asset) = slot else {
+                continue;
+            };
+            if dispositions.contains_key(&asset.filename) {
+                continue;
+            }
+            match validate_asset(asset, images_dir) {
+                Ok(path) => {
+                    let staged_extension = if asset.extension == "bmp" {
+                        "png"
+                    } else {
+                        asset.extension.as_str()
+                    };
+                    let staged_filename = format!("{}.{staged_extension}", asset.digest);
+                    if attachable_staged_names.contains(&staged_filename)
+                        || attachable_staged_names.len() < MAX_GH_PR_ATTACHMENTS
+                    {
+                        attachable_staged_names.insert(staged_filename.clone());
+                        dispositions.insert(
+                            asset.filename.clone(),
+                            SlotDisposition::Attachable { staged_filename },
+                        );
+                        sources.insert(
+                            asset.filename.clone(),
+                            ClassifiedAsset {
+                                source_path: path,
+                                extension: asset.extension.clone(),
+                            },
+                        );
+                    } else {
+                        dispositions.insert(asset.filename.clone(), SlotDisposition::Overflow);
+                    }
+                }
+                Err(error) => {
+                    had_asset_failure = true;
+                    warnings.push(format!(
+                        "UI preview images could not be uploaded: {} ({error:#})",
+                        asset.filename
+                    ));
+                    dispositions.insert(asset.filename.clone(), SlotDisposition::Failed);
+                }
+            }
+        }
+    }
+
+    let mut staging_dir: Option<Utf8PathBuf> = None;
+    let mut staged_files: BTreeSet<String> = BTreeSet::new();
+    let mut staging_failed = false;
+    let mut final_body: Option<String> = None;
+    let mut attachments: Vec<StagedPrAttachment> = Vec::new();
+    let mut overflow_in_surviving: bool;
+    loop {
+        let rendered = render_pr_body(&params, Some(&dispositions), false);
+        let mut seen_staged: BTreeSet<String> = BTreeSet::new();
+        let mut surviving: Vec<SurvivingAttachment> = Vec::new();
+        let mut overflow = false;
+        for &index in &rendered.included_indexes {
+            let change = &record.changes[index];
+            for (slot, side) in [(&change.before, "Before"), (&change.after, "After")] {
+                let UiPreviewImageSlot::Available(asset) = slot else {
+                    continue;
+                };
+                match dispositions.get(&asset.filename) {
+                    Some(SlotDisposition::Attachable { staged_filename })
+                        if seen_staged.insert(staged_filename.clone()) =>
+                    {
+                        surviving.push(SurvivingAttachment {
+                            original_filename: asset.filename.clone(),
+                            attachment: StagedPrAttachment {
+                                filename: staged_filename.clone(),
+                                alt: attach_alt(side, &change.title),
+                            },
+                        });
+                    }
+                    Some(SlotDisposition::Overflow) => overflow = true,
+                    _ => {}
+                }
+            }
+        }
+        overflow_in_surviving = overflow;
+        if surviving.is_empty() {
+            if let Some(dir) = staging_dir.take() {
+                let _ = fs::remove_dir_all(dir);
+            }
+            final_body = Some(rendered.body);
+            break;
+        }
+        let dir = match staging_dir.as_ref() {
+            Some(dir) => dir.clone(),
+            None => {
+                let candidate = crate::artifacts::ui_previews_root(repo_root)
+                    .join(format!("pr-upload-{}", Uuid::new_v4()));
+                if let Err(error) = fs::create_dir_all(&candidate) {
+                    warnings.push(format!(
+                        "UI preview images could not be uploaded: failed to create staging directory ({error:#})"
+                    ));
+                    staging_failed = true;
+                    break;
+                }
+                staging_dir = Some(candidate.clone());
+                candidate
+            }
+        };
+        let mut any_failed = false;
+        for item in &surviving {
+            if staged_files.contains(&item.attachment.filename) {
+                continue;
+            }
+            match stage_one_attachment(
+                &dir,
+                &item.attachment.filename,
+                &item.original_filename,
+                &sources,
+            ) {
+                Ok(()) => {
+                    staged_files.insert(item.attachment.filename.clone());
+                }
+                Err(error) => {
+                    warnings.push(format!(
+                        "UI preview images could not be uploaded: {} ({error:#})",
+                        item.original_filename
+                    ));
+                    dispositions.insert(item.original_filename.clone(), SlotDisposition::Failed);
+                    had_asset_failure = true;
+                    any_failed = true;
+                }
+            }
+        }
+        if any_failed {
+            continue;
+        }
+        let surviving_names: BTreeSet<&str> = surviving
+            .iter()
+            .map(|item| item.attachment.filename.as_str())
+            .collect();
+        for stale in staged_files
+            .iter()
+            .filter(|name| !surviving_names.contains(name.as_str()))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            let _ = fs::remove_file(dir.join(&stale));
+            staged_files.remove(&stale);
+        }
+        if let Err(error) = fs::write(dir.join("body.md"), &rendered.body) {
+            warnings.push(format!(
+                "UI preview images could not be uploaded: failed to write PR body file ({error:#})"
+            ));
+            if let Some(dir) = staging_dir.take() {
+                let _ = fs::remove_dir_all(dir);
+            }
+            staging_failed = true;
+            break;
+        }
+        final_body = Some(rendered.body);
+        attachments = surviving.into_iter().map(|item| item.attachment).collect();
+        break;
+    }
+
+    if overflow_in_surviving && !attachments.is_empty() {
+        warnings.push(
+            "UI preview images exceed the 50-attachment GitHub PR limit; additional images were not attached"
+                .to_owned(),
+        );
+    }
+    let body = if attachments.is_empty() {
+        if let Some(dir) = staging_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+        if staging_failed || had_asset_failure {
+            fallback_body.clone()
+        } else {
+            final_body.unwrap_or_else(|| fallback_body.clone())
+        }
+    } else {
+        final_body.unwrap_or_else(|| fallback_body.clone())
+    };
+    PreparedPrUiPreviewUpload {
+        body,
+        fallback_body,
+        attachments,
+        warnings,
+        staging_dir,
+    }
+}
+
+/// Replace un-rewritten local `./<filename>` Markdown image references
+/// for the staged files with `_Image unavailable (upload failed)_`,
+/// leaving rewritten CDN URLs and trailing badges untouched. Returns
+/// the cleaned body only when at least one reference was replaced.
+pub fn replace_unrewritten_pr_preview_images(
+    live_body: &str,
+    staged_filenames: &[&str],
+) -> Option<String> {
+    if staged_filenames.is_empty() {
+        return None;
+    }
+    let staged: BTreeSet<&str> = staged_filenames.iter().copied().collect();
+    let mut out = String::with_capacity(live_body.len());
+    let mut rest = live_body;
+    let mut replaced = false;
+    loop {
+        let Some(start) = rest.find("![") else {
+            out.push_str(rest);
+            break;
+        };
+        let after_open = &rest[start + 2..];
+        let Some(alt_end) = after_open.find(']') else {
+            out.push_str(rest);
+            break;
+        };
+        let alt = &after_open[..alt_end];
+        if alt.contains(['\n', '\r']) || !after_open[alt_end..].starts_with("](") {
+            out.push_str(&rest[..start + 2]);
+            rest = &rest[start + 2..];
+            continue;
+        }
+        let after_paren = &after_open[alt_end + 2..];
+        let Some(target_end) = after_paren.find(')') else {
+            out.push_str(rest);
+            break;
+        };
+        let target = &after_paren[..target_end];
+        let candidate = target.trim();
+        let candidate = candidate.strip_prefix("./").unwrap_or(candidate);
+        let candidate = candidate.split_whitespace().next().unwrap_or(candidate);
+        if !target.contains(['\n', '\r']) && staged.contains(candidate) {
+            out.push_str(&rest[..start]);
+            out.push_str("_Image unavailable (upload failed)_");
+            replaced = true;
+            rest = &after_paren[target_end + 1..];
+        } else {
+            out.push_str(&rest[..start + 2]);
+            rest = &rest[start + 2..];
+        }
+    }
+    replaced.then_some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connectors::TrackerItemSource;
     use crate::test_support::temp_utf8_dir;
     use crate::ui_preview_store::{
         UiPreviewChangeRecord, UiPreviewImageAsset, UiPreviewUsageSummary,
     };
     use crate::ui_preview_types::{UiCaptureKind, UiChangeSource};
     use crate::workflows::types::HarnessKind;
-    use std::process::Command;
 
     fn repo() -> GitHubRepo {
         GitHubRepo {
@@ -613,11 +831,16 @@ mod tests {
         }
     }
 
-    fn asset(digest: &str, kind: UiCaptureKind, note: Option<&str>) -> UiPreviewImageSlot {
+    fn asset(
+        digest: &str,
+        extension: &str,
+        kind: UiCaptureKind,
+        note: Option<&str>,
+    ) -> UiPreviewImageSlot {
         UiPreviewImageSlot::Available(UiPreviewImageAsset {
-            filename: format!("{digest}.png"),
+            filename: format!("{digest}.{extension}"),
             digest: digest.to_owned(),
-            extension: "png".into(),
+            extension: extension.into(),
             width: 10,
             height: 10,
             size: 1,
@@ -628,8 +851,8 @@ mod tests {
         })
     }
 
-    fn digest_of(seed: &str) -> String {
-        sha256_hex(seed.as_bytes())
+    fn png_asset(digest: &str, kind: UiCaptureKind, note: Option<&str>) -> UiPreviewImageSlot {
+        asset(digest, "png", kind, note)
     }
 
     fn record(changes: Vec<UiPreviewChangeRecord>, summary: &str) -> UiPreviewRecord {
@@ -666,21 +889,49 @@ mod tests {
         }
     }
 
-    fn source() -> Option<TrackerItemSource> {
-        // Build via serde to avoid coupling to every field.
-        serde_json::from_value(serde_json::json!({
-            "provider": "github",
-            "remote_key": "owner/repo#7",
-            "remote_id": "7",
-            "url": "https://example.invalid/issues/7"
-        }))
-        .ok()
+    fn write_image(images: &Utf8Path, bytes: &[u8], extension: &str) -> String {
+        let digest = sha256_hex(bytes);
+        fs::create_dir_all(images).unwrap();
+        fs::write(images.join(format!("{digest}.{extension}")), bytes).unwrap();
+        digest
+    }
+
+    fn png_bytes(rgb: [u8; 3]) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    fn prepare(
+        root: &Utf8Path,
+        images: &Utf8Path,
+        task_id: Uuid,
+        record: &UiPreviewRecord,
+        stale: bool,
+    ) -> PreparedPrUiPreviewUpload {
+        prepare_pr_ui_preview_upload(
+            root,
+            task_id,
+            Some("Commit subject body"),
+            None,
+            Some("7"),
+            record,
+            images,
+            &repo(),
+            "deadbeefcafe",
+            stale,
+        )
     }
 
     #[test]
-    fn formats_badges_sources_and_footer_between_body_and_footer() {
-        let before_digest = digest_of("before");
-        let after_digest = digest_of("after");
+    fn formats_local_links_badges_sources_and_footer() {
+        let (_temp, root) = temp_utf8_dir();
+        let images = root.join("images");
+        let before_digest = write_image(&images, &png_bytes([1, 1, 1]), "png");
+        let after_digest = write_image(&images, &png_bytes([2, 2, 2]), "png");
         let change = UiPreviewChangeRecord {
             title: "New | button".into(),
             description: "Adds a button.".into(),
@@ -689,12 +940,12 @@ mod tests {
                 start_line: 10,
                 end_line: Some(25),
             }],
-            before: asset(
+            before: png_asset(
                 &before_digest,
                 UiCaptureKind::Screenshot,
                 Some("1280 <wide>"),
             ),
-            after: asset(&after_digest, UiCaptureKind::Mockup, None),
+            after: png_asset(&after_digest, UiCaptureKind::Mockup, None),
         };
         let second = UiPreviewChangeRecord {
             title: "Removed panel".into(),
@@ -708,27 +959,9 @@ mod tests {
             after: UiPreviewImageSlot::NotApplicable,
         };
         let rec = record(vec![change, second], "Two visual changes.");
-        let mut urls = BTreeMap::new();
-        urls.insert(
-            format!("{before_digest}.png"),
-            "https://github.com/owner/repo/blob/abc123/task/before.png?raw=true".to_owned(),
-        );
-        urls.insert(
-            format!("{after_digest}.png"),
-            "https://github.com/owner/repo/blob/abc123/task/after.png?raw=true".to_owned(),
-        );
         let task_id = Uuid::new_v4();
-        let body = format_pr_body_with_ui_preview(
-            task_id,
-            Some("Commit subject body"),
-            source().as_ref(),
-            Some("7"),
-            &rec,
-            &repo(),
-            "deadbeefcafe",
-            Some(&urls),
-            false,
-        );
+        let prepared = prepare(&root, &images, task_id, &rec, false);
+        let body = &prepared.body;
         assert!(
             body.starts_with("Commit subject body\n\n## UI Preview"),
             "{body}"
@@ -737,8 +970,14 @@ mod tests {
         assert!(body.contains("### 1. New | button"), "{body}");
         assert!(body.contains("Screenshot · 1280 &lt;wide&gt;"), "{body}");
         assert!(body.contains("Mockup"), "{body}");
-        assert!(body.contains("![Before:"), "{body}");
-        assert!(body.contains("![After:"), "{body}");
+        assert!(
+            body.contains(&format!("![Before: New / button](./{before_digest}.png)")),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!("![After: New / button](./{after_digest}.png)")),
+            "{body}"
+        );
         assert!(body.contains("| Before | After |"), "{body}");
         assert!(
             body.contains(
@@ -753,387 +992,474 @@ mod tests {
         );
         assert!(body.contains("_Not applicable_"), "{body}");
         assert!(body.contains(&format!("Forgra task: {task_id}")), "{body}");
-        assert!(
-            body.contains("Tracker: https://example.invalid/issues/7"),
-            "{body}"
-        );
         assert!(body.contains("Closes #7"), "{body}");
-        // Order: preview section before footer.
         assert!(body.find("## UI Preview").unwrap() < body.find("Forgra task:").unwrap());
+        assert_eq!(prepared.attachments.len(), 2);
+        assert_eq!(
+            prepared.attachments[0].filename,
+            format!("{before_digest}.png")
+        );
+        assert_eq!(prepared.attachments[0].alt, "Before: New / button");
+        let work = prepared.working_dir().expect("staging dir");
+        assert!(work.join(format!("{before_digest}.png")).is_file());
+        assert_eq!(
+            fs::read_to_string(work.join("body.md")).unwrap(),
+            prepared.body
+        );
+        assert!(prepared.warnings.is_empty(), "{:?}", prepared.warnings);
     }
 
     #[test]
-    fn empty_changes_omit_section_and_upload_failure_is_text_only() {
+    fn empty_changes_and_text_only_and_corrupt_degrade_to_fallback() {
+        let (_temp, root) = temp_utf8_dir();
+        let images = root.join("images");
+        fs::create_dir_all(&images).unwrap();
         let task_id = Uuid::new_v4();
         let empty = record(vec![], "No UI impact.");
-        let body = format_pr_body_with_ui_preview(
-            task_id,
-            Some("Body"),
-            None,
-            None,
-            &empty,
-            &repo(),
-            "abc",
-            None,
-            false,
+        let prepared = prepare(&root, &images, task_id, &empty, false);
+        assert!(
+            !prepared.body.contains("## UI Preview"),
+            "{}",
+            prepared.body
         );
-        assert!(!body.contains("## UI Preview"), "{body}");
+        assert!(prepared.attachments.is_empty());
+        assert!(prepared.working_dir().is_none());
 
-        let digest = digest_of("img");
-        let change = UiPreviewChangeRecord {
-            title: "T".into(),
-            description: "D".into(),
-            sources: vec![],
-            before: UiPreviewImageSlot::NotApplicable,
-            after: asset(&digest, UiCaptureKind::Mockup, Some("generated")),
-        };
-        let rec = record(vec![change], "One change.");
-        let body = format_pr_body_with_ui_preview(
-            task_id,
-            None,
-            None,
-            None,
-            &rec,
-            &repo(),
-            "abc",
-            None,
-            false,
+        // All slots unavailable: text-only body, no attachments, no warning.
+        let text_only = record(
+            vec![UiPreviewChangeRecord {
+                title: "Backend".into(),
+                description: "No visuals.".into(),
+                sources: vec![],
+                before: UiPreviewImageSlot::NotApplicable,
+                after: UiPreviewImageSlot::Unavailable {
+                    reason: "headless".into(),
+                    capture_kind: None,
+                    note: None,
+                },
+            }],
+            "Backend only.",
         );
-        assert!(body.contains("## UI Preview"), "{body}");
+        let prepared = prepare(&root, &images, task_id, &text_only, false);
+        assert!(prepared.body.contains("## UI Preview"), "{}", prepared.body);
         assert!(
-            body.contains("_Preview images could not be uploaded; showing change details only._"),
-            "{body}"
+            !prepared.body.contains("could not be uploaded"),
+            "{}",
+            prepared.body
+        );
+        assert!(prepared.attachments.is_empty());
+        assert!(prepared.working_dir().is_none());
+
+        // Corrupt image: digest mismatch degrades to fallback body.
+        let digest = write_image(&images, &png_bytes([3, 3, 3]), "png");
+        fs::write(images.join(format!("{digest}.png")), b"corrupt").unwrap();
+        let corrupt = record(
+            vec![UiPreviewChangeRecord {
+                title: "T".into(),
+                description: "D".into(),
+                sources: vec![],
+                before: UiPreviewImageSlot::NotApplicable,
+                after: png_asset(&digest, UiCaptureKind::Mockup, Some("generated")),
+            }],
+            "One change.",
+        );
+        let prepared = prepare(&root, &images, task_id, &corrupt, true);
+        assert_eq!(prepared.body, prepared.fallback_body);
+        assert!(
+            prepared
+                .body
+                .contains("_Preview images could not be uploaded; showing change details only._"),
+            "{}",
+            prepared.body
         );
         assert!(
-            body.contains("_Image unavailable (upload failed)_"),
-            "{body}"
+            prepared
+                .body
+                .contains("_Image unavailable (upload failed)_"),
+            "{}",
+            prepared.body
         );
-        assert!(body.contains("Mockup · generated"), "{body}");
-        assert!(!body.contains("![After:"), "{body}");
+        assert!(
+            prepared.body.contains("Mockup · generated"),
+            "{}",
+            prepared.body
+        );
+        assert!(
+            prepared.body.contains("conflict resolution occurred"),
+            "{}",
+            prepared.body
+        );
+        assert!(!prepared.body.contains("![After:"), "{}", prepared.body);
+        assert!(prepared.attachments.is_empty());
+        assert!(prepared.working_dir().is_none());
+        assert!(
+            prepared
+                .warnings
+                .iter()
+                .any(|w| w.contains("UI preview images could not be uploaded")),
+            "{:?}",
+            prepared.warnings
+        );
     }
 
     #[test]
-    fn truncation_preserves_footer_and_commit_body() {
-        let task_id = Uuid::new_v4();
-        let changes: Vec<UiPreviewChangeRecord> = (0..40)
-            .map(|index| UiPreviewChangeRecord {
+    fn deduplicates_repeated_digests_across_slots() {
+        let (_temp, root) = temp_utf8_dir();
+        let images = root.join("images");
+        let digest = write_image(&images, &png_bytes([7, 7, 7]), "png");
+        let mk = |title: &str| UiPreviewChangeRecord {
+            title: title.into(),
+            description: "D".into(),
+            sources: vec![],
+            before: png_asset(&digest, UiCaptureKind::Screenshot, None),
+            after: png_asset(&digest, UiCaptureKind::Screenshot, None),
+        };
+        let rec = record(vec![mk("First"), mk("Second")], "Dupes.");
+        let prepared = prepare(&root, &images, Uuid::new_v4(), &rec, false);
+        assert_eq!(prepared.attachments.len(), 1);
+        assert_eq!(prepared.attachments[0].filename, format!("{digest}.png"));
+        assert_eq!(prepared.attachments[0].alt, "Before: First");
+        assert_eq!(
+            prepared.body.matches(&format!("](./{digest}.png)")).count(),
+            4,
+            "{}",
+            prepared.body
+        );
+    }
+
+    #[test]
+    fn transcodes_bmp_to_png_without_mutating_snapshot() {
+        let (_temp, root) = temp_utf8_dir();
+        let images = root.join("images");
+        let bmp_image = image::RgbaImage::from_pixel(2, 2, image::Rgba([9, 8, 7, 255]));
+        let mut bmp_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(bmp_image)
+            .write_to(&mut Cursor::new(&mut bmp_bytes), image::ImageFormat::Bmp)
+            .unwrap();
+        let digest = write_image(&images, &bmp_bytes, "bmp");
+        let rec = record(
+            vec![UiPreviewChangeRecord {
+                title: "Bmp panel".into(),
+                description: "D".into(),
+                sources: vec![],
+                before: UiPreviewImageSlot::NotApplicable,
+                after: asset(&digest, "bmp", UiCaptureKind::Screenshot, None),
+            }],
+            "Bmp.",
+        );
+        let prepared = prepare(&root, &images, Uuid::new_v4(), &rec, false);
+        assert_eq!(prepared.attachments.len(), 1, "{:?}", prepared.warnings);
+        assert_eq!(prepared.attachments[0].filename, format!("{digest}.png"));
+        assert!(
+            prepared.body.contains(&format!("](./{digest}.png)")),
+            "{}",
+            prepared.body
+        );
+        let work = prepared.working_dir().expect("staging dir");
+        let staged = fs::read(work.join(format!("{digest}.png"))).unwrap();
+        assert_eq!(
+            &staged[..8],
+            b"\x89PNG\r\n\x1a\n",
+            "staged file must be PNG"
+        );
+        // Source snapshot untouched.
+        assert_eq!(
+            fs::read(images.join(format!("{digest}.bmp"))).unwrap(),
+            bmp_bytes
+        );
+    }
+
+    #[test]
+    fn enforces_fifty_attachment_cap() {
+        let (_temp, root) = temp_utf8_dir();
+        let images = root.join("images");
+        let mut changes = Vec::new();
+        let mut digests = Vec::new();
+        for index in 0..51u8 {
+            let digest = write_image(
+                &images,
+                &png_bytes([index, index.wrapping_mul(7), 255 - index]),
+                "png",
+            );
+            digests.push(digest.clone());
+            changes.push(UiPreviewChangeRecord {
+                title: format!("Change {index}"),
+                description: "D".into(),
+                sources: vec![],
+                before: UiPreviewImageSlot::NotApplicable,
+                after: png_asset(&digest, UiCaptureKind::Screenshot, None),
+            });
+        }
+        let rec = record(changes, "Many.");
+        let prepared = prepare(&root, &images, Uuid::new_v4(), &rec, false);
+        assert_eq!(prepared.attachments.len(), 50);
+        assert_eq!(
+            prepared.attachments[0].filename,
+            format!("{}.png", digests[0])
+        );
+        assert_eq!(
+            prepared.attachments[49].filename,
+            format!("{}.png", digests[49])
+        );
+        assert!(
+            prepared
+                .body
+                .contains("_Image unavailable (PR attachment limit reached)_"),
+            "{}",
+            prepared.body
+        );
+        assert!(
+            prepared.body.contains("### 51. Change 50"),
+            "{}",
+            prepared.body
+        );
+        assert!(
+            !prepared.body.contains(&format!("](./{}.png)", digests[50])),
+            "{}",
+            prepared.body
+        );
+        assert!(
+            prepared.warnings.iter().any(|w| w.contains("50")),
+            "{:?}",
+            prepared.warnings
+        );
+    }
+
+    #[test]
+    fn truncation_omits_attachments_from_dropped_blocks_with_headroom() {
+        let (_temp, root) = temp_utf8_dir();
+        let images = root.join("images");
+        let mut changes = Vec::new();
+        let mut digests = Vec::new();
+        for index in 0..30u8 {
+            let digest = write_image(&images, &png_bytes([index, 100, 200]), "png");
+            digests.push(digest.clone());
+            changes.push(UiPreviewChangeRecord {
                 title: format!("Change {index}"),
                 description: "x".repeat(3000),
                 sources: vec![],
                 before: UiPreviewImageSlot::NotApplicable,
-                after: UiPreviewImageSlot::NotApplicable,
-            })
-            .collect();
+                after: png_asset(&digest, UiCaptureKind::Screenshot, None),
+            });
+        }
         let rec = record(changes, "Many changes.");
-        let body = format_pr_body_with_ui_preview(
-            task_id,
-            Some("Keep this commit body."),
-            source().as_ref(),
-            Some("9"),
-            &rec,
-            &repo(),
-            "abc",
-            Some(&BTreeMap::new()),
-            false,
+        let prepared = prepare(&root, &images, Uuid::new_v4(), &rec, false);
+        let refs = prepared.body.matches("](./").count();
+        let effective = prepared.body.chars().count() + refs * URL_EXPANSION_HEADROOM_PER_IMAGE;
+        assert!(
+            effective <= GITHUB_PR_BODY_MAX_CHARS,
+            "effective {effective} > cap; body {} chars, {refs} refs",
+            prepared.body.chars().count()
         );
         assert!(
-            body.chars().count() <= GITHUB_PR_BODY_MAX_CHARS,
+            prepared.body.contains("additional UI change(s) omitted"),
             "{}",
-            body.chars().count()
+            prepared.body
         );
-        assert!(body.starts_with("Keep this commit body."), "{body}");
+        assert!(!prepared.attachments.is_empty());
+        for attachment in &prepared.attachments {
+            assert!(
+                prepared
+                    .body
+                    .contains(&format!("](./{})", attachment.filename)),
+                "attachment {} not referenced in surviving body",
+                attachment.filename
+            );
+        }
+        // Later digests belong to dropped blocks and must not be attached.
+        let last = format!("{}.png", digests[29]);
         assert!(
-            body.contains(&format!("Forgra task: {task_id}")),
-            "footer lost: …{}",
-            &body[body.len().saturating_sub(200)..]
+            !prepared.attachments.iter().any(|a| a.filename == last),
+            "dropped block attachment leaked into --attach list"
         );
-        assert!(body.contains("Closes #9"), "{body}");
-        assert!(body.contains("additional UI change(s) omitted"), "{body}");
-
-        // Extreme case: commit body + footer already near cap drops preview
-        // cleanly instead of exceeding GitHub's 65,536-char limit.
-        let huge_commit = "c".repeat(GITHUB_PR_BODY_MAX_CHARS - 200);
-        let tight = format_pr_body_with_ui_preview(
-            task_id,
-            Some(&huge_commit),
-            source().as_ref(),
-            Some("9"),
-            &rec,
-            &repo(),
-            "abc",
-            Some(&BTreeMap::new()),
-            false,
-        );
-        assert!(
-            tight.chars().count() <= GITHUB_PR_BODY_MAX_CHARS,
-            "{}",
-            tight.chars().count()
-        );
-        assert!(tight.contains(&format!("Forgra task: {task_id}")));
-        assert!(tight.contains("Closes #9"));
-        assert!(!tight.contains("## UI Preview"));
     }
 
     #[test]
-    fn stale_after_conflict_note_and_alt_backslash_sanitization() {
-        let task_id = Uuid::new_v4();
-        let digest = digest_of("conflict-img");
-        let change = UiPreviewChangeRecord {
-            title: "Trailing backslash \\".into(),
-            description: "Updated layout.".into(),
-            sources: vec![],
-            before: UiPreviewImageSlot::NotApplicable,
-            after: asset(&digest, UiCaptureKind::Screenshot, None),
-        };
-        let rec = record(vec![change], "Layout update.");
-        let mut urls = BTreeMap::new();
-        urls.insert(
-            format!("{digest}.png"),
-            "https://github.com/owner/repo/blob/sha/t/img.png?raw=true".to_owned(),
-        );
-        let body = format_pr_body_with_ui_preview(
-            task_id,
-            None,
-            None,
-            None,
-            &rec,
-            &repo(),
-            "sha",
-            Some(&urls),
-            true,
+    fn replace_unrewritten_only_replaces_local_staged_refs() {
+        let live = "![Before: A](https://github.com/user-attachments/assets/aaa.png)<br><sub>Screenshot</sub> | ![After: A](./bbb.png)<br><sub>Mockup</sub> | ![Other](./ccc.png) ![Bare](bbb.png)";
+        let cleaned = replace_unrewritten_pr_preview_images(live, &["aaa.png", "bbb.png"])
+            .expect("should clean");
+        assert!(
+            cleaned.contains(
+                "![Before: A](https://github.com/user-attachments/assets/aaa.png)<br><sub>Screenshot</sub>"
+            ),
+            "{cleaned}"
         );
         assert!(
-            body.contains("conflict resolution occurred after this preview was captured"),
-            "{body}"
+            cleaned.contains("_Image unavailable (upload failed)_<br><sub>Mockup</sub>"),
+            "{cleaned}"
         );
-        assert!(
-            !body.contains("\\]("),
-            "trailing backslash must not escape Markdown image alt terminator: {body}"
+        assert!(cleaned.contains("![Other](./ccc.png)"), "{cleaned}");
+        assert_eq!(
+            cleaned
+                .matches("_Image unavailable (upload failed)_")
+                .count(),
+            2,
+            "{cleaned}"
         );
-    }
 
-    fn git(dir: &Utf8Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(dir.as_std_path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+        // All rewritten => None.
+        let done = "![Before: A](https://github.com/user-attachments/assets/aaa.png)";
+        assert_eq!(
+            replace_unrewritten_pr_preview_images(done, &["aaa.png"]),
+            None
         );
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
-    }
+        assert_eq!(replace_unrewritten_pr_preview_images(live, &[]), None);
 
-    fn init_work_and_bare() -> (crate::test_support::TestTempDir, Utf8PathBuf, Utf8PathBuf) {
-        let (temp, root) = temp_utf8_dir();
-        let bare = root.join("origin.git");
-        let work = root.join("work");
-        fs::create_dir_all(&work).unwrap();
-        git_dir_init_bare(&bare);
-        git(&work, &["init", "-q"]);
-        git(&work, &["config", "user.email", "test@example.invalid"]);
-        git(&work, &["config", "user.name", "Test"]);
-        fs::write(work.join("file.txt"), "base\n").unwrap();
-        git(&work, &["add", "."]);
-        git(&work, &["commit", "-qm", "initial"]);
-        git(&work, &["remote", "add", "origin", bare.as_str()]);
-        git(&work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
-        (temp, work, bare)
-    }
-
-    fn git_dir_init_bare(bare: &Utf8Path) {
-        let output = Command::new("git")
-            .args(["init", "--bare", "-q", bare.as_str()])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+        // Preceding `![...]` without `(` or malformed `![...](...` must not swallow or skip a real local link.
+        let with_brackets = "note ![not an image] then ![After: A](./bbb.png)<br><sub>Mockup</sub>";
+        assert_eq!(
+            replace_unrewritten_pr_preview_images(with_brackets, &["bbb.png"]).as_deref(),
+            Some(
+                "note ![not an image] then _Image unavailable (upload failed)_<br><sub>Mockup</sub>"
+            )
         );
-    }
-
-    fn write_image(images: &Utf8Path, bytes: &[u8]) -> String {
-        let digest = sha256_hex(bytes);
-        fs::create_dir_all(images).unwrap();
-        fs::write(images.join(format!("{digest}.png")), bytes).unwrap();
-        digest
-    }
-
-    fn record_with_image(digest: &str, note: Option<&str>) -> UiPreviewRecord {
-        let change = UiPreviewChangeRecord {
-            title: "T".into(),
-            description: "D".into(),
-            sources: vec![],
-            before: UiPreviewImageSlot::NotApplicable,
-            after: asset(digest, UiCaptureKind::Screenshot, note),
-        };
-        record(vec![change], "summary")
+        let with_malformed = "![foo](bar ![After: A](./bbb.png)";
+        assert_eq!(
+            replace_unrewritten_pr_preview_images(with_malformed, &["bbb.png"]).as_deref(),
+            Some("![foo](bar _Image unavailable (upload failed)_")
+        );
     }
 
     #[test]
-    fn publish_creates_orphan_branch_appends_and_replaces_same_task() {
-        let (_temp, work, bare) = init_work_and_bare();
-        let images = bare.parent().unwrap().join("images");
-        let task_a = Uuid::new_v4();
-        let task_b = Uuid::new_v4();
-        let digest_a = write_image(&images, b"png-a");
-        let digest_b = write_image(&images, b"png-b");
-        let rec_a = record_with_image(&digest_a, None);
-        let urls = publish_ui_preview_assets(&work, &repo(), task_a, &rec_a, &images).unwrap();
-        let url_a = urls[&format!("{digest_a}.png")].clone();
-        assert!(url_a.contains("/blob/"), "{url_a}");
-        assert!(
-            url_a.contains(&format!("{task_a}/{digest_a}.png?raw=true")),
-            "{url_a}"
-        );
-        assert!(
-            url_a.starts_with("https://github.com/owner/repo/blob/"),
-            "{url_a}"
-        );
-
-        // Target checkout untouched/clean.
-        assert_eq!(git(&work, &["status", "--porcelain"]), "");
-
-        // Second task appends, preserving the first task's file.
-        let rec_b = record_with_image(&digest_b, None);
-        publish_ui_preview_assets(&work, &repo(), task_b, &rec_b, &images).unwrap();
-        let listing = git(
-            &bare,
-            &["ls-tree", "-r", "--name-only", UI_PREVIEW_ASSETS_BRANCH],
-        );
-        assert!(
-            listing.contains(&format!("{task_a}/{digest_a}.png")),
-            "{listing}"
-        );
-        assert!(
-            listing.contains(&format!("{task_b}/{digest_b}.png")),
-            "{listing}"
-        );
-
-        // Re-publish same task with a different image replaces its directory.
-        let digest_a2 = write_image(&images, b"png-a2");
-        let rec_a2 = record_with_image(&digest_a2, None);
-        publish_ui_preview_assets(&work, &repo(), task_a, &rec_a2, &images).unwrap();
-        let listing = git(
-            &bare,
-            &["ls-tree", "-r", "--name-only", UI_PREVIEW_ASSETS_BRANCH],
-        );
-        assert!(
-            !listing.contains(&format!("{task_a}/{digest_a}.png")),
-            "stale replaced: {listing}"
-        );
-        assert!(
-            listing.contains(&format!("{task_a}/{digest_a2}.png")),
-            "{listing}"
-        );
-        assert!(
-            listing.contains(&format!("{task_b}/{digest_b}.png")),
-            "{listing}"
-        );
-
-        // Orphan: assets branch history does not include the main commit.
-        let parents = git(
-            &bare,
-            &["rev-list", "--parents", "-1", UI_PREVIEW_ASSETS_BRANCH],
-        );
-        let _ = parents;
-        let root_count = git(&bare, &["rev-list", "--count", UI_PREVIEW_ASSETS_BRANCH]);
-        assert!(root_count.parse::<usize>().unwrap() >= 3, "{root_count}");
-    }
-
-    #[test]
-    fn publish_without_images_skips_git_and_broken_remote_errors() {
-        let (_temp, work, bare) = init_work_and_bare();
-        let images = bare.parent().unwrap().join("images");
-        fs::create_dir_all(&images).unwrap();
-        let empty = record(vec![], "none");
-        let urls =
-            publish_ui_preview_assets(&work, &repo(), Uuid::new_v4(), &empty, &images).unwrap();
-        assert!(urls.is_empty());
-        let branch = git(&bare, &["branch", "--list", UI_PREVIEW_ASSETS_BRANCH]);
-        assert!(branch.is_empty(), "branch must not be created: {branch}");
-
-        // Broken origin: push fails cleanly (non-blocking for callers).
-        git(
-            &work,
-            &[
-                "remote",
-                "set-url",
-                "origin",
-                work.join("missing.git").as_str(),
+    fn corrupt_bmp_and_unsupported_extension_degrade_cleanly_without_looping() {
+        let (_temp, root) = temp_utf8_dir();
+        let images = root.join("images");
+        let good_digest = write_image(&images, &png_bytes([4, 5, 6]), "png");
+        let bad_bytes = b"not a valid bmp image";
+        let bad_bmp_digest = write_image(&images, bad_bytes, "bmp");
+        // Same bytes also written with `.png` to guard against staged_filename collision loops.
+        let bad_png_digest = write_image(&images, bad_bytes, "png");
+        let svg_digest = write_image(&images, b"<svg/>", "svg");
+        let rec = record(
+            vec![
+                UiPreviewChangeRecord {
+                    title: "Mixed".into(),
+                    description: "Good PNG + bad BMP.".into(),
+                    sources: vec![],
+                    before: png_asset(&good_digest, UiCaptureKind::Screenshot, None),
+                    after: asset(&bad_bmp_digest, "bmp", UiCaptureKind::Screenshot, None),
+                },
+                UiPreviewChangeRecord {
+                    title: "Same digest png + unsupported svg".into(),
+                    description: "Edge case.".into(),
+                    sources: vec![],
+                    before: png_asset(&bad_png_digest, UiCaptureKind::Screenshot, None),
+                    after: asset(&svg_digest, "svg", UiCaptureKind::Mockup, None),
+                },
             ],
+            "Edge cases.",
         );
-        let digest = write_image(&images, b"png-x");
-        let rec = record_with_image(&digest, None);
-        assert!(publish_ui_preview_assets(&work, &repo(), Uuid::new_v4(), &rec, &images).is_err());
+        let prepared = prepare(&root, &images, Uuid::new_v4(), &rec, false);
+        assert_eq!(prepared.attachments.len(), 2, "{:?}", prepared.attachments);
+        assert!(
+            prepared
+                .body
+                .contains(&format!("![Before: Mixed](./{good_digest}.png)")),
+            "{}",
+            prepared.body
+        );
+        assert!(
+            prepared
+                .body
+                .contains("_Image unavailable (upload failed)_"),
+            "{}",
+            prepared.body
+        );
+        assert!(
+            prepared
+                .warnings
+                .iter()
+                .any(|w| w.contains(&format!("{bad_bmp_digest}.bmp"))),
+            "{:?}",
+            prepared.warnings
+        );
+        assert!(
+            prepared
+                .warnings
+                .iter()
+                .any(|w| w.contains(&format!("{svg_digest}.svg"))),
+            "{:?}",
+            prepared.warnings
+        );
     }
 
     #[test]
-    fn publish_retries_cleanly_on_non_fast_forward_race() {
-        let (_temp, work, bare) = init_work_and_bare();
-        let peer = bare.parent().unwrap().join("peer");
-        let output = Command::new("git")
-            .args(["clone", "-q", bare.as_str(), peer.as_str()])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-
-        let images = bare.parent().unwrap().join("images");
-        let task_initial = Uuid::new_v4();
-        let task_peer = Uuid::new_v4();
-        let task_raced = Uuid::new_v4();
-        let digest_initial = write_image(&images, b"png-initial");
-        let digest_peer = write_image(&images, b"png-peer");
-        let digest_raced = write_image(&images, b"png-raced");
-
-        // Seed the orphan branch first so attempt 0 builds against an existing tip.
-        let rec_initial = record_with_image(&digest_initial, None);
-        publish_ui_preview_assets(&work, &repo(), task_initial, &rec_initial, &images).unwrap();
-
-        let rec_peer = record_with_image(&digest_peer, None);
-        let rec_raced = record_with_image(&digest_raced, None);
-        let mut attempts = 0usize;
-        let urls = publish_ui_preview_assets_inner(
-            &work,
-            &repo(),
-            task_raced,
-            &rec_raced,
-            &images,
-            |attempt| {
-                attempts += 1;
-                if attempt == 0 {
-                    // Advance origin/forgra-ui-previews right before attempt 0 pushes,
-                    // forcing a real git `[rejected] (fetch first)` non-fast-forward race.
-                    publish_ui_preview_assets(&peer, &repo(), task_peer, &rec_peer, &images)
-                        .unwrap();
-                }
-            },
-        )
-        .unwrap();
-
-        assert_eq!(attempts, 2, "expected initial race plus clean retry");
-        assert!(urls.contains_key(&format!("{digest_raced}.png")));
-        let listing = git(
-            &bare,
-            &["ls-tree", "-r", "--name-only", UI_PREVIEW_ASSETS_BRANCH],
+    fn truncated_valid_images_do_not_claim_upload_failed_and_ignore_non_preview_links() {
+        let (_temp, root) = temp_utf8_dir();
+        let images = root.join("images");
+        let digest = write_image(&images, &png_bytes([8, 8, 8]), "png");
+        let rec = record(
+            vec![
+                UiPreviewChangeRecord {
+                    title: "Huge text change".into(),
+                    description: format!(
+                        "{} {}",
+                        "[doc](./README.md) ".repeat(100),
+                        "a".repeat(62_500)
+                    ),
+                    sources: vec![],
+                    before: UiPreviewImageSlot::NotApplicable,
+                    after: UiPreviewImageSlot::Unavailable {
+                        reason: "headless".into(),
+                        capture_kind: None,
+                        note: None,
+                    },
+                },
+                UiPreviewChangeRecord {
+                    title: "Dropped visual change".into(),
+                    description: "b".repeat(5_000),
+                    sources: vec![],
+                    before: UiPreviewImageSlot::NotApplicable,
+                    after: png_asset(&digest, UiCaptureKind::Screenshot, None),
+                },
+            ],
+            "Truncated valid images.",
+        );
+        let prepared = prepare(&root, &images, Uuid::new_v4(), &rec, false);
+        assert!(prepared.attachments.is_empty());
+        assert!(prepared.working_dir().is_none());
+        assert!(prepared.warnings.is_empty(), "{:?}", prepared.warnings);
+        assert!(
+            prepared.body.contains("### 1. Huge text change"),
+            "{}",
+            prepared.body
         );
         assert!(
-            listing.contains(&format!("{task_initial}/{digest_initial}.png")),
-            "{listing}"
+            prepared.body.contains("additional UI change(s) omitted"),
+            "{}",
+            prepared.body
         );
         assert!(
-            listing.contains(&format!("{task_peer}/{digest_peer}.png")),
-            "concurrent peer assets must be preserved (no force-push): {listing}"
+            !prepared
+                .body
+                .contains("Preview images could not be uploaded"),
+            "{}",
+            prepared.body
         );
-        assert!(
-            listing.contains(&format!("{task_raced}/{digest_raced}.png")),
-            "{listing}"
+    }
+
+    #[test]
+    fn staging_directory_removed_on_drop() {
+        let (_temp, root) = temp_utf8_dir();
+        let images = root.join("images");
+        let digest = write_image(&images, &png_bytes([5, 5, 5]), "png");
+        let rec = record(
+            vec![UiPreviewChangeRecord {
+                title: "T".into(),
+                description: "D".into(),
+                sources: vec![],
+                before: UiPreviewImageSlot::NotApplicable,
+                after: png_asset(&digest, UiCaptureKind::Screenshot, None),
+            }],
+            "S.",
         );
-        // Temporary local fetch refs must be cleaned up.
-        let leaked_refs = git(&work, &["for-each-ref", "refs/forgra/"]);
-        assert!(leaked_refs.is_empty(), "leaked refs: {leaked_refs}");
+        let dir = {
+            let prepared = prepare(&root, &images, Uuid::new_v4(), &rec, false);
+            let dir = prepared.working_dir().expect("staging dir").to_path_buf();
+            assert!(dir.is_dir());
+            dir
+        };
+        assert!(!dir.exists(), "staging dir must be removed on drop: {dir}");
     }
 }

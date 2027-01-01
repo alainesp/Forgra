@@ -892,7 +892,9 @@ mod tests {
         };
         use crate::github::{
             CreateGitHubIssueRequest, CreateGitHubPullRequestRequest, GitHubApi, GitHubIssue,
-            GitHubIssueComment, GitHubPullRequest, GitHubRepo, GitHubRepository, GitHubTaskSource,
+            GitHubIssueComment, GitHubPullRequest, GitHubPullRequestAttachmentOutcome,
+            GitHubPullRequestWithAttachmentsRequest, GitHubRepo, GitHubRepository,
+            GitHubTaskSource,
         };
         use crate::workflows::types::{HarnessKind, StepMode};
         use std::sync::{Arc, Mutex};
@@ -942,6 +944,31 @@ mod tests {
                 _number: u64,
                 _request: &CreateGitHubPullRequestRequest,
             ) -> Result<GitHubPullRequest> {
+                anyhow::bail!("not used")
+            }
+
+            fn get_pull_request_body(
+                &self,
+                _repo: &GitHubRepo,
+                _number: u64,
+            ) -> Result<Option<String>> {
+                anyhow::bail!("not used")
+            }
+
+            fn create_pull_request_with_attachments(
+                &self,
+                _repo: &GitHubRepo,
+                _request: &GitHubPullRequestWithAttachmentsRequest,
+            ) -> Result<GitHubPullRequestAttachmentOutcome> {
+                anyhow::bail!("not used")
+            }
+
+            fn update_pull_request_with_attachments(
+                &self,
+                _repo: &GitHubRepo,
+                _number: u64,
+                _request: &GitHubPullRequestWithAttachmentsRequest,
+            ) -> Result<GitHubPullRequestAttachmentOutcome> {
                 anyhow::bail!("not used")
             }
 

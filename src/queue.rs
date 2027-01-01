@@ -37,8 +37,8 @@ use crate::git::{
 };
 use crate::github::{
     GitHubPrMode, GitHubRepo, GitHubTaskSource, SharedGitHubApi, UpsertGitHubPullRequest,
-    create_or_update_pull_request, format_direct_push_close_comment, infer_repo_from_origin,
-    parse_github_issue_url, parse_github_remote_url, real_github_api,
+    create_or_update_pull_request_with_preview, format_direct_push_close_comment,
+    infer_repo_from_origin, parse_github_issue_url, parse_github_remote_url, real_github_api,
 };
 use crate::harness_adapters::{
     HarnessAdapterMap, HarnessExecution, HarnessExecutionControl, HarnessExecutionOutput,
@@ -5244,6 +5244,7 @@ impl QueueExecutor {
             .runtime_options
             .as_ref()
             .is_none_or(|options| options.pr_ui_preview);
+        let mut prepared_preview: Option<crate::pr_ui_preview::PreparedPrUiPreviewUpload> = None;
         if pr_ui_preview_enabled
             && let Some(resolved) = self
                 .resolve_queue_pr_ui_preview(
@@ -5257,50 +5258,33 @@ impl QueueExecutor {
                 .await
             && !resolved.record.changes.is_empty()
         {
-            self.set_phase(item, QueuePhase::UploadingUiPreview)?;
-            match crate::pr_ui_preview::publish_ui_preview_assets(
+            let prepared = crate::pr_ui_preview::prepare_pr_ui_preview_upload(
                 &repo.root,
-                &github_repo,
                 metadata.id,
+                rehearsal.commit_message.body.as_deref(),
+                tracker_source.as_ref(),
+                closing_issue.as_deref(),
                 &resolved.record,
                 &resolved.images_dir,
-            ) {
-                Ok(urls) => {
-                    body = crate::pr_ui_preview::format_pr_body_with_ui_preview(
-                        metadata.id,
-                        rehearsal.commit_message.body.as_deref(),
-                        tracker_source.as_ref(),
-                        closing_issue.as_deref(),
-                        &resolved.record,
-                        &github_repo,
-                        &branch_commit,
-                        Some(&urls),
-                        resolved.stale_after_conflict,
-                    );
-                }
-                Err(error) => {
-                    self.record_pr_ui_preview_warning(
-                        item,
-                        report_warnings,
-                        format!("UI preview images could not be uploaded: {error:#}"),
-                    );
-                    body = crate::pr_ui_preview::format_pr_body_with_ui_preview(
-                        metadata.id,
-                        rehearsal.commit_message.body.as_deref(),
-                        tracker_source.as_ref(),
-                        closing_issue.as_deref(),
-                        &resolved.record,
-                        &github_repo,
-                        &branch_commit,
-                        None,
-                        resolved.stale_after_conflict,
-                    );
-                }
+                &github_repo,
+                &branch_commit,
+                resolved.stale_after_conflict,
+            );
+            for warning in &prepared.warnings {
+                self.record_pr_ui_preview_warning(item, report_warnings, warning.clone());
             }
+            body = prepared.body.clone();
+            prepared_preview = Some(prepared);
+        }
+        let attachments = prepared_preview
+            .as_ref()
+            .and_then(crate::pr_ui_preview::PreparedPrUiPreviewUpload::github_attachments);
+        if attachments.is_some() {
+            self.set_phase(item, QueuePhase::UploadingUiPreview)?;
         }
         let pr_branch = branch.clone();
         let pr_base_branch = base_branch.clone();
-        let link = create_or_update_pull_request(
+        let upsert = create_or_update_pull_request_with_preview(
             self.store.base(),
             api.as_ref(),
             UpsertGitHubPullRequest {
@@ -5311,8 +5295,14 @@ impl QueueExecutor {
                 base_branch,
                 title: rehearsal.commit_message.subject.clone(),
                 body,
+                attachments,
             },
         )?;
+        for warning in upsert.warnings {
+            self.record_pr_ui_preview_warning(item, report_warnings, warning);
+        }
+        let link = upsert.link;
+        drop(prepared_preview);
         metadata.git_commit = Some(TaskGitCommit {
             sha: branch_commit,
             subject: Some(rehearsal.commit_message.subject.clone()),

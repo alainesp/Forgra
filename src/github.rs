@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -20,8 +20,8 @@ use crate::artifacts::TaskDeliveryOptions;
 #[cfg(test)]
 use crate::artifacts::forgra_root;
 use crate::bounded_process::{
-    BoundedProcessTimeout, GITHUB_CLI_TIMEOUT, OutputLimits, ProcessOptions, ProcessTermination,
-    run_blocking_command_with_input,
+    BoundedProcessTimeout, GITHUB_CLI_ATTACH_TIMEOUT, GITHUB_CLI_TIMEOUT, OutputLimits,
+    ProcessOptions, ProcessTermination, run_blocking_command_with_input,
 };
 use crate::connectors::{
     CodeHostConnectorConfig, CodeHostProvider, CodeHostPullRequestLink, ConnectorConfig,
@@ -303,6 +303,41 @@ pub struct CreateGitHubPullRequestRequest {
     pub base: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubPullRequestAttachment {
+    pub filename: String,
+    pub alt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubPullRequestAttachments {
+    pub working_dir: Utf8PathBuf,
+    pub fallback_body: String,
+    pub files: Vec<GitHubPullRequestAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubPullRequestWithAttachmentsRequest {
+    pub title: String,
+    pub body: String,
+    pub head: String,
+    pub base: String,
+    pub working_dir: Utf8PathBuf,
+    pub attachments: Vec<GitHubPullRequestAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubPullRequestAttachmentOutcome {
+    pub pr: GitHubPullRequest,
+    pub partial_attachment_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertGitHubPullRequestResult {
+    pub link: GitHubPrLink,
+    pub warnings: Vec<String>,
+}
+
 pub trait GitHubApi: Send + Sync {
     fn list_open_issues(&self, repo: &GitHubRepo) -> Result<Vec<GitHubIssue>>;
     fn create_issue(
@@ -334,6 +369,18 @@ pub trait GitHubApi: Send + Sync {
         issue_number: u64,
         body: &str,
     ) -> Result<GitHubIssueComment>;
+    fn get_pull_request_body(&self, repo: &GitHubRepo, number: u64) -> Result<Option<String>>;
+    fn create_pull_request_with_attachments(
+        &self,
+        repo: &GitHubRepo,
+        request: &GitHubPullRequestWithAttachmentsRequest,
+    ) -> Result<GitHubPullRequestAttachmentOutcome>;
+    fn update_pull_request_with_attachments(
+        &self,
+        repo: &GitHubRepo,
+        number: u64,
+        request: &GitHubPullRequestWithAttachmentsRequest,
+    ) -> Result<GitHubPullRequestAttachmentOutcome>;
 }
 
 const GH_NOT_FOUND_MESSAGE: &str = "GitHub CLI ('gh') was not found on PATH. \
@@ -378,6 +425,7 @@ fn repo_endpoint(repo: &GitHubRepo) -> String {
 pub struct GhGitHubClient {
     executable: PathBuf,
     timeout: Duration,
+    attach_timeout: Duration,
 }
 
 impl GhGitHubClient {
@@ -387,6 +435,7 @@ impl GhGitHubClient {
         Ok(Self {
             executable,
             timeout: GITHUB_CLI_TIMEOUT,
+            attach_timeout: GITHUB_CLI_ATTACH_TIMEOUT,
         })
     }
 
@@ -395,13 +444,68 @@ impl GhGitHubClient {
         Self {
             executable,
             timeout: GITHUB_CLI_TIMEOUT,
+            attach_timeout: GITHUB_CLI_ATTACH_TIMEOUT,
         }
     }
 
     #[cfg(test)]
     fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self.attach_timeout = timeout;
         self
+    }
+
+    fn new_gh_command(&self) -> StdCommand {
+        let mut command = StdCommand::new(&self.executable);
+        command.env("GH_PROMPT_DISABLED", "1");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        command
+    }
+
+    fn run_gh_command(
+        &self,
+        command: StdCommand,
+        label: &str,
+        timeout: Duration,
+        input: Option<&[u8]>,
+    ) -> Result<crate::bounded_process::BoundedCommandOutput> {
+        match run_blocking_command_with_input(
+            command,
+            label,
+            ProcessOptions {
+                deadline: std::time::Instant::now() + timeout,
+                timeout,
+                termination: ProcessTermination::ProcessTree,
+            },
+            input,
+            OutputLimits {
+                max_stdout_bytes: GH_MAX_STDOUT_BYTES,
+                max_stderr_bytes: GH_MAX_ERROR_BYTES,
+            },
+        ) {
+            Ok(output) => Ok(output),
+            Err(error) => {
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
+                }) {
+                    bail!(GH_NOT_FOUND_MESSAGE.to_owned());
+                }
+                if let Some(timeout) = error.downcast_ref::<BoundedProcessTimeout>() {
+                    let detail = bounded_redacted_detail(&timeout.stderr, false);
+                    if detail.is_empty() {
+                        bail!("{timeout}");
+                    }
+                    bail!("{timeout}: {detail}");
+                }
+                Err(error)
+            }
+        }
     }
 
     fn run_gh_api(
@@ -412,13 +516,7 @@ impl GhGitHubClient {
         include: bool,
         payload: Option<&Value>,
     ) -> Result<Vec<u8>> {
-        let mut command = StdCommand::new(&self.executable);
-        command.env("GH_PROMPT_DISABLED", "1");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        }
+        let mut command = self.new_gh_command();
         command
             .arg("api")
             .arg("-H")
@@ -441,42 +539,168 @@ impl GhGitHubClient {
             None => None,
         };
         command.arg(endpoint);
-        let output = run_blocking_command_with_input(
-            command,
-            label,
-            ProcessOptions {
-                deadline: std::time::Instant::now() + self.timeout,
-                timeout: self.timeout,
-                termination: ProcessTermination::ProcessTree,
-            },
-            payload_bytes.as_deref(),
-            OutputLimits {
-                max_stdout_bytes: GH_MAX_STDOUT_BYTES,
-                max_stderr_bytes: GH_MAX_ERROR_BYTES,
-            },
-        );
-        match output {
-            Ok(output) if output.status.success() => Ok(output.stdout),
-            Ok(output) => Err(gh_command_error(label, &output)),
-            Err(error) => {
-                if error.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
-                }) {
-                    bail!(GH_NOT_FOUND_MESSAGE.to_owned());
-                }
-                if let Some(timeout) = error.downcast_ref::<BoundedProcessTimeout>() {
-                    let detail = bounded_redacted_detail(&timeout.stderr, false);
-                    if detail.is_empty() {
-                        bail!("{timeout}");
-                    }
-                    bail!("{timeout}: {detail}");
-                }
-                Err(error)
-            }
+        let output = self.run_gh_command(command, label, self.timeout, payload_bytes.as_deref())?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(gh_command_error(label, &output))
         }
     }
+
+    fn run_gh_pr_with_attachments(
+        &self,
+        repo: &GitHubRepo,
+        request: &GitHubPullRequestWithAttachmentsRequest,
+        existing_number: Option<u64>,
+    ) -> Result<GitHubPullRequestAttachmentOutcome> {
+        let label = if existing_number.is_some() {
+            "update GitHub pull request with attachments"
+        } else {
+            "create GitHub pull request with attachments"
+        };
+        let body_path = request.working_dir.join("body.md");
+        std::fs::write(&body_path, &request.body)
+            .with_context(|| format!("writing PR body file {body_path}"))?;
+        let mut command = self.new_gh_command();
+        command.current_dir(request.working_dir.as_std_path());
+        match existing_number {
+            None => {
+                command
+                    .arg("pr")
+                    .arg("create")
+                    .arg("-R")
+                    .arg(repo.slug())
+                    .arg("--head")
+                    .arg(&request.head)
+                    .arg("--base")
+                    .arg(&request.base)
+                    .arg("--title")
+                    .arg(&request.title)
+                    .arg("--body-file")
+                    .arg("./body.md");
+            }
+            Some(number) => {
+                command
+                    .arg("pr")
+                    .arg("edit")
+                    .arg(number.to_string())
+                    .arg("-R")
+                    .arg(repo.slug())
+                    .arg("--base")
+                    .arg(&request.base)
+                    .arg("--title")
+                    .arg(&request.title)
+                    .arg("--body-file")
+                    .arg("./body.md");
+            }
+        }
+        for attachment in &request.attachments {
+            let value = if attachment.alt.trim().is_empty() {
+                format!("./{}", attachment.filename)
+            } else {
+                format!("./{}#{}", attachment.filename, attachment.alt)
+            };
+            command.arg("--attach").arg(value);
+        }
+        let output = self.run_gh_command(command, label, self.attach_timeout, None)?;
+        let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let parsed = parse_github_pr_url(&stdout_text, repo)
+            .filter(|(number, _)| existing_number.is_none_or(|expected| *number == expected));
+        if output.status.success() {
+            let pr = match (parsed, existing_number) {
+                (Some((number, url)), _) => GitHubPullRequest {
+                    number,
+                    html_url: url,
+                },
+                (None, Some(number)) => GitHubPullRequest {
+                    number,
+                    html_url: format!(
+                        "https://github.com/{}/{}/pull/{number}",
+                        repo.owner, repo.name
+                    ),
+                },
+                (None, None) => {
+                    bail!("{label} succeeded but did not print a pull request URL")
+                }
+            };
+            Ok(GitHubPullRequestAttachmentOutcome {
+                pr,
+                partial_attachment_warning: None,
+            })
+        } else if let Some((number, url)) = parsed {
+            Ok(GitHubPullRequestAttachmentOutcome {
+                pr: GitHubPullRequest {
+                    number,
+                    html_url: url,
+                },
+                partial_attachment_warning: Some(gh_command_error(label, &output).to_string()),
+            })
+        } else {
+            let mut error = gh_command_error(label, &output);
+            let detail = format!("{error:#}").to_ascii_lowercase();
+            let attach_unsupported = detail.contains("unknown flag: --attach")
+                || (detail.contains("flag provided but not defined") && detail.contains("attach"));
+            if attach_unsupported {
+                error = anyhow!(
+                    "{error:#}; upgrade GitHub CLI ('gh') to v2.99.0 or newer to attach PR UI preview images"
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+fn parse_github_pr_url(stdout: &str, repo: &GitHubRepo) -> Option<(u64, String)> {
+    for line in stdout.lines() {
+        for token in line.split_whitespace() {
+            let token = token
+                .trim_start_matches(['(', '<', '\'', '"'])
+                .trim_end_matches(['.', ',', ';', ')', '>', '\'', '"']);
+            let lower = token.to_ascii_lowercase();
+            let Some((scheme, rest)) = ["https://", "http://"].into_iter().find_map(|prefix| {
+                lower
+                    .starts_with(prefix)
+                    .then(|| (prefix, &token[prefix.len()..]))
+            }) else {
+                continue;
+            };
+            let Some((host, path_and_query)) = rest.split_once('/') else {
+                continue;
+            };
+            if host.is_empty() || host.contains(['?', '#', '@', '\\']) {
+                continue;
+            }
+            let path = path_and_query
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('/');
+            let mut parts = path.split('/');
+            let (Some(owner), Some(name), Some(kind), Some(number)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if parts.next().is_some()
+                || !kind.eq_ignore_ascii_case("pull")
+                || !owner.eq_ignore_ascii_case(&repo.owner)
+                || !name.eq_ignore_ascii_case(&repo.name)
+            {
+                continue;
+            }
+            let Ok(number) = number.parse::<u64>() else {
+                continue;
+            };
+            if number == 0 {
+                continue;
+            }
+            return Some((
+                number,
+                format!("{scheme}{host}/{owner}/{name}/pull/{number}"),
+            ));
+        }
+    }
+    None
 }
 
 fn bounded_redacted_detail(bytes: &[u8], truncated: bool) -> String {
@@ -704,6 +928,35 @@ impl GitHubApi for GhGitHubClient {
             Some(&body),
         )?;
         parse_gh_json(&output, "update GitHub pull request")
+    }
+
+    fn get_pull_request_body(&self, repo: &GitHubRepo, number: u64) -> Result<Option<String>> {
+        let endpoint = format!("{}/pulls/{number}", repo_endpoint(repo));
+        let output = self.run_gh_api("get GitHub pull request", "GET", &endpoint, false, None)?;
+        #[derive(Deserialize)]
+        struct PullRequestBody {
+            #[serde(default)]
+            body: Option<String>,
+        }
+        let parsed: PullRequestBody = parse_gh_json(&output, "get GitHub pull request")?;
+        Ok(parsed.body)
+    }
+
+    fn create_pull_request_with_attachments(
+        &self,
+        repo: &GitHubRepo,
+        request: &GitHubPullRequestWithAttachmentsRequest,
+    ) -> Result<GitHubPullRequestAttachmentOutcome> {
+        self.run_gh_pr_with_attachments(repo, request, None)
+    }
+
+    fn update_pull_request_with_attachments(
+        &self,
+        repo: &GitHubRepo,
+        number: u64,
+        request: &GitHubPullRequestWithAttachmentsRequest,
+    ) -> Result<GitHubPullRequestAttachmentOutcome> {
+        self.run_gh_pr_with_attachments(repo, request, Some(number))
     }
 
     fn close_issue(&self, repo: &GitHubRepo, issue_number: u64) -> Result<GitHubIssue> {
@@ -1212,13 +1465,58 @@ pub struct UpsertGitHubPullRequest {
     pub base_branch: String,
     pub title: String,
     pub body: String,
+    pub attachments: Option<GitHubPullRequestAttachments>,
 }
 
-pub fn create_or_update_pull_request(
+fn cleanup_pr_body_after_attach_issue(
+    api: &dyn GitHubApi,
+    repo: &GitHubRepo,
+    number: u64,
+    fallback_request: &CreateGitHubPullRequestRequest,
+    attachments: &[GitHubPullRequestAttachment],
+    warnings: &mut Vec<String>,
+) {
+    let filenames: Vec<&str> = attachments
+        .iter()
+        .map(|attachment| attachment.filename.as_str())
+        .collect();
+    match api.get_pull_request_body(repo, number) {
+        Ok(Some(live_body)) if !live_body.trim().is_empty() => {
+            if let Some(cleaned) =
+                crate::pr_ui_preview::replace_unrewritten_pr_preview_images(&live_body, &filenames)
+            {
+                let update = CreateGitHubPullRequestRequest {
+                    body: cleaned,
+                    ..fallback_request.clone()
+                };
+                if let Err(error) = api.update_pull_request(repo, number, &update) {
+                    warnings.push(crate::log_redaction::redact_secrets(&format!(
+                        "UI preview cleanup failed: {error:#}"
+                    )));
+                }
+            }
+        }
+        Ok(_) => {
+            if let Err(error) = api.update_pull_request(repo, number, fallback_request) {
+                warnings.push(crate::log_redaction::redact_secrets(&format!(
+                    "UI preview cleanup failed: {error:#}"
+                )));
+            }
+        }
+        Err(error) => {
+            warnings.push(crate::log_redaction::redact_secrets(&format!(
+                "UI preview cleanup failed: {error:#}"
+            )));
+        }
+    }
+}
+
+pub fn create_or_update_pull_request_with_preview(
     base: &Utf8Path,
     api: &dyn GitHubApi,
     request: UpsertGitHubPullRequest,
-) -> Result<GitHubPrLink> {
+) -> Result<UpsertGitHubPullRequestResult> {
+    let mut warnings: Vec<String> = Vec::new();
     let pr_request = CreateGitHubPullRequestRequest {
         title: request.title.clone(),
         body: request.body.clone(),
@@ -1229,17 +1527,92 @@ pub fn create_or_update_pull_request(
         .list_open_pull_requests_for_branch(&request.repo, &request.branch)?
         .into_iter()
         .next();
-    let pr = match existing {
-        Some(pr) => api.update_pull_request(&request.repo, pr.number, &pr_request)?,
-        None => api.create_pull_request(&request.repo, &pr_request)?,
+    let attach_payload = request
+        .attachments
+        .filter(|attachments| !attachments.files.is_empty());
+    let pr = match (existing, attach_payload) {
+        (existing_pr, Some(attachments)) => {
+            let fallback_request = CreateGitHubPullRequestRequest {
+                body: attachments.fallback_body,
+                ..pr_request.clone()
+            };
+            let attach_request = GitHubPullRequestWithAttachmentsRequest {
+                title: request.title.clone(),
+                body: request.body.clone(),
+                head: request.branch.clone(),
+                base: request.base_branch.clone(),
+                working_dir: attachments.working_dir,
+                attachments: attachments.files,
+            };
+            let result = match &existing_pr {
+                Some(existing_pr) => api.update_pull_request_with_attachments(
+                    &request.repo,
+                    existing_pr.number,
+                    &attach_request,
+                ),
+                None => api.create_pull_request_with_attachments(&request.repo, &attach_request),
+            };
+            match result {
+                Ok(outcome) => {
+                    if let Some(partial) = &outcome.partial_attachment_warning {
+                        warnings.push(crate::log_redaction::redact_secrets(&format!(
+                            "UI preview images could not be uploaded: {partial}"
+                        )));
+                        cleanup_pr_body_after_attach_issue(
+                            api,
+                            &request.repo,
+                            outcome.pr.number,
+                            &fallback_request,
+                            &attach_request.attachments,
+                            &mut warnings,
+                        );
+                    }
+                    outcome.pr
+                }
+                Err(error) => {
+                    warnings.push(crate::log_redaction::redact_secrets(&format!(
+                        "UI preview images could not be uploaded: {error:#}"
+                    )));
+                    match existing_pr {
+                        Some(existing_pr) => api.update_pull_request(
+                            &request.repo,
+                            existing_pr.number,
+                            &fallback_request,
+                        )?,
+                        None => match api
+                            .list_open_pull_requests_for_branch(&request.repo, &request.branch)?
+                            .into_iter()
+                            .next()
+                        {
+                            Some(pr) => {
+                                cleanup_pr_body_after_attach_issue(
+                                    api,
+                                    &request.repo,
+                                    pr.number,
+                                    &fallback_request,
+                                    &attach_request.attachments,
+                                    &mut warnings,
+                                );
+                                pr
+                            }
+                            None => api.create_pull_request(&request.repo, &fallback_request)?,
+                        },
+                    }
+                }
+            }
+        }
+        (Some(existing_pr), None) => {
+            api.update_pull_request(&request.repo, existing_pr.number, &pr_request)?
+        }
+        (None, None) => api.create_pull_request(&request.repo, &pr_request)?,
     };
     let link = GitHubPrLink {
         repo: request.repo.clone(),
         task_id: request.task_id,
         number: pr.number,
         url: pr.html_url,
-        branch: request.branch,
-        base: request.base_branch,
+        branch: request.branch.clone(),
+        base: request.base_branch.clone(),
         linked_at: OffsetDateTime::now_utc(),
     };
     update_connector_state(base, &request.code_host_connector_id, |state| {
@@ -1257,7 +1630,15 @@ pub fn create_or_update_pull_request(
             },
         );
     })?;
-    Ok(link)
+    Ok(UpsertGitHubPullRequestResult { link, warnings })
+}
+
+pub fn create_or_update_pull_request(
+    base: &Utf8Path,
+    api: &dyn GitHubApi,
+    request: UpsertGitHubPullRequest,
+) -> Result<GitHubPrLink> {
+    Ok(create_or_update_pull_request_with_preview(base, api, request)?.link)
 }
 
 pub type SharedGitHubApi = Arc<dyn GitHubApi>;
@@ -1293,6 +1674,33 @@ mod tests {
         pub(super) issue_comments: Mutex<Vec<(GitHubRepo, u64, String)>>,
         pub(super) close_issue_error: Option<String>,
         pub(super) create_issue_comment_error: Option<String>,
+        pub(super) pr_bodies: Mutex<BTreeMap<u64, String>>,
+        pub(super) attach_error: Option<String>,
+        pub(super) partial_attachment_warning: Option<String>,
+        pub(super) disconnect_after_create_body: Option<Option<String>>,
+    }
+
+    impl FakeGitHubApi {
+        fn fake_attach_body(
+            &self,
+            request: &GitHubPullRequestWithAttachmentsRequest,
+        ) -> (String, Option<String>) {
+            let partial = self.partial_attachment_warning.clone();
+            if partial.is_some() {
+                return (request.body.clone(), partial);
+            }
+            let mut rewritten = request.body.clone();
+            for attachment in &request.attachments {
+                rewritten = rewritten.replace(
+                    &format!("](./{})", attachment.filename),
+                    &format!(
+                        "](https://github.com/user-attachments/assets/{})",
+                        attachment.filename
+                    ),
+                );
+            }
+            (rewritten, None)
+        }
     }
 
     impl GitHubApi for FakeGitHubApi {
@@ -1352,6 +1760,10 @@ mod tests {
                 html_url: format!("https://github.com/owner/repo/pull/7?head={}", request.head),
             };
             self.pull_requests.lock().unwrap().push(pr.clone());
+            self.pr_bodies
+                .lock()
+                .unwrap()
+                .insert(pr.number, request.body.clone());
             Ok(pr)
         }
 
@@ -1359,11 +1771,83 @@ mod tests {
             &self,
             _repo: &GitHubRepo,
             number: u64,
-            _request: &CreateGitHubPullRequestRequest,
+            request: &CreateGitHubPullRequestRequest,
         ) -> Result<GitHubPullRequest> {
+            self.pr_bodies
+                .lock()
+                .unwrap()
+                .insert(number, request.body.clone());
             Ok(GitHubPullRequest {
                 number,
                 html_url: format!("https://github.com/owner/repo/pull/{number}"),
+            })
+        }
+
+        fn get_pull_request_body(&self, _repo: &GitHubRepo, number: u64) -> Result<Option<String>> {
+            Ok(self.pr_bodies.lock().unwrap().get(&number).cloned())
+        }
+
+        fn create_pull_request_with_attachments(
+            &self,
+            repo: &GitHubRepo,
+            request: &GitHubPullRequestWithAttachmentsRequest,
+        ) -> Result<GitHubPullRequestAttachmentOutcome> {
+            if let Some(disconnected_body) = &self.disconnect_after_create_body {
+                let pr = GitHubPullRequest {
+                    number: 7,
+                    html_url: format!("https://github.com/owner/repo/pull/7?head={}", request.head),
+                };
+                self.pull_requests.lock().unwrap().push(pr.clone());
+                if let Some(body) = disconnected_body {
+                    self.pr_bodies
+                        .lock()
+                        .unwrap()
+                        .insert(pr.number, body.clone());
+                }
+                bail!("simulated disconnect after PR create");
+            }
+            if let Some(error) = &self.attach_error {
+                bail!("{error}");
+            }
+            let (body, partial) = self.fake_attach_body(request);
+            let pr = self.create_pull_request(
+                repo,
+                &CreateGitHubPullRequestRequest {
+                    title: request.title.clone(),
+                    body,
+                    head: request.head.clone(),
+                    base: request.base.clone(),
+                },
+            )?;
+            Ok(GitHubPullRequestAttachmentOutcome {
+                pr,
+                partial_attachment_warning: partial,
+            })
+        }
+
+        fn update_pull_request_with_attachments(
+            &self,
+            repo: &GitHubRepo,
+            number: u64,
+            request: &GitHubPullRequestWithAttachmentsRequest,
+        ) -> Result<GitHubPullRequestAttachmentOutcome> {
+            if let Some(error) = &self.attach_error {
+                bail!("{error}");
+            }
+            let (body, partial) = self.fake_attach_body(request);
+            let pr = self.update_pull_request(
+                repo,
+                number,
+                &CreateGitHubPullRequestRequest {
+                    title: request.title.clone(),
+                    body,
+                    head: request.head.clone(),
+                    base: request.base.clone(),
+                },
+            )?;
+            Ok(GitHubPullRequestAttachmentOutcome {
+                pr,
+                partial_attachment_warning: partial,
             })
         }
 
@@ -1687,6 +2171,501 @@ mod tests {
         assert_eq!(update_stdin["title"], json!("Ship it"));
         assert_eq!(update_stdin["base"], json!("main"));
         assert!(update_stdin.get("head").is_none(), "{update_stdin}");
+    }
+
+    fn attach_request(
+        working_dir: camino::Utf8PathBuf,
+        body: &str,
+    ) -> GitHubPullRequestWithAttachmentsRequest {
+        GitHubPullRequestWithAttachmentsRequest {
+            title: "Ship it".to_owned(),
+            body: body.to_owned(),
+            head: "feature/foo".to_owned(),
+            base: "main".to_owned(),
+            working_dir,
+            attachments: vec![GitHubPullRequestAttachment {
+                filename: "abc.png".to_owned(),
+                alt: "After: Hero".to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn gh_pr_create_with_attachments_invokes_attach_and_parses_url() {
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [gh_response(0, "https://github.com/owner/repo/pull/42\n".to_owned(), "")]
+        }));
+        let (_dir_temp, root) = temp_utf8_dir();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("abc.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+        let request = attach_request(root.clone(), "Body ![After: Hero](./abc.png)");
+
+        let outcome = client
+            .create_pull_request_with_attachments(&repo, &request)
+            .unwrap();
+
+        assert_eq!(outcome.pr.number, 42);
+        assert_eq!(outcome.pr.html_url, "https://github.com/owner/repo/pull/42");
+        assert!(outcome.partial_attachment_warning.is_none());
+        let requests = gh_requests(&exe);
+        assert_eq!(requests.len(), 1);
+        let args = gh_args(&requests[0]);
+        assert_eq!(&args[..2], &["pr", "create"]);
+        assert!(args.contains(&"-R".to_owned()), "{args:?}");
+        assert!(args.contains(&"owner/repo".to_owned()), "{args:?}");
+        assert!(args.contains(&"--head".to_owned()), "{args:?}");
+        assert!(args.contains(&"feature/foo".to_owned()), "{args:?}");
+        assert!(args.contains(&"--base".to_owned()), "{args:?}");
+        assert!(args.contains(&"--title".to_owned()), "{args:?}");
+        assert!(args.contains(&"--body-file".to_owned()), "{args:?}");
+        assert!(args.contains(&"./body.md".to_owned()), "{args:?}");
+        assert!(args.contains(&"--attach".to_owned()), "{args:?}");
+        assert!(
+            args.contains(&"./abc.png#After: Hero".to_owned()),
+            "{args:?}"
+        );
+        assert_eq!(requests[0]["gh_prompt_disabled"], json!(true));
+        assert_eq!(
+            requests[0]["body_file_contents"],
+            json!("Body ![After: Hero](./abc.png)")
+        );
+        let cwd = requests[0]["cwd"].as_str().unwrap();
+        assert!(
+            cwd.contains(root.file_name().unwrap()),
+            "cwd {cwd} must be staging working dir {root}"
+        );
+        let attachments = requests[0]["attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0]["filename"], json!("abc.png"));
+        assert_eq!(attachments[0]["exists"], json!(true));
+        assert_eq!(attachments[0]["magic"], json!("89504e470d0a1a0a"));
+    }
+
+    #[test]
+    fn gh_pr_edit_with_attachments_constructs_url_when_stdout_empty() {
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(0, String::new(), ""),
+                gh_response(1, "https://github.com/owner/repo/pull/99\n".to_owned(), "wrong pr"),
+                gh_response(1, "https://github.com/owner/repo/pull/7\n".to_owned(), "partial err"),
+            ]
+        }));
+        let (_dir_temp, root) = temp_utf8_dir();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("abc.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+        let mut request = attach_request(root.clone(), "Edited body");
+        request.attachments[0].alt = "   ".to_owned();
+
+        let outcome = client
+            .update_pull_request_with_attachments(&repo, 7, &request)
+            .unwrap();
+
+        assert_eq!(outcome.pr.number, 7);
+        assert_eq!(outcome.pr.html_url, "https://github.com/owner/repo/pull/7");
+        let requests = gh_requests(&exe);
+        let args = gh_args(&requests[0]);
+        assert_eq!(&args[..3], &["pr", "edit", "7"]);
+        assert!(args.contains(&"--attach".to_owned()), "{args:?}");
+        assert!(args.contains(&"./abc.png".to_owned()), "{args:?}");
+        assert_eq!(requests[0]["body_file_contents"], json!("Edited body"));
+
+        // Non-zero exit with a different PR number on stdout must not be treated as partial success.
+        assert!(
+            client
+                .update_pull_request_with_attachments(&repo, 7, &request)
+                .is_err()
+        );
+        // Non-zero exit with the matching PR number on stdout is a partial failure.
+        let partial = client
+            .update_pull_request_with_attachments(&repo, 7, &request)
+            .unwrap();
+        assert_eq!(partial.pr.number, 7);
+        assert!(partial.partial_attachment_warning.is_some());
+    }
+
+    #[test]
+    fn gh_pr_attach_partial_failure_returns_outcome_with_redacted_warning() {
+        let (_temp, _exe, client) = gh_client_with_script(json!({
+            "responses": [gh_response(
+                1,
+                "https://github.com/owner/repo/pull/9\n".to_owned(),
+                "upload failed GITHUB_TOKEN=supersecretvalue",
+            )]
+        }));
+        let (_dir_temp, root) = temp_utf8_dir();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("abc.png"), b"fake").unwrap();
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+        let request = attach_request(root.clone(), "Body");
+
+        let outcome = client
+            .create_pull_request_with_attachments(&repo, &request)
+            .unwrap();
+
+        assert_eq!(outcome.pr.number, 9);
+        let warning = outcome.partial_attachment_warning.expect("partial warning");
+        assert!(warning.contains("[REDACTED]"), "{warning}");
+        assert!(!warning.contains("supersecretvalue"), "{warning}");
+    }
+
+    #[test]
+    fn gh_pr_attach_total_failure_unknown_flag_hint_and_auth_hint() {
+        let (_temp, _exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(1, String::new(), "unknown flag: --attach"),
+                gh_response(4, String::new(), "You are not logged into any GitHub hosts."),
+            ]
+        }));
+        let (_dir_temp, root) = temp_utf8_dir();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("abc.png"), b"fake").unwrap();
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+        let request = attach_request(root.clone(), "Body");
+
+        let unknown = format!(
+            "{:#}",
+            client
+                .create_pull_request_with_attachments(&repo, &request)
+                .unwrap_err()
+        );
+        assert!(unknown.contains("2.99.0"), "{unknown}");
+        assert!(unknown.contains("unknown flag: --attach"), "{unknown}");
+
+        let auth = format!(
+            "{:#}",
+            client
+                .create_pull_request_with_attachments(&repo, &request)
+                .unwrap_err()
+        );
+        assert!(auth.contains("gh auth login"), "{auth}");
+    }
+
+    #[test]
+    fn gh_pr_attach_timeout_is_reported() {
+        let (_temp, _exe, client) = gh_client_with_script(json!({
+            "responses": [{
+                "status": 0,
+                "stdout": "https://github.com/owner/repo/pull/1\n",
+                "stderr": "",
+                "delay_ms": 5000,
+            }]
+        }));
+        let client = client.with_timeout(Duration::from_millis(150));
+        let (_dir_temp, root) = temp_utf8_dir();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("abc.png"), b"fake").unwrap();
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+        let request = attach_request(root.clone(), "Body");
+
+        let error = format!(
+            "{:#}",
+            client
+                .create_pull_request_with_attachments(&repo, &request)
+                .unwrap_err()
+        );
+        assert!(error.contains("timed out after"), "{error}");
+    }
+
+    #[test]
+    fn gh_get_pull_request_body_reads_body_field() {
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(0, r#"{"body":"live body"}"#.to_owned(), ""),
+                gh_response(0, r#"{"body":null}"#.to_owned(), ""),
+            ]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        assert_eq!(
+            client.get_pull_request_body(&repo, 7).unwrap(),
+            Some("live body".to_owned())
+        );
+        assert_eq!(client.get_pull_request_body(&repo, 7).unwrap(), None);
+        let requests = gh_requests(&exe);
+        let args = gh_args(&requests[0]);
+        assert!(args.contains(&"GET".to_owned()), "{args:?}");
+        assert_eq!(args.last().unwrap(), "repos/owner/repo/pulls/7");
+    }
+
+    #[test]
+    fn parse_github_pr_url_matches_owner_name_case_insensitively() {
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+        assert_eq!(
+            parse_github_pr_url("noise\nhttps://github.com/Owner/Repo/pull/12\n", &repo),
+            Some((12, "https://github.com/Owner/Repo/pull/12".to_owned()))
+        );
+        assert_eq!(
+            parse_github_pr_url("(https://ghe.example.com/Owner/Repo/pull/34).", &repo),
+            Some((34, "https://ghe.example.com/Owner/Repo/pull/34".to_owned()))
+        );
+        assert_eq!(
+            parse_github_pr_url("http://github.com/owner/repo/pull/5", &repo),
+            Some((5, "http://github.com/owner/repo/pull/5".to_owned()))
+        );
+        assert_eq!(
+            parse_github_pr_url("https://github.com/other/repo/pull/12", &repo),
+            None
+        );
+        assert_eq!(
+            parse_github_pr_url("https://github.com/owner/repo/pull/0", &repo),
+            None
+        );
+        assert_eq!(parse_github_pr_url("no url here", &repo), None);
+    }
+
+    #[test]
+    fn upsert_attach_total_failure_falls_back_to_api_with_fallback_body() {
+        let (_temp, base) = temp_utf8_dir();
+        let api = FakeGitHubApi {
+            attach_error: Some(
+                "unknown flag: --attach; upgrade GitHub CLI ('gh') to v2.99.0 or newer".to_owned(),
+            ),
+            ..Default::default()
+        };
+        let (_dir_temp, root) = temp_utf8_dir();
+        fs::create_dir_all(&root).unwrap();
+        let result = create_or_update_pull_request_with_preview(
+            &base,
+            &api,
+            UpsertGitHubPullRequest {
+                code_host_connector_id: "github-prs".to_owned(),
+                task_id: Uuid::new_v4(),
+                repo: GitHubRepo::parse("owner/repo").unwrap(),
+                branch: "feature/foo".to_owned(),
+                base_branch: "main".to_owned(),
+                title: "T".to_owned(),
+                body: "attach body ![After: Hero](./abc.png)".to_owned(),
+                attachments: Some(GitHubPullRequestAttachments {
+                    working_dir: root,
+                    fallback_body: "fallback body".to_owned(),
+                    files: vec![GitHubPullRequestAttachment {
+                        filename: "abc.png".to_owned(),
+                        alt: "After: Hero".to_owned(),
+                    }],
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(result.link.number, 7);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("UI preview images could not be uploaded")
+                    && w.contains("2.99.0")),
+            "{:?}",
+            result.warnings
+        );
+        assert_eq!(
+            api.pr_bodies.lock().unwrap().get(&7),
+            Some(&"fallback body".to_owned())
+        );
+    }
+
+    #[test]
+    fn upsert_attach_partial_failure_cleans_up_unrewritten_links() {
+        let (_temp, base) = temp_utf8_dir();
+        let api = FakeGitHubApi {
+            partial_attachment_warning: Some(
+                "partial failure GITHUB_TOKEN=supersecretvalue".to_owned(),
+            ),
+            ..Default::default()
+        };
+        let (_dir_temp, root) = temp_utf8_dir();
+        fs::create_dir_all(&root).unwrap();
+        let result = create_or_update_pull_request_with_preview(
+            &base,
+            &api,
+            UpsertGitHubPullRequest {
+                code_host_connector_id: "github-prs".to_owned(),
+                task_id: Uuid::new_v4(),
+                repo: GitHubRepo::parse("owner/repo").unwrap(),
+                branch: "feature/foo".to_owned(),
+                base_branch: "main".to_owned(),
+                title: "T".to_owned(),
+                body: "Body ![After: Hero](./abc.png)<br><sub>Mockup</sub>".to_owned(),
+                attachments: Some(GitHubPullRequestAttachments {
+                    working_dir: root,
+                    fallback_body: "fallback body".to_owned(),
+                    files: vec![GitHubPullRequestAttachment {
+                        filename: "abc.png".to_owned(),
+                        alt: "After: Hero".to_owned(),
+                    }],
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(result.link.number, 7);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .all(|w| !w.contains("supersecretvalue")),
+            "{:?}",
+            result.warnings
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("UI preview images could not be uploaded")),
+            "{:?}",
+            result.warnings
+        );
+        let live = api.pr_bodies.lock().unwrap().get(&7).cloned().unwrap();
+        assert!(
+            live.contains("_Image unavailable (upload failed)_<br><sub>Mockup</sub>"),
+            "{live}"
+        );
+        assert!(!live.contains("./abc.png"), "{live}");
+    }
+
+    #[test]
+    fn upsert_attach_existing_pr_total_failure_falls_back_to_api_update() {
+        let (_temp, base) = temp_utf8_dir();
+        let api = FakeGitHubApi {
+            pull_requests: Mutex::new(vec![GitHubPullRequest {
+                number: 11,
+                html_url: "https://github.com/owner/repo/pull/11".to_owned(),
+            }]),
+            attach_error: Some("permission denied".to_owned()),
+            ..Default::default()
+        };
+        let (_dir_temp, root) = temp_utf8_dir();
+        fs::create_dir_all(&root).unwrap();
+        let result = create_or_update_pull_request_with_preview(
+            &base,
+            &api,
+            UpsertGitHubPullRequest {
+                code_host_connector_id: "github-prs".to_owned(),
+                task_id: Uuid::new_v4(),
+                repo: GitHubRepo::parse("owner/repo").unwrap(),
+                branch: "feature/foo".to_owned(),
+                base_branch: "main".to_owned(),
+                title: "T".to_owned(),
+                body: "attach body ![After: Hero](./abc.png)".to_owned(),
+                attachments: Some(GitHubPullRequestAttachments {
+                    working_dir: root,
+                    fallback_body: "fallback update body".to_owned(),
+                    files: vec![GitHubPullRequestAttachment {
+                        filename: "abc.png".to_owned(),
+                        alt: "After: Hero".to_owned(),
+                    }],
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(result.link.number, 11);
+        assert_eq!(
+            api.pr_bodies.lock().unwrap().get(&11),
+            Some(&"fallback update body".to_owned())
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("UI preview images could not be uploaded")),
+            "{:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn upsert_attach_disconnect_after_create_recovers_empty_and_partial_bodies() {
+        // Case 1: disconnected after PR creation with empty/missing body => patches fallback_body.
+        let (_temp, base) = temp_utf8_dir();
+        let api = FakeGitHubApi {
+            disconnect_after_create_body: Some(None),
+            ..Default::default()
+        };
+        let (_dir_temp, root) = temp_utf8_dir();
+        fs::create_dir_all(&root).unwrap();
+        let result = create_or_update_pull_request_with_preview(
+            &base,
+            &api,
+            UpsertGitHubPullRequest {
+                code_host_connector_id: "github-prs".to_owned(),
+                task_id: Uuid::new_v4(),
+                repo: GitHubRepo::parse("owner/repo").unwrap(),
+                branch: "feature/foo".to_owned(),
+                base_branch: "main".to_owned(),
+                title: "T".to_owned(),
+                body: "Body ![Before: A](./aaa.png) ![After: A](./bbb.png)".to_owned(),
+                attachments: Some(GitHubPullRequestAttachments {
+                    working_dir: root.clone(),
+                    fallback_body: "fallback body".to_owned(),
+                    files: vec![
+                        GitHubPullRequestAttachment {
+                            filename: "aaa.png".to_owned(),
+                            alt: "Before: A".to_owned(),
+                        },
+                        GitHubPullRequestAttachment {
+                            filename: "bbb.png".to_owned(),
+                            alt: "After: A".to_owned(),
+                        },
+                    ],
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(result.link.number, 7);
+        assert_eq!(api.pull_requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            api.pr_bodies.lock().unwrap().get(&7),
+            Some(&"fallback body".to_owned())
+        );
+
+        // Case 2: disconnected with one rewritten CDN URL and one un-rewritten local link => cleans in place.
+        let (_temp2, base2) = temp_utf8_dir();
+        let api2 = FakeGitHubApi {
+            disconnect_after_create_body: Some(Some(
+                "Body ![Before: A](https://github.com/user-attachments/assets/aaa.png) ![After: A](./bbb.png)"
+                    .to_owned(),
+            )),
+            ..Default::default()
+        };
+        let result2 = create_or_update_pull_request_with_preview(
+            &base2,
+            &api2,
+            UpsertGitHubPullRequest {
+                code_host_connector_id: "github-prs".to_owned(),
+                task_id: Uuid::new_v4(),
+                repo: GitHubRepo::parse("owner/repo").unwrap(),
+                branch: "feature/foo".to_owned(),
+                base_branch: "main".to_owned(),
+                title: "T".to_owned(),
+                body: "Body ![Before: A](./aaa.png) ![After: A](./bbb.png)".to_owned(),
+                attachments: Some(GitHubPullRequestAttachments {
+                    working_dir: root,
+                    fallback_body: "fallback body".to_owned(),
+                    files: vec![
+                        GitHubPullRequestAttachment {
+                            filename: "aaa.png".to_owned(),
+                            alt: "Before: A".to_owned(),
+                        },
+                        GitHubPullRequestAttachment {
+                            filename: "bbb.png".to_owned(),
+                            alt: "After: A".to_owned(),
+                        },
+                    ],
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(result2.link.number, 7);
+        assert_eq!(api2.pull_requests.lock().unwrap().len(), 1);
+        let live2 = api2.pr_bodies.lock().unwrap().get(&7).cloned().unwrap();
+        assert!(
+            live2.contains("https://github.com/user-attachments/assets/aaa.png"),
+            "{live2}"
+        );
+        assert!(
+            live2.contains("_Image unavailable (upload failed)_"),
+            "{live2}"
+        );
+        assert!(!live2.contains("./bbb.png"), "{live2}");
     }
 
     #[test]

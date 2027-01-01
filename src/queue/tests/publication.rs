@@ -1081,6 +1081,54 @@ fn seed_git_step_snapshot_for_queue_task(
     (preview_id, snapshot_abs)
 }
 
+fn seed_one_image_pr_snapshot(
+    root: &Utf8Path,
+    readme: &str,
+    title: &str,
+    summary: &str,
+    bytes: &[u8],
+    extension: &str,
+) -> (ArtifactStore, TaskMetadata, String, String, Utf8PathBuf) {
+    let base_head = GitRepo::require(root).unwrap().head_sha().unwrap();
+    let (store, mut metadata, patch_bytes) = completed_git_diff_delivery_fixture(root, readme);
+    metadata.git_commit = None;
+    metadata.pull_request = None;
+    let diff_digest =
+        crate::ui_preview_store::diff_digest_for_patch(Some(&base_head), &patch_bytes);
+    let digest = crate::hashing::sha256_hex(bytes);
+    let filename = format!("{digest}.{extension}");
+    let change = crate::ui_preview_store::UiPreviewChangeRecord {
+        title: title.into(),
+        description: "Seeded change.".into(),
+        sources: vec![],
+        before: crate::ui_preview_store::UiPreviewImageSlot::NotApplicable,
+        after: crate::ui_preview_store::UiPreviewImageSlot::Available(
+            crate::ui_preview_store::UiPreviewImageAsset {
+                filename: filename.clone(),
+                digest: digest.clone(),
+                extension: extension.into(),
+                width: 2,
+                height: 2,
+                size: bytes.len() as u64,
+                previewable: true,
+                capture_kind: crate::ui_preview_types::UiCaptureKind::Screenshot,
+                note: Some("desktop".into()),
+                original_relative_path: format!("after.{extension}"),
+            },
+        ),
+    };
+    let (_preview_id, snapshot_abs) = seed_git_step_snapshot_for_queue_task(
+        root,
+        &store,
+        &mut metadata,
+        diff_digest,
+        summary,
+        vec![change],
+        &[(&filename, bytes)],
+    );
+    (store, metadata, filename, digest, snapshot_abs)
+}
+
 struct QueueFakeUiPreviewAdapter {
     calls: Arc<AtomicUsize>,
     fail: bool,
@@ -1258,42 +1306,45 @@ async fn task_pr_delivery_uploads_snapshot_after_cache_eviction_and_updates_pr()
     assert!(report.warnings.is_empty(), "{report:?}");
     assert_eq!(api.creates.load(Ordering::SeqCst), 1);
 
-    let bodies = api.recorded_bodies.lock().unwrap().clone();
-    assert_eq!(bodies.len(), 1);
-    let body = &bodies[0];
+    let attach_requests = api.attach_requests.lock().unwrap().clone();
+    assert_eq!(attach_requests.len(), 1);
+    assert_eq!(attach_requests[0].attachments.len(), 1);
+    assert_eq!(attach_requests[0].attachments[0].filename, filename1);
+    let body = &attach_requests[0].body;
     assert!(
         body.starts_with("Commit body details.\n\n## UI Preview"),
         "{body}"
     );
     assert!(body.contains("Hero updated."), "{body}");
     assert!(body.contains("Screenshot · desktop"), "{body}");
-    assert!(
-        body.contains(&format!("{}/{filename1}?raw=true", metadata.id)),
-        "{body}"
-    );
+    assert!(body.contains(&format!("](./{filename1})")), "{body}");
     assert!(body.contains("`README.md:1`"), "{body}");
     assert!(
         body.contains(&format!("Forgra task: {}", metadata.id)),
         "{body}"
     );
-    let listing = crate::git::run_git_at(
-        &bare,
-        [
-            "ls-tree",
-            "-r",
-            "--name-only",
-            crate::pr_ui_preview::UI_PREVIEW_ASSETS_BRANCH,
-        ],
-    )
-    .unwrap();
+    let live = api
+        .live_bodies
+        .lock()
+        .unwrap()
+        .get(&1)
+        .cloned()
+        .expect("live PR body");
     assert!(
-        listing.contains(&format!("{}/{filename1}", metadata.id)),
-        "{listing}"
+        live.contains(&format!(
+            "https://github.com/user-attachments/assets/{filename1}"
+        )),
+        "{live}"
+    );
+    let assets_branch =
+        crate::git::run_git_at(&bare, ["branch", "--list", "forgra-ui-previews"]).unwrap();
+    assert!(
+        assets_branch.trim().is_empty(),
+        "no assets branch must be created: {assets_branch}"
     );
 
     // Updating an existing open PR from a follow-up task on the same branch
-    // appends to `forgra-ui-previews` (preserving the earlier task's assets)
-    // and refreshes the PR body via update_pull_request.
+    // re-attaches v2 images via `gh pr edit --attach` in place.
     let (store2, mut metadata2, patch_bytes2) =
         completed_git_diff_delivery_fixture(&root, "pr preview v2\n");
     metadata2.git_commit = None;
@@ -1351,31 +1402,41 @@ async fn task_pr_delivery_uploads_snapshot_after_cache_eviction_and_updates_pr()
     assert!(report2.blocked.is_none(), "{report2:?}");
     assert!(report2.warnings.is_empty(), "{report2:?}");
     assert_eq!(api.updates.load(Ordering::SeqCst), 1);
-    let bodies2 = api.recorded_bodies.lock().unwrap().clone();
-    assert!(bodies2[1].contains("Hero revised."), "{}", bodies2[1]);
-    assert!(bodies2[1].contains(&format!("{}/{filename2}?raw=true", metadata2.id)));
-    let listing2 = crate::git::run_git_at(
-        &bare,
-        [
-            "ls-tree",
-            "-r",
-            "--name-only",
-            crate::pr_ui_preview::UI_PREVIEW_ASSETS_BRANCH,
-        ],
-    )
-    .unwrap();
+    let attach_requests2 = api.attach_requests.lock().unwrap().clone();
+    assert_eq!(attach_requests2.len(), 2);
     assert!(
-        listing2.contains(&format!("{}/{filename1}", metadata.id)),
-        "earlier task's assets preserved: {listing2}"
+        attach_requests2[1].body.contains("Hero revised."),
+        "{}",
+        attach_requests2[1].body
     );
     assert!(
-        listing2.contains(&format!("{}/{filename2}", metadata2.id)),
-        "{listing2}"
+        attach_requests2[1]
+            .body
+            .contains(&format!("](./{filename2})"))
+    );
+    let live2 = api
+        .live_bodies
+        .lock()
+        .unwrap()
+        .get(&1)
+        .cloned()
+        .expect("live PR body after update");
+    assert!(
+        live2.contains(&format!(
+            "https://github.com/user-attachments/assets/{filename2}"
+        )),
+        "{live2}"
+    );
+    let assets_branch2 =
+        crate::git::run_git_at(&bare, ["branch", "--list", "forgra-ui-previews"]).unwrap();
+    assert!(
+        assets_branch2.trim().is_empty(),
+        "no assets branch must be created: {assets_branch2}"
     );
 }
 
 #[tokio::test]
-async fn task_pr_delivery_empty_changes_omits_section_and_skips_assets_branch() {
+async fn task_pr_delivery_empty_changes_omits_section_and_skips_attachments() {
     let (_temp, root) = temp_git_repo();
     let bare = configure_local_origin(&root);
     save_github_code_host_config_for_pr(&root);
@@ -1416,15 +1477,12 @@ async fn task_pr_delivery_empty_changes_omits_section_and_skips_assets_branch() 
     assert!(report.blocked.is_none(), "{report:?}");
     let body = &api.recorded_bodies.lock().unwrap()[0];
     assert!(!body.contains("## UI Preview"), "{body}");
-    let branch = crate::git::run_git_at(
-        &bare,
-        [
-            "branch",
-            "--list",
-            crate::pr_ui_preview::UI_PREVIEW_ASSETS_BRANCH,
-        ],
-    )
-    .unwrap();
+    assert!(
+        api.attach_requests.lock().unwrap().is_empty(),
+        "empty preview must use plain gh api without attachments"
+    );
+    assert_eq!(api.creates.load(Ordering::SeqCst), 1);
+    let branch = crate::git::run_git_at(&bare, ["branch", "--list", "forgra-ui-previews"]).unwrap();
     assert!(
         branch.trim().is_empty(),
         "assets branch must not be created: {branch}"
@@ -1467,7 +1525,9 @@ async fn task_pr_delivery_on_demand_preview_conflict_fallback_and_upload_failure
             .unwrap();
         assert!(report.blocked.is_none(), "{report:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let body = &api.recorded_bodies.lock().unwrap()[0];
+        let attach_requests = api.attach_requests.lock().unwrap().clone();
+        assert_eq!(attach_requests.len(), 1);
+        let body = &attach_requests[0].body;
         assert!(body.contains("## UI Preview"), "{body}");
         assert!(body.contains("On-demand queue summary."), "{body}");
         assert!(body.contains("Mockup · queue capture"), "{body}");
@@ -1565,13 +1625,15 @@ async fn task_pr_delivery_on_demand_preview_conflict_fallback_and_upload_failure
             item.warnings,
             report.warnings
         );
-        let body = &api.recorded_bodies.lock().unwrap()[0];
+        let attach_requests = api.attach_requests.lock().unwrap().clone();
+        assert_eq!(attach_requests.len(), 1);
+        let body = &attach_requests[0].body;
         assert!(body.contains("Pre-conflict summary."), "{body}");
         assert!(
             body.contains("conflict resolution occurred after this preview was captured"),
             "{body}"
         );
-        assert!(body.contains(&format!("{}/{filename}?raw=true", metadata.id)));
+        assert!(body.contains(&format!("](./{filename})")), "{body}");
     }
 
     // 3. Asset upload failure records a non-blocking warning and publishes text-only PR details.
@@ -1616,7 +1678,7 @@ async fn task_pr_delivery_on_demand_preview_conflict_fallback_and_upload_failure
             vec![change],
             &[(&filename, &png)],
         );
-        // Corrupt the stored snapshot image so `publish_ui_preview_assets` fails deterministically.
+        // Corrupt the stored snapshot image so staging validation fails deterministically.
         fs::write(snapshot_abs.join("images").join(&filename), b"corrupt").unwrap();
 
         let api = Arc::new(ReusingGitHubApiForQueue::default());
@@ -1658,4 +1720,393 @@ async fn task_pr_delivery_on_demand_preview_conflict_fallback_and_upload_failure
         assert!(body.contains("Text fallback panel"), "{body}");
         assert!(!body.contains("![After:"), "{body}");
     }
+}
+
+#[tokio::test]
+async fn task_pr_delivery_attach_total_failure_falls_back_without_duplicate() {
+    let (_temp, root) = temp_git_repo();
+    let _bare = configure_local_origin(&root);
+    save_github_code_host_config_for_pr(&root);
+    let png = queue_test_png_bytes([11, 22, 33]);
+    let (_store, metadata, filename, _digest, _snapshot) = seed_one_image_pr_snapshot(
+        &root,
+        "attach total fail\n",
+        "Panel",
+        "Panel summary.",
+        &png,
+        "png",
+    );
+    let fake = ReusingGitHubApiForQueue {
+        attach_error: Some(
+            "create GitHub pull request with attachments failed (gh exit 1): unknown flag: --attach; upgrade GitHub CLI ('gh') to v2.99.0 or newer to attach PR UI preview images"
+                .to_owned(),
+        ),
+        ..Default::default()
+    };
+    let api = Arc::new(fake);
+    let item_id = enqueue_task_pr(
+        &root,
+        metadata.id,
+        crate::artifacts::FINAL_PATCH_SELECTOR,
+        Some("forgra/attach-total-fail".into()),
+        Some("main".into()),
+    )
+    .unwrap();
+    let executor = QueueExecutor::new(
+        root.clone(),
+        commit_message_adapters("Attach fallback", None),
+    )
+    .with_github_api(api.clone());
+    let report = executor.drain().await.unwrap();
+    assert!(report.blocked.is_none(), "{report:?}");
+    assert_eq!(api.attach_requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        api.creates.load(Ordering::SeqCst),
+        1,
+        "fallback gh api create only"
+    );
+    assert_eq!(api.pulls.lock().unwrap().len(), 1, "no duplicate PR");
+    let body = &api.recorded_bodies.lock().unwrap()[0];
+    assert!(body.contains("## UI Preview"), "{body}");
+    assert!(
+        body.contains("_Preview images could not be uploaded; showing change details only._"),
+        "{body}"
+    );
+    assert!(!body.contains(&format!("](./{filename})")), "{body}");
+    let item = executor.store.read_item(item_id).unwrap();
+    assert!(
+        item.warnings
+            .iter()
+            .any(|w| w.contains("UI preview images could not be uploaded") && w.contains("2.99.0")),
+        "{:?}",
+        item.warnings
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("UI preview images could not be uploaded")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[tokio::test]
+async fn task_pr_delivery_attach_partial_failure_cleans_up_unrewritten_links() {
+    let (_temp, root) = temp_git_repo();
+    let _bare = configure_local_origin(&root);
+    save_github_code_host_config_for_pr(&root);
+    let base_head = GitRepo::require(&root).unwrap().head_sha().unwrap();
+    let (store, mut metadata, patch_bytes) =
+        completed_git_diff_delivery_fixture(&root, "attach partial\n");
+    metadata.git_commit = None;
+    metadata.pull_request = None;
+    let diff_digest =
+        crate::ui_preview_store::diff_digest_for_patch(Some(&base_head), &patch_bytes);
+    let png_before = queue_test_png_bytes([1, 0, 0]);
+    let png_after = queue_test_png_bytes([0, 0, 1]);
+    let digest_before = crate::hashing::sha256_hex(&png_before);
+    let digest_after = crate::hashing::sha256_hex(&png_after);
+    let filename_before = format!("{digest_before}.png");
+    let filename_after = format!("{digest_after}.png");
+    let asset = |digest: &str, filename: &str, bytes: &[u8]| {
+        crate::ui_preview_store::UiPreviewImageSlot::Available(
+            crate::ui_preview_store::UiPreviewImageAsset {
+                filename: filename.to_owned(),
+                digest: digest.to_owned(),
+                extension: "png".into(),
+                width: 2,
+                height: 2,
+                size: bytes.len() as u64,
+                previewable: true,
+                capture_kind: crate::ui_preview_types::UiCaptureKind::Screenshot,
+                note: None,
+                original_relative_path: filename.to_owned(),
+            },
+        )
+    };
+    let change = crate::ui_preview_store::UiPreviewChangeRecord {
+        title: "Pair".into(),
+        description: "Before and after.".into(),
+        sources: vec![],
+        before: asset(&digest_before, &filename_before, &png_before),
+        after: asset(&digest_after, &filename_after, &png_after),
+    };
+    seed_git_step_snapshot_for_queue_task(
+        &root,
+        &store,
+        &mut metadata,
+        diff_digest,
+        "Pair summary.",
+        vec![change],
+        &[
+            (&filename_before, &png_before),
+            (&filename_after, &png_after),
+        ],
+    );
+    let fake = ReusingGitHubApiForQueue {
+        partial_attachment_failure: true,
+        ..Default::default()
+    };
+    let api = Arc::new(fake);
+    let item_id = enqueue_task_pr(
+        &root,
+        metadata.id,
+        crate::artifacts::FINAL_PATCH_SELECTOR,
+        Some("forgra/attach-partial".into()),
+        Some("main".into()),
+    )
+    .unwrap();
+    let executor = QueueExecutor::new(
+        root.clone(),
+        commit_message_adapters("Partial attach", None),
+    )
+    .with_github_api(api.clone());
+    let report = executor.drain().await.unwrap();
+    assert!(report.blocked.is_none(), "{report:?}");
+    assert_eq!(api.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        api.updates.load(Ordering::SeqCst),
+        1,
+        "cleanup PATCH via gh api"
+    );
+    let live = api
+        .live_bodies
+        .lock()
+        .unwrap()
+        .get(&1)
+        .cloned()
+        .expect("live PR body");
+    assert!(
+        live.contains(&format!(
+            "https://github.com/user-attachments/assets/{filename_before}"
+        )),
+        "uploaded image stays intact: {live}"
+    );
+    assert!(!live.contains(&format!("./{filename_after}")), "{live}");
+    assert!(
+        live.contains("_Image unavailable (upload failed)_"),
+        "unrewritten link cleaned up: {live}"
+    );
+    let item = executor.store.read_item(item_id).unwrap();
+    assert!(
+        item.warnings
+            .iter()
+            .all(|w| !w.contains("supersecretattach")),
+        "warnings redacted: {:?}",
+        item.warnings
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("UI preview images could not be uploaded")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[tokio::test]
+async fn task_pr_delivery_attach_disconnect_after_create_links_existing_pr() {
+    let (_temp, root) = temp_git_repo();
+    let _bare = configure_local_origin(&root);
+    save_github_code_host_config_for_pr(&root);
+    let png = queue_test_png_bytes([44, 55, 66]);
+    let (_store, metadata, filename, _digest, _snapshot) = seed_one_image_pr_snapshot(
+        &root,
+        "attach disconnect\n",
+        "Panel",
+        "Disconnect summary.",
+        &png,
+        "png",
+    );
+    let fake = ReusingGitHubApiForQueue {
+        disconnect_after_create: true,
+        ..Default::default()
+    };
+    let api = Arc::new(fake);
+    let item_id = enqueue_task_pr(
+        &root,
+        metadata.id,
+        crate::artifacts::FINAL_PATCH_SELECTOR,
+        Some("forgra/attach-disconnect".into()),
+        Some("main".into()),
+    )
+    .unwrap();
+    let executor = QueueExecutor::new(root.clone(), commit_message_adapters("Disconnect PR", None))
+        .with_github_api(api.clone());
+    let report = executor.drain().await.unwrap();
+    assert!(report.blocked.is_none(), "{report:?}");
+    assert_eq!(
+        api.creates.load(Ordering::SeqCst),
+        1,
+        "no duplicate PR create"
+    );
+    assert_eq!(api.pulls.lock().unwrap().len(), 1);
+    let live = api
+        .live_bodies
+        .lock()
+        .unwrap()
+        .get(&1)
+        .cloned()
+        .expect("live PR body");
+    assert!(
+        live.contains(&format!(
+            "https://github.com/user-attachments/assets/{filename}"
+        )),
+        "{live}"
+    );
+    let item = executor.store.read_item(item_id).unwrap();
+    assert!(
+        item.warnings
+            .iter()
+            .any(|w| w.contains("UI preview images could not be uploaded")),
+        "{:?}",
+        item.warnings
+    );
+    let state =
+        load_connector_state(&root, crate::connectors::DEFAULT_GITHUB_CONNECTOR_ID).unwrap();
+    assert_eq!(state.created_pr_links.len(), 1);
+}
+
+#[tokio::test]
+async fn task_pr_delivery_bmp_asset_transcoded_to_png_attachment() {
+    let (_temp, root) = temp_git_repo();
+    let _bare = configure_local_origin(&root);
+    save_github_code_host_config_for_pr(&root);
+    let bmp_image = image::RgbaImage::from_pixel(2, 2, image::Rgba([12, 34, 56, 255]));
+    let mut bmp_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(bmp_image)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bmp_bytes),
+            image::ImageFormat::Bmp,
+        )
+        .unwrap();
+    let (_store, metadata, _filename, digest, snapshot_abs) = seed_one_image_pr_snapshot(
+        &root,
+        "bmp preview\n",
+        "Bmp panel",
+        "Bmp summary.",
+        &bmp_bytes,
+        "bmp",
+    );
+    let api = Arc::new(ReusingGitHubApiForQueue::default());
+    enqueue_task_pr(
+        &root,
+        metadata.id,
+        crate::artifacts::FINAL_PATCH_SELECTOR,
+        Some("forgra/bmp-preview".into()),
+        Some("main".into()),
+    )
+    .unwrap();
+    let report = QueueExecutor::new(root.clone(), commit_message_adapters("Bmp PR", None))
+        .with_github_api(api.clone())
+        .drain()
+        .await
+        .unwrap();
+    assert!(report.blocked.is_none(), "{report:?}");
+    let attach_requests = api.attach_requests.lock().unwrap().clone();
+    assert_eq!(attach_requests.len(), 1);
+    assert_eq!(attach_requests[0].attachments.len(), 1);
+    assert_eq!(
+        attach_requests[0].attachments[0].filename,
+        format!("{digest}.png")
+    );
+    assert!(
+        attach_requests[0]
+            .body
+            .contains(&format!("](./{digest}.png)")),
+        "{}",
+        attach_requests[0].body
+    );
+    assert_eq!(
+        fs::read(snapshot_abs.join("images").join(format!("{digest}.bmp"))).unwrap(),
+        bmp_bytes,
+        "saved snapshot must stay untouched"
+    );
+}
+
+#[tokio::test]
+async fn task_pr_delivery_over_fifty_images_caps_attachments() {
+    let (_temp, root) = temp_git_repo();
+    let _bare = configure_local_origin(&root);
+    save_github_code_host_config_for_pr(&root);
+    let base_head = GitRepo::require(&root).unwrap().head_sha().unwrap();
+    let (store, mut metadata, patch_bytes) =
+        completed_git_diff_delivery_fixture(&root, "many images\n");
+    metadata.git_commit = None;
+    metadata.pull_request = None;
+    let diff_digest =
+        crate::ui_preview_store::diff_digest_for_patch(Some(&base_head), &patch_bytes);
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut changes = Vec::new();
+    for index in 0..51u8 {
+        let png = queue_test_png_bytes([index, index.wrapping_mul(3), index.wrapping_mul(7)]);
+        let digest = crate::hashing::sha256_hex(&png);
+        let filename = format!("{digest}.png");
+        files.push((filename.clone(), png.clone()));
+        changes.push(crate::ui_preview_store::UiPreviewChangeRecord {
+            title: format!("Change {index}"),
+            description: "D".into(),
+            sources: vec![],
+            before: crate::ui_preview_store::UiPreviewImageSlot::NotApplicable,
+            after: crate::ui_preview_store::UiPreviewImageSlot::Available(
+                crate::ui_preview_store::UiPreviewImageAsset {
+                    filename: filename.clone(),
+                    digest,
+                    extension: "png".into(),
+                    width: 2,
+                    height: 2,
+                    size: png.len() as u64,
+                    previewable: true,
+                    capture_kind: crate::ui_preview_types::UiCaptureKind::Screenshot,
+                    note: None,
+                    original_relative_path: filename,
+                },
+            ),
+        });
+    }
+    let file_refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    seed_git_step_snapshot_for_queue_task(
+        &root,
+        &store,
+        &mut metadata,
+        diff_digest,
+        "Many images summary.",
+        changes,
+        &file_refs,
+    );
+    let api = Arc::new(ReusingGitHubApiForQueue::default());
+    enqueue_task_pr(
+        &root,
+        metadata.id,
+        crate::artifacts::FINAL_PATCH_SELECTOR,
+        Some("forgra/many-images".into()),
+        Some("main".into()),
+    )
+    .unwrap();
+    let report = QueueExecutor::new(root.clone(), commit_message_adapters("Many PR", None))
+        .with_github_api(api.clone())
+        .drain()
+        .await
+        .unwrap();
+    assert!(report.blocked.is_none(), "{report:?}");
+    let attach_requests = api.attach_requests.lock().unwrap().clone();
+    assert_eq!(attach_requests.len(), 1);
+    assert_eq!(attach_requests[0].attachments.len(), 50);
+    assert!(
+        attach_requests[0]
+            .body
+            .contains("_Image unavailable (PR attachment limit reached)_"),
+        "{}",
+        attach_requests[0].body
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("50")),
+        "{:?}",
+        report.warnings
+    );
 }

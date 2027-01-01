@@ -1070,6 +1070,9 @@ pub enum TranscriptRequest {
     Labeling {
         invocation: u32,
     },
+    UiPreview {
+        invocation: u32,
+    },
 }
 
 impl TranscriptRequest {
@@ -1089,6 +1092,7 @@ impl TranscriptRequest {
             Self::Explain { number, .. } => format!("explain-{number:02}-transcript.md"),
             Self::Classification { filename, .. } => filename.filename().to_owned(),
             Self::Labeling { .. } => "labeling.md".to_owned(),
+            Self::UiPreview { .. } => "ui-preview.md".to_owned(),
         }
     }
 }
@@ -1118,6 +1122,21 @@ impl TranscriptStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TaskUiPreviewRef {
+    pub preview_id: Uuid,
+    /// Task-relative snapshot directory, `<git execution dir>/ui-preview`.
+    pub snapshot_dir: String,
+    pub diff_digest: String,
+    pub change_count: usize,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepExecutionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_cause: Option<RetryCause>,
@@ -1142,6 +1161,8 @@ pub struct StepExecutionRecord {
     pub difficulty: Option<PlanClassification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labeling: Option<super::PlanLabeling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_preview: Option<TaskUiPreviewRef>,
     pub sequence: u32,
     pub step_id: String,
     pub attempt: u32,
@@ -1636,6 +1657,7 @@ impl TaskMetadata {
             invocation: None,
             difficulty: None,
             labeling: None,
+            ui_preview: None,
             sequence,
             step_id: step_id.to_owned(),
             attempt,
@@ -1668,6 +1690,9 @@ impl TaskMetadata {
                     TranscriptRequest::Labeling { invocation } => {
                         record.step_id == "plan" && invocation > 0 && invocations.insert(invocation)
                     }
+                    TranscriptRequest::UiPreview { invocation } => {
+                        invocation > 0 && invocations.insert(invocation)
+                    }
                 };
                 if !valid || !filenames.insert(transcript.request.filename()) {
                     bail!("invalid transcript in execution {}", record.sequence);
@@ -1696,6 +1721,16 @@ impl TaskMetadata {
                 bail!(
                     "invalid or conflicting execution directory {:?}",
                     record.execution_dir
+                );
+            }
+            if let Some(ui_preview) = &record.ui_preview
+                && !ui_preview.snapshot_dir.is_empty()
+                && !crate::ui_preview_types::valid_relative_path(&ui_preview.snapshot_dir)
+            {
+                bail!(
+                    "invalid UI preview snapshot directory {:?} in execution {}",
+                    ui_preview.snapshot_dir,
+                    record.sequence
                 );
             }
         }
@@ -2186,6 +2221,7 @@ mod tests {
                     invocation: None,
                     difficulty: None,
                     labeling: None,
+                    ui_preview: None,
                     sequence: 1,
                     step_id: "plan".to_owned(),
                     attempt: 1,
@@ -2208,6 +2244,7 @@ mod tests {
                     invocation: None,
                     difficulty: None,
                     labeling: None,
+                    ui_preview: None,
                     sequence: 2,
                     step_id: "review".to_owned(),
                     attempt: 2,

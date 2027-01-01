@@ -529,6 +529,44 @@ pub(in crate::tui) enum ImplementDialog {
     Preview(Box<CompletionResultDialog>),
 }
 
+/// In-memory UI-preview summary for a completed `git` step, populated
+/// from task metadata when a dialog is built so rendering stays disk-free.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct GitStepUiPreviewSummary {
+    pub(in crate::tui) preview_id: Uuid,
+    pub(in crate::tui) snapshot_dir: Option<Utf8PathBuf>,
+    pub(in crate::tui) change_count: usize,
+    pub(in crate::tui) warning: Option<String>,
+}
+
+impl GitStepUiPreviewSummary {
+    pub(in crate::tui) fn from_ref(
+        task_dir: &Utf8Path,
+        preview_ref: &crate::artifacts::TaskUiPreviewRef,
+    ) -> Self {
+        Self {
+            preview_id: preview_ref.preview_id,
+            snapshot_dir: (!preview_ref.snapshot_dir.is_empty())
+                .then(|| task_dir.join(&preview_ref.snapshot_dir)),
+            change_count: preview_ref.change_count,
+            warning: preview_ref.warning.clone(),
+        }
+    }
+
+    pub(in crate::tui) fn status_line(&self) -> String {
+        if let Some(warning) = &self.warning {
+            format!("UI Preview warning: {warning}")
+        } else if self.change_count == 0 {
+            "UI Preview: No visual UI changes detected".to_owned()
+        } else {
+            format!(
+                "UI Preview: {} visual change(s) captured",
+                self.change_count
+            )
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct CompletionResultDialog {
     pub(in crate::tui) fix_approval: Option<mpsc::Sender<()>>,
@@ -543,6 +581,7 @@ pub(in crate::tui) struct CompletionResultDialog {
     /// A retained worktree or saved patch exists for this step (computed from
     /// in-memory metadata at construction so rendering stays disk-free).
     pub(in crate::tui) preview_available: bool,
+    pub(in crate::tui) ui_preview_summary: Option<GitStepUiPreviewSummary>,
     pub(in crate::tui) result: CompletionResult,
     pub(in crate::tui) plan_reading: PlanReading,
     pub(in crate::tui) body_scroll: usize,
@@ -920,6 +959,7 @@ pub(in crate::tui) struct UserQuestionDialog {
     pub(in crate::tui) presentation: UserQuestionPresentation,
     pub(in crate::tui) options: Vec<UserQuestionOption>,
     pub(in crate::tui) checkpoint_body: Option<CheckpointBody>,
+    pub(in crate::tui) ui_preview_summary: Option<GitStepUiPreviewSummary>,
     pub(in crate::tui) live_task_key: Option<TaskKey>,
     pub(in crate::tui) question_kind: Option<HarnessQuestionKind>,
     pub(in crate::tui) restored_indices: Vec<usize>,

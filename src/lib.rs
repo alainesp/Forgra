@@ -34,6 +34,7 @@ pub(crate) mod log_redaction;
 mod muse;
 mod opencode_limits;
 pub(crate) mod path_containment;
+pub(crate) mod pr_ui_preview;
 pub(crate) mod project_environment;
 pub mod prompt_catalog;
 pub mod queue;
@@ -52,6 +53,7 @@ pub(crate) mod task_titles;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod tui;
+pub(crate) mod ui_preview_runner;
 pub mod ui_preview_store;
 pub mod ui_preview_types;
 pub(crate) mod user_questions;

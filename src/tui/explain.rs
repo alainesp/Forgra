@@ -1264,6 +1264,7 @@ mod tests {
             ],
             live_task_key: None,
             checkpoint_body: None,
+            ui_preview_summary: None,
             restored_indices: Vec::new(),
         }
     }

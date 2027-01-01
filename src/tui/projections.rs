@@ -1368,6 +1368,8 @@ fn load_dashboard_task_projection(
                             crate::artifacts::TranscriptRequest::Classification {
                                 invocation: index,
                                 ..
+                            } | crate::artifacts::TranscriptRequest::UiPreview {
+                                invocation: index,
                             } if index == invocation.invocation_index
                         )
                     })

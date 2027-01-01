@@ -1135,6 +1135,7 @@ struct GraphExecutionSettings {
     model_catalog: HarnessCatalog,
     worktrees: WorktreeConfig,
     label_definitions: Vec<String>,
+    pr_ui_preview: bool,
 }
 
 fn restore_invocation_profile(
@@ -1339,6 +1340,7 @@ impl GraphExecutionSettings {
         options.subtasks_minimum = self.harness_config.subtasks.minimum_difficulty;
         options.plan_classification_enabled = self.harness_config.classification.enabled;
         options.plan_labeling_enabled = self.harness_config.labeling.enabled;
+        options.pr_ui_preview = self.pr_ui_preview;
         options.question_auto_answer = self.harness_config.questions.auto_answer;
         options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
         for step in graph.steps() {
@@ -1407,17 +1409,18 @@ fn load_graph_execution_settings(
     storage_base: &Utf8Path,
 ) -> Result<GraphExecutionSettings> {
     let launch = crate::runtime_config::load_workflow_launch_config(config_base, storage_base)?;
-    let (harness_config, diagram) = (launch.config, launch.diagram);
+    let harness_config = launch.config;
     let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(config_base);
     let worktrees = harness_config.worktrees.clone();
     Ok(GraphExecutionSettings {
-        diagram,
+        diagram: launch.diagram,
         storage_base: storage_base.to_owned(),
         catalog_root: config_base.to_owned(),
         harness_config,
         model_catalog,
         worktrees,
         label_definitions: launch.label_definitions,
+        pr_ui_preview: launch.pr_ui_preview,
     })
 }
 
@@ -1434,6 +1437,7 @@ pub(crate) fn validate_workflow_image_input(
     }
     options.plan_classification_enabled = settings.harness_config.classification.enabled;
     options.plan_labeling_enabled = settings.harness_config.labeling.enabled;
+    options.pr_ui_preview = settings.pr_ui_preview;
     validate_image_profiles(
         None,
         graph,
@@ -2650,7 +2654,8 @@ fn record_harness_invocation_event(
                     | crate::artifacts::TranscriptRequest::Labeling { invocation } => {
                         Some(invocation)
                     }
-                    crate::artifacts::TranscriptRequest::Explain { .. } => None,
+                    crate::artifacts::TranscriptRequest::Explain { .. }
+                    | crate::artifacts::TranscriptRequest::UiPreview { .. } => None,
                 };
                 let request = execution
                     .transcripts
@@ -2793,8 +2798,9 @@ fn persist_harness_invocation_audit(
         StepAuxiliaryArtifactKind::HarnessInvocation,
     )?;
     metadata.update_step(parent_step_id, |step| {
-        // Keep the Plan session visible while accounting for auxiliary Plan requests.
+        // Keep the primary step session visible while accounting for auxiliary requests.
         if latest.role != Some(HarnessRole::Fast)
+            && latest.role != Some(HarnessRole::UiPreview)
             && !crate::harness_adapters::is_isolated_plan_auxiliary_invocation(&latest.step_id)
         {
             step.latest_harness_invocation = Some(latest.into());
@@ -2878,6 +2884,77 @@ fn persist_runtime_options_snapshot(
     metadata.runtime_options = Some(options.clone());
     metadata.touch();
     store.write_runtime_metadata_preserving_user_fields(metadata)
+}
+
+/// Update any existing `UiPreview` auxiliary transcript on the latest
+/// execution in place (or insert one) so `"ui-preview.md"` is never
+/// duplicated across resumes of the same execution.
+fn upsert_git_ui_preview_transcript(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    step_id: &str,
+    invocation: u32,
+    status: crate::artifacts::TranscriptStatus,
+    text: &str,
+) -> Result<()> {
+    let request = crate::artifacts::TranscriptRequest::UiPreview {
+        invocation: invocation.max(1),
+    };
+    let Some(execution) = metadata
+        .step_executions
+        .iter_mut()
+        .rev()
+        .find(|execution| execution.step_id == step_id)
+    else {
+        return Ok(());
+    };
+    if let Some(existing) = execution.transcripts.iter_mut().rev().find(|t| {
+        matches!(
+            t.request,
+            crate::artifacts::TranscriptRequest::UiPreview { .. }
+        )
+    }) {
+        existing.request = request;
+        existing.status = status;
+    } else {
+        execution
+            .transcripts
+            .push(crate::artifacts::AuxiliaryTranscript { request, status });
+    }
+    let execution = execution.clone();
+    let aux_text = if text.trim().is_empty() {
+        "UI preview did not run to completion.\n".to_owned()
+    } else {
+        text.to_owned()
+    };
+    store.append_auxiliary_event(&execution, request, &TranscriptEvent::agent(aux_text))?;
+    Ok(())
+}
+
+/// Whether the workflow `git` step should run an automatic PR UI
+/// preview: enabled in frozen task options, PR-targeted delivery (same
+/// rules as `enqueue_task_delivery_from_metadata`), and not a Plan
+/// subtask child (only the integrated parent task delivers a PR).
+pub(crate) fn should_run_pr_ui_preview_in_git_step(
+    base: &Utf8Path,
+    metadata: &TaskMetadata,
+    options: &crate::task_options::TaskOptions,
+) -> Result<bool> {
+    if !options.pr_ui_preview {
+        return Ok(false);
+    }
+    if metadata.parent_subtask.is_some() {
+        return Ok(false);
+    }
+    if let Some(delivery) = metadata
+        .git_delivery
+        .map(crate::artifacts::TaskDeliveryOptions::normalized)
+    {
+        return Ok(delivery.pull_request);
+    }
+    Ok(metadata.tracker_source().is_some()
+        && crate::connectors::default_code_host_pr_mode(base)?
+            == Some(crate::github::GitHubPrMode::PullRequest))
 }
 
 impl TaskRunner {
@@ -6414,6 +6491,328 @@ impl TaskRunner {
         })
     }
 
+    /// Run the automatic PR UI preview for the `git` step against the
+    /// exact captured `final.patch`. Returns `Ok(false)` only when the
+    /// user cancelled (explicit Stop); every other failure is recorded
+    /// as a non-blocking warning and returns `Ok(true)`.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_git_step_pr_ui_preview(
+        &self,
+        step: &Step,
+        store: &ArtifactStore,
+        metadata: &mut TaskMetadata,
+        cwd: &Utf8Path,
+        head_sha: &str,
+        patch: &[u8],
+        control: &TaskControl,
+        options: &GraphExecutionOptions,
+        logs: &mut StepLogBuffer,
+    ) -> Result<bool> {
+        const GIT_UI_PREVIEW_INVOCATION: &str = "git_ui_preview";
+        let base = options.storage_base.clone();
+        let preview_id = Uuid::new_v4();
+        let attempt = metadata
+            .step(&step.id)
+            .map(|step_meta| step_meta.attempts.max(1))
+            .unwrap_or(1);
+        let execution_sequence = metadata
+            .latest_step_execution(&step.id)
+            .map(|execution| execution.sequence);
+        let execution_dir = metadata
+            .latest_step_execution(&step.id)
+            .map(|execution| execution.execution_dir.clone())
+            .unwrap_or_default();
+        let snapshot_dir_rel = if execution_dir.is_empty() {
+            format!(
+                "steps/{}/executions/{}/ui-preview",
+                step.id,
+                execution_sequence.unwrap_or(0)
+            )
+        } else {
+            format!("{execution_dir}/ui-preview")
+        };
+        let diff_digest = crate::ui_preview_store::diff_digest_for_patch(Some(head_sha), patch);
+        let mut keep_ids: BTreeSet<Uuid> = metadata
+            .step_executions
+            .iter()
+            .filter_map(|execution| execution.ui_preview.as_ref().map(|r| r.preview_id))
+            .collect();
+        keep_ids.insert(preview_id);
+        let progress_lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let progress_sink = progress_lines.clone();
+        let progress: crate::ui_preview_runner::UiPreviewProgressCallback =
+            Arc::new(move |detail: String| {
+                if let Ok(mut lines) = progress_sink.lock() {
+                    lines.push(detail);
+                }
+            });
+        let config = crate::ui_preview_runner::UiPreviewRunConfig {
+            base: base.clone(),
+            config_base: Some(options.catalog_root.clone()),
+            preview_id,
+            source: crate::ui_preview_store::UiPreviewSourceSpec::TaskStep {
+                task_id: metadata.id,
+                step_id: step.id.clone(),
+                execution_sequence,
+                title_hint: step.id.clone(),
+            },
+            patch_input: Some(crate::ui_preview_store::TaskPatchPreviewInput {
+                repo_root: cwd.to_path_buf(),
+                base_rev: Some(head_sha.to_owned()),
+                patch: patch.to_vec(),
+                target_label: step.id.clone(),
+            }),
+            timeout: Duration::from_secs(crate::ui_preview_runner::PR_UI_PREVIEW_TIMEOUT_SECS),
+            keep_ids,
+            token: control.cancellation_token.clone(),
+            force_rerun: false,
+            progress_callback: Some(progress),
+        };
+        let result =
+            crate::ui_preview_runner::run_ui_preview_headless(self.adapters.clone(), config).await;
+        let progress_text = progress_lines
+            .lock()
+            .map(|lines| lines.join("\n"))
+            .unwrap_or_default();
+        let record_audit = |metadata: &mut TaskMetadata,
+                            response: &HarnessResponse,
+                            request: &HarnessRequest,
+                            status: HarnessInvocationStatus,
+                            error: Option<String>|
+         -> Option<u32> {
+            let mut audit_request = request.clone();
+            // Distinct auxiliary invocation step_id keeps `git`'s primary
+            // harness and execution invocation intact while aggregating usage.
+            audit_request.step_id = GIT_UI_PREVIEW_INVOCATION.to_owned();
+            audit_request.execution.control.attempt = attempt;
+            let index =
+                begin_harness_invocation_audit(store, metadata, &step.id, &audit_request).ok()?;
+            let finish = HarnessInvocationAuditFinish {
+                status,
+                actual: response.actual_invocation.clone(),
+                usage: Some(response.usage),
+                request_usage: Some(response.request_usage.clone()),
+                error,
+                idle_recovery_notes: Vec::new(),
+            };
+            let _ = finish_harness_invocation_audit(store, metadata, &step.id, index, finish);
+            Some(index)
+        };
+        let next_invocation = |store: &ArtifactStore, step_id: &str| -> u32 {
+            store
+                .read_harness_invocations(step_id)
+                .ok()
+                .and_then(|invocations| {
+                    invocations
+                        .last()
+                        .map(|audit| audit.invocation_index.saturating_add(1))
+                })
+                .unwrap_or(1)
+        };
+        match result {
+            crate::ui_preview_runner::UiPreviewExecutionResult::Completed {
+                record,
+                cache_hit,
+                response,
+                request,
+            } => {
+                let audit_invocation =
+                    if !cache_hit && let (Some(response), Some(request)) = (&response, &request) {
+                        record_audit(
+                            metadata,
+                            response,
+                            request,
+                            HarnessInvocationStatus::Completed,
+                            None,
+                        )
+                    } else {
+                        None
+                    };
+                let invocation =
+                    audit_invocation.unwrap_or_else(|| next_invocation(store, &step.id));
+                // Task-owned snapshot (immune to global LRU pruning).
+                let dest_dir = store.root().join(&snapshot_dir_rel);
+                let images_src = crate::ui_preview_store::preview_images_dir(&base, record.id);
+                let mut warning: Option<String> = None;
+                if let Err(error) = crate::ui_preview_store::save_task_ui_preview_snapshot(
+                    &dest_dir,
+                    &record,
+                    &images_src,
+                ) {
+                    warning = Some(format!(
+                        "UI preview snapshot could not be saved: {}",
+                        redact_secrets(&format!("{error:#}"))
+                    ));
+                }
+                let change_count = record.changes.len();
+                let summary = record.summary.clone();
+                if let Some(execution) = metadata
+                    .step_executions
+                    .iter_mut()
+                    .rev()
+                    .find(|execution| execution.step_id == step.id)
+                {
+                    execution.ui_preview = Some(crate::artifacts::TaskUiPreviewRef {
+                        preview_id: record.id,
+                        snapshot_dir: snapshot_dir_rel.clone(),
+                        diff_digest: diff_digest.clone(),
+                        change_count,
+                        summary: summary.clone(),
+                        cache_hit,
+                        warning: warning.clone(),
+                    });
+                }
+                if let Some(warning_text) = &warning {
+                    if let Ok(step_meta) = metadata.step_mut(&step.id)
+                        && !step_meta.warnings.iter().any(|w| w == warning_text)
+                    {
+                        step_meta.warnings.push(warning_text.clone());
+                    }
+                    logs.push_stdout(&format!("warning: {warning_text}"));
+                }
+                let aux_text = format!(
+                    "UI preview{}\n\n{summary}\n\n{progress_text}",
+                    if cache_hit {
+                        " (reused from cache)"
+                    } else {
+                        ""
+                    }
+                );
+                upsert_git_ui_preview_transcript(
+                    store,
+                    metadata,
+                    &step.id,
+                    invocation,
+                    crate::artifacts::TranscriptStatus::Completed,
+                    &aux_text,
+                )?;
+                store.write_runtime_metadata_preserving_user_fields(metadata)?;
+                if cache_hit {
+                    logs.push_stdout(&format!(
+                        "UI preview reused from cache ({change_count} change(s))"
+                    ));
+                } else {
+                    logs.push_stdout(&format!("UI preview captured ({change_count} change(s))"));
+                }
+                Ok(true)
+            }
+            crate::ui_preview_runner::UiPreviewExecutionResult::Failed {
+                message,
+                response,
+                request,
+            } => {
+                let redacted = redact_secrets(&message);
+                let audit_invocation =
+                    if let (Some(response), Some(request)) = (&response, &request) {
+                        record_audit(
+                            metadata,
+                            response,
+                            request,
+                            HarnessInvocationStatus::Failed,
+                            Some(redacted.clone()),
+                        )
+                    } else {
+                        None
+                    };
+                let invocation =
+                    audit_invocation.unwrap_or_else(|| next_invocation(store, &step.id));
+                let warning = format!("UI preview failed: {redacted}");
+                self.record_git_step_ui_preview_warning(
+                    store,
+                    metadata,
+                    step,
+                    preview_id,
+                    &snapshot_dir_rel,
+                    &diff_digest,
+                    invocation,
+                    &warning,
+                    crate::artifacts::TranscriptStatus::Failed,
+                    &progress_text,
+                    logs,
+                )?;
+                Ok(true)
+            }
+            crate::ui_preview_runner::UiPreviewExecutionResult::TimedOut => {
+                let invocation = next_invocation(store, &step.id);
+                let warning =
+                    "UI preview timed out after 15 minutes; continuing without it".to_owned();
+                self.record_git_step_ui_preview_warning(
+                    store,
+                    metadata,
+                    step,
+                    preview_id,
+                    &snapshot_dir_rel,
+                    &diff_digest,
+                    invocation,
+                    &warning,
+                    crate::artifacts::TranscriptStatus::TimedOut,
+                    &progress_text,
+                    logs,
+                )?;
+                Ok(true)
+            }
+            crate::ui_preview_runner::UiPreviewExecutionResult::Cancelled => {
+                let invocation = next_invocation(store, &step.id);
+                upsert_git_ui_preview_transcript(
+                    store,
+                    metadata,
+                    &step.id,
+                    invocation,
+                    crate::artifacts::TranscriptStatus::Cancelled,
+                    &progress_text,
+                )?;
+                store.write_runtime_metadata_preserving_user_fields(metadata)?;
+                Ok(false)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_git_step_ui_preview_warning(
+        &self,
+        store: &ArtifactStore,
+        metadata: &mut TaskMetadata,
+        step: &Step,
+        preview_id: Uuid,
+        snapshot_dir_rel: &str,
+        diff_digest: &str,
+        invocation: u32,
+        warning: &str,
+        status: crate::artifacts::TranscriptStatus,
+        progress_text: &str,
+        logs: &mut StepLogBuffer,
+    ) -> Result<()> {
+        if let Some(execution) = metadata
+            .step_executions
+            .iter_mut()
+            .rev()
+            .find(|execution| execution.step_id == step.id)
+        {
+            execution.ui_preview = Some(crate::artifacts::TaskUiPreviewRef {
+                preview_id,
+                snapshot_dir: snapshot_dir_rel.to_owned(),
+                diff_digest: diff_digest.to_owned(),
+                change_count: 0,
+                summary: String::new(),
+                cache_hit: false,
+                warning: Some(warning.to_owned()),
+            });
+        }
+        let aux_text = if progress_text.trim().is_empty() {
+            warning
+        } else {
+            progress_text
+        };
+        upsert_git_ui_preview_transcript(store, metadata, &step.id, invocation, status, aux_text)?;
+        if let Ok(step_meta) = metadata.step_mut(&step.id)
+            && !step_meta.warnings.iter().any(|w| w == warning)
+        {
+            step_meta.warnings.push(warning.to_owned());
+        }
+        logs.push_stdout(&format!("warning: {warning}"));
+        store.write_runtime_metadata_preserving_user_fields(metadata)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_git_tool_step<'a>(
         &'a self,
@@ -6852,6 +7251,44 @@ impl TaskRunner {
             metadata.step_mut(&step.id)?.retry_state.git_retry_patch = None;
             conflict_scope::finish(store, metadata, step)?;
             logs.flush_logs(store, &step.id)?;
+
+            // PR UI preview: after the commit message and final patch are
+            // captured, preview the exact final patch so PR delivery can
+            // embed captured images without another harness call.
+            if !patch.is_empty()
+                && let Ok(head_sha) = GitRepo::head_sha_at(cwd)
+                && !head_sha.is_empty()
+            {
+                let effective_options = metadata
+                    .runtime_options
+                    .as_ref()
+                    .unwrap_or(&options.run_options);
+                match should_run_pr_ui_preview_in_git_step(
+                    &options.storage_base,
+                    metadata,
+                    effective_options,
+                ) {
+                    Ok(true) => {
+                        let proceed = self
+                            .run_git_step_pr_ui_preview(
+                                step, store, metadata, cwd, &head_sha, &patch, control, options,
+                                &mut logs,
+                            )
+                            .await?;
+                        if !proceed {
+                            logs.flush_logs(store, &step.id)?;
+                            return Ok(StepDisposition::Stopped);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        logs.push_stdout(&format!(
+                            "warning: PR UI preview skipped: {}",
+                            redact_secrets(&format!("{error:#}"))
+                        ));
+                    }
+                }
+            }
 
             let output = HarnessOutput::Json(serde_json::to_value(message)?);
             complete_step(store, metadata, step, &output)?;

@@ -239,12 +239,21 @@ impl TaskStepDialogKind {
 
 impl CompletionResultDialog {
     pub(in crate::tui) fn supports_preview_ui(&self) -> bool {
+        if matches!(self.result, CompletionResult::Git(..))
+            && self
+                .ui_preview_summary
+                .as_ref()
+                .is_some_and(|summary| summary.warning.is_none())
+        {
+            return true;
+        }
         self.preview_available
             && match &self.result {
                 CompletionResult::Implementation(result, _) => {
                     !implementation_changed_files(result).is_empty()
                 }
                 CompletionResult::Review(..) => true,
+                CompletionResult::Git(..) => true,
                 _ => false,
             }
     }
@@ -1879,13 +1888,37 @@ fn audit_findings_popup_rect(area: Rect, width: u16, rendered_row_count: usize) 
     centered_rect(width, height, area)
 }
 
+fn commit_message_with_ui_preview_text(
+    message: &CommitMessage,
+    ui_preview_summary: Option<&GitStepUiPreviewSummary>,
+    palette: ThemePalette,
+) -> Text<'static> {
+    let mut text = completion::commit_message_body_text(message);
+    if let Some(summary) = ui_preview_summary {
+        let style = if summary.warning.is_some() {
+            Style::default().fg(palette.warning)
+        } else {
+            Style::default().fg(palette.muted)
+        };
+        text.push_line(Line::default());
+        text.push_line(Line::styled(summary.status_line(), style));
+    }
+    text
+}
+
 fn completion_body(
     dialog: &CompletionResultDialog,
     width: u16,
     palette: ThemePalette,
     icons: IconMode,
 ) -> SelectableDialogBody {
-    let mut body = dialog.result.body(width, palette, icons);
+    let mut body = match (&dialog.result, &dialog.ui_preview_summary) {
+        (CompletionResult::Git(message), Some(summary)) => SelectableDialogBody::from_exact_text(
+            commit_message_with_ui_preview_text(message, Some(summary), palette),
+            width as usize,
+        ),
+        _ => dialog.result.body(width, palette, icons),
+    };
     if let Some(history) = &dialog.history {
         crate::tui::tasks::prepend_history(&mut body, history, icons, width);
     }
@@ -3233,6 +3266,7 @@ mod tests {
                 ..Default::default()
             }],
             checkpoint_body: None,
+            ui_preview_summary: None,
             live_task_key: None,
             question_kind: None,
             restored_indices: Vec::new(),
@@ -6414,6 +6448,7 @@ fn live_user_question_dialog_for(app: &TuiApp, task_key: TaskKey) -> Option<User
         presentation: UserQuestionPresentation::Question,
         options: question.options.clone(),
         checkpoint_body: None,
+        ui_preview_summary: None,
         live_task_key: Some(task_key),
         question_kind: Some(question.kind),
         restored_indices: question.restored_indices.clone(),
@@ -6674,6 +6709,9 @@ pub(super) fn approval_question_supports_preview_ui(question: &UserQuestionDialo
             Some(CheckpointBody::Implementation(result, _)),
         ) => !implementation_changed_files(result).is_empty(),
         (UserQuestionPresentation::ReviewApproval { .. }, Some(CheckpointBody::Review(_))) => true,
+        (UserQuestionPresentation::Checkpoint { .. }, Some(CheckpointBody::CommitMessage(_))) => {
+            true
+        }
         _ => false,
     }
 }
@@ -8006,7 +8044,11 @@ fn approval_dialog_body(
             body_width as usize,
         ),
         Some(CheckpointBody::CommitMessage(message)) => SelectableDialogBody::from_exact_text(
-            completion::commit_message_body_text(message),
+            commit_message_with_ui_preview_text(
+                message,
+                question.ui_preview_summary.as_ref(),
+                palette,
+            ),
             body_width as usize,
         ),
         Some(
@@ -9509,7 +9551,12 @@ impl TuiApp {
                         execution_sequence: dialog.execution,
                         title_hint: dialog.step_id.clone(),
                     };
-                    if self.launch_ui_preview(source, Some(Box::new(destination)), false, &tx) {
+                    if self.open_dialog_ui_preview(
+                        dialog.ui_preview_summary.as_ref(),
+                        source,
+                        destination,
+                        &tx,
+                    ) {
                         self.dismiss_completion_result_dialog();
                     }
                 }
@@ -11690,6 +11737,7 @@ impl TuiApp {
                 presentation: UserQuestionPresentation::Question,
                 options: pending.options.clone(),
                 checkpoint_body: None,
+                ui_preview_summary: None,
                 live_task_key: None,
                 question_kind: Some(pending.kind),
                 restored_indices: pending.restored_indices.clone(),
@@ -12112,6 +12160,11 @@ impl TuiApp {
             }
             UserQuestionPresentation::Question => None,
         };
+        let ui_preview_summary = run
+            .metadata
+            .latest_step_execution(step_id)
+            .and_then(|record| record.ui_preview.as_ref())
+            .map(|preview_ref| GitStepUiPreviewSummary::from_ref(&run.task_dir, preview_ref));
         Some(UserQuestionDialog {
             failed_git,
             failed_plan,
@@ -12127,6 +12180,7 @@ impl TuiApp {
             presentation,
             options,
             checkpoint_body,
+            ui_preview_summary,
             live_task_key: None,
             question_kind,
             restored_indices,
@@ -13426,7 +13480,12 @@ impl TuiApp {
                     execution_sequence,
                     title_hint: step_id,
                 };
-                if self.launch_ui_preview(source, Some(Box::new(destination)), false, app_tx) {
+                if self.open_dialog_ui_preview(
+                    question.ui_preview_summary.as_ref(),
+                    source,
+                    destination,
+                    app_tx,
+                ) {
                     self.dismiss_user_question_dialog(question);
                 }
             }

@@ -67,32 +67,44 @@ pub(crate) struct WorkflowLaunchConfig {
     pub config: ForgraConfig,
     pub diagram: tui_document::ValidatedWorkflowOverrides,
     pub label_definitions: Vec<String>,
+    pub pr_ui_preview: bool,
 }
 
-/// Read each owner once so preset, diagram, and labels come from the same document.
+/// Read each owner once so preset, diagram, labels, and git delivery defaults
+/// come from the same document.
 pub(crate) fn load_workflow_launch_config(
     repo_root: &Utf8Path,
     storage_base: &Utf8Path,
 ) -> anyhow::Result<WorkflowLaunchConfig> {
     let owner = crate::git::managed_owner_for_git_root(repo_root)?;
     let managed = owner.as_deref().map(read_launch_config).transpose()?;
-    let (mut config, local_diagram, local_labels) = read_launch_config(repo_root)?;
-    if let Some((owner_config, _, _)) = &managed {
-        config.model_preset = owner_config.model_preset;
+    let local = read_launch_config(repo_root)?;
+    let mut config = local.config;
+    if let Some(owner_launch) = &managed {
+        config.model_preset = owner_launch.config.model_preset;
     }
-    let (diagram, label_definitions) = if storage_base == repo_root {
-        (local_diagram, local_labels)
+    let (diagram, label_definitions, pr_ui_preview) = if storage_base == repo_root {
+        (local.diagram, local.label_definitions, local.pr_ui_preview)
     } else if owner.as_deref() == Some(storage_base) {
-        let (_, diagram, labels) = managed.unwrap();
-        (diagram, labels)
+        let owner_launch = managed.unwrap();
+        (
+            owner_launch.diagram,
+            owner_launch.label_definitions,
+            owner_launch.pr_ui_preview,
+        )
     } else {
-        let (_, diagram, labels) = read_launch_config(storage_base)?;
-        (diagram, labels)
+        let storage_launch = read_launch_config(storage_base)?;
+        (
+            storage_launch.diagram,
+            storage_launch.label_definitions,
+            storage_launch.pr_ui_preview,
+        )
     };
     Ok(WorkflowLaunchConfig {
         config,
         diagram,
         label_definitions,
+        pr_ui_preview,
     })
 }
 
@@ -100,13 +112,7 @@ pub(crate) fn check_launch_harness_settings(base: &Utf8Path) -> anyhow::Result<(
     read_launch_config(base).map(drop)
 }
 
-fn read_launch_config(
-    base: &Utf8Path,
-) -> anyhow::Result<(
-    ForgraConfig,
-    tui_document::ValidatedWorkflowOverrides,
-    Vec<String>,
-)> {
+fn read_launch_config(base: &Utf8Path) -> anyhow::Result<WorkflowLaunchConfig> {
     let mut config = crate::harness_config::load_validated_forgra_config(base)
         .map_err(|e| anyhow::anyhow!("correct config.json manually before launch: {e:#}"))?;
     let doc = tui_document::read_strict(base).map_err(|e| {
@@ -117,11 +123,17 @@ fn read_launch_config(
         .map(|d| d.onboarding.model_preset)
         .unwrap_or_default();
     let label_definitions = tui_document::effective_label_names(doc.as_ref());
-    Ok((
+    let pr_ui_preview = doc
+        .as_ref()
+        .map(|d| d.git)
+        .unwrap_or_default()
+        .pr_ui_preview;
+    Ok(WorkflowLaunchConfig {
         config,
-        doc.map(|d| d.workflow_overrides).unwrap_or_default(),
+        diagram: doc.map(|d| d.workflow_overrides).unwrap_or_default(),
         label_definitions,
-    ))
+        pr_ui_preview,
+    })
 }
 
 pub fn default_max_active_tasks() -> usize {

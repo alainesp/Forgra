@@ -183,7 +183,7 @@ mod shell;
 mod state;
 mod syntax;
 mod tabs;
-mod task_cost;
+pub(crate) mod task_cost;
 mod task_labels;
 mod tasks;
 mod terminal;

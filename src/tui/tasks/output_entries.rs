@@ -374,6 +374,7 @@ fn execution_visible_files(
             crate::artifacts::TranscriptRequest::Labeling { .. } => {
                 (2u8, record.request.filename())
             }
+            crate::artifacts::TranscriptRequest::UiPreview { .. } => (3u8, "UI Preview".to_owned()),
         };
         if let Some(notice) = record.status.notice() {
             label.push_str(&format!(" ({notice})"));

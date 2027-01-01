@@ -83,6 +83,10 @@ fn default_plan_labeling_enabled() -> bool {
     true
 }
 
+fn default_pr_ui_preview() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskOptions {
@@ -125,6 +129,8 @@ pub struct TaskOptions {
     pub(crate) plan_classification_enabled: bool,
     #[serde(default = "default_plan_labeling_enabled")]
     pub(crate) plan_labeling_enabled: bool,
+    #[serde(default = "default_pr_ui_preview")]
+    pub(crate) pr_ui_preview: bool,
     #[serde(
         default,
         skip_serializing_if = "crate::harness_config::ModelQuestionMode::is_wait_for_user"
@@ -174,6 +180,7 @@ impl Default for TaskOptions {
             subtasks_minimum: crate::harness_config::RefactorMinimum::default(),
             plan_classification_enabled: default_plan_classification_enabled(),
             plan_labeling_enabled: default_plan_labeling_enabled(),
+            pr_ui_preview: default_pr_ui_preview(),
             question_auto_answer: crate::harness_config::ModelQuestionMode::default(),
             refactor_override: None,
             step_harness_overrides: BTreeMap::new(),
@@ -365,9 +372,19 @@ impl TaskOptions {
             self.plan_labeling_enabled = saved.plan_labeling_enabled;
             self.refactor_override = saved.refactor_override;
         }
+        self.pr_ui_preview = saved.map_or_else(default_pr_ui_preview, |o| o.pr_ui_preview);
         self.review_rework_effort = saved.map(|o| o.review_rework_effort).unwrap_or_default();
         self.max_auto_reworks = saved.map(|o| o.max_auto_reworks).unwrap_or_default();
         self.question_auto_answer = saved.map(|o| o.question_auto_answer).unwrap_or_default();
+    }
+
+    pub fn with_pr_ui_preview(mut self, enabled: bool) -> Self {
+        self.pr_ui_preview = enabled;
+        self
+    }
+
+    pub fn pr_ui_preview(&self) -> bool {
+        self.pr_ui_preview
     }
 
     pub(crate) fn for_diagnostic(origin: crate::diagnostic::Origin) -> Self {
@@ -711,6 +728,36 @@ mod tests {
         assert!(!backlog.diagram_owned(workflow, "implement"));
         assert!(!backlog.diagram_owned(workflow, "review"));
         assert!(backlog.diagram_owned(workflow, "git"));
+    }
+
+    #[test]
+    fn pr_ui_preview_defaults_true_legacy_and_restores() {
+        assert!(TaskOptions::default().pr_ui_preview);
+        assert!(TaskOptions::default().pr_ui_preview());
+        // Legacy serialized options without the key default to true.
+        let mut json =
+            serde_json::to_value(TaskOptions::default().with_pr_ui_preview(false)).unwrap();
+        assert_eq!(json["pr_ui_preview"], false);
+        json.as_object_mut().unwrap().remove("pr_ui_preview");
+        let legacy: TaskOptions = serde_json::from_value(json).unwrap();
+        assert!(legacy.pr_ui_preview);
+        // Explicit false round-trips and is preserved for plan children.
+        let disabled = TaskOptions::default().with_pr_ui_preview(false);
+        assert!(!disabled.plan_child(None).pr_ui_preview);
+        // restore_review_settings: saved false wins, absent saved defaults true.
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut metadata =
+            TaskMetadata::new("plan_implement_review", root, None, TaskKind::Workflow, 1);
+        let mut options = TaskOptions::default().with_pr_ui_preview(false);
+        options.restore_review_settings(&metadata);
+        assert!(
+            options.pr_ui_preview,
+            "legacy task without saved options defaults on"
+        );
+        metadata.runtime_options = Some(TaskOptions::default().with_pr_ui_preview(false));
+        let mut options = TaskOptions::default();
+        options.restore_review_settings(&metadata);
+        assert!(!options.pr_ui_preview);
     }
 
     #[test]

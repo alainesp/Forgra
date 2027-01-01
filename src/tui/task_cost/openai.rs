@@ -7,7 +7,7 @@ mod catalog;
 
 // Date-only provider notices use UTC. Explicit Pacific promotion times are separate boundaries.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(in crate::tui) enum PricingPeriod {
+pub(crate) enum PricingPeriod {
     #[default]
     Verified,
     JanuaryRates,
@@ -20,7 +20,7 @@ pub(in crate::tui) enum PricingPeriod {
 }
 
 impl PricingPeriod {
-    pub(in crate::tui) const CHANGES: &[(OffsetDateTime, Self)] = &[
+    pub(crate) const CHANGES: &[(OffsetDateTime, Self)] = &[
         (datetime!(2027-01-01 00:00 UTC), Self::JanuaryRates),
         (
             datetime!(2027-01-01 08:00 UTC),
@@ -41,7 +41,7 @@ impl PricingPeriod {
             .unwrap_or(Self::Verified)
     }
 
-    pub(in crate::tui) fn current() -> Self {
+    pub(crate) fn current() -> Self {
         Self::at(OffsetDateTime::now_utc())
     }
 }

@@ -1856,7 +1856,7 @@ impl TuiApp {
             .map_err(|error| format!("Reading onboarding configuration failed: {error:#}"))?;
         let mut config_write = None;
         let persist_result =
-            (|| -> std::result::Result<(ForgraConfig, WorkflowOverrides), String> {
+            (|| -> std::result::Result<(ForgraConfig, WorkflowOverrides, GitConfig), String> {
                 let written = crate::harness_config::apply_onboarding_config(
                     &self.state_dir,
                     &enabled_harnesses,
@@ -1874,15 +1874,16 @@ impl TuiApp {
                 )
                 .map_err(|error| format!("Forgra config save failed: {error:#}"))?;
                 config_write = Some(written);
-                let git = GitConfig {
-                    remote_push_after_task_delivery: automation.remote_push_after_task_delivery(),
-                };
                 let config = load_validated_forgra_config(&self.state_dir)
                     .map_err(|error| format!("Forgra config reload failed: {error:#}"))?;
                 let (current, warning) = load_tui_config(&self.state_dir);
                 if let Some(error) = warning {
                     return Err(format!("TUI config save failed: {error}"));
                 }
+                let git = GitConfig {
+                    remote_push_after_task_delivery: automation.remote_push_after_task_delivery(),
+                    pr_ui_preview: current.git.pr_ui_preview,
+                };
                 let mut overrides = current.workflow_overrides;
                 apply_onboarding_workflow_overrides(
                     &mut overrides,
@@ -1906,9 +1907,9 @@ impl TuiApp {
                     approval_policy,
                 )
                 .map_err(|error| format!("TUI config save failed: {error:#}"))?;
-                Ok::<_, String>((config, overrides))
+                Ok::<_, String>((config, overrides, git))
             })();
-        let (mut config, overrides) = match persist_result {
+        let (mut config, overrides, git) = match persist_result {
             Ok(result) => result,
             Err(error) => {
                 let mut message = error;
@@ -1936,9 +1937,7 @@ impl TuiApp {
         };
         // Persistence succeeded; publish the new runtime preference immediately.
         config.model_preset = model_preset;
-        let git = GitConfig {
-            remote_push_after_task_delivery: automation.remote_push_after_task_delivery(),
-        };
+        self.pr_ui_preview = git.pr_ui_preview;
         self.invalidate_config_inputs();
         self.onboarding_preset = model_preset;
         self.max_active_tasks_config = max_active;

@@ -1058,4 +1058,67 @@ mod tests {
             assert!(!tui_document::tui_config_path(&invalid_base).exists());
         }
     }
+
+    #[test]
+    fn global_defaults_pr_ui_preview_export_initialize_precedence_and_legacy() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join("defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(harness::config_path(&base), "{}").unwrap();
+        write_atomic_text(
+            tui_document::tui_config_path(&base),
+            r#"{"git":{"remote_push_after_task_delivery":false,"pr_ui_preview":false}}"#,
+        )
+        .unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["tui"]["git"]["pr_ui_preview"], false);
+        assert_eq!(
+            saved["tui"]["git"]["remote_push_after_task_delivery"],
+            false
+        );
+
+        let (_fresh, fresh) = temp_utf8_dir();
+        assert!(initialize(&fresh, &path).unwrap());
+        assert!(!tui_document::read_git_config(&fresh).unwrap().pr_ui_preview);
+
+        // Existing project config takes precedence (initialize writes nothing).
+        let (_existing, existing) = temp_utf8_dir();
+        write_atomic_text(harness::config_path(&existing), "{}").unwrap();
+        let existing_raw = r#"{"git":{"pr_ui_preview":true}}"#;
+        write_atomic_text(tui_document::tui_config_path(&existing), existing_raw).unwrap();
+        assert!(!initialize(&existing, &path).unwrap());
+        assert!(
+            tui_document::read_git_config(&existing)
+                .unwrap()
+                .pr_ui_preview
+        );
+
+        // Legacy snapshot without pr_ui_preview resolves to true.
+        let (_legacy, legacy) = temp_utf8_dir();
+        fs::write(
+            &path,
+            json!({"version": 1, "config": {}, "tui": {"git": {"remote_push_after_task_delivery": false}}})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(initialize(&legacy, &path).unwrap());
+        assert!(
+            tui_document::read_git_config(&legacy)
+                .unwrap()
+                .pr_ui_preview
+        );
+
+        // Invalid types rejected before writing.
+        let original = fs::read_to_string(&path).unwrap();
+        for invalid in [
+            r#"{"git":{"pr_ui_preview":null}}"#,
+            r#"{"git":{"pr_ui_preview":"yes"}}"#,
+            r#"{"git":{"pr_ui_preview":1}}"#,
+        ] {
+            write_atomic_text(tui_document::tui_config_path(&base), invalid).unwrap();
+            assert!(save(&base, &path, true).is_err(), "{invalid}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+    }
 }

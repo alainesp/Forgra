@@ -241,6 +241,8 @@ pub enum QueuePhase {
     ResolvingConflicts,
     Staging,
     GeneratingCommitMessage,
+    PreviewingUi,
+    UploadingUiPreview,
     Tests,
     Committing,
     ClosingIssue,
@@ -3495,6 +3497,12 @@ struct StartedReplayPatch {
     touched_paths: BTreeSet<String>,
 }
 
+struct ResolvedQueueUiPreview {
+    record: crate::ui_preview_store::UiPreviewRecord,
+    images_dir: Utf8PathBuf,
+    stale_after_conflict: bool,
+}
+
 struct TaskPullRequestPublishContext<'a> {
     store: &'a ArtifactStore,
     metadata: &'a mut TaskMetadata,
@@ -4081,7 +4089,7 @@ impl QueueExecutor {
                 step,
                 destination,
             } => {
-                self.execute_task_delivery(item, task_id, &step, destination)
+                self.execute_task_delivery(item, task_id, &step, destination, report_warnings)
                     .await
             }
             QueueItemKind::GitCommand {
@@ -4622,6 +4630,7 @@ impl QueueExecutor {
         task_id: Uuid,
         _step: &str,
         destination: QueueTaskDeliveryDestination,
+        report_warnings: &mut Vec<String>,
     ) -> Result<()> {
         let Some(mut context) = self.load_task_delivery_context_or_skip(item, task_id)? else {
             return Ok(());
@@ -4656,7 +4665,7 @@ impl QueueExecutor {
         }
 
         let mut context = self.prepare_task_delivery_rehearsal_context(item, context)?;
-        self.drive_task_delivery_rehearsal(item, &mut context, destination)
+        self.drive_task_delivery_rehearsal(item, &mut context, destination, report_warnings)
             .await
     }
 
@@ -4726,6 +4735,7 @@ impl QueueExecutor {
         item: &mut QueueItem,
         context: &mut TaskDeliveryRehearsalContext,
         destination: QueueTaskDeliveryDestination,
+        report_warnings: &mut Vec<String>,
     ) -> Result<()> {
         let mut stale_retries = 0_usize;
         let mut attempt_count = 1_u32;
@@ -4778,7 +4788,10 @@ impl QueueExecutor {
             };
 
             self.require_task_delivery_target_cwd(item, &context.repo, &context.metadata)?;
-            match self.finish_task_delivery(item, context, &destination, &rehearsal)? {
+            match self
+                .finish_task_delivery(item, context, &destination, &rehearsal, report_warnings)
+                .await?
+            {
                 TaskDeliveryFinishOutcome::Completed => return Ok(()),
                 TaskDeliveryFinishOutcome::StaleTargetHead {
                     expected,
@@ -4798,12 +4811,13 @@ impl QueueExecutor {
         }
     }
 
-    fn finish_task_delivery(
+    async fn finish_task_delivery(
         &self,
         item: &mut QueueItem,
         context: &mut TaskDeliveryRehearsalContext,
         destination: &QueueTaskDeliveryDestination,
         rehearsal: &TaskDeliveryRehearsal,
+        report_warnings: &mut Vec<String>,
     ) -> Result<TaskDeliveryFinishOutcome> {
         match destination {
             QueueTaskDeliveryDestination::CurrentBranch { .. } => {
@@ -4852,7 +4866,9 @@ impl QueueExecutor {
                         requested_branch: branch.clone(),
                         requested_base_branch: base_branch.clone(),
                     },
-                )?;
+                    report_warnings,
+                )
+                .await?;
                 Ok(TaskDeliveryFinishOutcome::Completed)
             }
         }
@@ -4916,11 +4932,238 @@ impl QueueExecutor {
         bail!("{message}");
     }
 
-    fn publish_rehearsal_as_pull_request(
+    fn record_pr_ui_preview_warning(
+        &self,
+        item: &mut QueueItem,
+        report_warnings: &mut Vec<String>,
+        warning: String,
+    ) {
+        let redacted = crate::log_redaction::redact_transcript_text(&warning);
+        item.warnings.push(redacted.clone());
+        let _ = self.store.append_log(item.id, redacted.clone());
+        let _ = self.store.write_item(item);
+        report_warnings.push(redacted);
+    }
+
+    /// Resolve the UI preview for a rehearsed PR: reuse the task-owned
+    /// `git`-step snapshot (falling back to `.forgra/ui-previews/<id>/`)
+    /// when its diff digest matches the rehearsed patch, otherwise
+    /// run/refresh the preview in the queue (on-demand for non-PR tasks,
+    /// or after conflict edits changed the patch). Failures are
+    /// non-blocking warnings on the queue item and drain report.
+    async fn resolve_queue_pr_ui_preview(
+        &self,
+        item: &mut QueueItem,
+        store: &ArtifactStore,
+        metadata: &mut TaskMetadata,
+        repo: &GitRepo,
+        rehearsal: &TaskDeliveryRehearsal,
+        report_warnings: &mut Vec<String>,
+    ) -> Option<ResolvedQueueUiPreview> {
+        let patch_bytes = match std::fs::read(&rehearsal.rehearsed_patch_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.record_pr_ui_preview_warning(
+                    item,
+                    report_warnings,
+                    format!("UI preview skipped: reading rehearsed patch failed: {error:#}"),
+                );
+                return None;
+            }
+        };
+        if patch_bytes.is_empty() {
+            return None;
+        }
+        let diff_digest = crate::ui_preview_store::diff_digest_for_patch(
+            Some(&rehearsal.base_head),
+            &patch_bytes,
+        );
+        // Inspect the latest `git` execution's preview first so a newer `git`
+        // attempt never silently reuses an older rework's preview.
+        let saved_ref = metadata
+            .step_executions
+            .iter()
+            .rev()
+            .find(|execution| execution.step_id == "git")
+            .and_then(|execution| execution.ui_preview.clone())
+            .or_else(|| {
+                metadata
+                    .step_executions
+                    .iter()
+                    .rev()
+                    .find_map(|execution| execution.ui_preview.clone())
+            });
+        let base = self.store.base().to_path_buf();
+        let load_saved = |saved: &crate::artifacts::TaskUiPreviewRef| -> Option<(
+            crate::ui_preview_store::UiPreviewRecord,
+            Utf8PathBuf,
+        )> {
+            if saved.warning.is_some() {
+                return None;
+            }
+            let dest = store.root().join(&saved.snapshot_dir);
+            if let Ok(loaded) = crate::ui_preview_store::load_task_ui_preview_snapshot(&dest) {
+                return Some(loaded);
+            }
+            // Fall back to `.forgra/ui-previews/<preview_id>/` when the
+            // task-owned snapshot is missing but the cache still holds it.
+            let record = crate::ui_preview_store::load_preview(&base, saved.preview_id).ok()?;
+            let images_dir = crate::ui_preview_store::preview_images_dir(&base, saved.preview_id);
+            crate::ui_preview_store::preview_images_present(&images_dir, &record)
+                .then_some((record, images_dir))
+        };
+        if let Some(saved) = &saved_ref
+            && saved.diff_digest == diff_digest
+            && let Some((record, images_dir)) = load_saved(saved)
+        {
+            return Some(ResolvedQueueUiPreview {
+                record,
+                images_dir,
+                stale_after_conflict: false,
+            });
+        }
+        // Missing or stale preview: run/refresh against the rehearsed patch.
+        let _ = self.set_phase(item, QueuePhase::PreviewingUi);
+        let preview_id = Uuid::new_v4();
+        let mut keep_ids: std::collections::BTreeSet<Uuid> = metadata
+            .step_executions
+            .iter()
+            .filter_map(|execution| execution.ui_preview.as_ref().map(|r| r.preview_id))
+            .collect();
+        keep_ids.insert(preview_id);
+        let git_execution = metadata
+            .step_executions
+            .iter()
+            .rev()
+            .find(|execution| execution.step_id == "git")
+            .or_else(|| metadata.step_executions.last());
+        let config = crate::ui_preview_runner::UiPreviewRunConfig {
+            base: base.clone(),
+            config_base: None,
+            preview_id,
+            source: crate::ui_preview_store::UiPreviewSourceSpec::TaskStep {
+                task_id: metadata.id,
+                step_id: "git".to_owned(),
+                execution_sequence: git_execution.map(|execution| execution.sequence),
+                title_hint: "git".to_owned(),
+            },
+            patch_input: Some(crate::ui_preview_store::TaskPatchPreviewInput {
+                repo_root: repo.root.clone(),
+                base_rev: Some(rehearsal.base_head.clone()),
+                patch: patch_bytes,
+                target_label: "git".to_owned(),
+            }),
+            timeout: std::time::Duration::from_secs(
+                crate::ui_preview_runner::PR_UI_PREVIEW_TIMEOUT_SECS,
+            ),
+            keep_ids,
+            token: CancellationToken::new(),
+            force_rerun: false,
+            progress_callback: None,
+        };
+        let fallback_previous = |item: &mut QueueItem,
+                                 report_warnings: &mut Vec<String>,
+                                 reason: &str|
+         -> Option<ResolvedQueueUiPreview> {
+            let fallback = saved_ref.as_ref().and_then(load_saved);
+            let warning = if fallback.is_some() {
+                format!(
+                    "{reason}; falling back to the earlier git-step UI preview captured before conflict resolution"
+                )
+            } else {
+                format!("{reason}; continuing without UI preview")
+            };
+            self.record_pr_ui_preview_warning(item, report_warnings, warning);
+            fallback.map(|(record, images_dir)| ResolvedQueueUiPreview {
+                record,
+                images_dir,
+                stale_after_conflict: true,
+            })
+        };
+        match crate::ui_preview_runner::run_ui_preview_headless(self.adapters.clone(), config).await
+        {
+            crate::ui_preview_runner::UiPreviewExecutionResult::Completed {
+                record,
+                cache_hit,
+                ..
+            } => {
+                let images_src = crate::ui_preview_store::preview_images_dir(&base, record.id);
+                // Persist a task-owned snapshot when a git execution
+                // exists to host it (normal case), updating its ref.
+                let host_execution_dir = metadata
+                    .step_executions
+                    .iter()
+                    .rev()
+                    .find(|execution| execution.step_id == "git")
+                    .or_else(|| metadata.step_executions.last())
+                    .map(|execution| execution.execution_dir.clone());
+                if let Some(host_dir) = host_execution_dir {
+                    let snapshot_dir = format!("{host_dir}/ui-preview");
+                    let dest = store.root().join(&snapshot_dir);
+                    let saved_snapshot = crate::ui_preview_store::save_task_ui_preview_snapshot(
+                        &dest,
+                        &record,
+                        &images_src,
+                    )
+                    .is_ok();
+                    if let Some(execution) = metadata
+                        .step_executions
+                        .iter_mut()
+                        .rev()
+                        .find(|execution| execution.execution_dir == host_dir)
+                    {
+                        execution.ui_preview = Some(crate::artifacts::TaskUiPreviewRef {
+                            preview_id: record.id,
+                            snapshot_dir: snapshot_dir.clone(),
+                            diff_digest: diff_digest.clone(),
+                            change_count: record.changes.len(),
+                            summary: record.summary.clone(),
+                            cache_hit,
+                            warning: None,
+                        });
+                    }
+                    let _ = store.write_runtime_metadata_preserving_user_fields(metadata);
+                    if saved_snapshot
+                        && let Ok((loaded_record, loaded_images)) =
+                            crate::ui_preview_store::load_task_ui_preview_snapshot(&dest)
+                    {
+                        return Some(ResolvedQueueUiPreview {
+                            record: loaded_record,
+                            images_dir: loaded_images,
+                            stale_after_conflict: false,
+                        });
+                    }
+                }
+                Some(ResolvedQueueUiPreview {
+                    record: *record,
+                    images_dir: images_src,
+                    stale_after_conflict: false,
+                })
+            }
+            crate::ui_preview_runner::UiPreviewExecutionResult::Failed { message, .. } => {
+                let reason = format!("UI preview refresh failed: {message}");
+                fallback_previous(item, report_warnings, &reason)
+            }
+            crate::ui_preview_runner::UiPreviewExecutionResult::TimedOut => {
+                fallback_previous(item, report_warnings, "UI preview refresh timed out")
+            }
+            crate::ui_preview_runner::UiPreviewExecutionResult::Cancelled => {
+                self.record_pr_ui_preview_warning(
+                    item,
+                    report_warnings,
+                    "UI preview refresh cancelled; continuing without it".to_owned(),
+                );
+                None
+            }
+        }
+    }
+
+    async fn publish_rehearsal_as_pull_request(
         &self,
         item: &mut QueueItem,
         repo: &GitRepo,
         ctx: TaskPullRequestPublishContext<'_>,
+        report_warnings: &mut Vec<String>,
     ) -> Result<()> {
         let TaskPullRequestPublishContext {
             store,
@@ -4991,12 +5234,70 @@ impl QueueExecutor {
             bail!("git push failed");
         }
 
-        let body = tracker_pr_body_with_github_closing_issue(
+        let mut body = tracker_pr_body_with_github_closing_issue(
             metadata.id,
             rehearsal.commit_message.body.as_deref(),
             tracker_source.as_ref(),
             closing_issue.as_deref(),
         );
+        let pr_ui_preview_enabled = metadata
+            .runtime_options
+            .as_ref()
+            .is_none_or(|options| options.pr_ui_preview);
+        if pr_ui_preview_enabled
+            && let Some(resolved) = self
+                .resolve_queue_pr_ui_preview(
+                    item,
+                    store,
+                    metadata,
+                    repo,
+                    rehearsal,
+                    report_warnings,
+                )
+                .await
+            && !resolved.record.changes.is_empty()
+        {
+            self.set_phase(item, QueuePhase::UploadingUiPreview)?;
+            match crate::pr_ui_preview::publish_ui_preview_assets(
+                &repo.root,
+                &github_repo,
+                metadata.id,
+                &resolved.record,
+                &resolved.images_dir,
+            ) {
+                Ok(urls) => {
+                    body = crate::pr_ui_preview::format_pr_body_with_ui_preview(
+                        metadata.id,
+                        rehearsal.commit_message.body.as_deref(),
+                        tracker_source.as_ref(),
+                        closing_issue.as_deref(),
+                        &resolved.record,
+                        &github_repo,
+                        &branch_commit,
+                        Some(&urls),
+                        resolved.stale_after_conflict,
+                    );
+                }
+                Err(error) => {
+                    self.record_pr_ui_preview_warning(
+                        item,
+                        report_warnings,
+                        format!("UI preview images could not be uploaded: {error:#}"),
+                    );
+                    body = crate::pr_ui_preview::format_pr_body_with_ui_preview(
+                        metadata.id,
+                        rehearsal.commit_message.body.as_deref(),
+                        tracker_source.as_ref(),
+                        closing_issue.as_deref(),
+                        &resolved.record,
+                        &github_repo,
+                        &branch_commit,
+                        None,
+                        resolved.stale_after_conflict,
+                    );
+                }
+            }
+        }
         let pr_branch = branch.clone();
         let pr_base_branch = base_branch.clone();
         let link = create_or_update_pull_request(

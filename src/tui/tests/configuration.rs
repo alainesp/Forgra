@@ -961,10 +961,28 @@ fn saving_run_config_preserves_existing_current_fields() {
 fn git_config_defaults_enabled_parses_disabled_and_saves() {
     let default_config = parse_tui_config("{}").unwrap();
     assert!(default_config.git.remote_push_after_task_delivery);
+    assert!(default_config.git.pr_ui_preview);
 
     let explicit =
         parse_tui_config(r#"{"git":{"remote_push_after_task_delivery":false}}"#).unwrap();
     assert!(!explicit.git.remote_push_after_task_delivery);
+    assert!(explicit.git.pr_ui_preview);
+
+    let legacy_null = parse_tui_config(r#"{"git":null}"#).unwrap();
+    assert!(legacy_null.git.pr_ui_preview);
+    assert!(!legacy_null.git.remote_push_after_task_delivery);
+
+    let pr_disabled = parse_tui_config(r#"{"git":{"pr_ui_preview":false}}"#).unwrap();
+    assert!(!pr_disabled.git.pr_ui_preview);
+    assert!(pr_disabled.git.remote_push_after_task_delivery);
+
+    for invalid in [
+        r#"{"git":{"pr_ui_preview":null}}"#,
+        r#"{"git":{"pr_ui_preview":"yes"}}"#,
+        r#"{"git":{"pr_ui_preview":1}}"#,
+    ] {
+        assert!(parse_tui_config(invalid).is_err(), "{invalid}");
+    }
 
     let (_temp, root) = temp_root();
     write_tui_config(
@@ -975,6 +993,7 @@ fn git_config_defaults_enabled_parses_disabled_and_saves() {
         &root,
         GitConfig {
             remote_push_after_task_delivery: true,
+            pr_ui_preview: true,
         },
     )
     .unwrap();
@@ -983,6 +1002,7 @@ fn git_config_defaults_enabled_parses_disabled_and_saves() {
 
     assert_eq!(value["icons"], "ascii");
     assert_eq!(value["git"]["remote_push_after_task_delivery"], true);
+    assert_eq!(value["git"]["pr_ui_preview"], true);
 }
 
 #[test]
@@ -1007,6 +1027,7 @@ fn tui_config_fault_before_persist_preserves_existing_file() {
         &root,
         GitConfig {
             remote_push_after_task_delivery: true,
+            pr_ui_preview: true,
         },
     )
     .unwrap_err();
@@ -1042,6 +1063,7 @@ fn unrelated_config_saves_reject_arbitrary_legacy_dialog_accept_values() {
                 &root,
                 GitConfig {
                     remote_push_after_task_delivery: true,
+                    pr_ui_preview: true,
                 },
             )
             .is_err()
@@ -1062,6 +1084,7 @@ fn unrelated_config_saves_reject_removed_input_guard_keys() {
         &root,
         GitConfig {
             remote_push_after_task_delivery: true,
+            pr_ui_preview: true,
         },
     )
     .unwrap_err();

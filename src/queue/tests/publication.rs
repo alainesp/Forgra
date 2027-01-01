@@ -995,3 +995,667 @@ async fn task_branch_retry_reuses_persisted_commit_message_and_branch() {
         "{logs}"
     );
 }
+
+fn queue_test_png_bytes(rgb: [u8; 3]) -> Vec<u8> {
+    let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    bytes
+}
+
+fn seed_git_step_snapshot_for_queue_task(
+    root: &Utf8Path,
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    diff_digest: String,
+    summary: &str,
+    changes: Vec<crate::ui_preview_store::UiPreviewChangeRecord>,
+    image_files: &[(&str, &[u8])],
+) -> (Uuid, Utf8PathBuf) {
+    let preview_id = Uuid::new_v4();
+    let seq = metadata.record_step_execution_start("git", 1, OffsetDateTime::UNIX_EPOCH);
+    let exec_dir = metadata.execution(seq).unwrap().execution_dir.clone();
+    let snapshot_rel = format!("{exec_dir}/ui-preview");
+    let snapshot_abs = store.root().join(&snapshot_rel);
+    let cache_images = crate::ui_preview_store::preview_images_dir(root, preview_id);
+    fs::create_dir_all(&cache_images).unwrap();
+    for (filename, bytes) in image_files {
+        fs::write(cache_images.join(filename), bytes).unwrap();
+    }
+    let record = crate::ui_preview_store::UiPreviewRecord {
+        version: 1,
+        id: preview_id,
+        created_at: OffsetDateTime::UNIX_EPOCH,
+        cache_key: format!("queue-key-{preview_id}"),
+        source: crate::ui_preview_store::UiPreviewSourceSpec::TaskStep {
+            task_id: metadata.id,
+            step_id: "git".into(),
+            execution_sequence: Some(seq),
+            title_hint: "git".into(),
+        },
+        title: "UI Preview".into(),
+        target_label: "git".into(),
+        changed_files: vec!["README.md".into()],
+        summary: summary.to_owned(),
+        changes: changes.clone(),
+        usage: crate::ui_preview_store::UiPreviewUsageSummary {
+            harness: HarnessKind::Antigravity,
+            requested_model: None,
+            confirmed_model: None,
+            requested_effort: None,
+            confirmed_effort: None,
+            input_tokens: None,
+            output_tokens: None,
+            cached_input_tokens: None,
+            cost_usd: None,
+            elapsed_ms: 1,
+        },
+        warnings: vec![],
+        diff_digest: diff_digest.clone(),
+        prompt_hash: "p".into(),
+        role_fingerprint: "r".into(),
+    };
+    crate::ui_preview_store::save_preview(root, &record).unwrap();
+    crate::ui_preview_store::save_task_ui_preview_snapshot(&snapshot_abs, &record, &cache_images)
+        .unwrap();
+    metadata
+        .step_executions
+        .iter_mut()
+        .find(|e| e.sequence == seq)
+        .unwrap()
+        .ui_preview = Some(crate::artifacts::TaskUiPreviewRef {
+        preview_id,
+        snapshot_dir: snapshot_rel,
+        diff_digest,
+        change_count: changes.len(),
+        summary: summary.to_owned(),
+        cache_hit: false,
+        warning: None,
+    });
+    store.replace_metadata(metadata).unwrap();
+    (preview_id, snapshot_abs)
+}
+
+struct QueueFakeUiPreviewAdapter {
+    calls: Arc<AtomicUsize>,
+    fail: bool,
+    summary: String,
+    png_rgb: [u8; 3],
+}
+
+#[async_trait::async_trait]
+impl crate::harness_adapters::HarnessAdapter for QueueFakeUiPreviewAdapter {
+    async fn execute(
+        &self,
+        request: crate::harness_adapters::HarnessRequest,
+    ) -> Result<crate::harness_adapters::HarnessResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            bail!("preview failed GITHUB_TOKEN=supersecretqueue");
+        }
+        let output_dir = request
+            .execution
+            .workspace
+            .extra_writable_roots
+            .first()
+            .expect("output_dir")
+            .clone();
+        fs::write(
+            output_dir.join("after.png"),
+            queue_test_png_bytes(self.png_rgb),
+        )?;
+        Ok(crate::harness_adapters::HarnessResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            final_prompt: None,
+            output: Some(crate::harness_adapters::HarnessOutput::Json(json!({
+                "summary": self.summary,
+                "changes": [{
+                    "title": "Refreshed card",
+                    "description": "Updated after queue run.",
+                    "sources": [{"path": "README.md", "start_line": 1, "end_line": 1}],
+                    "before_image": null,
+                    "after_image": {
+                        "path": "after.png",
+                        "capture_kind": "mockup",
+                        "note": "queue capture"
+                    }
+                }]
+            }))),
+            usage: Default::default(),
+            request_usage: vec![],
+            user_question: None,
+            actual_invocation: None,
+        })
+    }
+}
+
+/// Build a completed task delivery fixture whose saved patch was captured
+/// with real `git diff --binary HEAD --`, matching `execute_git_tool_step`'s
+/// `GitRepo::capture_worktree_changes` byte-for-byte.
+fn completed_git_diff_delivery_fixture(
+    root: &Utf8Path,
+    readme_contents: &str,
+) -> (ArtifactStore, TaskMetadata, Vec<u8>) {
+    let original = fs::read(root.join("README.md")).unwrap();
+    fs::write(root.join("README.md"), readme_contents).unwrap();
+    let real_patch = GitRepo::diff_binary_without_index_mutation(root).unwrap();
+    fs::write(root.join("README.md"), original).unwrap();
+    let (store, metadata) = completed_task_delivery_fixture(root, readme_contents);
+    store
+        .write_patch_artifacts("implement", &real_patch)
+        .unwrap();
+    (store, metadata, real_patch)
+}
+
+fn save_github_code_host_config_for_pr(root: &Utf8Path) {
+    let mut config = crate::connectors::ConnectorConfig::default();
+    config.code_hosts.insert(
+        "github".to_owned(),
+        crate::connectors::CodeHostConnectorConfig {
+            enabled: true,
+            provider: crate::connectors::CodeHostProvider::GitHub,
+            repo: Some(repo_slug("owner/repo")),
+            pr_mode: crate::github::GitHubPrMode::PullRequest,
+            base_branch: Some("main".to_owned()),
+        },
+    );
+    crate::connectors::save_connector_config(root, &config).unwrap();
+}
+
+fn configure_queue_ui_preview_role(root: &Utf8Path) {
+    let config_dir = root.join(".forgra");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.json"),
+        json!({
+            "harness_profiles": {
+                "preview": {"harness": "antigravity", "model": "test-preview"}
+            },
+            "roles": {"ui_preview": "preview"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn task_pr_delivery_uploads_snapshot_after_cache_eviction_and_updates_pr() {
+    let (_temp, root) = temp_git_repo();
+    let bare = configure_local_origin(&root);
+    save_github_code_host_config_for_pr(&root);
+    let base_head = GitRepo::require(&root).unwrap().head_sha().unwrap();
+    let (store, mut metadata, patch_bytes) =
+        completed_git_diff_delivery_fixture(&root, "pr preview v1\n");
+    metadata.git_commit = None;
+    metadata.pull_request = None;
+    let diff_digest =
+        crate::ui_preview_store::diff_digest_for_patch(Some(&base_head), &patch_bytes);
+
+    let png1 = queue_test_png_bytes([10, 20, 30]);
+    let digest1 = crate::hashing::sha256_hex(&png1);
+    let filename1 = format!("{digest1}.png");
+    let change1 = crate::ui_preview_store::UiPreviewChangeRecord {
+        title: "Hero banner".into(),
+        description: "Refreshes hero layout.".into(),
+        sources: vec![crate::ui_preview_types::UiChangeSource {
+            path: "README.md".into(),
+            start_line: 1,
+            end_line: Some(1),
+        }],
+        before: crate::ui_preview_store::UiPreviewImageSlot::NotApplicable,
+        after: crate::ui_preview_store::UiPreviewImageSlot::Available(
+            crate::ui_preview_store::UiPreviewImageAsset {
+                filename: filename1.clone(),
+                digest: digest1.clone(),
+                extension: "png".into(),
+                width: 2,
+                height: 2,
+                size: png1.len() as u64,
+                previewable: true,
+                capture_kind: crate::ui_preview_types::UiCaptureKind::Screenshot,
+                note: Some("desktop".into()),
+                original_relative_path: "after.png".into(),
+            },
+        ),
+    };
+    seed_git_step_snapshot_for_queue_task(
+        &root,
+        &store,
+        &mut metadata,
+        diff_digest.clone(),
+        "Hero updated.",
+        vec![change1],
+        &[(&filename1, &png1)],
+    );
+
+    // Wipe global `.forgra/ui-previews/` cache to prove task-owned snapshot survives LRU eviction.
+    fs::remove_dir_all(crate::artifacts::ui_previews_root(&root)).unwrap();
+
+    let api = Arc::new(ReusingGitHubApiForQueue::default());
+    enqueue_task_pr(
+        &root,
+        metadata.id,
+        crate::artifacts::FINAL_PATCH_SELECTOR,
+        Some("forgra/ui-preview-test".into()),
+        Some("main".into()),
+    )
+    .unwrap();
+    let report = QueueExecutor::new(
+        root.clone(),
+        commit_message_adapters("Update hero", Some("Commit body details.")),
+    )
+    .with_github_api(api.clone())
+    .drain()
+    .await
+    .unwrap();
+    assert!(report.blocked.is_none(), "{report:?}");
+    assert!(report.warnings.is_empty(), "{report:?}");
+    assert_eq!(api.creates.load(Ordering::SeqCst), 1);
+
+    let bodies = api.recorded_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0];
+    assert!(
+        body.starts_with("Commit body details.\n\n## UI Preview"),
+        "{body}"
+    );
+    assert!(body.contains("Hero updated."), "{body}");
+    assert!(body.contains("Screenshot · desktop"), "{body}");
+    assert!(
+        body.contains(&format!("{}/{filename1}?raw=true", metadata.id)),
+        "{body}"
+    );
+    assert!(body.contains("`README.md:1`"), "{body}");
+    assert!(
+        body.contains(&format!("Forgra task: {}", metadata.id)),
+        "{body}"
+    );
+    let listing = crate::git::run_git_at(
+        &bare,
+        [
+            "ls-tree",
+            "-r",
+            "--name-only",
+            crate::pr_ui_preview::UI_PREVIEW_ASSETS_BRANCH,
+        ],
+    )
+    .unwrap();
+    assert!(
+        listing.contains(&format!("{}/{filename1}", metadata.id)),
+        "{listing}"
+    );
+
+    // Updating an existing open PR from a follow-up task on the same branch
+    // appends to `forgra-ui-previews` (preserving the earlier task's assets)
+    // and refreshes the PR body via update_pull_request.
+    let (store2, mut metadata2, patch_bytes2) =
+        completed_git_diff_delivery_fixture(&root, "pr preview v2\n");
+    metadata2.git_commit = None;
+    metadata2.pull_request = None;
+    let diff_digest2 =
+        crate::ui_preview_store::diff_digest_for_patch(Some(&base_head), &patch_bytes2);
+    let png2 = queue_test_png_bytes([200, 100, 50]);
+    let digest2 = crate::hashing::sha256_hex(&png2);
+    let filename2 = format!("{digest2}.png");
+    let change2 = crate::ui_preview_store::UiPreviewChangeRecord {
+        title: "Hero v2".into(),
+        description: "Second revision.".into(),
+        sources: vec![],
+        before: crate::ui_preview_store::UiPreviewImageSlot::NotApplicable,
+        after: crate::ui_preview_store::UiPreviewImageSlot::Available(
+            crate::ui_preview_store::UiPreviewImageAsset {
+                filename: filename2.clone(),
+                digest: digest2.clone(),
+                extension: "png".into(),
+                width: 2,
+                height: 2,
+                size: png2.len() as u64,
+                previewable: true,
+                capture_kind: crate::ui_preview_types::UiCaptureKind::Mockup,
+                note: None,
+                original_relative_path: "after2.png".into(),
+            },
+        ),
+    };
+    seed_git_step_snapshot_for_queue_task(
+        &root,
+        &store2,
+        &mut metadata2,
+        diff_digest2,
+        "Hero revised.",
+        vec![change2],
+        &[(&filename2, &png2)],
+    );
+    enqueue_task_pr(
+        &root,
+        metadata2.id,
+        crate::artifacts::FINAL_PATCH_SELECTOR,
+        Some("forgra/ui-preview-test".into()),
+        Some("main".into()),
+    )
+    .unwrap();
+    let report2 = QueueExecutor::new(
+        root.clone(),
+        commit_message_adapters("Update hero v2", None),
+    )
+    .with_github_api(api.clone())
+    .drain()
+    .await
+    .unwrap();
+    assert!(report2.blocked.is_none(), "{report2:?}");
+    assert!(report2.warnings.is_empty(), "{report2:?}");
+    assert_eq!(api.updates.load(Ordering::SeqCst), 1);
+    let bodies2 = api.recorded_bodies.lock().unwrap().clone();
+    assert!(bodies2[1].contains("Hero revised."), "{}", bodies2[1]);
+    assert!(bodies2[1].contains(&format!("{}/{filename2}?raw=true", metadata2.id)));
+    let listing2 = crate::git::run_git_at(
+        &bare,
+        [
+            "ls-tree",
+            "-r",
+            "--name-only",
+            crate::pr_ui_preview::UI_PREVIEW_ASSETS_BRANCH,
+        ],
+    )
+    .unwrap();
+    assert!(
+        listing2.contains(&format!("{}/{filename1}", metadata.id)),
+        "earlier task's assets preserved: {listing2}"
+    );
+    assert!(
+        listing2.contains(&format!("{}/{filename2}", metadata2.id)),
+        "{listing2}"
+    );
+}
+
+#[tokio::test]
+async fn task_pr_delivery_empty_changes_omits_section_and_skips_assets_branch() {
+    let (_temp, root) = temp_git_repo();
+    let bare = configure_local_origin(&root);
+    save_github_code_host_config_for_pr(&root);
+    let base_head = GitRepo::require(&root).unwrap().head_sha().unwrap();
+    let (store, mut metadata, patch_bytes) =
+        completed_git_diff_delivery_fixture(&root, "backend only\n");
+    metadata.git_commit = None;
+    metadata.pull_request = None;
+    let diff_digest =
+        crate::ui_preview_store::diff_digest_for_patch(Some(&base_head), &patch_bytes);
+    seed_git_step_snapshot_for_queue_task(
+        &root,
+        &store,
+        &mut metadata,
+        diff_digest,
+        "No user-visible UI changes.",
+        vec![],
+        &[],
+    );
+
+    let api = Arc::new(ReusingGitHubApiForQueue::default());
+    enqueue_task_pr(
+        &root,
+        metadata.id,
+        crate::artifacts::FINAL_PATCH_SELECTOR,
+        Some("forgra/no-ui".into()),
+        Some("main".into()),
+    )
+    .unwrap();
+    let report = QueueExecutor::new(
+        root.clone(),
+        commit_message_adapters("Backend change", None),
+    )
+    .with_github_api(api.clone())
+    .drain()
+    .await
+    .unwrap();
+    assert!(report.blocked.is_none(), "{report:?}");
+    let body = &api.recorded_bodies.lock().unwrap()[0];
+    assert!(!body.contains("## UI Preview"), "{body}");
+    let branch = crate::git::run_git_at(
+        &bare,
+        [
+            "branch",
+            "--list",
+            crate::pr_ui_preview::UI_PREVIEW_ASSETS_BRANCH,
+        ],
+    )
+    .unwrap();
+    assert!(
+        branch.trim().is_empty(),
+        "assets branch must not be created: {branch}"
+    );
+}
+
+#[tokio::test]
+async fn task_pr_delivery_on_demand_preview_conflict_fallback_and_upload_failure() {
+    // 1. Non-PR task later published via `forgra task pr create` runs preview on-demand.
+    {
+        let (_temp, root) = temp_git_repo();
+        let _bare = configure_local_origin(&root);
+        save_github_code_host_config_for_pr(&root);
+        configure_queue_ui_preview_role(&root);
+        let (_store, metadata) = completed_task_delivery_fixture(&root, "on-demand ui\n");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut adapters = commit_message_adapters("On demand PR", None);
+        adapters.insert(
+            HarnessKind::Antigravity,
+            Arc::new(QueueFakeUiPreviewAdapter {
+                calls: calls.clone(),
+                fail: false,
+                summary: "On-demand queue summary.".into(),
+                png_rgb: [1, 2, 3],
+            }),
+        );
+        let api = Arc::new(ReusingGitHubApiForQueue::default());
+        enqueue_task_pr(
+            &root,
+            metadata.id,
+            crate::artifacts::FINAL_PATCH_SELECTOR,
+            Some("forgra/on-demand".into()),
+            Some("main".into()),
+        )
+        .unwrap();
+        let report = QueueExecutor::new(root.clone(), adapters)
+            .with_github_api(api.clone())
+            .drain()
+            .await
+            .unwrap();
+        assert!(report.blocked.is_none(), "{report:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let body = &api.recorded_bodies.lock().unwrap()[0];
+        assert!(body.contains("## UI Preview"), "{body}");
+        assert!(body.contains("On-demand queue summary."), "{body}");
+        assert!(body.contains("Mockup · queue capture"), "{body}");
+    }
+
+    // 2. Stale git-step digest (conflict edits changed patch) refreshes; if refresh fails,
+    // falls back to earlier git-step preview with redacted warning + PR note.
+    {
+        let (_temp, root) = temp_git_repo();
+        let _bare = configure_local_origin(&root);
+        save_github_code_host_config_for_pr(&root);
+        configure_queue_ui_preview_role(&root);
+        let (store, mut metadata) = completed_task_delivery_fixture(&root, "post-conflict\n");
+        let png = queue_test_png_bytes([9, 8, 7]);
+        let digest = crate::hashing::sha256_hex(&png);
+        let filename = format!("{digest}.png");
+        let change = crate::ui_preview_store::UiPreviewChangeRecord {
+            title: "Earlier preview".into(),
+            description: "Captured before conflict.".into(),
+            sources: vec![],
+            before: crate::ui_preview_store::UiPreviewImageSlot::NotApplicable,
+            after: crate::ui_preview_store::UiPreviewImageSlot::Available(
+                crate::ui_preview_store::UiPreviewImageAsset {
+                    filename: filename.clone(),
+                    digest: digest.clone(),
+                    extension: "png".into(),
+                    width: 2,
+                    height: 2,
+                    size: png.len() as u64,
+                    previewable: true,
+                    capture_kind: crate::ui_preview_types::UiCaptureKind::Screenshot,
+                    note: None,
+                    original_relative_path: "a.png".into(),
+                },
+            ),
+        };
+        seed_git_step_snapshot_for_queue_task(
+            &root,
+            &store,
+            &mut metadata,
+            "stale-digest-before-conflict".into(),
+            "Pre-conflict summary.",
+            vec![change],
+            &[(&filename, &png)],
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut adapters = commit_message_adapters("Conflict fallback PR", None);
+        adapters.insert(
+            HarnessKind::Antigravity,
+            Arc::new(QueueFakeUiPreviewAdapter {
+                calls: calls.clone(),
+                fail: true,
+                summary: String::new(),
+                png_rgb: [0, 0, 0],
+            }),
+        );
+        let api = Arc::new(ReusingGitHubApiForQueue::default());
+        let item_id = enqueue_task_pr(
+            &root,
+            metadata.id,
+            crate::artifacts::FINAL_PATCH_SELECTOR,
+            Some("forgra/conflict-fallback".into()),
+            Some("main".into()),
+        )
+        .unwrap();
+        let executor = QueueExecutor::new(root.clone(), adapters).with_github_api(api.clone());
+        let report = executor.drain().await.unwrap();
+        assert!(report.blocked.is_none(), "{report:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let item = executor.store.read_item(item_id).unwrap();
+        assert!(
+            item.warnings
+                .iter()
+                .any(|w| w.contains("falling back to the earlier git-step UI preview")),
+            "{:?}",
+            item.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("falling back to the earlier git-step UI preview")),
+            "queue drain report must surface warning for TUI banner: {:?}",
+            report.warnings
+        );
+        assert!(
+            item.warnings
+                .iter()
+                .all(|w| !w.contains("supersecretqueue"))
+                && report
+                    .warnings
+                    .iter()
+                    .all(|w| !w.contains("supersecretqueue")),
+            "secrets must be redacted: {:?} / {:?}",
+            item.warnings,
+            report.warnings
+        );
+        let body = &api.recorded_bodies.lock().unwrap()[0];
+        assert!(body.contains("Pre-conflict summary."), "{body}");
+        assert!(
+            body.contains("conflict resolution occurred after this preview was captured"),
+            "{body}"
+        );
+        assert!(body.contains(&format!("{}/{filename}?raw=true", metadata.id)));
+    }
+
+    // 3. Asset upload failure records a non-blocking warning and publishes text-only PR details.
+    {
+        let (_temp, root) = temp_git_repo();
+        let _bare = configure_local_origin(&root);
+        save_github_code_host_config_for_pr(&root);
+        let base_head = GitRepo::require(&root).unwrap().head_sha().unwrap();
+        let (store, mut metadata, patch_bytes) =
+            completed_git_diff_delivery_fixture(&root, "upload fail\n");
+        let diff_digest =
+            crate::ui_preview_store::diff_digest_for_patch(Some(&base_head), &patch_bytes);
+        let png = queue_test_png_bytes([4, 5, 6]);
+        let digest = crate::hashing::sha256_hex(&png);
+        let filename = format!("{digest}.png");
+        let change = crate::ui_preview_store::UiPreviewChangeRecord {
+            title: "Text fallback panel".into(),
+            description: "Still described even if upload fails.".into(),
+            sources: vec![],
+            before: crate::ui_preview_store::UiPreviewImageSlot::NotApplicable,
+            after: crate::ui_preview_store::UiPreviewImageSlot::Available(
+                crate::ui_preview_store::UiPreviewImageAsset {
+                    filename: filename.clone(),
+                    digest: digest.clone(),
+                    extension: "png".into(),
+                    width: 2,
+                    height: 2,
+                    size: png.len() as u64,
+                    previewable: true,
+                    capture_kind: crate::ui_preview_types::UiCaptureKind::Screenshot,
+                    note: Some("panel".into()),
+                    original_relative_path: "p.png".into(),
+                },
+            ),
+        };
+        let (_preview_id, snapshot_abs) = seed_git_step_snapshot_for_queue_task(
+            &root,
+            &store,
+            &mut metadata,
+            diff_digest,
+            "Fallback summary.",
+            vec![change],
+            &[(&filename, &png)],
+        );
+        // Corrupt the stored snapshot image so `publish_ui_preview_assets` fails deterministically.
+        fs::write(snapshot_abs.join("images").join(&filename), b"corrupt").unwrap();
+
+        let api = Arc::new(ReusingGitHubApiForQueue::default());
+        let item_id = enqueue_task_pr(
+            &root,
+            metadata.id,
+            crate::artifacts::FINAL_PATCH_SELECTOR,
+            Some("forgra/upload-fallback".into()),
+            Some("main".into()),
+        )
+        .unwrap();
+        let executor =
+            QueueExecutor::new(root.clone(), commit_message_adapters("Text fallback", None))
+                .with_github_api(api.clone());
+        let report = executor.drain().await.unwrap();
+        assert!(report.blocked.is_none(), "{report:?}");
+        let item = executor.store.read_item(item_id).unwrap();
+        assert!(
+            item.warnings
+                .iter()
+                .any(|w| w.contains("UI preview images could not be uploaded")),
+            "{:?}",
+            item.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("UI preview images could not be uploaded")),
+            "upload failure warning must surface in QueueDrainReport.warnings: {:?}",
+            report.warnings
+        );
+        let body = &api.recorded_bodies.lock().unwrap()[0];
+        assert!(body.contains("## UI Preview"), "{body}");
+        assert!(
+            body.contains("Preview images could not be uploaded"),
+            "{body}"
+        );
+        assert!(body.contains("Text fallback panel"), "{body}");
+        assert!(!body.contains("![After:"), "{body}");
+    }
+}

@@ -47,6 +47,7 @@ struct ReusingGitHubApiForQueue {
     pulls: Mutex<BTreeMap<String, GitHubPullRequest>>,
     creates: AtomicUsize,
     updates: AtomicUsize,
+    recorded_bodies: Mutex<Vec<String>>,
     closed_issues: Mutex<Vec<(GitHubRepo, u64)>>,
     issue_comments: Mutex<Vec<(GitHubRepo, u64, String)>>,
     close_issue_error: Option<String>,
@@ -97,6 +98,10 @@ impl GitHubApi for ReusingGitHubApiForQueue {
             number,
             html_url: format!("https://github.com/owner/repo/pull/{number}"),
         };
+        self.recorded_bodies
+            .lock()
+            .expect("fake PR body lock")
+            .push(request.body.clone());
         self.pulls
             .lock()
             .expect("fake PR lock")
@@ -111,6 +116,10 @@ impl GitHubApi for ReusingGitHubApiForQueue {
         request: &CreateGitHubPullRequestRequest,
     ) -> Result<GitHubPullRequest> {
         self.updates.fetch_add(1, Ordering::SeqCst);
+        self.recorded_bodies
+            .lock()
+            .expect("fake PR body lock")
+            .push(request.body.clone());
         let pr = GitHubPullRequest {
             number,
             html_url: format!("https://github.com/owner/repo/pull/{number}"),

@@ -657,6 +657,7 @@ impl TuiApp {
         }
         self.max_auto_open_panes = config.panes.max_auto_open;
         self.remote_push_after_task_delivery = config.git.remote_push_after_task_delivery;
+        self.pr_ui_preview = config.git.pr_ui_preview;
         self.apply_chat_default_mode_approval(config.chat_default_mode_approval);
         self.max_active_tasks_config = config.tasks.max_active;
         self.max_active_tasks = effective_max_active_tasks(config.tasks.max_active);

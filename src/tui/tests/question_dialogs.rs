@@ -70,6 +70,7 @@ fn text_only_dialog(
         presentation: UserQuestionPresentation::Question,
         options,
         checkpoint_body: None,
+        ui_preview_summary: None,
         live_task_key: None,
         question_kind: kind,
         restored_indices: Vec::new(),

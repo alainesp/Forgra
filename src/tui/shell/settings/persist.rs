@@ -290,27 +290,48 @@ impl TuiApp {
         Ok(settings)
     }
 
-    pub(in crate::tui) fn toggle_remote_push_after_task_delivery(&mut self) {
+    fn persist_git_toggle(&mut self, git: GitConfig, label: &str, enabled: bool) {
         if !self.ensure_workspace_owner("update TUI settings") {
             return;
         }
-        let git = GitConfig {
-            remote_push_after_task_delivery: !self.remote_push_after_task_delivery,
-        };
         match save_tui_git_config(&self.state_dir, git) {
             Ok(()) => {
                 self.remote_push_after_task_delivery = git.remote_push_after_task_delivery;
+                self.pr_ui_preview = git.pr_ui_preview;
                 self.config_warning = None;
                 self.status_message = Some(format!(
-                    "remote push after apply {}",
-                    remote_push_after_task_delivery_label(self.remote_push_after_task_delivery)
+                    "{label} {}",
+                    remote_push_after_task_delivery_label(enabled)
                 ));
             }
             Err(error) => {
-                self.remote_push_after_task_delivery = false;
                 self.error_message = Some(format!("TUI config save failed: {error:#}"));
             }
         }
+    }
+
+    pub(in crate::tui) fn toggle_remote_push_after_task_delivery(&mut self) {
+        let next = !self.remote_push_after_task_delivery;
+        self.persist_git_toggle(
+            GitConfig {
+                remote_push_after_task_delivery: next,
+                pr_ui_preview: self.pr_ui_preview,
+            },
+            "remote push after apply",
+            next,
+        );
+    }
+
+    pub(in crate::tui) fn toggle_pr_ui_preview(&mut self) {
+        let next = !self.pr_ui_preview;
+        self.persist_git_toggle(
+            GitConfig {
+                remote_push_after_task_delivery: self.remote_push_after_task_delivery,
+                pr_ui_preview: next,
+            },
+            "PR UI preview",
+            next,
+        );
     }
 
     pub(in crate::tui) fn adjust_max_active_tasks(&mut self, delta: isize) {

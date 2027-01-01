@@ -221,6 +221,9 @@ impl CompletionResultDialog {
                 }
             });
         let show_history = origin.is_some() && shows_step_preview_history(step_id);
+        let ui_preview_summary = execution
+            .and_then(|record| record.ui_preview.as_ref())
+            .map(|preview_ref| GitStepUiPreviewSummary::from_ref(&run.task_dir, preview_ref));
         Self {
             fix_approval: None,
             fix_origin: None,
@@ -241,6 +244,7 @@ impl CompletionResultDialog {
                 .any(|step| step.worktree.is_some() || step.patch.is_some())
                 || run.metadata.git_commit.is_some()
                 || !run.metadata.previous_deliveries.is_empty(),
+            ui_preview_summary,
             title,
             difficulty: None,
             result,

@@ -33,6 +33,7 @@ pub(in crate::tui) enum SettingsAction {
     RerunOnboarding,
     LabelDefinitions,
     GitRemotePushAfterTaskDelivery,
+    GitPrUiPreview,
     GitHubEnabled,
     GitHubSyncNow,
     GitHubRepo,

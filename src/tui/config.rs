@@ -253,6 +253,7 @@ impl TuiConfig {
         Self {
             git: GitConfig {
                 remote_push_after_task_delivery: false,
+                pr_ui_preview: true,
             },
             ..Self::default()
         }
@@ -1339,6 +1340,7 @@ pub(super) fn save_tui_label_definitions_config(
 fn git_config_value(git: GitConfig) -> serde_json::Value {
     serde_json::json!({
         "remote_push_after_task_delivery": git.remote_push_after_task_delivery,
+        "pr_ui_preview": git.pr_ui_preview,
     })
 }
 

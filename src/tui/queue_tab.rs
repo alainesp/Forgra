@@ -424,6 +424,8 @@ fn queue_phase_label(phase: QueuePhase) -> &'static str {
         QueuePhase::ResolvingConflicts => "conflicts",
         QueuePhase::Staging => "staging",
         QueuePhase::GeneratingCommitMessage => "commit message",
+        QueuePhase::PreviewingUi => "previewing UI",
+        QueuePhase::UploadingUiPreview => "uploading UI preview",
         QueuePhase::Tests => "tests",
         QueuePhase::Committing => "commit",
         QueuePhase::ClosingIssue => "closing issue",

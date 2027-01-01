@@ -88,6 +88,9 @@ fn preview_record(repo_root: &Utf8Path) -> UiPreviewRecord {
             elapsed_ms: 42,
         },
         warnings: vec![],
+        diff_digest: "digest".into(),
+        prompt_hash: "prompt".into(),
+        role_fingerprint: "role".into(),
     }
 }
 
@@ -323,6 +326,7 @@ fn ui_preview_completion_dialog_renders_cleanly_at_narrow_width() {
             selection: TaskCardSelection::Recent(Uuid::new_v4()),
         }),
         preview_available: true,
+        ui_preview_summary: None,
         result: CompletionResult::Implementation(
             ImplementationResult {
                 summary: "s".into(),
@@ -1647,6 +1651,7 @@ fn ui_preview_bottom_bar_mouse_clicks_and_tight_height() {
             execution: Some(1),
             origin: None,
             preview_available: true,
+            ui_preview_summary: None,
             result: CompletionResult::Implementation(
                 ImplementationResult {
                     summary: "s".into(),
@@ -1831,6 +1836,316 @@ fn ui_preview_bottom_bar_mouse_clicks_and_tight_height() {
                 );
             }
             _ => panic!("expected UI preview tab"),
+        }
+    }
+}
+
+#[test]
+fn ui_preview_runner_timeout_preserves_parent_token_and_custom_instructions_do_not_collide() {
+    let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        &json!({
+            "harness_profiles": {
+                "preview": {"harness": "antigravity", "model": "test-model", "effort": "high"}
+            },
+            "roles": {"ui_preview": "preview"}
+        })
+        .to_string(),
+    );
+    fs::write(root.join("ui.txt"), "after change\n").unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(
+        HarnessKind::Antigravity,
+        Arc::new(FakeUiPreviewAdapter {
+            calls: calls.clone(),
+            write_images: true,
+            stream_forever: false,
+            expected_timeout: Duration::from_secs(30),
+        }),
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // 1. Non-custom preview runs once; custom-instructions preview on the SAME diff
+    // must NOT falsely hit the non-custom cache!
+    let plain = UiPreviewSourceSpec::CurrentChanges {
+        repo_root: root.clone(),
+        custom_instructions: None,
+    };
+    let custom = UiPreviewSourceSpec::CurrentChanges {
+        repo_root: root.clone(),
+        custom_instructions: Some("focus only on footer".into()),
+    };
+    let first = runtime.block_on(super::super::ui_preview::run_ui_preview_with_adapters(
+        adapters.clone(),
+        Duration::from_secs(30),
+        root.clone(),
+        Uuid::new_v4(),
+        plain,
+        false,
+        BTreeSet::new(),
+        CancellationToken::new(),
+        tx.clone(),
+    ));
+    assert!(matches!(
+        first,
+        super::super::ui_preview::UiPreviewRunOutcome::Completed(_)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let second = runtime.block_on(super::super::ui_preview::run_ui_preview_with_adapters(
+        adapters.clone(),
+        Duration::from_secs(30),
+        root.clone(),
+        Uuid::new_v4(),
+        custom.clone(),
+        false,
+        BTreeSet::new(),
+        CancellationToken::new(),
+        tx,
+    ));
+    assert!(matches!(
+        second,
+        super::super::ui_preview::UiPreviewRunOutcome::Completed(_)
+    ));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "custom instructions must not reuse non-custom cache"
+    );
+
+    // 2. Timing out a headless run must NOT cancel the caller's parent CancellationToken.
+    let mut slow_adapters = HarnessAdapterMap::new();
+    slow_adapters.insert(
+        HarnessKind::Antigravity,
+        Arc::new(FakeUiPreviewAdapter {
+            calls: calls.clone(),
+            write_images: false,
+            stream_forever: true,
+            expected_timeout: Duration::from_millis(80),
+        }),
+    );
+    let parent_token = CancellationToken::new();
+    let result = runtime.block_on(crate::ui_preview_runner::run_ui_preview_headless(
+        slow_adapters,
+        crate::ui_preview_runner::UiPreviewRunConfig {
+            base: root.clone(),
+            config_base: None,
+            preview_id: Uuid::new_v4(),
+            source: custom,
+            patch_input: None,
+            timeout: Duration::from_millis(80),
+            keep_ids: BTreeSet::new(),
+            token: parent_token.clone(),
+            force_rerun: true,
+            progress_callback: None,
+        },
+    ));
+    assert!(matches!(
+        result,
+        crate::ui_preview_runner::UiPreviewExecutionResult::TimedOut
+    ));
+    assert!(
+        !parent_token.is_cancelled(),
+        "UI preview timeout must cancel only its child token, not the caller's task token"
+    );
+}
+
+#[test]
+fn git_step_completion_and_approval_dialogs_show_preview_recover_snapshot_and_stay_disk_free() {
+    let (_temp, root) = temp_git_root();
+    let mut record = preview_record(&root);
+    let preview_id = record.id;
+    let cache_images = crate::ui_preview_store::preview_images_dir(&root, preview_id);
+    let snapshot_dir = root.join(".forgra").join("test-git-snapshot");
+    crate::ui_preview_store::save_preview(&root, &record).unwrap();
+    crate::ui_preview_store::save_task_ui_preview_snapshot(&snapshot_dir, &record, &cache_images)
+        .unwrap();
+    // Evict `.forgra/ui-previews/<id>/` to prove clicking `[ Preview UI ]` recovers from snapshot.
+    fs::remove_dir_all(crate::artifacts::ui_previews_root(&root)).unwrap();
+
+    // 1. Completed Git step preview dialog: shows status line, `[ Preview UI ]`,
+    // renders disk-free (cold and warm), opens saved preview from snapshot, and restores on close.
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.skip_onboarding();
+    let mut recent = dashboard_recent_task(&root, "workflow", TaskStatus::Completed);
+    recent.metadata.updated_at = OffsetDateTime::now_utc();
+    let exec_seq =
+        recent
+            .metadata
+            .record_step_execution_start("git", 1, OffsetDateTime::UNIX_EPOCH);
+    let task_id = recent.metadata.id;
+    crate::artifacts::ArtifactStore::create(&root, &recent.metadata).unwrap();
+    app.recent_tasks = vec![recent];
+    app.refresh_tasks();
+    record.source = UiPreviewSourceSpec::TaskStep {
+        task_id,
+        step_id: "git".into(),
+        execution_sequence: Some(exec_seq),
+        title_hint: "git".into(),
+    };
+    let summary = GitStepUiPreviewSummary {
+        preview_id,
+        snapshot_dir: Some(snapshot_dir.clone()),
+        change_count: 1,
+        warning: None,
+    };
+    let dialog = CompletionResultDialog {
+        fix_approval: None,
+        fix_origin: None,
+        history: None,
+        task_id,
+        step_id: "git".into(),
+        title: "Git commit message".into(),
+        difficulty: None,
+        execution: Some(exec_seq),
+        origin: Some(TaskCardDialogOwner {
+            scope: TaskDetailHitScope::Dashboard,
+            selection: TaskCardSelection::Recent(task_id),
+        }),
+        preview_available: true,
+        ui_preview_summary: Some(summary.clone()),
+        result: CompletionResult::Git(crate::workflows::types::CommitMessage {
+            subject: "Add banner UI".into(),
+            body: Some("Includes header adjustment.".into()),
+        }),
+        plan_reading: PlanReading::default(),
+        body_scroll: 0,
+    };
+    assert!(dialog.supports_preview_ui());
+    app.show_step_preview(dialog);
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(app_tx.clone());
+
+    let (col, row) = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let cold = render_to_text(&mut app, 120, 40);
+        assert!(cold.contains("Add banner UI"), "{cold}");
+        assert!(
+            cold.contains("UI Preview: 1 visual change(s) captured"),
+            "{cold}"
+        );
+        assert!(cold.contains("[ Preview UI ]"), "{cold}");
+        let buf = render_to_buffer(&mut app, 120, 40);
+        text_position(&buf, "[ Preview UI ]").expect("[ Preview UI ] button on git dialog")
+    };
+    app.handle_mouse_event_with_channels(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col + 1,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.pending_completion_result_dialog().is_none());
+    let tab_id = app.active_tab_id().unwrap();
+    assert!(matches!(
+        app.tab_by_id(tab_id).map(|t| &t.kind),
+        Some(MainTabKind::UiPreview(_))
+    ));
+    // Wait for background snapshot-recovery loader to publish UiPreviewLoaded.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut loaded = false;
+    while Instant::now() < deadline {
+        if let Ok(message) = app_rx.try_recv() {
+            if matches!(message, TuiMessage::UiPreviewLoaded { .. }) {
+                app.handle_tui_message(message);
+                loaded = true;
+                break;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        loaded,
+        "expected UiPreviewLoaded from task snapshot recovery"
+    );
+    match &app.tab_by_id(tab_id).unwrap().kind {
+        MainTabKind::UiPreview(tab) => {
+            assert_eq!(tab.record().expect("recovered record").id, preview_id);
+        }
+        _ => panic!("expected Ready UI preview tab"),
+    }
+    // Closing the tab returns to the originating Git step preview dialog.
+    app.close_tab_by_id(tab_id);
+    assert!(
+        app.pending_completion_result_dialog().is_some(),
+        "closing UI preview tab must restore git step completion dialog"
+    );
+    drop(app);
+
+    // 2. Manual Git approval dialog (built from real task metadata) shows status line
+    // + `[ Preview UI ]`, stays disk-free, and opens/returns cleanly.
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "git",
+        "Step completed. Continue, retry, or stop the workflow.",
+        UserQuestionPresentation::Checkpoint {
+            step: "git".to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    write_json(
+        step_artifact_path(&run, "git"),
+        &json!({
+            "subject": "Manual git approval subject",
+            "body": null
+        }),
+    )
+    .unwrap();
+    let question_path = pending_question_path(&run, "git");
+    let mut question_json: serde_json::Value = read_json(&question_path).unwrap();
+    question_json["output_schema"] = json!({
+        "title": "CommitMessage",
+        "type": "object"
+    });
+    write_json(&question_path, &question_json).unwrap();
+    let seq = run
+        .metadata
+        .record_step_execution_start("git", 1, OffsetDateTime::UNIX_EPOCH);
+    run.metadata
+        .step_executions
+        .iter_mut()
+        .find(|e| e.sequence == seq)
+        .unwrap()
+        .ui_preview = Some(crate::artifacts::TaskUiPreviewRef {
+        preview_id,
+        snapshot_dir: String::new(),
+        diff_digest: "d".into(),
+        change_count: 0,
+        summary: String::new(),
+        cache_hit: false,
+        warning: Some("UI preview timed out".into()),
+    });
+    crate::artifacts::ArtifactStore::open(&root, run.metadata.id)
+        .unwrap()
+        .replace_metadata(&run.metadata)
+        .unwrap();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.skip_onboarding();
+    app.recent_tasks = vec![run];
+    app.refresh_tasks();
+    assert!(app.pending_user_question_dialog().is_some());
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 120, 40);
+            assert!(text.contains("Manual git approval subject"), "{text}");
+            assert!(
+                text.contains("UI Preview warning: UI preview timed out"),
+                "{text}"
+            );
+            assert!(text.contains("[ Preview UI ]"), "{text}");
         }
     }
 }

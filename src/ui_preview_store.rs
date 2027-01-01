@@ -190,6 +190,13 @@ pub struct UiPreviewRecord {
     pub usage: UiPreviewUsageSummary,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Diff digest of the previewed change (empty on legacy records).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub diff_digest: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prompt_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role_fingerprint: String,
 }
 
 pub fn preview_record_path(base: &Utf8Path, preview_id: Uuid) -> Utf8PathBuf {
@@ -200,19 +207,11 @@ pub fn preview_images_dir(base: &Utf8Path, preview_id: Uuid) -> Utf8PathBuf {
     crate::artifacts::ui_preview_dir(base, preview_id).join("images")
 }
 
-pub fn load_preview(base: &Utf8Path, preview_id: Uuid) -> Result<UiPreviewRecord> {
-    let record: UiPreviewRecord =
-        crate::artifacts::read_json(preview_record_path(base, preview_id))?;
+fn validate_preview_record(record: &UiPreviewRecord) -> Result<()> {
     ensure!(
         record.version == 1,
         "Unsupported UI preview version {}",
         record.version
-    );
-    ensure!(
-        record.id == preview_id,
-        "UI preview record ID {} does not match directory {}",
-        record.id,
-        preview_id
     );
     for change in &record.changes {
         for source in &change.sources {
@@ -240,6 +239,19 @@ pub fn load_preview(base: &Utf8Path, preview_id: Uuid) -> Result<UiPreviewRecord
             }
         }
     }
+    Ok(())
+}
+
+pub fn load_preview(base: &Utf8Path, preview_id: Uuid) -> Result<UiPreviewRecord> {
+    let record: UiPreviewRecord =
+        crate::artifacts::read_json(preview_record_path(base, preview_id))?;
+    validate_preview_record(&record)?;
+    ensure!(
+        record.id == preview_id,
+        "UI preview record ID {} does not match directory {}",
+        record.id,
+        preview_id
+    );
     Ok(record)
 }
 
@@ -735,6 +747,17 @@ pub fn source_digest(base: &Utf8Path, source: &UiPreviewSourceSpec) -> Result<So
     }
 }
 
+/// Explicit `(repo_root, base_rev, patch)` preview input used by the
+/// workflow `git` step and queue PR delivery in place of a
+/// [`UiPreviewSourceSpec`].
+#[derive(Debug, Clone)]
+pub struct TaskPatchPreviewInput {
+    pub repo_root: Utf8PathBuf,
+    pub base_rev: Option<String>,
+    pub patch: Vec<u8>,
+    pub target_label: String,
+}
+
 pub struct PreparedPreviewWorkspace {
     pub preview_id: Uuid,
     pub workspace_root: Utf8PathBuf,
@@ -999,47 +1022,14 @@ pub fn prepare_preview_workspace(
                 patch,
             } => {
                 ensure_forgra_excluded_for_repo(&repo_root);
-                add_worktree(&repo_root, &before_dir, base_rev.as_deref())?;
-                add_worktree(&repo_root, &after_dir, base_rev.as_deref())?;
-                if base_rev.is_some() {
-                    apply_patch_bytes(&after_dir, &patch)?;
-                    let (diff, files) = disposable_after_diff_and_files(&after_dir, "HEAD")?;
-                    (repo_root, diff, files)
-                } else {
-                    // Saved patch created against an empty root baseline.
-                    let output = std::process::Command::new("git")
-                        .args(["apply", "--unsafe-paths", "-"])
-                        .current_dir(after_dir.as_std_path())
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::piped())
-                        .spawn()
-                        .and_then(|mut child| {
-                            use std::io::Write;
-                            if let Some(mut stdin) = child.stdin.take() {
-                                stdin.write_all(&patch)?;
-                            }
-                            child.wait_with_output()
-                        })
-                        .context("applying saved task patch onto empty baseline")?;
-                    ensure!(
-                        output.status.success(),
-                        "applying saved task patch failed: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
-                    let diff = bounded_diff_text(git_diff_no_index(&before_dir, &after_dir)?);
-                    let mut files = Vec::new();
-                    for line in String::from_utf8_lossy(&patch).lines() {
-                        if let Some(path) = line.strip_prefix("+++ b/")
-                            && !path.is_empty()
-                        {
-                            files.push(path.to_owned());
-                        }
-                    }
-                    files.sort();
-                    files.dedup();
-                    (repo_root, diff, files)
-                }
+                let (diff, files) = apply_saved_patch_to_preview_worktrees(
+                    &repo_root,
+                    &before_dir,
+                    &after_dir,
+                    base_rev.as_deref(),
+                    &patch,
+                )?;
+                (repo_root, diff, files)
             }
             TaskPreviewInput::DeliveredCommit {
                 repo_root,
@@ -1087,6 +1077,254 @@ pub fn prepare_preview_workspace(
         output_dir,
         repo_root,
         target_label: source.target_label(),
+        changed_files,
+        diff_text,
+        cleaned: false,
+    })
+}
+
+fn apply_saved_patch_to_preview_worktrees(
+    repo_root: &Utf8Path,
+    before_dir: &Utf8Path,
+    after_dir: &Utf8Path,
+    base_rev: Option<&str>,
+    patch: &[u8],
+) -> Result<(String, Vec<String>)> {
+    add_worktree(repo_root, before_dir, base_rev)?;
+    add_worktree(repo_root, after_dir, base_rev)?;
+    if base_rev.is_some() {
+        apply_patch_bytes(after_dir, patch)?;
+        disposable_after_diff_and_files(after_dir, "HEAD")
+    } else {
+        // Saved patch created against an empty root baseline.
+        let output = std::process::Command::new("git")
+            .args(["apply", "--unsafe-paths", "-"])
+            .current_dir(after_dir.as_std_path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(patch)?;
+                }
+                child.wait_with_output()
+            })
+            .context("applying saved task patch onto empty baseline")?;
+        ensure!(
+            output.status.success(),
+            "applying saved task patch failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let diff = bounded_diff_text(git_diff_no_index(before_dir, after_dir)?);
+        let mut files = Vec::new();
+        for line in String::from_utf8_lossy(patch).lines() {
+            if let Some(path) = line.strip_prefix("+++ b/")
+                && !path.is_empty()
+            {
+                files.push(path.to_owned());
+            }
+        }
+        files.sort();
+        files.dedup();
+        Ok((diff, files))
+    }
+}
+
+/// Diff digest for an explicit `(base_rev, patch)` pair, matching the
+/// digest a saved-patch task preview computes for the same inputs.
+pub fn diff_digest_for_patch(base_rev: Option<&str>, patch: &[u8]) -> String {
+    hash_parts(&[base_rev.unwrap_or(EMPTY_TREE).as_bytes(), patch])
+}
+
+/// Cross-step cache lookup for the same task, keyed by
+/// `(task_id, diff_digest, prompt_hash, role_fingerprint)` so a preview
+/// produced for one step of a task (e.g. `implement` or `review`) is
+/// reused by another step (`git`) or queue PR delivery when the final
+/// diff, prompt, and role profile are identical. Never matches other
+/// tasks, custom-instruction previews, or records missing prompt/role
+/// fingerprints.
+pub fn find_cached_task_preview_by_diff(
+    base: &Utf8Path,
+    task_id: Uuid,
+    diff_digest: &str,
+    prompt_hash: &str,
+    role_fingerprint: &str,
+) -> Option<UiPreviewRecord> {
+    if diff_digest.is_empty() || prompt_hash.is_empty() || role_fingerprint.is_empty() {
+        return None;
+    }
+    let root = crate::artifacts::ui_previews_root(base);
+    if !root.exists() {
+        return None;
+    }
+    let mut best: Option<UiPreviewRecord> = None;
+    for entry in fs::read_dir(&root).ok()? {
+        let Ok(entry) = entry else { continue };
+        let Ok(id) = Uuid::parse_str(&entry.file_name().to_string_lossy()) else {
+            continue;
+        };
+        let Ok(record) = load_preview(base, id) else {
+            continue;
+        };
+        let same_task = matches!(
+            &record.source,
+            UiPreviewSourceSpec::TaskStep {
+                task_id: record_task_id,
+                ..
+            } if *record_task_id == task_id
+        );
+        if !same_task {
+            continue;
+        }
+        if record.diff_digest != diff_digest
+            || record.prompt_hash != prompt_hash
+            || record.role_fingerprint != role_fingerprint
+        {
+            continue;
+        }
+        if !preview_images_present(&preview_images_dir(base, record.id), &record) {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|current| record.created_at >= current.created_at)
+        {
+            best = Some(record);
+        }
+    }
+    best
+}
+
+pub fn preview_images_present(images_dir: &Utf8Path, record: &UiPreviewRecord) -> bool {
+    record.changes.iter().all(|change| {
+        [&change.before, &change.after]
+            .iter()
+            .all(|slot| match slot {
+                UiPreviewImageSlot::Available(asset) => images_dir.join(&asset.filename).is_file(),
+                _ => true,
+            })
+    })
+}
+
+fn copy_validated_preview_images(
+    record: &UiPreviewRecord,
+    images_src_dir: &Utf8Path,
+    images_dest_dir: &Utf8Path,
+) -> Result<()> {
+    validate_preview_record(record)?;
+    fs::create_dir_all(images_dest_dir)?;
+    for change in &record.changes {
+        for slot in [&change.before, &change.after] {
+            if let UiPreviewImageSlot::Available(asset) = slot {
+                let src = images_src_dir.join(&asset.filename);
+                ensure!(
+                    src.is_file(),
+                    "UI preview image {} is missing from {images_src_dir}",
+                    asset.filename
+                );
+                let bytes =
+                    fs::read(&src).with_context(|| format!("reading UI preview image {src}"))?;
+                ensure!(
+                    sha256_hex(&bytes) == asset.digest,
+                    "UI preview image {} digest mismatch",
+                    asset.filename
+                );
+                let dest = images_dest_dir.join(&asset.filename);
+                match write_atomic_bytes_noclobber(&dest, &bytes)? {
+                    true => {}
+                    false => {
+                        let existing = fs::read(&dest)
+                            .with_context(|| format!("verifying existing image {dest}"))?;
+                        ensure!(
+                            sha256_hex(&existing) == asset.digest,
+                            "existing UI preview image {} is corrupt",
+                            asset.filename
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Save a task-owned snapshot of a preview (record + validated images)
+/// under `dest_dir` (the task git execution's `ui-preview/` directory).
+/// Queue PR delivery reads this snapshot first so the bounded
+/// `.forgra/ui-previews/` retention can never evict images that a pending
+/// PR still needs. Returns `dest_dir`.
+pub fn save_task_ui_preview_snapshot(
+    dest_dir: &Utf8Path,
+    record: &UiPreviewRecord,
+    images_src_dir: &Utf8Path,
+) -> Result<Utf8PathBuf> {
+    copy_validated_preview_images(record, images_src_dir, &dest_dir.join("images"))?;
+    crate::artifacts::write_json(dest_dir.join("preview.json"), record)?;
+    Ok(dest_dir.to_path_buf())
+}
+
+/// Load a task-owned UI preview snapshot written by
+/// [`save_task_ui_preview_snapshot`]. Returns the record and its images
+/// directory.
+pub fn load_task_ui_preview_snapshot(
+    dest_dir: &Utf8Path,
+) -> Result<(UiPreviewRecord, Utf8PathBuf)> {
+    let record: UiPreviewRecord = crate::artifacts::read_json(dest_dir.join("preview.json"))?;
+    validate_preview_record(&record)?;
+    Ok((record, dest_dir.join("images")))
+}
+
+/// Restore a task-owned UI preview snapshot back into `.forgra/ui-previews/<id>/`
+/// so the UI Preview tab can display its images even after global LRU pruning
+/// evicted the original cache entry.
+pub fn restore_preview_from_snapshot(
+    base: &Utf8Path,
+    snapshot_dir: &Utf8Path,
+) -> Result<UiPreviewRecord> {
+    let (record, images_src) = load_task_ui_preview_snapshot(snapshot_dir)?;
+    copy_validated_preview_images(&record, &images_src, &preview_images_dir(base, record.id))?;
+    save_preview(base, &record)?;
+    Ok(record)
+}
+
+/// Prepare isolated before/after worktrees for an explicit patch applied
+/// on `base_rev` in `repo_root`. Used by the workflow `git` step (exact
+/// `final.patch` against the worktree HEAD) and by queue PR delivery
+/// (rehearsed patch against the target base) without mutating either
+/// source worktree.
+pub fn prepare_preview_workspace_for_patch(
+    base: &Utf8Path,
+    preview_id: Uuid,
+    repo_root: &Utf8Path,
+    base_rev: Option<&str>,
+    patch: &[u8],
+    target_label: &str,
+) -> Result<PreparedPreviewWorkspace> {
+    let root = repo_root_of(repo_root)?;
+    ensure_forgra_excluded_for_repo(&root);
+    ensure!(!patch.is_empty(), "No changes to preview");
+    let preview_dir = crate::artifacts::ui_preview_dir(base, preview_id);
+    let workspace_root = preview_dir.join("workspace");
+    if workspace_root.exists() {
+        fs::remove_dir_all(&workspace_root)?;
+    }
+    fs::create_dir_all(&workspace_root)?;
+    let before_dir = workspace_root.join("before");
+    let after_dir = workspace_root.join("after");
+    let output_dir = workspace_root.join("images");
+    fs::create_dir_all(&output_dir)?;
+    let (diff_text, changed_files) =
+        apply_saved_patch_to_preview_worktrees(&root, &before_dir, &after_dir, base_rev, patch)?;
+    Ok(PreparedPreviewWorkspace {
+        preview_id,
+        workspace_root,
+        before_dir,
+        after_dir,
+        output_dir,
+        repo_root: root,
+        target_label: target_label.to_owned(),
         changed_files,
         diff_text,
         cleaned: false,
@@ -1651,6 +1889,9 @@ mod tests {
                     elapsed_ms: 1,
                 },
                 warnings: vec![],
+                diff_digest: format!("digest-{index}"),
+                prompt_hash: "prompt".into(),
+                role_fingerprint: "role".into(),
             };
             save_preview(&root, &record).unwrap();
         }
@@ -1685,5 +1926,230 @@ mod tests {
         cleanup_stale_workspaces(&root, &[active_id].into_iter().collect()).unwrap();
         assert!(!crate::artifacts::ui_preview_dir(&root, orphan_id).exists());
         assert!(active_ws.exists());
+    }
+
+    #[test]
+    fn task_cache_lookup_scopes_to_same_task_and_validates_fingerprints() {
+        let (_temp, root) = init_repo();
+        let task_a = Uuid::new_v4();
+        let task_b = Uuid::new_v4();
+        let diff_digest = "a".repeat(64);
+        let mk_record =
+            |id, source, diff_digest: &str, prompt_hash: &str, role_fp: &str| UiPreviewRecord {
+                version: 1,
+                id,
+                created_at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+                cache_key: format!("key-{id}"),
+                source,
+                title: "UI Preview".into(),
+                target_label: "step".into(),
+                changed_files: vec![],
+                summary: "ok".into(),
+                changes: vec![],
+                usage: UiPreviewUsageSummary {
+                    harness: HarnessKind::Codex,
+                    requested_model: None,
+                    confirmed_model: None,
+                    requested_effort: None,
+                    confirmed_effort: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cached_input_tokens: None,
+                    cost_usd: None,
+                    elapsed_ms: 1,
+                },
+                warnings: vec![],
+                diff_digest: diff_digest.to_owned(),
+                prompt_hash: prompt_hash.to_owned(),
+                role_fingerprint: role_fp.to_owned(),
+            };
+
+        // Custom-instruction preview and another task's preview share the same
+        // diff/prompt/role, plus a legacy task preview with empty prompt_hash.
+        let custom_id = Uuid::new_v4();
+        save_preview(
+            &root,
+            &mk_record(
+                custom_id,
+                UiPreviewSourceSpec::CurrentChanges {
+                    repo_root: root.clone(),
+                    custom_instructions: Some("dark mode only".into()),
+                },
+                &diff_digest,
+                "prompt-1",
+                "role-1",
+            ),
+        )
+        .unwrap();
+        let other_task_id = Uuid::new_v4();
+        save_preview(
+            &root,
+            &mk_record(
+                other_task_id,
+                UiPreviewSourceSpec::TaskStep {
+                    task_id: task_b,
+                    step_id: "review".into(),
+                    execution_sequence: Some(1),
+                    title_hint: "review".into(),
+                },
+                &diff_digest,
+                "prompt-1",
+                "role-1",
+            ),
+        )
+        .unwrap();
+        let legacy_task_a_id = Uuid::new_v4();
+        save_preview(
+            &root,
+            &mk_record(
+                legacy_task_a_id,
+                UiPreviewSourceSpec::TaskStep {
+                    task_id: task_a,
+                    step_id: "implement".into(),
+                    execution_sequence: Some(1),
+                    title_hint: "implement".into(),
+                },
+                &diff_digest,
+                "",
+                "role-1",
+            ),
+        )
+        .unwrap();
+
+        // None of those should match task_a for ("prompt-1", "role-1").
+        assert!(
+            find_cached_task_preview_by_diff(&root, task_a, &diff_digest, "prompt-1", "role-1")
+                .is_none()
+        );
+
+        // Saving a valid preview for task_a's review step hits for task_a only.
+        let review_id = Uuid::new_v4();
+        save_preview(
+            &root,
+            &mk_record(
+                review_id,
+                UiPreviewSourceSpec::TaskStep {
+                    task_id: task_a,
+                    step_id: "review".into(),
+                    execution_sequence: Some(2),
+                    title_hint: "review".into(),
+                },
+                &diff_digest,
+                "prompt-1",
+                "role-1",
+            ),
+        )
+        .unwrap();
+        let hit =
+            find_cached_task_preview_by_diff(&root, task_a, &diff_digest, "prompt-1", "role-1")
+                .expect("expected cross-step cache hit for same task");
+        assert_eq!(hit.id, review_id);
+        assert!(
+            find_cached_task_preview_by_diff(&root, task_a, &diff_digest, "prompt-2", "role-1")
+                .is_none(),
+            "prompt change must miss"
+        );
+        assert!(
+            find_cached_task_preview_by_diff(&root, task_a, &diff_digest, "prompt-1", "role-2")
+                .is_none(),
+            "role change must miss"
+        );
+    }
+
+    #[test]
+    fn task_snapshot_validates_survives_cache_eviction_and_restores() {
+        let (_temp, root) = init_repo();
+        let preview_id = Uuid::new_v4();
+        let png_bytes = png_bytes();
+        let digest = sha256_hex(&png_bytes);
+        let filename = format!("{digest}.png");
+        let cache_images = preview_images_dir(&root, preview_id);
+        fs::create_dir_all(&cache_images).unwrap();
+        fs::write(cache_images.join(&filename), &png_bytes).unwrap();
+
+        let record = UiPreviewRecord {
+            version: 1,
+            id: preview_id,
+            created_at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+            cache_key: "snap-key".into(),
+            source: UiPreviewSourceSpec::TaskStep {
+                task_id: Uuid::new_v4(),
+                step_id: "git".into(),
+                execution_sequence: Some(1),
+                title_hint: "git".into(),
+            },
+            title: "UI Preview".into(),
+            target_label: "git".into(),
+            changed_files: vec!["ui.txt".into()],
+            summary: "Snapshot summary".into(),
+            changes: vec![UiPreviewChangeRecord {
+                title: "Header".into(),
+                description: "Updated".into(),
+                sources: vec![UiChangeSource {
+                    path: "ui.txt".into(),
+                    start_line: 1,
+                    end_line: Some(2),
+                }],
+                before: UiPreviewImageSlot::NotApplicable,
+                after: UiPreviewImageSlot::Available(UiPreviewImageAsset {
+                    filename: filename.clone(),
+                    digest: digest.clone(),
+                    extension: "png".into(),
+                    width: 1,
+                    height: 1,
+                    size: png_bytes.len() as u64,
+                    previewable: true,
+                    capture_kind: UiCaptureKind::Screenshot,
+                    note: None,
+                    original_relative_path: "after.png".into(),
+                }),
+            }],
+            usage: UiPreviewUsageSummary {
+                harness: HarnessKind::Codex,
+                requested_model: None,
+                confirmed_model: None,
+                requested_effort: None,
+                confirmed_effort: None,
+                input_tokens: None,
+                output_tokens: None,
+                cached_input_tokens: None,
+                cost_usd: None,
+                elapsed_ms: 1,
+            },
+            warnings: vec![],
+            diff_digest: "d".repeat(64),
+            prompt_hash: "p".into(),
+            role_fingerprint: "r".into(),
+        };
+        save_preview(&root, &record).unwrap();
+
+        let snapshot_dir = root.join("task-snapshot");
+        save_task_ui_preview_snapshot(&snapshot_dir, &record, &cache_images).unwrap();
+
+        // Corrupt image metadata (path traversal) is rejected before writing.
+        let mut bad = record.clone();
+        if let UiPreviewImageSlot::Available(asset) = &mut bad.changes[0].after {
+            asset.filename = "../evil.png".into();
+        }
+        assert!(
+            save_task_ui_preview_snapshot(&root.join("bad-snap"), &bad, &cache_images).is_err()
+        );
+
+        // Simulate global 20-preview LRU eviction wiping `.forgra/ui-previews/`.
+        fs::remove_dir_all(crate::artifacts::ui_previews_root(&root)).unwrap();
+        assert!(load_preview(&root, preview_id).is_err());
+
+        // Task-owned snapshot survives and restores seamlessly back to cache.
+        let (loaded, loaded_images) = load_task_ui_preview_snapshot(&snapshot_dir).unwrap();
+        assert_eq!(loaded.id, preview_id);
+        assert!(preview_images_present(&loaded_images, &loaded));
+
+        let restored = restore_preview_from_snapshot(&root, &snapshot_dir).unwrap();
+        assert_eq!(restored.id, preview_id);
+        assert!(load_preview(&root, preview_id).is_ok());
+        assert!(preview_images_present(
+            &preview_images_dir(&root, preview_id),
+            &restored
+        ));
     }
 }

@@ -488,6 +488,9 @@ impl TuiApp {
             SettingsAction::GitRemotePushAfterTaskDelivery => {
                 self.toggle_remote_push_after_task_delivery();
             }
+            SettingsAction::GitPrUiPreview => {
+                self.toggle_pr_ui_preview();
+            }
             SettingsAction::GitHubEnabled => self.toggle_github_enabled(),
             SettingsAction::GitHubSyncNow => {
                 let _started = self.start_github_sync(app_tx);
@@ -1334,7 +1337,8 @@ fn settings_owner_action(
         | SettingsAction::MinimumAutoSubtaskDifficulty
         | SettingsAction::MinimumRefactorDifficulty
         | SettingsAction::MinimumReviewImpact
-        | SettingsAction::GitRemotePushAfterTaskDelivery => Some("update TUI settings"),
+        | SettingsAction::GitRemotePushAfterTaskDelivery
+        | SettingsAction::GitPrUiPreview => Some("update TUI settings"),
         SettingsAction::MaxActiveTasks | SettingsAction::DashboardTaskAge
             if trigger == SettingsActionTrigger::Keyboard =>
         {

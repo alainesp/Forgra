@@ -2794,6 +2794,7 @@ impl TuiApp {
                             selection,
                         }),
                         preview_available: false,
+                        ui_preview_summary: None,
                         result: CompletionResult::Difficulty(
                             reason,
                             model_execution::Forecast::new(

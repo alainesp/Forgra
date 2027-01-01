@@ -3,7 +3,8 @@ use crate::tui::app::TrackerSyncFeedback;
 use super::*;
 use SettingsAction::{
     GitHubAutoStartLabel, GitHubCreateLabels, GitHubDefaultWorkflow, GitHubEnabled, GitHubPrBase,
-    GitHubPrMode as Destination, GitHubRepo, GitHubSyncNow, GitRemotePushAfterTaskDelivery,
+    GitHubPrMode as Destination, GitHubRepo, GitHubSyncNow, GitPrUiPreview,
+    GitRemotePushAfterTaskDelivery,
 };
 
 struct Control {
@@ -31,6 +32,12 @@ const CONTROLS: &[Control] = &[
         heading: None,
         label: "PR base branch",
         help: "Enter the target branch for pull requests. Leave blank for the repository default.",
+    },
+    Control {
+        action: GitPrUiPreview,
+        heading: None,
+        label: "PR UI preview",
+        help: "Run UI Preview on the Git step and include captured images and change details in GitHub pull requests.",
     },
     Control {
         action: GitHubRepo,
@@ -212,6 +219,7 @@ impl TuiApp {
         match action {
             Destination => github_pr_mode_label(settings.pr_mode).to_owned(),
             GitRemotePushAfterTaskDelivery => toggle(self.remote_push_after_task_delivery),
+            GitPrUiPreview => toggle(self.pr_ui_preview),
             GitHubPrBase => settings
                 .pr_base_branch
                 .clone()
@@ -394,7 +402,7 @@ impl TuiApp {
                     "↑↓ Select   g General   p Prompts"
                 }
                 GitHubSyncNow => "↑↓ Select   Enter Sync   g General   p Prompts",
-                GitHubEnabled | GitRemotePushAfterTaskDelivery => {
+                GitHubEnabled | GitRemotePushAfterTaskDelivery | GitPrUiPreview => {
                     "↑↓ Select   Space Toggle   g General   p Prompts"
                 }
                 _ => "↑↓ Select   Enter Edit   g General   p Prompts",

@@ -884,6 +884,7 @@ impl TuiApp {
                             execution: None,
                             origin: None,
                             preview_available: false,
+                            ui_preview_summary: None,
                             result: CompletionResult::Markdown(review.markdown),
                             plan_reading: Default::default(),
                             body_scroll: 0,

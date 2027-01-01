@@ -3865,6 +3865,7 @@ impl TuiApp {
             presentation: UserQuestionPresentation::Question,
             options: options.clone(),
             checkpoint_body: None,
+            ui_preview_summary: None,
             live_task_key: None,
             question_kind: Some(kind),
             restored_indices: restored_indices.clone(),

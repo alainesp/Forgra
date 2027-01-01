@@ -675,6 +675,7 @@ struct RawTaskConfig {
 #[serde(from = "Option<JsonObject<RawGitPreferences>>")]
 pub(crate) struct GitConfig {
     pub(crate) remote_push_after_task_delivery: bool,
+    pub(crate) pr_ui_preview: bool,
 }
 
 #[derive(Deserialize)]
@@ -682,16 +683,26 @@ pub(crate) struct GitConfig {
 struct RawGitPreferences {
     #[serde(default = "default_push_preference")]
     remote_push_after_task_delivery: Option<bool>,
+    #[serde(default = "default_pr_ui_preview")]
+    pr_ui_preview: bool,
 }
 
 fn default_push_preference() -> Option<bool> {
     Some(GitConfig::default().remote_push_after_task_delivery)
 }
 
+pub(crate) fn default_pr_ui_preview() -> bool {
+    true
+}
+
 impl From<Option<JsonObject<RawGitPreferences>>> for GitConfig {
     fn from(git: Option<JsonObject<RawGitPreferences>>) -> Self {
         // Explicit nulls were accepted as push-off preferences in existing workspaces.
+        // `pr_ui_preview` has no legacy-null semantics: an absent/`null` `git`
+        // section resolves to the enabled default, while an explicit `null`
+        // for the key itself is rejected by serde (bool does not accept null).
         Self {
+            pr_ui_preview: git.as_ref().is_none_or(|git| git.0.pr_ui_preview),
             remote_push_after_task_delivery: git
                 .and_then(|git| git.0.remote_push_after_task_delivery)
                 .unwrap_or(false),
@@ -703,6 +714,7 @@ impl Default for GitConfig {
     fn default() -> Self {
         Self {
             remote_push_after_task_delivery: true,
+            pr_ui_preview: true,
         }
     }
 }
@@ -1427,10 +1439,16 @@ pub(crate) fn read_tui_max_active_tasks(base: &Utf8Path) -> Result<Option<usize>
 }
 
 pub(crate) fn read_remote_push_after_task_delivery(base: &Utf8Path) -> Result<bool> {
-    Ok(read_strict(base)?
-        .map(|doc| doc.git)
-        .unwrap_or_default()
-        .remote_push_after_task_delivery)
+    Ok(read_git_config(base)?.remote_push_after_task_delivery)
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_pr_ui_preview(base: &Utf8Path) -> Result<bool> {
+    Ok(read_git_config(base)?.pr_ui_preview)
+}
+
+pub(crate) fn read_git_config(base: &Utf8Path) -> Result<GitConfig> {
+    Ok(read_strict(base)?.map(|doc| doc.git).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -1871,8 +1889,11 @@ mod tests {
                 json!(automation_spelling(resolved))
             );
             let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
-            let (_, launch, _) = crate::runtime_config::read_launch_config(&root).unwrap();
-            assert_eq!(launch[workflow]["replan"].automation, Some(resolved));
+            let launch = crate::runtime_config::read_launch_config(&root).unwrap();
+            assert_eq!(
+                launch.diagram[workflow]["replan"].automation,
+                Some(resolved)
+            );
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
 
             assert_eq!(

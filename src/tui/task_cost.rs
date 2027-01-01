@@ -4,7 +4,7 @@ mod google;
 mod muse;
 mod openai;
 mod opencode;
-pub(in crate::tui) use openai::PricingPeriod;
+pub(crate) use openai::PricingPeriod;
 
 use crate::artifacts::{
     HarnessInvocationAudit, RequestUsageRecord, StepTaskMetadata, StepUsageMetrics,
@@ -159,7 +159,7 @@ impl CopilotCharges {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(in crate::tui) struct UsageCostResult {
+pub(crate) struct UsageCostResult {
     pub(in crate::tui) copilot: CopilotCharges,
     pub(in crate::tui) amount_usd: f64,
     pub(in crate::tui) incomplete_reasons: Vec<String>,
@@ -216,7 +216,7 @@ impl UsageCostResult {
         self.merge(other.clone());
     }
 
-    pub(in crate::tui) fn amount(&self) -> Option<f64> {
+    pub(crate) fn amount(&self) -> Option<f64> {
         (self.priced_requests > 0).then_some(self.amount_usd)
     }
 
@@ -912,7 +912,7 @@ pub(in crate::tui) fn estimate_step_cost_result_at(
     )
 }
 
-pub(super) fn explanation_cost(
+pub(crate) fn explanation_cost(
     record: &crate::artifacts::ExplanationUsage,
     period: PricingPeriod,
 ) -> Option<UsageCostResult> {

@@ -71,7 +71,7 @@ fn settings_mouse_opens_github_text_rows() {
         hit.area.x - 3,
         hit.area.y,
     ));
-    assert_eq!(app.settings.github_index, 3);
+    assert_eq!(app.settings.github_index, 4);
     assert!(app.settings.popover.is_none());
     assert!(hit.area.y > remote_hit.area.y);
 
@@ -81,7 +81,7 @@ fn settings_mouse_opens_github_text_rows() {
         hit.area.y,
     ));
 
-    assert_eq!(app.settings.github_index, 3);
+    assert_eq!(app.settings.github_index, 4);
     assert!(matches!(
         app.settings.popover,
         Some(SettingsPopover::GitHubText {
@@ -89,6 +89,60 @@ fn settings_mouse_opens_github_text_rows() {
             ..
         })
     ));
+}
+
+#[test]
+fn settings_pr_ui_preview_toggle_persists_without_clobbering_remote_push() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    assert!(app.pr_ui_preview, "PR UI preview defaults On");
+    open_github_settings_page(&mut app);
+    app.select_github_index(3);
+    let buffer = render_to_buffer(&mut app, 180, 40);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("PR UI preview"), "{text}");
+    assert!(text.contains("[On]"), "{text}");
+
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(!app.pr_ui_preview);
+    let remote_before = app.remote_push_after_task_delivery;
+    let doc = crate::runtime_config::tui_document::read_strict(&root)
+        .unwrap()
+        .unwrap();
+    assert!(!doc.git.pr_ui_preview);
+    assert_eq!(
+        doc.git.remote_push_after_task_delivery, remote_before,
+        "toggling PR UI preview must preserve remote push"
+    );
+
+    // Toggle back on; remote push still preserved.
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.pr_ui_preview);
+    let doc = crate::runtime_config::tui_document::read_strict(&root)
+        .unwrap()
+        .unwrap();
+    assert!(doc.git.pr_ui_preview);
+    assert_eq!(doc.git.remote_push_after_task_delivery, remote_before);
+
+    // Repainting Settings -> Git & GitHub with PR UI preview selected must stay
+    // strictly disk-free (cold and warm).
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 180, 40);
+            assert!(text.contains("PR UI preview"), "{text}");
+            assert!(text.contains("[On]"), "{text}");
+        }
+    }
+
+    // Passive (non-owning) TUI must refuse toggling PR UI preview and leave config intact.
+    let _saved_owner = app.workspace_owner.take();
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.pr_ui_preview, "passive TUI must not flip pr_ui_preview");
+    let doc = crate::runtime_config::tui_document::read_strict(&root)
+        .unwrap()
+        .unwrap();
+    assert!(doc.git.pr_ui_preview);
 }
 
 #[test]
@@ -1779,7 +1833,7 @@ async fn removed_settings_shortcuts_do_not_trigger_actions() {
     }
 }
 
-const GITHUB_SYNC_ROW: usize = 5;
+const GITHUB_SYNC_ROW: usize = 6;
 
 fn open_github_settings_page(app: &mut TuiApp) {
     app.open_core_tab(MainView::Settings);

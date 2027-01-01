@@ -296,6 +296,7 @@ pub(in crate::tui) fn recover_startup_tasks_from_scan(
                                 TranscriptRequest::Explain { .. } => "Explanation",
                                 TranscriptRequest::Classification { .. } => "Classification",
                                 TranscriptRequest::Labeling { .. } => "Labeling",
+                                TranscriptRequest::UiPreview { .. } => "UI Preview",
                             };
                             store.append_auxiliary_event(
                                 execution,

@@ -44,7 +44,7 @@ Common tracker fields are `enabled`, `provider`, `sync_interval_minutes`, `defau
 | Provider | Locator and provider fields | Authentication |
 | --- | --- | --- |
 | GitHub tracker | Optional `repo: "owner/name"`; otherwise infer common SSH/HTTPS GitHub `origin` URLs. Issue creation uses `default_issue_create_labels`. | GitHub CLI (`gh`) authenticated with `gh auth login`; Forgra runs it non-interactively with `GH_PROMPT_DISABLED=1`. |
-| Linear tracker | `team` key/name or `team_id`; creation labels use `default_create_labels`. | `FORGRA_LINEAR_TOKEN`, then `LINEAR_API_KEY`. |
+| Linear tracker | `team` key or `team_id` (matched case-insensitively against `team.key` or `team.id`; team display names are not queried or matched); creation labels use `default_create_labels`. | `FORGRA_LINEAR_TOKEN`, then `LINEAR_API_KEY`. |
 | Jira tracker | Enabled connectors require `site_url` and `project_key`; optional `sync_jql`, `issue_type`, `default_create_labels`, and `create_fields`. | Both `FORGRA_JIRA_EMAIL` and `FORGRA_JIRA_API_TOKEN`. |
 | GitHub code host | Optional `repo`, `pr_mode` (defaults to `direct_apply`), and `base_branch`. The example opts into `pull_request` delivery. | GitHub CLI (`gh`) authenticated with `gh auth login`, as for the tracker. |
 
@@ -139,7 +139,7 @@ Automatic start never grants remote text authority: prepared prompts retain the 
 | `started_item_links` | Auto-started remote items and their task IDs or failures. |
 | `created_item_links` | Local Backlog IDs mapped to created issues. |
 | `created_pr_links` | Task IDs mapped to created or updated GitHub PRs. |
-| `last_sync` | Last provider status, counts, timestamp, target/repo, and error. |
+| `last_sync` | Last provider status, counts, timestamp, and error (`synced_at`, `provider`, `ok`, `error`, `imported`, `updated`, `removed`, `auto_started`); the state file also persists `version` (`1`). |
 | `warnings` | Durable connector warnings. |
 
 A separate per-connector `state.lock` serializes [state updates](../src/connectors/state.rs). Writers read the latest state under lock, change the relevant fields and persist atomically so sync, ignored IDs, launches and publication links can coexist. Provider requests run outside this state lock. Tokens and Jira credentials are never stored there.
@@ -148,12 +148,12 @@ A separate per-connector `state.lock` serializes [state updates](../src/connecto
 
 `TaskDelivery` owns current-branch, task-branch, and pull-request destinations. All three share the isolation and rehearsal described in [Worktrees](worktrees.md); this section defines only code-host selection and publication.
 
-With the default delivery settings, the queue commits issue-triggered changes to the target’s current branch and pushes after successful delivery. This also applies to tracker-only setups. Set `git.remote_push_after_task_delivery` to `false` to keep current-branch commits local, or set the default GitHub code host’s `pr_mode` to `pull_request` to publish PRs. Tracker and automation launches save the effective workflow delivery settings in the task and its launch manifest.
+With the default delivery settings, the queue commits issue-triggered changes to the target’s current branch and pushes after successful delivery. This also applies to tracker-only setups. Set `git.remote_push_after_task_delivery` to `false` to keep current-branch commits local, or set the default GitHub code host’s `pr_mode` to `pull_request` to publish PRs. An absent or blank `default_code_host` selects the first enabled code host in ID order; an explicit `default_code_host` is used directly, even when that connector is `enabled: false`. When the selected code host omits `repo`, Forgra infers it from `origin`, consulting `metadata.github_source` only when no `default_code_host` resolves. Tracker and automation launches save the effective workflow delivery settings in the task and its launch manifest.
 
 The queue records the local branch before applying the patch. A separate push item resolves that branch’s Git push destination and saves the remote, destination ref, and delivered commit before pushing. If publication fails, the local delivery stays complete. Retry the push item after correcting the remote configuration or publishing any missing submodule commits.
 
 - `forgra task pr create <task_id>` requests pull-request delivery. An [existing in-flight item](worktrees.md#delivery-phases) keeps its destination. Tracker-aware branches use provider, remote key and title. Other tasks use `forgra/task-<short-id>`.
-- The PR API repository is the enabled default GitHub code host, then a compatible GitHub task source, then inferred `origin`.
+- The PR API repository resolves through `default_code_host` first (see above): an absent or blank value selects the first enabled code host in ID order, while an explicit value is used directly even when disabled. When the selected code host omits `repo`, Forgra infers it from `origin`, consulting `metadata.github_source` only when no `default_code_host` resolves.
 - Base branch precedence is the queued request, code-host `base_branch`, then the repository default branch from GitHub.
 - Branch pushes always use git remote `origin`. If its effective GitHub push URL names a different repository from the selected PR API repository, publication blocks before pushing. Non-GitHub or unparseable push URLs remain allowed for local/fake/offline remotes.
 - Pull-request delivery commits in the isolated resolver worktree, pushes with `--force-with-lease`, and creates or updates the open PR for that branch without mutating the target checkout.

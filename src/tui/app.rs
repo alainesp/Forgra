@@ -394,7 +394,7 @@ impl TuiApp {
             Ok(None) => (
                 None,
                 Some(
-                    "Not inside a git repository. Read-only workflows can run; mutating workflows will fail validation."
+                    "Not inside a git repository. Workflows require a git target; interactive chats can still run."
                         .to_owned(),
                 ),
             ),

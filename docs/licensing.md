@@ -1,6 +1,6 @@
 # Third-Party Licensing and Compliance
 
-Forgra is distributed under the [Mozilla Public License, v. 2.0](../LICENSE) (MPL 2.0), with copyright © 2026 Alain Espinosa. The root [`LICENSE`](../LICENSE) contains the complete, unmodified official MPL 2.0 text, and [`Cargo.toml`](../Cargo.toml) declares `license = "MPL-2.0"`. Forgra uses standard MPL 2.0 without invoking the optional "Incompatible With Secondary Licenses" provision.
+Forgra is distributed under the [Mozilla Public License, v. 2.0](../LICENSE) (MPL 2.0), with copyright © 2026–2027 Alain Espinosa. The root [`LICENSE`](../LICENSE) contains the complete, unmodified official MPL 2.0 text, and [`Cargo.toml`](../Cargo.toml) declares `license = "MPL-2.0"`. Forgra uses standard MPL 2.0 without invoking the optional "Incompatible With Secondary Licenses" provision.
 
 Forgra's original source code, documentation, prompts, fixtures, configuration, and original screenshot content are covered by MPL 2.0, including earlier revisions back to the initial commit. Per MPL Exhibit A, the shared license notice is maintained in the [README License section](../README.md#license) and this repository-level documentation rather than repeated in every source file; individual Rust files remain unchanged.
 
@@ -44,13 +44,13 @@ Forgra references Nerd Fonts 3.3 glyph codepoints and names for its optional `ne
 
 ## External AI harnesses
 
-Forgra launches user-installed Codex, Antigravity, OpenCode, and Muse Code command-line harnesses. Forgra does not bundle or redistribute those harnesses, their SDKs, or their provider services. Each external harness, service, and associated name, logo, or trademark retains its own license, terms of service, and trademark policy, and must be obtained and used separately under those terms.
+Forgra launches user-installed Codex, Antigravity, OpenCode, Muse Code, Claude Code, and GitHub Copilot command-line harnesses. The user-installed GitHub CLI (`gh`) is also invoked externally without bundling. Forgra does not bundle or redistribute those harnesses, their SDKs, or their provider services. Each external harness, service, and associated name, logo, or trademark retains its own license, terms of service, and trademark policy, and must be obtained and used separately under those terms.
 
 ## Cargo dependencies
 
 Cargo dependencies are not vendored into this repository. The locked dependency graph is recorded in [`Cargo.lock`](../Cargo.lock), and each dependency retains its own license and attribution requirements. Dependencies are separately obtained from their upstream registries or sources.
 
-At the time of the source-release licensing review, the locked graph contained 458 external packages, all of which declare license metadata. The reviewed expressions include permissive single licenses, combined `AND` expressions, alternative `OR` or `/` expressions, and less common licenses such as `Unicode-3.0`, `Unicode-DFS-2016`, `BSL-1.0`, `CDLA-Permissive-2.0`, `MIT-0`, `Unlicense`, `WTFPL`, and the alternative `LGPL-2.1-or-later` option alongside `MIT` and `Apache-2.0`. Reviewing these expressions did not identify a licensing blocker for this source-only release.
+At the time of the source-release licensing review, the locked graph contained 537 external packages, all of which declare license metadata. The reviewed expressions include permissive single licenses, combined `AND` expressions, alternative `OR` or `/` expressions, and less common licenses such as `Unicode-3.0`, `Unicode-DFS-2016`, `BSL-1.0`, `CDLA-Permissive-2.0`, `MIT-0`, `Unlicense`, `WTFPL`, `0BSD`, `CC0-1.0`, `Zlib`, `ISC`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0 WITH LLVM-exception`, the alternative `LGPL-2.1-or-later` option alongside `MIT` and `Apache-2.0`, and `Apache-2.0 OR GPL-2.0-only` (via `self_cell`). Reviewing these expressions did not identify a licensing blocker for this source-only release.
 
 To inspect dependency license metadata for the locked graph, run:
 
@@ -62,7 +62,7 @@ Inspect every package's `license` and `license_file` fields, including combined,
 
 ## Dashboard screenshot
 
-The dashboard screenshot at [`docs/images/forgra.png`](images/forgra.png) is retained in the repository and displayed in the [README](../README.md#license). Forgra's original content in the capture — including its TUI layout, rendered interface, task text, and workspace content — is covered by MPL 2.0 with the owner's permission.
+The dashboard screenshot at [`docs/images/forgra.png`](images/forgra.png) is retained in the repository and displayed in the [README](../README.md). Forgra's original content in the capture — including its TUI layout, rendered interface, task text, and workspace content — is covered by MPL 2.0 with the owner's permission.
 
 The screenshot also displays Microsoft Windows Terminal window interface elements, such as the tab strip, title bar, window frame, and caption buttons, and references third-party product names, models, and trademarks such as Codex, Antigravity, OpenCode, and their providers. Those Microsoft interface elements and third-party trademarks are not Forgra original content, are not licensed under MPL 2.0, and remain the property of their respective owners. They appear only as factual context showing Forgra running in its supported terminal environment and must not be reused to suggest endorsement or affiliation.
 

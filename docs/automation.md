@@ -100,7 +100,7 @@ Disabled automation records the evaluation time and returns that exact disabled 
 
 A live automation task with an execution lock can outlast a cycle. Its owner counts toward capacity even during a manual resume before the status changes or a manifest exists. Both delivery reconciliation passes leave live tasks untouched. A live serial task prevents all launches. When other automation owners are live, the operator defers a ready serial launch and all launches that follow it until a later cycle. This applies to recovered launches and new fires.
 
-An enabled cycle can drain pending work from other launchers even if no rule fires. `automation: "auto"` controls workflow checkpoints. Saved harness questions still need [answers and resume](cli.md#answering-a-waiting-task). See [Muse recovery](muse.md#interrupted-work) for interrupted writable turns.
+An enabled cycle can drain pending work from other launchers even if no rule fires. `automation: "auto"` controls workflow checkpoints. Saved harness questions still need [answers and resume](cli.md#answering-a-waiting-task), unless `questions.auto_answer: "recommended"` in `.forgra/config.json` automatically answers eligible recommended model questions during unattended runs before they pause as saved waiting questions. See [Muse recovery](muse.md#interrupted-work) for interrupted writable turns.
 
 Queue draining uses the same clean checks, rehearsal, conflict, scope, and publication path described in [Worktrees](worktrees.md). Trigger evaluation itself never mutates the target checkout.
 
@@ -170,7 +170,7 @@ Resolve login and policy failures through the native CLI. Inspect pending submis
 
 ## OpenCode unattended recovery
 
-A stalled OpenCode turn retains its worktree for manual recovery. Inspect the task before resuming or retrying. Provider retry waits can occupy a worker indefinitely. Configure a step deadline when a bounded run is required.
+A stalled OpenCode turn retains its worktree for manual recovery. Inspect the task before resuming or retrying. Provider retry waits can occupy a worker indefinitely. Built-in workflow harness steps do not expose a user-configurable step timeout in `.forgra/config.json` or `.forgra/tui.json` (only compiled Rust workflow step definitions set `timeout_seconds`, and the built-ins default to `0`); `queue.test_timeout_seconds` bounds queue test commands only.
 
 ## Plan subtask groups
 

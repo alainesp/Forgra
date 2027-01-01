@@ -682,7 +682,10 @@ impl Body {
         if let Some(primary) = w.primary_harness {
             self.role_profiles(catalog, w.model_preset, primary);
             self.difficulty_profiles(catalog, w.model_preset, primary);
-            self.warning("Applying onboarding resets model and effort for 16 roles.");
+            self.warning(&format!(
+                "Applying onboarding resets model and effort for {} roles.",
+                HARNESS_ROLE_INFOS.len()
+            ));
             for warning in
                 onboarding_catalog_warnings(catalog, primary, w.model_preset, w.uses_opencode())
             {

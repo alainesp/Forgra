@@ -1,5 +1,7 @@
 # Windows diff loading measurements
 
+This is a historical point-in-time Windows snapshot predating background large-diff layout/wrap caching (`DiffLayout`); the ad-hoc timing harness is not committed in the repository.
+
 Median time to the first readable frame fell from 2173.5 to 253.5 ms for staged files (88.3%) and from 1916.5 to 287.5 ms for unstaged files (85.0%). These are pooled medians of 80 fresh openings per status per version. Every fixture improved by at least 30% on that measure.
 
 Full highlighting took a median of 1626.5 ms staged and 1663 ms unstaged in the new viewer. The sparse 1024 KiB unstaged case regressed from 2889 to 4485.5 ms for full highlighting, although the first frame appeared in 298.5 ms. The runs shared a machine with variable load, so these measurements do not isolate the cause.

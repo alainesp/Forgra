@@ -123,3 +123,22 @@ fn onboarding_project_tests_render_explicit_harness_status() {
         "{ready_text}"
     );
 }
+
+#[test]
+fn non_git_startup_warning_states_workflows_require_git_target() {
+    let (_temp, root) = temp_root();
+    let app = TuiApp::new(root).unwrap();
+    let warning = app.git_warning.as_deref().unwrap_or_default();
+    assert!(
+        warning.contains("Workflows require a git target"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("interactive chats can still run"),
+        "{warning}"
+    );
+    assert!(
+        !warning.contains("Read-only workflows can run"),
+        "{warning}"
+    );
+}

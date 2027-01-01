@@ -1,6 +1,6 @@
 # Simplification Guide
 
-Use this guide when reducing Forgra implementation complexity. It is a review method, not a cleanup backlog. Canonical behavior remains in [Workflows](workflows.md), [Worktrees](worktrees.md), [TUI](tui.md), [Connectors](connectors.md), [Automation](automation.md), and the [Codex harness runbook](codex-workflow-harness.md).
+Use this guide when reducing Forgra implementation complexity. It is a review method, not a cleanup backlog. Canonical behavior remains in [Workflows](workflows.md), [Worktrees](worktrees.md), [TUI](tui.md), [Connectors](connectors.md), [Automation](automation.md), the [Codex harness runbook](codex-workflow-harness.md), [Copilot](copilot.md), and [Muse Code](muse.md).
 
 ## Principles
 
@@ -32,6 +32,8 @@ Use the owning entrypoint and canonical guide instead of restating subsystem rul
 | Artifacts/metadata | `src/artifacts.rs`, `src/artifacts/` | Is validation at read/write boundaries? Are path construction and state updates centralized? | [Workflows](workflows.md) |
 | Git and delivery | `src/git.rs`, `src/git/`, `src/queue.rs` | Can preflight, replay, status parsing, or path-scope checks share one auditable representation? | [Worktrees](worktrees.md) |
 | Harness adapters | `src/harness_adapters.rs`, `src/harness_adapters/` | Are shared results/errors uniform while protocol-specific policy remains explicit? | [Workflows](workflows.md), [Codex harness](codex-workflow-harness.md) |
+| Shared ACP layer | `src/acp.rs`, `src/acp/` | Can provider launch, dialog, and chat-host behavior stay shared without leaking provider quirks? | [Workflows](workflows.md) |
+| Embedded Claude worker | `src/claude.rs` | Can scopes, permission help, and CLI checks stay inside the embedded worker boundary? | [Claude Code](cli.md#claude-code) |
 | Muse MSP host | `src/muse.rs`, `src/muse/`, `src/harness_adapters/muse_workflow.rs` | Can discovery, policy, recovery, and usage stay inside the MSP boundary without leaking ACP or Codex assumptions? | [Muse Code](muse.md), [Workflows](workflows.md) |
 | TUI lifecycle | `src/tui/app.rs`, `src/tui/scheduler.rs`, `src/tui/panes.rs`, `src/tui/tabs.rs` | Can tab lookup, close/detach, hit-testing, scheduling, or persisted state be derived/shared? | [TUI](tui.md) |
 | Connectors/automation | `src/connectors.rs`, `src/automation.rs` | Can provider-neutral state and launch logic converge without erasing fire-key or provider boundaries? | [Connectors](connectors.md), [Automation](automation.md) |
@@ -49,7 +51,7 @@ Useful recurring targets include:
 - prompt fragments with identical contract language; and
 - compatibility aliases with no current caller, test, or documented requirement.
 
-Avoid hiding safety behavior behind a generic abstraction that makes it harder to audit. Permission decisions, schema validation, conflict recovery, target mutation, remote trust, and process interruption should remain visibly named at their boundary.
+Avoid hiding safety behavior behind a generic abstraction that makes it harder to audit. Permission decisions, schema validation, conflict recovery, target mutation, untrusted remote input handling, and process interruption should remain visibly named at their boundary.
 
 ## Concept-count evidence
 

@@ -417,7 +417,7 @@ fn onboarding_warning_tracks_primary_without_io() {
         for _ in 0..2 {
             let text = render_to_text(&mut app, 52, 60);
             assert!(text.contains("Applying onboarding"), "{text}");
-            assert!(text.contains("16 roles."), "{text}");
+            assert!(text.contains("17 roles."), "{text}");
             assert!(
                 !text.contains("Customized Explain settings stay unchanged"),
                 "{text}"
@@ -425,7 +425,7 @@ fn onboarding_warning_tracks_primary_without_io() {
             assert!(
                 !text
                     .lines()
-                    .any(|line| line.contains("Applying onboarding") && line.contains("16 roles."))
+                    .any(|line| line.contains("Applying onboarding") && line.contains("17 roles."))
             );
         }
     }
@@ -2547,7 +2547,7 @@ async fn onboarding_tests_only_shows_enter_footer_and_applies() {
     assert!(text.contains("Project Tests"), "{text}");
     assert!(!text.contains("1 Harnesses"), "{text}");
     assert!(
-        !text.contains("Primary Codex") && !text.contains("16 roles"),
+        !text.contains("Primary Codex") && !text.contains("17 roles"),
         "{text}"
     );
     assert!(text.contains("[Enter Run tests & save]"), "{text}");
@@ -2771,7 +2771,7 @@ fn onboarding_summary_and_tab_locks_without_io() {
         text.contains("Primary Codex  |  Full Access  |  Balance"),
         "{text}"
     );
-    for label in ["16 roles", "OpenCode repository trust", "without approval"] {
+    for label in ["17 roles", "OpenCode repository trust", "without approval"] {
         assert!(!text.contains(label), "{text}");
     }
     key(&mut app, KeyCode::Char('a'));

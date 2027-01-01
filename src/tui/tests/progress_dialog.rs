@@ -84,6 +84,36 @@ fn dialog_text(app: &mut TuiApp, width: u16, height: u16) -> String {
     buffer_to_text(&render_to_buffer(app, width, height))
 }
 
+fn assert_centered_dialog_title(app: &TuiApp, buffer: &ratatui::buffer::Buffer, expected: &str) {
+    let rendered = dialog_view(app).rendered.expect("rendered dialog");
+    let row: Vec<String> = (rendered.x..rendered.x.saturating_add(rendered.width))
+        .map(|x| buffer[(x, rendered.y)].symbol().to_owned())
+        .collect();
+    assert_eq!(row[0], "┌", "title row {row:?}");
+    assert_eq!(row[row.len() - 1], "┐", "title row {row:?}");
+    let title_width = expected.chars().count();
+    assert_eq!(
+        row[1..1 + title_width].concat(),
+        expected,
+        "title row {row:?}"
+    );
+    for offset in 1..1 + title_width {
+        let x = rendered.x.saturating_add(offset as u16);
+        let cell = &buffer[(x, rendered.y)];
+        assert_eq!(cell.fg, app.palette.text, "title {x} {expected:?}");
+        assert!(
+            !cell.modifier.contains(ratatui::style::Modifier::BOLD),
+            "title bold {x} {expected:?}"
+        );
+    }
+    for offset in 1 + title_width..row.len() - 1 {
+        let x = rendered.x.saturating_add(offset as u16);
+        let cell = &buffer[(x, rendered.y)];
+        assert_eq!(cell.symbol(), "─", "border dash {x} {expected:?}");
+        assert_eq!(cell.fg, app.palette.border, "border dash {x} {expected:?}");
+    }
+}
+
 #[test]
 fn centered_progress_dialog_toggle_clicks_keyboard_and_reopen() {
     let long_task = "word ".repeat(30).trim().to_owned() + " hidden-tail-marker";
@@ -379,72 +409,34 @@ fn centered_progress_dialog_title_name_highlight_and_no_launch_rows() {
         "{text}"
     );
     assert!(text.contains("Alpha"), "{text}");
+    assert_centered_dialog_title(&app, &buffer, "Checklist 0/1 · Subagents 1");
     let header_row = text
         .lines()
-        .find(|line| line.contains("#1 Alpha"))
-        .expect("subagent header row");
+        .find(|line| line.contains("  #1 Alpha"))
+        .expect("indented subagent header row");
     assert!(header_row.contains("Model: model-x"), "{header_row}");
     assert!(!text.contains("    Model: model-x"), "{text}");
+    let task_row = text
+        .lines()
+        .find(|line| line.contains("Task:"))
+        .expect("task row");
+    assert!(task_row.contains("    Task:"), "{task_row}");
     let rendered = dialog_view(&app).rendered.expect("rendered dialog");
-    // Title cells use normal text color (non-bold); border cells stay muted.
-    let title_cells: Vec<String> = (rendered.x..rendered.x.saturating_add(rendered.width))
-        .map(|x| buffer[(x, rendered.y)].symbol().to_owned())
+    let body_rows: Vec<String> = (rendered.y + 1..rendered.bottom() - 1)
+        .map(|y| buffer_row_text(&buffer, y, rendered.x, rendered.width))
         .collect();
-    let title_start = title_cells
-        .windows("Agent Progress".len())
-        .position(|window| window.join("") == "Agent Progress")
-        .expect("dialog title");
-    for offset in title_start..title_start + "Agent Progress".len() {
-        let x = rendered.x.saturating_add(offset as u16);
-        assert_eq!(buffer[(x, rendered.y)].fg, app.palette.text, "title {x}");
-        assert!(
-            !buffer[(x, rendered.y)]
-                .modifier
-                .contains(ratatui::style::Modifier::BOLD),
-            "title {x}"
-        );
-    }
-    assert_eq!(
-        buffer[(rendered.x, rendered.y)].fg,
-        app.palette.border,
-        "corner border"
+    assert!(
+        body_rows.iter().any(|row| row.starts_with("│ Subagents")),
+        "{text}"
     );
-    assert_eq!(
-        buffer[(rendered.x + rendered.width - 1, rendered.y)].fg,
-        app.palette.border,
-        "corner border"
+    assert!(
+        body_rows.iter().any(|row| row.starts_with("│   #1 Alpha")),
+        "{text}"
     );
-    assert_eq!(
-        buffer[(rendered.x, rendered.y + 1)].fg,
-        app.palette.border,
-        "side border"
+    assert!(
+        body_rows.iter().any(|row| row.starts_with("│     Task:")),
+        "{text}"
     );
-    // The checklist count sits flush right on the title row in accent color;
-    // border dashes separate it from the left title.
-    let right_label = "Checklist 0/1";
-    let right_width = right_label.chars().count();
-    let right_start = title_cells.len() - 1 - right_width;
-    assert_eq!(
-        title_cells[right_start..right_start + right_width].concat(),
-        right_label
-    );
-    for offset in right_start..right_start + right_width {
-        let x = rendered.x.saturating_add(offset as u16);
-        let cell = &buffer[(x, rendered.y)];
-        assert_eq!(cell.fg, app.palette.accent, "count {x}");
-        assert!(
-            !cell.modifier.contains(ratatui::style::Modifier::BOLD),
-            "count bold {x}"
-        );
-    }
-    let gap_start = title_start + "Agent Progress".len();
-    assert!(right_start >= gap_start + 2, "title gap {right_start}");
-    for offset in gap_start..right_start {
-        let x = rendered.x.saturating_add(offset as u16);
-        let cell = &buffer[(x, rendered.y)];
-        assert_eq!(cell.symbol(), "─", "border dash {x}");
-        assert_eq!(cell.fg, app.palette.border, "border dash {x}");
-    }
     // No body row carries the old in-body Checklist heading, and the body
     // keeps one blank padding column inside each side border.
     for y in rendered.y + 1..rendered.bottom() - 1 {
@@ -489,35 +481,100 @@ fn centered_progress_dialog_narrow_title_fallback_and_disk_free_repaint() {
     open_centered_dialog(&mut app, &tx, &logs, tab_id, 80, 24);
     let _guard = crate::tui::guarded_fs::forbid_io();
 
-    // 24 columns still fits the compact `0/1` fallback, flush right in accent.
-    let buffer = render_to_buffer(&mut app, 24, 24);
-    let rendered = dialog_view(&app).rendered.expect("rendered dialog");
-    let title_cells: Vec<String> = (rendered.x..rendered.x + rendered.width)
-        .map(|x| buffer[(x, rendered.y)].symbol().to_owned())
-        .collect();
-    let title_row = title_cells.concat();
-    assert!(title_row.contains("Agent Progress"), "{title_row}");
-    assert!(!title_row.contains("Checklist"), "{title_row}");
-    assert!(title_row.ends_with("0/1┐"), "{title_row}");
-    let label_start = usize::from(rendered.width - 1 - 3);
-    for offset in label_start..label_start + 3 {
-        let cell = &buffer[(rendered.x + offset as u16, rendered.y)];
-        assert_eq!(cell.fg, app.palette.accent, "compact count {offset}");
-        assert!(
-            !cell.modifier.contains(ratatui::style::Modifier::BOLD),
-            "compact count bold {offset}"
-        );
+    for (width, expected) in [
+        (27u16, "Checklist 0/1 · Agents 1"),
+        (20, "0/1 · Agents 1"),
+        (10, "0/1"),
+        (4, "0…"),
+    ] {
+        for pass in 0..2 {
+            let buffer = render_to_buffer(&mut app, width, 24);
+            let rendered = dialog_view(&app).rendered.expect("rendered dialog");
+            let row = buffer_row_text(&buffer, rendered.y, rendered.x, rendered.width);
+            assert!(
+                row.starts_with(&format!("┌{expected}")),
+                "width {width} pass {pass}: {row}"
+            );
+            assert_centered_dialog_title(&app, &buffer, expected);
+        }
     }
+}
 
-    // 18 columns reserves at least two border dashes after the left title
-    // and omits the right title entirely.
-    let buffer = render_to_buffer(&mut app, 18, 24);
+#[test]
+fn centered_progress_dialog_titles_track_content_kind() {
+    // Checklist only.
+    let (_temp, mut app, tx, logs, tab_id) = app_with_progress(1, "inspect it");
+    let task_key = *app.active_tasks.keys().next().expect("active task");
+    app.active_tasks
+        .get_mut(&task_key)
+        .expect("active task")
+        .progress
+        .agents
+        .clear();
+    open_centered_dialog(&mut app, &tx, &logs, tab_id, 80, 24);
+    let buffer = render_to_buffer(&mut app, 80, 24);
+    assert_centered_dialog_title(&app, &buffer, "Checklist 0/1");
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Item 00"), "{text}");
+    assert!(!text.contains("Subagents"), "{text}");
+
+    // Subagents only: flush rows, no in-body Subagents heading.
+    let (_temp, mut app, tx, logs, tab_id) = app_with_progress(1, "inspect it");
+    let task_key = *app.active_tasks.keys().next().expect("active task");
+    app.active_tasks
+        .get_mut(&task_key)
+        .expect("active task")
+        .progress
+        .entries
+        .clear();
+    open_centered_dialog(&mut app, &tx, &logs, tab_id, 80, 24);
+    let buffer = render_to_buffer(&mut app, 80, 24);
+    assert_centered_dialog_title(&app, &buffer, "Subagents 1");
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("Checklist"), "{text}");
     let rendered = dialog_view(&app).rendered.expect("rendered dialog");
-    let title_row: String = (rendered.x..rendered.x + rendered.width)
-        .map(|x| buffer[(x, rendered.y)].symbol())
+    let body_rows: Vec<String> = (rendered.y + 1..rendered.bottom() - 1)
+        .map(|y| buffer_row_text(&buffer, y, rendered.x, rendered.width))
         .collect();
-    assert!(title_row.contains("Agent Progress"), "{title_row}");
-    assert!(!title_row.contains("Checklist"), "{title_row}");
-    assert!(!title_row.contains("0/1"), "{title_row}");
-    assert!(title_row.ends_with("──┐"), "{title_row}");
+    assert!(
+        body_rows.iter().all(|row| !row.contains("Subagents")),
+        "{text}"
+    );
+    assert!(
+        body_rows.iter().any(|row| row.starts_with("│ #1 Alpha")),
+        "{text}"
+    );
+    assert!(
+        body_rows.iter().any(|row| row.starts_with("│   Task:")),
+        "{text}"
+    );
+
+    // Notice only: falls back to Agent Progress.
+    let (_temp, mut app, tx, logs, tab_id) = app_with_progress(1, "inspect it");
+    let task_key = *app.active_tasks.keys().next().expect("active task");
+    {
+        let progress = &mut app
+            .active_tasks
+            .get_mut(&task_key)
+            .expect("active task")
+            .progress;
+        progress.entries.clear();
+        progress.agents.clear();
+        progress.notice = Some("Provider notice".to_owned());
+    }
+    open_centered_dialog(&mut app, &tx, &logs, tab_id, 80, 24);
+    let buffer = render_to_buffer(&mut app, 80, 24);
+    assert_centered_dialog_title(&app, &buffer, "Agent Progress");
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Provider notice"), "{text}");
+    let rendered = dialog_view(&app).rendered.expect("rendered dialog");
+    let body_rows: Vec<String> = (rendered.y + 1..rendered.bottom() - 1)
+        .map(|y| buffer_row_text(&buffer, y, rendered.x, rendered.width))
+        .collect();
+    assert!(
+        body_rows
+            .iter()
+            .all(|row| !row.contains("Subagents") && !row.contains("Checklist")),
+        "{text}"
+    );
 }

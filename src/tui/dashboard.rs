@@ -9239,7 +9239,6 @@ mod tests {
         assert_eq!(dialog.target.selection, TaskCardSelection::Active(task_key));
         let buffer = render_dashboard_test_buffer(&mut app, 128, 40);
         let text = dashboard_buffer_text(&buffer);
-        assert!(text.contains("Subagents"), "{text}");
         assert!(text.contains("Batch: 1/2"), "{text}");
         assert!(text.contains("inspect parsers"), "{text}");
         assert!(text.contains("model-a"), "{text}");
@@ -9249,44 +9248,37 @@ mod tests {
             .expect("dialog stays anchored");
         assert_eq!(dialog.target.reading, DashboardProgressReading::Agents);
         let rendered = dialog.view.rendered.expect("rendered dialog");
+        let title = "Checklist 1/2 · Subagents 2";
+        let title_width = title.chars().count() as u16;
         let title_row: String = (rendered.x..rendered.x + rendered.width)
             .map(|x| buffer[(x, rendered.y)].symbol())
             .collect();
-        assert!(title_row.starts_with("┌Agent Progress"), "{title_row}");
-        assert!(title_row.ends_with("Checklist 1/2┐"), "{title_row}");
-        let title = "Agent Progress";
-        for offset in 1..1 + title.len() as u16 {
+        assert!(title_row.starts_with(&format!("┌{title}")), "{title_row}");
+        assert!(!title_row.contains("Agent Progress"), "{title_row}");
+        for offset in 1..1 + title_width {
             let cell = &buffer[(rendered.x + offset, rendered.y)];
-            assert_eq!(cell.fg, app.palette.text, "left title {offset}");
+            assert_eq!(cell.fg, app.palette.text, "title {offset}");
             assert!(
                 !cell.modifier.contains(Modifier::BOLD),
-                "left title bold {offset}"
+                "title bold {offset}"
             );
         }
-        let count = "Checklist 1/2";
-        let count_width = count.chars().count() as u16;
-        let count_start = rendered.x + rendered.width - 1 - count_width;
-        for offset in 0..count_width {
-            let cell = &buffer[(count_start + offset, rendered.y)];
-            assert_eq!(cell.fg, app.palette.accent, "count {offset}");
-            assert!(
-                !cell.modifier.contains(Modifier::BOLD),
-                "count bold {offset}"
-            );
-        }
-        let gap_start = rendered.x + 1 + title.len() as u16;
-        assert!(count_start >= gap_start + 2, "{title_row}");
-        for x in gap_start..count_start {
+        for x in rendered.x + 1 + title_width..rendered.x + rendered.width - 1 {
             let cell = &buffer[(x, rendered.y)];
             assert_eq!(cell.symbol(), "─", "border dash {x}");
             assert_eq!(cell.fg, app.palette.border, "border dash {x}");
         }
+        let mut body_text = String::new();
         for y in rendered.y + 1..rendered.bottom() - 1 {
             let row: String = (rendered.x..rendered.x + rendered.width)
                 .map(|x| buffer[(x, y)].symbol())
                 .collect();
             assert!(!row.contains("Checklist"), "body row {y}: {row}");
+            body_text.push_str(&row);
+            body_text.push('\n');
         }
+        assert!(body_text.contains("Subagents"), "{text}");
+        assert!(body_text.contains("│   #1 Alpha"), "{text}");
         app.dashboard_progress_mouse(click(rendered.x, rendered.y));
         assert!(
             app.dashboard_progress_dialog.is_some(),
@@ -9325,7 +9317,36 @@ mod tests {
         app.open_dashboard_progress_dialog(hits[0]);
         let buffer = render_dashboard_test_buffer(&mut app, 128, 40);
         assert!(app.dashboard_progress_dialog.is_some());
-        assert!(dashboard_buffer_text(&buffer).contains("Subagents"));
+        let dialog = app
+            .dashboard_progress_dialog
+            .as_ref()
+            .expect("agents-only dialog");
+        let rendered = dialog.view.rendered.expect("rendered dialog");
+        let title = "Subagents 2";
+        let title_width = title.chars().count() as u16;
+        let title_row: String = (rendered.x..rendered.x + rendered.width)
+            .map(|x| buffer[(x, rendered.y)].symbol())
+            .collect();
+        assert!(title_row.starts_with("┌Subagents 2"), "{title_row}");
+        assert!(!title_row.contains("Agent Progress"), "{title_row}");
+        for offset in 1..1 + title_width {
+            let cell = &buffer[(rendered.x + offset, rendered.y)];
+            assert_eq!(cell.fg, app.palette.text, "title {offset}");
+            assert!(
+                !cell.modifier.contains(Modifier::BOLD),
+                "title bold {offset}"
+            );
+        }
+        let mut body_text = String::new();
+        for y in rendered.y + 1..rendered.bottom() - 1 {
+            let row: String = (rendered.x..rendered.x + rendered.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            assert!(!row.contains("Subagents"), "body row {y}: {row}");
+            body_text.push_str(&row);
+            body_text.push('\n');
+        }
+        assert!(body_text.contains("│ #1 Alpha"), "{body_text}");
 
         // Context alone registers nothing and cannot open or retain one.
         {
@@ -9561,14 +9582,22 @@ mod tests {
             .view
             .rendered
             .expect("rendered dialog");
+        let title = "Subagents 2";
+        let title_width = title.chars().count();
         let title_cells: Vec<String> = (rendered.x..rendered.x.saturating_add(rendered.width))
             .map(|x| buffer[(x, rendered.y)].symbol().to_owned())
             .collect();
-        let title_start = title_cells
-            .windows("Agent Progress".len())
-            .position(|window| window.join("") == "Agent Progress")
-            .expect("dialog title cell row");
-        for offset in title_start..title_start + "Agent Progress".len() {
+        assert_eq!(title_cells[0], "┌", "{title_cells:?}");
+        assert_eq!(
+            title_cells[1..1 + title_width].concat(),
+            title,
+            "{title_cells:?}"
+        );
+        assert!(
+            !title_cells.concat().contains("Agent Progress"),
+            "{title_cells:?}"
+        );
+        for offset in 1..1 + title_width {
             let x = rendered.x.saturating_add(offset as u16);
             assert_eq!(
                 buffer[(x, rendered.y)].fg,
@@ -9581,6 +9610,12 @@ mod tests {
                     .contains(ratatui::style::Modifier::BOLD),
                 "title cell at {x}"
             );
+        }
+        for offset in 1 + title_width..title_cells.len() - 1 {
+            let x = rendered.x.saturating_add(offset as u16);
+            let cell = &buffer[(x, rendered.y)];
+            assert_eq!(cell.symbol(), "─", "border dash at {x}");
+            assert_eq!(cell.fg, app.palette.border, "border dash at {x}");
         }
         // A visible live status appears without reopening the dialog.
         if let MainTabKind::CodexSession(chat) = &mut app
@@ -13209,7 +13244,7 @@ mod tests {
         assert_eq!(hits[0].source, source);
         assert_eq!(hits[0].task_id, Some(run.metadata.id));
         let text = dashboard_buffer_text(&buffer);
-        assert!(text.contains("Agent Progress"), "{text}");
+        assert!(!text.contains("Agent Progress"), "{text}");
         assert!(text.contains("Checklist 0/2"), "{text}");
         assert!(text.contains("first step"), "{text}");
         assert!(text.contains("second step"), "{text}");
@@ -13252,9 +13287,22 @@ mod tests {
         let hits = app.layout.dashboard_inline_progress_hits.clone();
         assert_eq!(hits.len(), 1, "{hits:?}");
         let text = dashboard_buffer_text(&buffer);
-        assert!(text.contains("Subagents"), "{text}");
+        let panel = hits[0].area;
+        let panel_rows: Vec<String> = (panel.y..panel.y + panel.height)
+            .map(|y| {
+                (panel.x..panel.x + panel.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let panel_text = panel_rows.join("\n");
+        assert!(panel_rows[0].starts_with("┌Subagents 1"), "{panel_text}");
+        assert!(!text.contains("Agent Progress"), "{text}");
         assert!(text.contains("Alpha"), "{text}");
         assert!(text.contains("Provider notice"), "{text}");
+        let panel_body: String = panel_rows[1..panel_rows.len() - 1].join("\n");
+        assert!(!panel_body.contains("Subagents"), "{panel_text}");
+        assert!(panel_body.contains("│ #1 Alpha"), "{panel_text}");
 
         // Waiting-for-user cards are excluded even while running.
         {
@@ -13335,7 +13383,20 @@ mod tests {
         );
         assert_eq!(hits[0].task_id, Some(first_id));
         let text = dashboard_buffer_text(&buffer);
-        assert!(text.contains("Agent Progress"), "{text}");
+        let panel = hits[0].area;
+        let panel_rows: Vec<String> = (panel.y..panel.y + panel.height)
+            .map(|y| {
+                (panel.x..panel.x + panel.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let panel_text = panel_rows.join("\n");
+        assert!(panel_rows[0].starts_with("┌Subagents 1"), "{panel_text}");
+        let panel_body: String = panel_rows[1..panel_rows.len() - 1].join("\n");
+        assert!(!panel_body.contains("Subagents"), "{panel_text}");
+        assert!(panel_body.contains("│ #1 Alpha"), "{panel_text}");
+        assert!(!text.contains("Agent Progress"), "{text}");
         assert!(text.contains("grouped child task"), "{text}");
 
         // Running interactive chat cards get an inline panel too.
@@ -13370,13 +13431,150 @@ mod tests {
         );
         assert_eq!(hits[0].task_id, Some(session_id));
         let text = dashboard_buffer_text(&buffer);
-        assert!(text.contains("Agent Progress"), "{text}");
+        let panel = hits[0].area;
+        let panel_rows: Vec<String> = (panel.y..panel.y + panel.height)
+            .map(|y| {
+                (panel.x..panel.x + panel.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let panel_text = panel_rows.join("\n");
+        assert!(panel_rows[0].starts_with("┌Checklist 0/1"), "{panel_text}");
         assert!(text.contains("chat step"), "{text}");
+        assert!(!text.contains("Agent Progress"), "{text}");
         let _ = tab_id;
 
         // Archived Tasks never render inline panels.
         chat_app.interactive_sessions.clear();
         chat_app.layout.dashboard_inline_progress_hits.clear();
+    }
+
+    #[test]
+    fn dashboard_inline_progress_titles_and_narrow_shortening_without_io() {
+        use crate::agent_progress::{Entry, Status};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut app, _run, task_key) = dashboard_expanded_test_app(&root, "inline title layout");
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.entries = vec![
+                Entry {
+                    text: "first step".into(),
+                    status: Status::Completed,
+                },
+                Entry {
+                    text: "second step".into(),
+                    status: Status::Pending,
+                },
+            ];
+            active.progress.apply(
+                crate::agent_progress::acp_tool(
+                    "call",
+                    &serde_json::json!({
+                        "title":"launch_subagent",
+                        "rawInput":{"name":"Alpha","role":"explore","prompt":"inspect"}
+                    }),
+                    false,
+                )
+                .unwrap(),
+            );
+        }
+        let _guard = crate::tui::guarded_fs::forbid_io();
+
+        let panel_rows = |buffer: &ratatui::buffer::Buffer, area: Rect| -> Vec<String> {
+            (area.y..area.y + area.height)
+                .map(|y| {
+                    (area.x..area.x + area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect()
+        };
+
+        let buffer = render_dashboard_test_buffer(&mut app, 160, 50);
+        let hits = app.layout.dashboard_inline_progress_hits.clone();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let rows = panel_rows(&buffer, hits[0].area);
+        let text = rows.join("\n");
+        let title = "Checklist 1/2 · Subagents 1";
+        assert!(rows[0].starts_with(&format!("┌{title}")), "{text}");
+        assert!(!text.contains("Agent Progress"), "{text}");
+        let title_width = title.chars().count() as u16;
+        let area = hits[0].area;
+        for offset in 1..1 + title_width {
+            let cell = &buffer[(area.x + offset, area.y)];
+            assert_eq!(cell.fg, app.palette.text, "title {offset}");
+            assert!(
+                !cell.modifier.contains(Modifier::BOLD),
+                "title bold {offset}"
+            );
+        }
+        for x in area.x + 1 + title_width..area.x + area.width - 1 {
+            let cell = &buffer[(x, area.y)];
+            assert_eq!(cell.symbol(), "─", "border dash {x}");
+            assert_eq!(cell.fg, app.palette.border, "border dash {x}");
+        }
+        assert!(
+            rows.iter().any(|row| row.starts_with("│ Subagents")),
+            "{text}"
+        );
+        assert!(
+            rows.iter().any(|row| row.starts_with("│   #1 Alpha")),
+            "{text}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Task: inspect") && row.starts_with("│     Task:")),
+            "{text}"
+        );
+
+        let full = "Checklist 1/2 · Subagents 1";
+        let checklist_agents = "Checklist 1/2 · Agents 1";
+        let count_agents = "1/2 · Agents 1";
+        let count_only = "1/2";
+        let mut observed = BTreeSet::new();
+        for width in [35u16, 28, 20] {
+            let buffer = render_dashboard_test_buffer(&mut app, width, 50);
+            let hits = app.layout.dashboard_inline_progress_hits.clone();
+            assert_eq!(hits.len(), 1, "width {width}: {hits:?}");
+            let area = hits[0].area;
+            let rows = panel_rows(&buffer, area);
+            let text = rows.join("\n");
+            let inner = usize::from(area.width.saturating_sub(2));
+            let expected_title = if inner >= full.chars().count() {
+                full
+            } else if inner >= checklist_agents.chars().count() {
+                checklist_agents
+            } else if inner >= count_agents.chars().count() {
+                count_agents
+            } else {
+                count_only
+            };
+            assert!(
+                rows[0].starts_with(&format!("┌{expected_title}")),
+                "width {width} inner {inner}: {text}"
+            );
+            assert!(!text.contains("Agent Progress"), "width {width}: {text}");
+            let title_width = expected_title.chars().count() as u16;
+            for offset in 1..1 + title_width {
+                let cell = &buffer[(area.x + offset, area.y)];
+                assert_eq!(cell.fg, app.palette.text, "width {width} title {offset}");
+                assert!(
+                    !cell.modifier.contains(Modifier::BOLD),
+                    "width {width} title bold {offset}"
+                );
+            }
+            for x in area.x + 1 + title_width..area.x + area.width - 1 {
+                let cell = &buffer[(x, area.y)];
+                assert_eq!(cell.symbol(), "─", "width {width} border dash {x}");
+                assert_eq!(cell.fg, app.palette.border, "width {width} border dash {x}");
+            }
+            observed.insert(expected_title);
+        }
+        assert!(observed.contains(checklist_agents), "{observed:?}");
+        assert!(observed.contains(count_agents), "{observed:?}");
+        assert!(observed.contains(count_only), "{observed:?}");
     }
 
     #[test]
@@ -13715,7 +13913,7 @@ mod tests {
             ];
         }
         app.open_core_tab(MainView::Dashboard);
-        let _ = render_dashboard_test_buffer(&mut app, 120, 60);
+        let _ = render_dashboard_test_buffer(&mut app, 80, 60);
         let first_area = dashboard_card_hit_area(&app, TaskCardSelection::Active(first_key));
         let second_area = dashboard_card_hit_area(&app, TaskCardSelection::Active(second_key));
         let (top_key, bottom_key) = if first_area.y < second_area.y {
@@ -13725,7 +13923,7 @@ mod tests {
         };
         let top_selection = TaskCardSelection::Active(top_key);
         app.selected_task_card = Some(top_selection);
-        let _ = render_dashboard_test_buffer(&mut app, 120, 60);
+        let _ = render_dashboard_test_buffer(&mut app, 80, 60);
         let hit = app
             .layout
             .dashboard_inline_progress_hits

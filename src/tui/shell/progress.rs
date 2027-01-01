@@ -4,37 +4,58 @@ use crate::tui::dashboard::DashboardProgressSource;
 use std::collections::BTreeSet;
 
 const AGENT_PROGRESS_TITLE: &str = "Agent Progress";
-const AGENT_PROGRESS_TITLE_MIN_GAP: usize = 2;
 const PROGRESS_DIALOG_HORIZONTAL_PADDING: u16 = 1;
 
-fn progress_checklist_title(count: &str) -> String {
-    format!("Checklist {count}")
-}
-
-fn progress_title_min_width(count: Option<&str>) -> usize {
-    let left_width = display_width(AGENT_PROGRESS_TITLE);
-    match count {
-        Some(count) => left_width
-            .saturating_add(AGENT_PROGRESS_TITLE_MIN_GAP)
-            .saturating_add(display_width(&progress_checklist_title(count)))
-            .saturating_add(2),
-        None => left_width.saturating_add(4),
+fn progress_full_title(checklist_count: Option<&str>, agent_count: usize) -> String {
+    match (checklist_count, agent_count) {
+        (Some(count), n) if n > 0 => format!("Checklist {count} · Subagents {n}"),
+        (Some(count), _) => format!("Checklist {count}"),
+        (None, n) if n > 0 => format!("Subagents {n}"),
+        (None, _) => AGENT_PROGRESS_TITLE.to_owned(),
     }
 }
 
-fn progress_right_title(count: Option<&str>, area_width: u16) -> Option<String> {
-    let count = count?;
+fn progress_title_min_width(checklist_count: Option<&str>, agent_count: usize) -> usize {
+    display_width(&progress_full_title(checklist_count, agent_count)).saturating_add(4)
+}
+
+fn progress_dialog_title(
+    checklist_count: Option<&str>,
+    agent_count: usize,
+    area_width: u16,
+    icons: IconMode,
+) -> String {
     let inner = usize::from(area_width.saturating_sub(2));
-    let reserved = display_width(AGENT_PROGRESS_TITLE).saturating_add(AGENT_PROGRESS_TITLE_MIN_GAP);
-    let available = inner.checked_sub(reserved)?;
-    let full = progress_checklist_title(count);
-    if display_width(&full) <= available {
-        Some(full)
-    } else if display_width(count) <= available {
-        Some(count.to_owned())
-    } else {
-        None
+    if inner == 0 {
+        return String::new();
     }
+    let (candidates, fallback): (Vec<String>, String) = match (checklist_count, agent_count) {
+        (Some(count), n) if n > 0 => (
+            vec![
+                format!("Checklist {count} · Subagents {n}"),
+                format!("Checklist {count} · Agents {n}"),
+                format!("{count} · Agents {n}"),
+                count.to_owned(),
+            ],
+            count.to_owned(),
+        ),
+        (Some(count), _) => (
+            vec![format!("Checklist {count}"), count.to_owned()],
+            count.to_owned(),
+        ),
+        (None, n) if n > 0 => (
+            vec![format!("Subagents {n}"), format!("Agents {n}")],
+            format!("Agents {n}"),
+        ),
+        (None, _) => (
+            vec![AGENT_PROGRESS_TITLE.to_owned()],
+            AGENT_PROGRESS_TITLE.to_owned(),
+        ),
+    };
+    candidates
+        .into_iter()
+        .find(|candidate| display_width(candidate) <= inner)
+        .unwrap_or_else(|| ellipsis_truncate(&fallback, inner, icons))
 }
 
 impl Context {
@@ -76,7 +97,8 @@ impl Progress {
     ) -> u16 {
         let details = self.details(icons, palette);
         let content_width = details.iter().map(|line| line.width()).max().unwrap_or(0);
-        let title_width = progress_title_min_width(self.count_label().as_deref());
+        let title_width =
+            progress_title_min_width(self.count_label().as_deref(), self.agents.len());
         content_width
             .saturating_add(4)
             .max(title_width)
@@ -165,6 +187,13 @@ impl Progress {
     ) -> (Vec<Line<'static>>, Vec<TaskToggleRow>) {
         let mut lines = Vec::new();
         let mut toggles = Vec::new();
+        let show_subagents_heading = !self.entries.is_empty();
+        let agent_indent = if show_subagents_heading { "  " } else { "" };
+        let task_prefix = if show_subagents_heading {
+            "    Task: "
+        } else {
+            "  Task: "
+        };
         if let Some(note) = &self.notice {
             lines.push(Line::raw(note.clone()));
         }
@@ -213,10 +242,12 @@ impl Progress {
             if !lines.is_empty() {
                 lines.push(Line::default());
             }
-            lines.push(Line::styled(
-                "Subagents",
-                Style::default().fg(palette.accent),
-            ));
+            if show_subagents_heading {
+                lines.push(Line::styled(
+                    "Subagents",
+                    Style::default().fg(palette.accent),
+                ));
+            }
             let label_style = palette.muted_style();
             let value_style = palette.text_style();
             for (index, a) in self.agents.iter().enumerate() {
@@ -235,6 +266,7 @@ impl Progress {
                 let number = format!("#{}", index + 1);
                 let header = AgentHeader {
                     number: &number,
+                    indent: agent_indent,
                     name: &a.name,
                     role: &a.role,
                     batch: batch_text.as_deref(),
@@ -249,10 +281,11 @@ impl Progress {
                 {
                     let is_expanded = expanded.contains(&agent_id);
                     let collapsed_truncated = !is_expanded
-                        && display_width("    Task: ") + display_width(task) > text_width;
+                        && display_width(task_prefix) + display_width(task) > text_width;
                     if is_expanded || collapsed_truncated {
                         let (line, button) = build_agent_header(
                             index + 1,
+                            agent_indent,
                             &a.name,
                             &a.role,
                             batch_text.as_deref(),
@@ -284,7 +317,7 @@ impl Progress {
                         if expanded.contains(&agent_id) {
                             None
                         } else {
-                            let prefix_width = display_width("    Task: ");
+                            let prefix_width = display_width(task_prefix);
                             if prefix_width + display_width(task) <= text_width {
                                 None
                             } else {
@@ -297,7 +330,7 @@ impl Progress {
                         }
                     });
                     lines.push(Line::from(vec![
-                        Span::styled("    Task: ", label_style),
+                        Span::styled(task_prefix, label_style),
                         Span::styled(preview.unwrap_or_else(|| task.to_owned()), value_style),
                     ]));
                 }
@@ -333,17 +366,9 @@ impl Progress {
             Some((&state.view.expanded, usize::from(text_width))),
         );
         let ProgressRows { lines, starts } = wrap_progress_details(&visible_lines, text_width);
-        let mut block =
-            panel_block(AGENT_PROGRESS_TITLE, palette).title_style(palette.text_style());
-        if let Some(right_title) = progress_right_title(count_label.as_deref(), area.width) {
-            block = block.title_top(
-                Line::from(Span::styled(
-                    right_title,
-                    Style::default().fg(palette.accent),
-                ))
-                .right_aligned(),
-            );
-        }
+        let title =
+            progress_dialog_title(count_label.as_deref(), self.agents.len(), area.width, icons);
+        let mut block = panel_block(title, palette).title_style(palette.text_style());
         let content_area = inset_rect(block.inner(area), PROGRESS_DIALOG_HORIZONTAL_PADDING, 0);
         let visible = usize::from(content_area.height);
         let max_offset = lines.len().saturating_sub(visible);
@@ -424,7 +449,7 @@ impl Progress {
         let count_label = self.count_label();
         let details = self.details(icons, palette);
         let content_width = details.iter().map(|line| line.width()).max().unwrap_or(0);
-        let title_width = progress_title_min_width(count_label.as_deref());
+        let title_width = progress_title_min_width(count_label.as_deref(), self.agents.len());
         // Grow to the longest rendered line (plus padding and borders) or
         // the combined title row, up to 90% of the terminal width; the
         // previous 76-column cap is preserved on terminals too small for
@@ -497,7 +522,11 @@ impl Progress {
             model,
             toggles,
             view,
-            count_label.as_deref(),
+            ProgressDialogTitleSpec {
+                checklist_count: count_label.as_deref(),
+                agent_count: self.agents.len(),
+                icons,
+            },
         );
         Some(area)
     }
@@ -608,6 +637,7 @@ fn agent_name_style(palette: ThemePalette) -> Style {
 #[derive(Clone, Copy)]
 struct AgentHeader<'a> {
     number: &'a str,
+    indent: &'a str,
     name: &'a str,
     role: &'a str,
     batch: Option<&'a str>,
@@ -621,7 +651,7 @@ fn header_spans(
     palette: ThemePalette,
 ) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(
-        format!("  {}", header.number),
+        format!("{}{}", header.indent, header.number),
         palette.muted_style(),
     )];
     if !header.name.is_empty() {
@@ -656,8 +686,8 @@ fn header_width(spans: &[Span<'static>]) -> usize {
     spans.iter().map(|span| display_width(&span.content)).sum()
 }
 
-fn header_reduced(number: &str, name: &str, role: &str, status: &str) -> String {
-    let mut header = format!("  {number}");
+fn header_reduced(indent: &str, number: &str, name: &str, role: &str, status: &str) -> String {
+    let mut header = format!("{indent}{number}");
     for part in [name, role, status] {
         if !part.is_empty() {
             header.push(' ');
@@ -716,7 +746,7 @@ fn header_role_truncated(
     icons: IconMode,
     palette: ThemePalette,
 ) -> Option<(Line<'static>, Option<(usize, usize)>)> {
-    let without_role = header_reduced(header.number, header.name, "", header.status);
+    let without_role = header_reduced(header.indent, header.number, header.name, "", header.status);
     let overhead = display_width(&without_role) + 1 + display_width(button);
     let role_budget = avail.saturating_sub(overhead);
     // The separator before a non-empty role, when present.
@@ -750,7 +780,7 @@ fn header_name_role_truncated(
     icons: IconMode,
     palette: ThemePalette,
 ) -> Option<(Line<'static>, Option<(usize, usize)>)> {
-    let mandatory = header_reduced(header.number, "", "", header.status);
+    let mandatory = header_reduced(header.indent, header.number, "", "", header.status);
     let overhead = display_width(&mandatory) + 1 + display_width(button);
     let name_budget = if header.name.is_empty() {
         0
@@ -758,7 +788,7 @@ fn header_name_role_truncated(
         avail.saturating_sub(overhead).saturating_sub(1)
     };
     let name_text = ellipsis_truncate(header.name, name_budget, icons);
-    let with_name = header_reduced(header.number, &name_text, "", header.status);
+    let with_name = header_reduced(header.indent, header.number, &name_text, "", header.status);
     let remaining = avail
         .saturating_sub(display_width(&with_name) + 1 + display_width(button))
         .saturating_sub(1);
@@ -795,10 +825,10 @@ fn header_status_truncated(
     if header.status.is_empty() {
         return None;
     }
-    let core = format!("  {}", header.number);
+    let core = format!("{}{}", header.indent, header.number);
     let status_budget = avail.saturating_sub(display_width(&core) + display_width(button) + 2);
     let status_text = ellipsis_truncate(header.status, status_budget, icons);
-    let mandatory = header_reduced(header.number, "", "", &status_text);
+    let mandatory = header_reduced(header.indent, header.number, "", "", &status_text);
     let name_budget = avail
         .saturating_sub(display_width(&mandatory) + display_width(button) + 1)
         .saturating_sub(1);
@@ -807,7 +837,7 @@ fn header_status_truncated(
     } else {
         ellipsis_truncate(header.name, name_budget, icons)
     };
-    let with_name = header_reduced(header.number, &name_text, "", &status_text);
+    let with_name = header_reduced(header.indent, header.number, &name_text, "", &status_text);
     let remaining = avail
         .saturating_sub(display_width(&with_name) + display_width(button) + 1)
         .saturating_sub(1);
@@ -925,6 +955,7 @@ fn fit_header_for_button(
 #[allow(clippy::too_many_arguments)]
 fn build_agent_header(
     index: usize,
+    indent: &str,
     name: &str,
     role: &str,
     batch: Option<&str>,
@@ -941,6 +972,7 @@ fn build_agent_header(
     let number = format!("#{index}");
     let header = AgentHeader {
         number: &number,
+        indent,
         name,
         role,
         batch,
@@ -977,6 +1009,13 @@ struct ProgressRows {
     starts: Vec<(usize, usize)>,
 }
 
+#[derive(Clone, Copy)]
+struct ProgressDialogTitleSpec<'a> {
+    checklist_count: Option<&'a str>,
+    agent_count: usize,
+    icons: IconMode,
+}
+
 fn wrap_progress_details(details: &[Line<'static>], text_width: u16) -> ProgressRows {
     let mut starts = Vec::new();
     let mut lines = Vec::new();
@@ -998,18 +1037,15 @@ fn render_progress_popup(
     ProgressRows { lines, starts }: ProgressRows,
     toggles: Vec<TaskToggleRow>,
     view: &mut ProgressViewState,
-    checklist_count: Option<&str>,
+    title_spec: ProgressDialogTitleSpec<'_>,
 ) {
-    let mut block = panel_block(AGENT_PROGRESS_TITLE, palette).title_style(palette.text_style());
-    if let Some(right_title) = progress_right_title(checklist_count, area.width) {
-        block = block.title_top(
-            Line::from(Span::styled(
-                right_title,
-                Style::default().fg(palette.accent),
-            ))
-            .right_aligned(),
-        );
-    }
+    let title = progress_dialog_title(
+        title_spec.checklist_count,
+        title_spec.agent_count,
+        area.width,
+        title_spec.icons,
+    );
+    let block = panel_block(title, palette).title_style(palette.text_style());
     let content_area = inset_rect(block.inner(area), PROGRESS_DIALOG_HORIZONTAL_PADDING, 0);
     view.rows.refit(starts.clone(), &mut view.offset);
     let visible = usize::from(content_area.height);
@@ -1210,13 +1246,14 @@ impl TuiApp {
             return;
         }
         let count_label = progress.count_label();
+        let agent_count = progress.agents.len();
         let details = progress.details(self.icon_mode, self.palette);
         // Content-aware width: fit the longest rendered line (plus padding
         // and borders) or the combined title row, up to 90% of the terminal
         // width, keeping the previous 76-column baseline for short content
         // and on small terminals.
         let content_width = details.iter().map(|line| line.width()).max().unwrap_or(0);
-        let title_width = progress_title_min_width(count_label.as_deref());
+        let title_width = progress_title_min_width(count_label.as_deref(), agent_count);
         let terminal_width = usize::from(root.width);
         let width_cap = 76.max(terminal_width * 9 / 10).min(terminal_width);
         let baseline_width = 76.min(terminal_width);
@@ -1246,7 +1283,11 @@ impl TuiApp {
             model,
             toggles,
             &mut view,
-            count_label.as_deref(),
+            ProgressDialogTitleSpec {
+                checklist_count: count_label.as_deref(),
+                agent_count,
+                icons: self.icon_mode,
+            },
         );
         self.progress_dialog = Some((id, view));
     }
@@ -1612,11 +1653,18 @@ mod tests {
                 .to_string()
                 .contains("Agents 1")
         );
+        let details = progress.details(IconMode::Ascii, palette);
         assert!(
-            progress
-                .details(IconMode::Ascii, palette)
+            details.iter().all(|line| line.to_string() != "Subagents"),
+            "{:?}",
+            line_texts(&details)
+        );
+        assert!(
+            details
                 .iter()
-                .any(|line| line.to_string() == "Subagents")
+                .any(|line| line.to_string().starts_with("#1")),
+            "{:?}",
+            line_texts(&details)
         );
     }
 
@@ -1741,11 +1789,11 @@ mod tests {
             .iter()
             .map(|line| line.to_string())
             .collect();
-        assert_eq!(lines[0], "Subagents");
-        assert_eq!(lines[1], "  #1 Alpha explore · Batch: 1/2 · Model: model-a");
-        assert_eq!(lines[2], "    Task: inspect the parser");
-        assert_eq!(lines[3], "  #2 Beta review · Batch: 2/2");
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[0], "#1 Alpha explore · Batch: 1/2 · Model: model-a");
+        assert_eq!(lines[1], "  Task: inspect the parser");
+        assert_eq!(lines[2], "#2 Beta review · Batch: 2/2");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.iter().all(|line| line != "Subagents"), "{lines:?}");
         assert!(
             lines
                 .iter()
@@ -1770,10 +1818,9 @@ mod tests {
             .iter()
             .map(|line| line.to_string())
             .collect();
-        assert_eq!(lines[0], "Subagents");
-        assert_eq!(lines[1], "  #1 Solo explore");
-        assert_eq!(lines[2], "    Task: do it");
-        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], "#1 Solo explore");
+        assert_eq!(lines[1], "  Task: do it");
+        assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines.iter().all(|line| !line.contains("Batch:")
             && !line.contains("Model:")
             && !line.contains("Launch:")
@@ -1787,7 +1834,7 @@ mod tests {
             .iter()
             .map(|line| line.to_string())
             .collect();
-        assert_eq!(lines, ["Subagents", "  #1 child worker  running"]);
+        assert_eq!(lines, ["#1 child worker  running"]);
     }
 
     #[test]
@@ -1814,7 +1861,23 @@ mod tests {
         );
         let rect = rect.expect("agents-only anchored dialog");
         let text = buffer_text(&buffer);
-        assert!(text.contains("Subagents"), "{text}");
+        let palette = ThemePalette::default();
+        let title_row = buffer_row_text(&buffer, rect, rect.y);
+        assert!(title_row.starts_with("┌Subagents 2"), "{title_row}");
+        for offset in 1..1 + "Subagents 2".len() as u16 {
+            let cell = &buffer[(rect.x + offset, rect.y)];
+            assert_eq!(cell.fg, palette.text, "title {offset}");
+            assert!(
+                !cell.modifier.contains(Modifier::BOLD),
+                "title bold {offset}"
+            );
+        }
+        for y in rect.y + 1..rect.bottom() - 1 {
+            let row = buffer_row_text(&buffer, rect, y);
+            assert!(!row.contains("Subagents"), "body row {y}: {row}");
+        }
+        let first_body = buffer_row_text(&buffer, rect, rect.y + 1);
+        assert!(first_body.starts_with("│ #1 Alpha"), "{first_body}");
         assert!(text.contains("Batch: 1/2"), "{text}");
         // Collapsed by default: a one-line preview with a header toggle,
         // not the full forty-word task.
@@ -2309,7 +2372,7 @@ mod tests {
             IconMode::Unicode,
             &mut scroll,
         );
-        assert_eq!(rect, Some(Rect::new(20, 5, 31, 3)));
+        assert_eq!(rect, Some(Rect::new(22, 5, 26, 3)));
         assert!(
             buffer_text(&buffer).contains("界"),
             "{}",
@@ -2870,12 +2933,20 @@ mod tests {
                 IconMode::Unicode,
                 &mut scroll,
             );
+            let (narrow_rect, narrow) = anchored_render(
+                &progress,
+                Rect::new(0, 0, 12, 8),
+                Rect::new(3, 3, 6, 2),
+                IconMode::Unicode,
+                &mut scroll,
+            );
             [
                 capture(cold_rect, &cold),
                 capture(warm_rect, &warm),
                 capture(resized_rect, &resized),
                 capture(live_rect, &live),
                 capture(fallback_rect, &fallback),
+                capture(narrow_rect, &narrow),
             ]
         };
         let titles: Vec<&str> = frames.iter().map(|(title, _)| title.as_str()).collect();
@@ -2886,18 +2957,18 @@ mod tests {
         assert!(titles[1].contains("Checklist 0/30"), "{}", titles[1]);
         assert!(titles[2].contains("Checklist 0/30"), "{}", titles[2]);
         assert!(titles[3].contains("Checklist 1/30"), "{}", titles[3]);
-        assert!(
-            !titles[4].contains("Checklist"),
-            "narrow title omits count: {}",
-            titles[4]
-        );
+        assert!(titles[4].contains("Checklist 1/30"), "{}", titles[4]);
+        assert!(!titles[4].contains("Agent Progress"), "{}", titles[4]);
+        assert!(titles[5].contains("1/30"), "{}", titles[5]);
+        assert!(!titles[5].contains("Checklist"), "{}", titles[5]);
+        assert!(!titles[5].contains("Agent Progress"), "{}", titles[5]);
         assert!(texts[0].contains("Item 00"), "{}", texts[0]);
         assert!(texts[1].contains("Item 10"), "{}", texts[1]);
         assert!(texts[2].contains("Item 10"), "{}", texts[2]);
         assert!(texts[3].contains("Item 00"), "{}", texts[3]);
         assert!(!texts[3].contains("42,000"), "{}", texts[3]);
         assert!(!texts[3].contains("Context window"), "{}", texts[3]);
-        assert!(texts[4].contains("Agent Progress"), "{}", texts[4]);
+        assert!(texts[4].contains("Item 00"), "{}", texts[4]);
     }
 
     fn single_agent_progress(id: &str, name: &str, role: &str, task: Option<&str>) -> Progress {
@@ -2933,35 +3004,36 @@ mod tests {
 
         let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
         let texts = line_texts(&lines);
-        assert_eq!(texts[0], "Subagents", "{texts:?}");
-        assert!(texts[1].ends_with("[ Show more ]"), "{texts:?}");
-        assert_eq!(display_width(&texts[1]), 40, "{texts:?}");
-        assert!(texts[2].starts_with("    Task: alpha"), "{texts:?}");
-        assert!(texts[2].ends_with('…'), "{texts:?}");
-        assert!(display_width(&texts[2]) <= 40, "{texts:?}");
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[0].starts_with("#1 Alpha explore"), "{texts:?}");
+        assert!(texts[0].ends_with("[ Show more ]"), "{texts:?}");
+        assert_eq!(display_width(&texts[0]), 40, "{texts:?}");
+        assert!(texts[1].starts_with("  Task: alpha"), "{texts:?}");
+        assert!(texts[1].ends_with('…'), "{texts:?}");
+        assert!(display_width(&texts[1]) <= 40, "{texts:?}");
         assert!(!texts.join("\n").contains("hidden-tail-word"), "{texts:?}");
         assert_eq!(toggles.len(), 1, "{texts:?}");
         assert_eq!(toggles[0].agent_id, agent_id);
-        assert_eq!(toggles[0].row, 1);
+        assert_eq!(toggles[0].row, 0);
         assert_eq!(toggles[0].col, 27);
         assert_eq!(toggles[0].width, 13);
 
         expanded.insert(agent_id.clone());
         let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
         let texts = line_texts(&lines);
-        assert!(texts[1].ends_with("[ Show less ]"), "{texts:?}");
-        assert_eq!(texts[2], format!("    Task: {task}"), "{texts:?}");
+        assert!(texts[0].ends_with("[ Show less ]"), "{texts:?}");
+        assert_eq!(texts[1], format!("  Task: {task}"), "{texts:?}");
         assert_eq!(toggles.len(), 1, "{texts:?}");
         // Button uses the accent control styling.
-        let button_span = lines[1].spans.last().expect("button span");
+        let button_span = lines[0].spans.last().expect("button span");
         assert_eq!(button_span.content, "[ Show less ]");
         assert_eq!(button_span.style.fg, Some(ThemePalette::default().accent));
 
         expanded.remove(&agent_id);
         let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
         let texts = line_texts(&lines);
-        assert!(texts[1].ends_with("[ Show more ]"), "{texts:?}");
-        assert!(texts[2].ends_with('…'), "{texts:?}");
+        assert!(texts[0].ends_with("[ Show more ]"), "{texts:?}");
+        assert!(texts[1].ends_with('…'), "{texts:?}");
         assert!(!texts.join("\n").contains("hidden-tail-word"), "{texts:?}");
         assert_eq!(toggles.len(), 1, "{texts:?}");
     }
@@ -2970,27 +3042,20 @@ mod tests {
     fn short_and_missing_tasks_have_no_collapsed_button_but_expandable_short_shows_less() {
         let mut expanded = BTreeSet::new();
         // Exactly fits the forty-column preview line.
-        let progress = single_agent_progress("call", "Alpha", "explore", Some(&"x".repeat(30)));
+        let progress = single_agent_progress("call", "Alpha", "explore", Some(&"x".repeat(32)));
         let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
         let texts = line_texts(&lines);
-        assert_eq!(texts[1], "  #1 Alpha explore · Model: model-x", "{texts:?}");
-        assert_eq!(
-            texts[2],
-            format!("    Task: {}", "x".repeat(30)),
-            "{texts:?}"
-        );
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert_eq!(texts[0], "#1 Alpha explore · Model: model-x", "{texts:?}");
+        assert_eq!(texts[1], format!("  Task: {}", "x".repeat(32)), "{texts:?}");
         assert!(toggles.is_empty(), "{texts:?}");
 
         // An explicitly expanded short task keeps Show less.
         expanded.insert(progress.agents[0].id().to_owned());
         let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
         let texts = line_texts(&lines);
-        assert!(texts[1].ends_with("[ Show less ]"), "{texts:?}");
-        assert_eq!(
-            texts[2],
-            format!("    Task: {}", "x".repeat(30)),
-            "{texts:?}"
-        );
+        assert!(texts[0].ends_with("[ Show less ]"), "{texts:?}");
+        assert_eq!(texts[1], format!("  Task: {}", "x".repeat(32)), "{texts:?}");
         assert_eq!(toggles.len(), 1, "{texts:?}");
 
         // No task text: no task row and no control, even if marked.
@@ -3001,7 +3066,7 @@ mod tests {
             expanded.insert(progress.agents[0].id().to_owned());
             let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
             let texts = line_texts(&lines);
-            assert_eq!(texts[1], "  #1 Alpha explore · Model: model-x", "{texts:?}");
+            assert_eq!(texts[0], "#1 Alpha explore · Model: model-x", "{texts:?}");
             assert!(
                 texts.iter().all(|line| !line.contains("Task:")),
                 "{texts:?}"
@@ -3025,58 +3090,56 @@ mod tests {
         progress.apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
         let (lines, toggles) = visible(&progress, IconMode::Unicode, &BTreeSet::new(), 64);
         let texts = line_texts(&lines);
-        assert_eq!(texts.len(), 5, "{texts:?}");
-        assert_eq!(texts[0], "Subagents");
+        assert_eq!(texts.len(), 4, "{texts:?}");
         assert!(
-            texts[1].starts_with("  #1 Alpha explore · Batch: 1/2 · Model: model-a"),
+            texts[0].starts_with("#1 Alpha explore · Batch: 1/2 · Model: model-a"),
             "{texts:?}"
         );
-        assert!(texts[1].ends_with("[ Show more ]"), "{texts:?}");
-        assert_eq!(display_width(&texts[1]), 64, "{texts:?}");
-        assert!(texts[2].starts_with("    Task: inspect"), "{texts:?}");
-        assert!(texts[2].ends_with('…'), "{texts:?}");
-        assert_eq!(texts[3], "  #2 Beta review · Batch: 2/2");
-        assert_eq!(texts[4], "    Task: short task");
+        assert!(texts[0].ends_with("[ Show more ]"), "{texts:?}");
+        assert_eq!(display_width(&texts[0]), 64, "{texts:?}");
+        assert!(texts[1].starts_with("  Task: inspect"), "{texts:?}");
+        assert!(texts[1].ends_with('…'), "{texts:?}");
+        assert_eq!(texts[2], "#2 Beta review · Batch: 2/2");
+        assert_eq!(texts[3], "  Task: short task");
         assert_eq!(toggles.len(), 1, "{texts:?}");
         assert_eq!(toggles[0].agent_id, "call/0");
-        for (line, value) in [(&lines[1], "1/2"), (&lines[3], "2/2")] {
+        for (line, value) in [(&lines[0], "1/2"), (&lines[2], "2/2")] {
             assert_eq!(span_with(line, " · Batch: ").style, palette.muted_style());
             assert_eq!(span_with(line, value).style, palette.text_style());
         }
         assert_eq!(
-            span_with(&lines[1], " · Model: ").style,
+            span_with(&lines[0], " · Model: ").style,
             palette.muted_style()
         );
-        assert_eq!(span_with(&lines[1], "model-a").style, palette.text_style());
+        assert_eq!(span_with(&lines[0], "model-a").style, palette.text_style());
         // Task label/value styling matches the full-detail rows.
-        assert_eq!(lines[2].spans[0].style.fg, Some(palette.muted));
-        assert_eq!(lines[2].spans[1].style.fg, Some(palette.text));
+        assert_eq!(lines[1].spans[0].style.fg, Some(palette.muted));
+        assert_eq!(lines[1].spans[1].style.fg, Some(palette.text));
 
         let mut expanded = BTreeSet::new();
         expanded.insert("call/0".to_owned());
         let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 64);
         let texts = line_texts(&lines);
-        assert_eq!(texts.len(), 5, "{texts:?}");
-        assert_eq!(texts[0], "Subagents");
+        assert_eq!(texts.len(), 4, "{texts:?}");
         assert!(
-            texts[1].starts_with("  #1 Alpha explore · Batch: 1/2 · Model: model-a"),
+            texts[0].starts_with("#1 Alpha explore · Batch: 1/2 · Model: model-a"),
             "{texts:?}"
         );
-        assert!(texts[1].ends_with("[ Show less ]"), "{texts:?}");
-        assert_eq!(display_width(&texts[1]), 64, "{texts:?}");
-        assert_eq!(texts[2], format!("    Task: {long_task}"));
-        assert_eq!(texts[3], "  #2 Beta review · Batch: 2/2");
-        assert_eq!(texts[4], "    Task: short task");
+        assert!(texts[0].ends_with("[ Show less ]"), "{texts:?}");
+        assert_eq!(display_width(&texts[0]), 64, "{texts:?}");
+        assert_eq!(texts[1], format!("  Task: {long_task}"));
+        assert_eq!(texts[2], "#2 Beta review · Batch: 2/2");
+        assert_eq!(texts[3], "  Task: short task");
         assert_eq!(toggles.len(), 1, "{texts:?}");
-        for (line, value) in [(&lines[1], "1/2"), (&lines[3], "2/2")] {
+        for (line, value) in [(&lines[0], "1/2"), (&lines[2], "2/2")] {
             assert_eq!(span_with(line, " · Batch: ").style, palette.muted_style());
             assert_eq!(span_with(line, value).style, palette.text_style());
         }
         assert_eq!(
-            span_with(&lines[1], " · Model: ").style,
+            span_with(&lines[0], " · Model: ").style,
             palette.muted_style()
         );
-        assert_eq!(span_with(&lines[1], "model-a").style, palette.text_style());
+        assert_eq!(span_with(&lines[0], "model-a").style, palette.text_style());
     }
 
     #[test]
@@ -3085,6 +3148,7 @@ mod tests {
         // Only reduced spacing lets the full button fit.
         let (line, button) = build_agent_header(
             1,
+            "  ",
             "Alpha",
             "explore",
             None,
@@ -3104,6 +3168,7 @@ mod tests {
         // Role is sacrificed first, then the name; number and status stay.
         let (line, button) = build_agent_header(
             1,
+            "  ",
             "a-very-long-subagent-name",
             "a-very-long-role-value",
             None,
@@ -3130,6 +3195,7 @@ mod tests {
         // long status the name/role give way but the status stays whole.
         let (line, button) = build_agent_header(
             1,
+            "  ",
             "a-very-long-subagent-name",
             "a-very-long-role-value",
             None,
@@ -3151,6 +3217,7 @@ mod tests {
         // an unclipped compact button at the right edge.
         let (line, button) = build_agent_header(
             12,
+            "  ",
             "a-very-long-subagent-name",
             "a-very-long-role-value",
             None,
@@ -3171,6 +3238,7 @@ mod tests {
         // Expanded uses the matching compact label.
         let (line, button) = build_agent_header(
             12,
+            "  ",
             "a-very-long-subagent-name",
             "a-very-long-role-value",
             None,
@@ -3188,6 +3256,7 @@ mod tests {
         // fit, the button is omitted rather than clipped.
         let (line, button) = build_agent_header(
             12,
+            "  ",
             "Alpha",
             "explore",
             None,
@@ -3209,6 +3278,7 @@ mod tests {
         let palette = ThemePalette::default();
         let (line, button) = build_agent_header(
             1,
+            "  ",
             &"界".repeat(20),
             &"界".repeat(10),
             None,
@@ -3228,6 +3298,7 @@ mod tests {
 
         let (line, button) = build_agent_header(
             1,
+            "  ",
             "Alpha",
             "verylongrolevalue",
             None,
@@ -3253,6 +3324,7 @@ mod tests {
             for avail in 1..80 {
                 let (line, button) = build_agent_header(
                     1,
+                    "  ",
                     "a-very-long-subagent-name",
                     "a-very-long-role-value",
                     None,
@@ -3281,6 +3353,72 @@ mod tests {
                         assert!(!text.contains("[ Show more ]"), "{text:?}");
                         assert!(!text.contains("[ More ]"), "{text:?}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn build_agent_header_flush_and_indented_prefixes_across_widths() {
+        let palette = ThemePalette::default();
+        for (indent, prefix) in [("  ", "  #1"), ("", "#1")] {
+            let (line, button) = build_agent_header(
+                1,
+                indent,
+                "Alpha",
+                "explore",
+                None,
+                None,
+                "running",
+                false,
+                80,
+                IconMode::Unicode,
+                palette,
+            );
+            let text = line.to_string();
+            assert!(text.starts_with(prefix), "{indent:?} {text:?}");
+            assert!(text.ends_with("[ Show more ]"), "{indent:?} {text:?}");
+            assert_eq!(display_width(&text), 80, "{indent:?} {text:?}");
+            assert_eq!(button, Some((67, 13)), "{indent:?} {text:?}");
+
+            let (line, button) = build_agent_header(
+                1,
+                indent,
+                "Alpha",
+                "explore",
+                None,
+                None,
+                "running",
+                false,
+                10,
+                IconMode::Unicode,
+                palette,
+            );
+            assert_eq!(button, None, "{indent:?}");
+            let text = line.to_string();
+            assert!(text.starts_with(prefix), "{indent:?} {text:?}");
+            assert_eq!(line.spans[0].content, prefix, "{indent:?}");
+
+            for avail in 1..=80 {
+                let (line, button) = build_agent_header(
+                    1,
+                    indent,
+                    "a-very-long-subagent-name",
+                    "a-very-long-role-value",
+                    Some("1/2"),
+                    Some("model-long-name"),
+                    "a-very-long-status-value",
+                    false,
+                    avail,
+                    IconMode::Unicode,
+                    palette,
+                );
+                let text = line.to_string();
+                assert!(text.starts_with(prefix), "{indent:?} {avail} {text:?}");
+                assert_eq!(line.spans[0].content, prefix, "{indent:?} {avail}");
+                if let Some((col, width)) = button {
+                    assert_eq!(display_width(&text), avail, "{indent:?} {avail} {text:?}");
+                    assert_eq!(col + width, avail, "{indent:?} {avail} {text:?}");
                 }
             }
         }
@@ -3417,198 +3555,184 @@ mod tests {
             ThemePalette::light(),
             ThemePalette::high_contrast(),
         ] {
-            let progress = sample_progress();
-            let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-            let mut rendered = None;
-            let mut scroll = ProgressViewState::default();
-            term.draw(|frame| {
-                rendered = progress.render_anchored_progress_dialog(
-                    frame,
-                    Rect::new(0, 0, 80, 24),
-                    Rect::new(30, 2, 10, 1),
-                    IconMode::Unicode,
-                    palette,
-                    &mut scroll,
-                );
-            })
-            .unwrap();
-            let rect = rendered.expect("anchored dialog");
-            let buffer = term.backend().buffer().clone();
-            let title_cells: Vec<String> = (rect.x..rect.x.saturating_add(rect.width))
-                .map(|x| buffer[(x, rect.y)].symbol().to_owned())
-                .collect();
-            let start = title_cells
-                .windows(AGENT_PROGRESS_TITLE.len())
-                .position(|window| window.join("") == AGENT_PROGRESS_TITLE)
-                .unwrap_or_else(|| panic!("title row {title_cells:?} {palette:?}"));
-            for offset in start..start + AGENT_PROGRESS_TITLE.len() {
-                let x = rect.x.saturating_add(offset as u16);
-                let cell = &buffer[(x, rect.y)];
-                assert_eq!(cell.fg, palette.text, "title {x} {palette:?}");
-                assert!(
-                    !cell.modifier.contains(Modifier::BOLD),
-                    "title bold {x} {palette:?}"
-                );
-            }
-            let right_label = progress_checklist_title("1/4");
-            let right_width = display_width(&right_label) as u16;
-            let right_start = rect.x + rect.width - 1 - right_width;
-            assert_eq!(
-                buffer[(rect.x + rect.width - 1, rect.y)].symbol(),
-                "┐",
-                "top-right corner {palette:?}"
-            );
-            for offset in 0..right_width {
-                let x = right_start + offset;
-                let cell = &buffer[(x, rect.y)];
-                assert_eq!(cell.fg, palette.accent, "count {x} {palette:?}");
-                assert!(
-                    !cell.modifier.contains(Modifier::BOLD),
-                    "count bold {x} {palette:?}"
-                );
-            }
-            let right_text: String = (right_start..right_start + right_width)
-                .map(|x| buffer[(x, rect.y)].symbol())
-                .collect();
-            assert_eq!(right_text, right_label, "{palette:?}");
-            let gap_start = rect.x + 1 + AGENT_PROGRESS_TITLE.len() as u16;
-            assert!(
-                right_start >= gap_start + 2,
-                "at least two border dashes {palette:?}: {right_start} {gap_start}"
-            );
-            for x in gap_start..right_start {
-                let cell = &buffer[(x, rect.y)];
-                assert_eq!(cell.symbol(), "─", "border dash {x} {palette:?}");
-                assert_eq!(cell.fg, palette.border, "border dash {x} {palette:?}");
-            }
-            for (x, y) in [
-                (rect.x, rect.y),
-                (rect.x + rect.width - 1, rect.y),
-                (rect.x, rect.y + 1),
-                (rect.x, rect.bottom() - 1),
+            let sample = sample_progress();
+            let mut checklist_only = sample_progress();
+            checklist_only.agents.clear();
+            let mut subagents_only = sample_progress();
+            subagents_only.entries.clear();
+            let notice_only = Progress {
+                notice: Some("Provider notice".to_owned()),
+                ..Default::default()
+            };
+            for (progress, expected_title) in [
+                (sample, "Checklist 1/4 · Subagents 2"),
+                (checklist_only, "Checklist 1/4"),
+                (subagents_only, "Subagents 2"),
+                (notice_only, "Agent Progress"),
             ] {
+                let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+                let mut rendered = None;
+                let mut scroll = ProgressViewState::default();
+                term.draw(|frame| {
+                    rendered = progress.render_anchored_progress_dialog(
+                        frame,
+                        Rect::new(0, 0, 80, 24),
+                        Rect::new(30, 2, 10, 1),
+                        IconMode::Unicode,
+                        palette,
+                        &mut scroll,
+                    );
+                })
+                .unwrap();
+                let rect = rendered.expect("anchored dialog");
+                let buffer = term.backend().buffer().clone();
+                let row: Vec<String> = (rect.x..rect.x.saturating_add(rect.width))
+                    .map(|x| buffer[(x, rect.y)].symbol().to_owned())
+                    .collect();
+                assert_eq!(row[0], "┌", "{palette:?} {expected_title}");
+                assert_eq!(row[row.len() - 1], "┐", "{palette:?} {expected_title}");
+                let title_width = display_width(expected_title);
                 assert_eq!(
-                    buffer[(x, y)].fg,
-                    palette.border,
-                    "border ({x},{y}) {palette:?}"
+                    row[1..1 + title_width].concat(),
+                    expected_title,
+                    "{palette:?} title row {row:?}"
                 );
+                for offset in 1..1 + title_width {
+                    let x = rect.x.saturating_add(offset as u16);
+                    let cell = &buffer[(x, rect.y)];
+                    assert_eq!(cell.fg, palette.text, "title {x} {palette:?}");
+                    assert!(
+                        !cell.modifier.contains(Modifier::BOLD),
+                        "title bold {x} {palette:?}"
+                    );
+                }
+                for offset in 1 + title_width..row.len() - 1 {
+                    let x = rect.x.saturating_add(offset as u16);
+                    let cell = &buffer[(x, rect.y)];
+                    assert_eq!(
+                        cell.symbol(),
+                        "─",
+                        "border dash {x} {palette:?} {expected_title}"
+                    );
+                    assert_eq!(cell.fg, palette.border, "border dash color {x} {palette:?}");
+                }
+                for (x, y) in [
+                    (rect.x, rect.y),
+                    (rect.x + rect.width - 1, rect.y),
+                    (rect.x, rect.y + 1),
+                    (rect.x, rect.bottom() - 1),
+                ] {
+                    assert_eq!(
+                        buffer[(x, y)].fg,
+                        palette.border,
+                        "border ({x},{y}) {palette:?}"
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn agent_progress_title_right_fallback_never_overlaps_across_widths() {
+    fn agent_progress_dialog_title_ladder_and_corners_across_widths() {
         let palette = ThemePalette::default();
-        let left_width = display_width(AGENT_PROGRESS_TITLE);
-        for count in ["1/4", "12/34"] {
-            let full = progress_checklist_title(count);
-            let full_width = display_width(&full);
-            let count_width = display_width(count);
-            for width in 5..=45u16 {
-                let mut term = Terminal::new(TestBackend::new(width, 4)).unwrap();
-                term.draw(|frame| {
-                    let mut view = ProgressViewState::default();
-                    render_progress_popup(
-                        frame,
-                        Rect::new(0, 0, width, 4),
-                        palette,
-                        ProgressRows {
-                            lines: Vec::new(),
-                            starts: Vec::new(),
-                        },
-                        Vec::new(),
-                        &mut view,
-                        Some(count),
+        let cases: [(Option<&str>, usize); 6] = [
+            (Some("1/4"), 2),
+            (Some("12/345"), 12),
+            (Some("1/4"), 0),
+            (Some("12/345"), 0),
+            (None, 2),
+            (None, 0),
+        ];
+        for icons in [IconMode::Unicode, IconMode::Ascii] {
+            for (checklist, agents) in cases {
+                for width in 5..=45u16 {
+                    let inner = usize::from(width.saturating_sub(2));
+                    let ladder: Vec<String> = match (checklist, agents) {
+                        (Some(count), n) if n > 0 => vec![
+                            format!("Checklist {count} · Subagents {n}"),
+                            format!("Checklist {count} · Agents {n}"),
+                            format!("{count} · Agents {n}"),
+                            count.to_owned(),
+                            ellipsis_truncate(count, inner, icons),
+                        ],
+                        (Some(count), _) => vec![
+                            format!("Checklist {count}"),
+                            count.to_owned(),
+                            ellipsis_truncate(count, inner, icons),
+                        ],
+                        (None, n) if n > 0 => vec![
+                            format!("Subagents {n}"),
+                            format!("Agents {n}"),
+                            ellipsis_truncate(&format!("Agents {n}"), inner, icons),
+                        ],
+                        (None, _) => vec![
+                            AGENT_PROGRESS_TITLE.to_owned(),
+                            ellipsis_truncate(AGENT_PROGRESS_TITLE, inner, icons),
+                        ],
+                    };
+                    let expected = ladder
+                        .iter()
+                        .find(|candidate| display_width(candidate) <= inner)
+                        .cloned()
+                        .unwrap_or_else(|| panic!("no candidate at width {width}"));
+                    assert_eq!(
+                        progress_dialog_title(checklist, agents, width, icons),
+                        expected,
+                        "width {width} checklist {checklist:?} agents {agents} {icons:?}"
                     );
-                })
-                .unwrap();
-                let buffer = term.backend().buffer().clone();
-                let row: Vec<String> = (0..width)
-                    .map(|x| buffer[(x, 0)].symbol().to_owned())
-                    .collect();
-                let inner = usize::from(width.saturating_sub(2));
-                let expected = if inner >= left_width + AGENT_PROGRESS_TITLE_MIN_GAP + full_width {
-                    Some(full.clone())
-                } else if inner >= left_width + AGENT_PROGRESS_TITLE_MIN_GAP + count_width {
-                    Some(count.to_owned())
-                } else {
-                    None
-                };
-                assert_eq!(
-                    progress_right_title(Some(count), width),
-                    expected,
-                    "width {width} count {count}"
-                );
-                assert_eq!(row[0], "┌", "width {width} count {count}");
-                assert_eq!(
-                    row[usize::from(width - 1)],
-                    "┐",
-                    "width {width} count {count}"
-                );
-                let visible_left = inner.min(left_width);
-                assert_eq!(
-                    row[1..1 + visible_left].concat(),
-                    &AGENT_PROGRESS_TITLE[..visible_left],
-                    "left title width {width} count {count}"
-                );
-                for x in 1..1 + visible_left {
-                    let cell = &buffer[(x as u16, 0)];
-                    assert_eq!(cell.fg, palette.text, "left title {x} width {width}");
                     assert!(
-                        !cell.modifier.contains(Modifier::BOLD),
-                        "left title bold {x} width {width}"
+                        display_width(&expected) <= inner,
+                        "expected overflows width {width}: {expected:?}"
                     );
-                }
-                match &expected {
-                    Some(label) => {
-                        let label_width = display_width(label);
-                        let start = usize::from(width) - 1 - label_width;
-                        assert_eq!(
-                            row[start..start + label_width].concat(),
-                            *label,
-                            "width {width} count {count}"
+
+                    let mut term = Terminal::new(TestBackend::new(width, 4)).unwrap();
+                    term.draw(|frame| {
+                        let mut view = ProgressViewState::default();
+                        render_progress_popup(
+                            frame,
+                            Rect::new(0, 0, width, 4),
+                            palette,
+                            ProgressRows {
+                                lines: Vec::new(),
+                                starts: Vec::new(),
+                            },
+                            Vec::new(),
+                            &mut view,
+                            ProgressDialogTitleSpec {
+                                checklist_count: checklist,
+                                agent_count: agents,
+                                icons,
+                            },
                         );
+                    })
+                    .unwrap();
+                    let buffer = term.backend().buffer().clone();
+                    let row: Vec<String> = (0..width)
+                        .map(|x| buffer[(x, 0)].symbol().to_owned())
+                        .collect();
+                    assert_eq!(row[0], "┌", "width {width} {icons:?}");
+                    assert_eq!(row[usize::from(width - 1)], "┐", "width {width} {icons:?}");
+                    let title_width = display_width(&expected);
+                    assert_eq!(
+                        row[1..1 + title_width].concat(),
+                        expected,
+                        "width {width} {checklist:?} {agents} {icons:?}"
+                    );
+                    for x in 1..1 + title_width {
+                        let cell = &buffer[(x as u16, 0)];
+                        assert_eq!(cell.fg, palette.text, "title {x} width {width} {icons:?}");
                         assert!(
-                            start >= 1 + left_width + AGENT_PROGRESS_TITLE_MIN_GAP,
-                            "gap width {width} count {count}: start {start}"
+                            !cell.modifier.contains(Modifier::BOLD),
+                            "title bold {x} width {width} {icons:?}"
                         );
-                        for x in 1 + left_width..start {
-                            let cell = &buffer[(x as u16, 0)];
-                            assert_eq!(
-                                cell.symbol(),
-                                "─",
-                                "gap symbol {x} width {width} count {count}"
-                            );
-                            assert_eq!(
-                                cell.fg, palette.border,
-                                "gap color {x} width {width} count {count}"
-                            );
-                        }
-                        for x in start..start + label_width {
-                            let cell = &buffer[(x as u16, 0)];
-                            assert_eq!(
-                                cell.fg, palette.accent,
-                                "right title {x} width {width} count {count}"
-                            );
-                            assert!(
-                                !cell.modifier.contains(Modifier::BOLD),
-                                "right title bold {x} width {width} count {count}"
-                            );
-                        }
                     }
-                    None => {
-                        let text = row.concat();
-                        assert!(
-                            !text.contains("Checklist") && !text.contains(count),
-                            "omitted right title width {width} count {count}: {text:?}"
+                    for x in 1 + title_width..usize::from(width - 1) {
+                        let cell = &buffer[(x as u16, 0)];
+                        assert_eq!(cell.symbol(), "─", "border width {width} x {x} {icons:?}");
+                        assert_eq!(
+                            cell.fg, palette.border,
+                            "border color width {width} x {x} {icons:?}"
                         );
-                        for symbol in row
-                            .iter()
-                            .take(usize::from(width - 1))
-                            .skip(1 + visible_left)
-                        {
-                            assert_eq!(symbol, "─", "plain border width {width} count {count}");
-                        }
                     }
                 }
             }
@@ -3623,13 +3747,9 @@ mod tests {
         let lines = line_texts(&with_notice.details(IconMode::Unicode, palette));
         assert_eq!(
             lines,
-            [
-                "Provider notice",
-                "",
-                "Subagents",
-                "  #1 Alpha explore · Model: model-x"
-            ]
+            ["Provider notice", "", "#1 Alpha explore · Model: model-x"]
         );
+        assert!(!lines.iter().any(|line| line == "Subagents"), "{lines:?}");
         let (rect, buffer) = anchored_render(
             &with_notice,
             Rect::new(0, 0, 80, 24),
@@ -3639,13 +3759,15 @@ mod tests {
         );
         let rect = rect.expect("popup");
         let title_row = buffer_row_text(&buffer, rect, rect.y);
-        assert!(title_row.contains("Agent Progress"), "{title_row}");
+        assert!(title_row.starts_with("┌Subagents 1"), "{title_row}");
+        assert!(!title_row.contains("Agent Progress"), "{title_row}");
         assert!(!title_row.contains("Checklist"), "{title_row}");
         assert!(!buffer_text(&buffer).contains("Checklist"));
+        assert!(!buffer_text(&buffer).contains("Subagents\n"), "{title_row}");
 
         let agents_only = single_agent_progress("call", "Alpha", "explore", None);
         let lines = line_texts(&agents_only.details(IconMode::Unicode, palette));
-        assert_eq!(lines, ["Subagents", "  #1 Alpha explore · Model: model-x"]);
+        assert_eq!(lines, ["#1 Alpha explore · Model: model-x"]);
         let (rect, buffer) = anchored_render(
             &agents_only,
             Rect::new(0, 0, 80, 24),
@@ -3655,7 +3777,8 @@ mod tests {
         );
         let rect = rect.expect("popup");
         let title_row = buffer_row_text(&buffer, rect, rect.y);
-        assert!(title_row.contains("Agent Progress"), "{title_row}");
+        assert!(title_row.starts_with("┌Subagents 1"), "{title_row}");
+        assert!(!title_row.contains("Agent Progress"), "{title_row}");
         assert!(!title_row.contains("Checklist"), "{title_row}");
     }
 
@@ -3691,10 +3814,10 @@ mod tests {
             let lines = progress.details(IconMode::Unicode, palette);
             let texts = line_texts(&lines);
             assert_eq!(
-                texts[1], "  #1 Alpha explore · Model: model-x",
+                texts[0], "#1 Alpha explore · Model: model-x",
                 "{omitted} {texts:?}"
             );
-            assert!(!texts[1].ends_with(' '), "{omitted} {texts:?}");
+            assert!(!texts[0].ends_with(' '), "{omitted} {texts:?}");
         }
         for visible in ["running", "completed", "failed", "launch failed", "pending"] {
             let mut progress = single_agent_progress("call", "Alpha", "explore", Some("task"));
@@ -3702,11 +3825,11 @@ mod tests {
             let lines = progress.details(IconMode::Unicode, palette);
             let texts = line_texts(&lines);
             assert_eq!(
-                texts[1],
-                format!("  #1 Alpha explore · Model: model-x  {visible}"),
+                texts[0],
+                format!("#1 Alpha explore · Model: model-x  {visible}"),
                 "{visible} {texts:?}"
             );
-            let status_span = lines[1]
+            let status_span = lines[0]
                 .spans
                 .iter()
                 .find(|span| span.content == visible)
@@ -3717,6 +3840,7 @@ mod tests {
         // Direct header builder also filters launch phases.
         let (line, _) = build_agent_header(
             1,
+            "  ",
             "Alpha",
             "explore",
             None,
@@ -3749,6 +3873,7 @@ mod tests {
             // Normal wide header.
             let (line, button) = build_agent_header(
                 1,
+                "  ",
                 "Alpha",
                 "explore",
                 None,
@@ -3775,6 +3900,7 @@ mod tests {
             // Ellipsized name/role keep their per-token styles.
             let (line, button) = build_agent_header(
                 1,
+                "  ",
                 "a-very-long-subagent-name",
                 "a-very-long-role-value",
                 None,
@@ -3800,6 +3926,7 @@ mod tests {
             // Ellipsized role (short name) keeps muted style.
             let (line, button) = build_agent_header(
                 1,
+                "  ",
                 "Alpha",
                 "a-very-long-role-value",
                 None,
@@ -3827,6 +3954,7 @@ mod tests {
             // Ellipsized status keeps text style.
             let (line, button) = build_agent_header(
                 12,
+                "  ",
                 "a-very-long-subagent-name",
                 "a-very-long-role-value",
                 None,
@@ -3851,6 +3979,7 @@ mod tests {
         // Empty role: no role span, no stray separator beyond status gap.
         let (line, _) = build_agent_header(
             1,
+            "  ",
             "Alpha",
             "",
             None,
@@ -3869,6 +3998,7 @@ mod tests {
         // Empty name: no warning-styled span.
         let (line, _) = build_agent_header(
             1,
+            "  ",
             "",
             "explore",
             None,
@@ -3890,6 +4020,7 @@ mod tests {
         // No-button fallback keeps styled header.
         let (line, button) = build_agent_header(
             12,
+            "  ",
             "Alpha",
             "explore",
             None,
@@ -3917,11 +4048,7 @@ mod tests {
         let texts = line_texts(&single.details(IconMode::Unicode, palette));
         assert_eq!(
             texts,
-            [
-                "Subagents",
-                "  #1 Alpha explore · Model: model-x",
-                "    Task: do it"
-            ]
+            ["#1 Alpha explore · Model: model-x", "  Task: do it"]
         );
         assert!(texts.iter().all(|line| !line.contains("Launch:")));
         // Batch: inline Batch only, no Launch suffix.
@@ -3935,17 +4062,17 @@ mod tests {
         });
         batch_progress.apply(crate::agent_progress::acp_tool("call", &batch2, false).unwrap());
         let texts = line_texts(&batch_progress.details(IconMode::Unicode, palette));
-        assert_eq!(texts[0], "Subagents");
-        assert_eq!(texts[1], "  #1 Alpha explore · Batch: 1/2", "{texts:?}");
-        assert_eq!(texts[2], "    Task: inspect", "{texts:?}");
-        assert_eq!(texts[3], "  #2 Beta review · Batch: 2/2", "{texts:?}");
-        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert_eq!(texts[0], "#1 Alpha explore · Batch: 1/2", "{texts:?}");
+        assert_eq!(texts[1], "  Task: inspect", "{texts:?}");
+        assert_eq!(texts[2], "#2 Beta review · Batch: 2/2", "{texts:?}");
+        assert_eq!(texts.len(), 3, "{texts:?}");
         assert!(
-            texts.iter().all(|line| !line.starts_with("    Batch:")
-                && !line.starts_with("    Model:")
+            texts.iter().all(|line| !line.starts_with("  Batch:")
+                && !line.starts_with("  Model:")
                 && !line.contains("Launch:")),
             "{texts:?}"
         );
+        assert!(texts.iter().all(|line| line != "Subagents"), "{texts:?}");
         assert_eq!(
             batch_progress.agents[0].launch_title.as_deref(),
             Some("Run invoke_subagent")
@@ -3963,7 +4090,7 @@ mod tests {
         assert_eq!(fallback.agents[0].name, "Run invoke_subagent");
         assert_eq!(fallback.agents[0].status, "launched");
         let texts = line_texts(&fallback.details(IconMode::Unicode, palette));
-        assert_eq!(texts[1], "  #1 Run invoke_subagent explore", "{texts:?}");
+        assert_eq!(texts[0], "#1 Run invoke_subagent explore", "{texts:?}");
         assert!(
             texts.iter().all(|line| !line.contains("Launch:")),
             "{texts:?}"
@@ -4025,13 +4152,13 @@ mod tests {
             progress.apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
             progress.agents[0].status = "running".into();
             let lines = progress.details(IconMode::Unicode, palette);
-            let header = &lines[1];
+            let header = &lines[0];
             assert_eq!(
                 header.to_string(),
-                "  #1 Alpha explore · Batch: 1/2 · Model: model-a  running",
+                "#1 Alpha explore · Batch: 1/2 · Model: model-a  running",
                 "{palette:?}"
             );
-            assert_eq!(span_with(header, "  #1").style, palette.muted_style());
+            assert_eq!(span_with(header, "#1").style, palette.muted_style());
             let name = span_with(header, "Alpha");
             assert_eq!(name.style, agent_name_style(palette), "{palette:?}");
             assert!(name.style.add_modifier.contains(Modifier::BOLD));
@@ -4042,14 +4169,16 @@ mod tests {
             assert_eq!(span_with(header, "model-a").style, palette.text_style());
             assert_eq!(span_with(header, "running").style, palette.text_style());
             assert_eq!(
-                lines[3].to_string(),
-                "  #2 Beta review · Batch: 2/2",
+                lines[2].to_string(),
+                "#2 Beta review · Batch: 2/2",
                 "{palette:?}"
             );
+            assert_eq!(lines[1].to_string(), "  Task: task", "{palette:?}");
+            assert_eq!(lines[3].to_string(), "  Task: short", "{palette:?}");
             assert!(
                 lines.iter().all(|line| {
                     let text = line.to_string();
-                    !text.starts_with("    Batch:") && !text.starts_with("    Model:")
+                    !text.starts_with("  Batch:") && !text.starts_with("  Model:")
                 }),
                 "{palette:?} {lines:?}"
             );
@@ -4064,9 +4193,9 @@ mod tests {
             clean.agents[0].model = Some("  model-trimmed  ".into());
             clean.agents[0].status = String::new();
             let lines = clean.details(IconMode::Unicode, palette);
-            let text = lines[1].to_string();
+            let text = lines[0].to_string();
             assert_eq!(
-                text, "  #1 · Batch: 1/2 · Model: model-trimmed",
+                text, "#1 · Batch: 1/2 · Model: model-trimmed",
                 "{palette:?}"
             );
             assert!(!text.trim_start().contains("  "), "{palette:?} {text:?}");
@@ -4074,8 +4203,8 @@ mod tests {
             clean.agents[0].batch_total = None;
             clean.agents[0].model = Some(" \t ".into());
             let lines = clean.details(IconMode::Unicode, palette);
-            assert_eq!(lines[1].to_string(), "  #1", "{palette:?}");
-            assert!(!lines[1].to_string().contains('·'), "{palette:?}");
+            assert_eq!(lines[0].to_string(), "#1", "{palette:?}");
+            assert!(!lines[0].to_string().contains('·'), "{palette:?}");
         }
     }
 
@@ -4085,6 +4214,7 @@ mod tests {
         let build = |avail: usize| {
             build_agent_header(
                 1,
+                "  ",
                 "Alpha",
                 "explore",
                 Some("1/2"),
@@ -4229,6 +4359,7 @@ mod tests {
         // ellipsis, so the whole Model segment is omitted cleanly.
         let (line, button) = build_agent_header(
             1,
+            "  ",
             "Alpha",
             "",
             None,
@@ -4247,6 +4378,7 @@ mod tests {
         // Three columns fit one wide character plus the ellipsis.
         let (line, button) = build_agent_header(
             1,
+            "  ",
             "Alpha",
             "",
             None,
@@ -4266,6 +4398,7 @@ mod tests {
         for (avail, expect_model) in [(36, false), (37, false), (38, true)] {
             let (line, button) = build_agent_header(
                 1,
+                "  ",
                 "Alpha",
                 "",
                 None,
@@ -4296,6 +4429,7 @@ mod tests {
             for avail in 1..=90 {
                 let (line, button) = build_agent_header(
                     1,
+                    "  ",
                     "Alpha",
                     "explore",
                     Some("1/2"),
@@ -4375,7 +4509,7 @@ mod tests {
             &mut scroll,
         );
         let rect = rect.expect("wide dialog");
-        assert_eq!(rect.width, 52, "{}", buffer_text(&buffer));
+        assert_eq!(rect.width, 50, "{}", buffer_text(&buffer));
         assert!(scroll.toggles.is_empty());
         let wide_text = buffer_text(&buffer);
         let header_row = wide_text

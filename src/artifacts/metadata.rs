@@ -282,6 +282,13 @@ request_usage_record! {
     incomplete_reasons: Vec<String>,
 }
 
+pub(crate) fn is_exclusive_input_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "opencode" | "opencode-go" | "opencode-go/" | "antigravity" | "agy"
+    )
+}
+
 impl RequestUsageRecord {
     fn validate_cost(&self) -> std::result::Result<(), &'static str> {
         if self.reported_turn_usd.is_some() && self.reported_turn_usd_partial.is_some() {
@@ -306,16 +313,15 @@ impl RequestUsageRecord {
 
     pub fn usage(&self) -> StepUsageMetrics {
         let cache_written = self.cache_writes().unwrap_or_default();
-        // OpenCode reports input excluding cache reads and writes. Normalize
-        // to the inclusive form the Charts token math expects, so cache
-        // tokens are neither double-subtracted nor dropped from totals.
-        let opencode_input = matches!(
-            self.provider
-                .as_deref()
-                .map(|provider| provider.trim().to_ascii_lowercase()),
-            Some(ref id) if matches!(id.as_str(), "opencode" | "opencode-go" | "opencode-go/")
-        );
-        let tokens_read = if opencode_input {
+        // OpenCode and Antigravity report input excluding cache reads and
+        // writes. Normalize to the inclusive form the Charts token math
+        // expects, so cache tokens are neither double-subtracted nor dropped
+        // from totals.
+        let exclusive_input = self
+            .provider
+            .as_deref()
+            .is_some_and(is_exclusive_input_provider);
+        let tokens_read = if exclusive_input {
             self.input_tokens
                 .saturating_add(self.cached_input_tokens)
                 .saturating_add(cache_written)

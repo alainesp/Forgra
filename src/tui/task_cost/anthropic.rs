@@ -5,7 +5,19 @@ use super::catalog::writes_5m_1h;
 
 pub(super) fn rates(id: &str, tier: &str, input: u64) -> Option<TokenRates> {
     let id = id.strip_prefix("claude-").unwrap_or(id).replace('.', "-");
-    let (input_price, read, output) = match id.as_str() {
+    rates_for_normalized(&id, tier, input)
+}
+
+pub(super) fn exact_rates(id: &str, tier: &str, input: u64) -> Option<TokenRates> {
+    let inner = id.strip_prefix("claude-")?;
+    if matches!(inner, "fable" | "mythos" | "opus" | "sonnet" | "haiku") {
+        return None;
+    }
+    rates_for_normalized(inner, tier, input)
+}
+
+fn rates_for_normalized(id: &str, tier: &str, input: u64) -> Option<TokenRates> {
+    let (input_price, read, output) = match id {
         "fable" | "fable-5-2" | "mythos" | "mythos-5-2" => (8., 0.2, 40.),
         "fable-5-1" | "mythos-5-1" => (10., 0.25, 50.),
         "fable-5" | "mythos-5" => (10., 1., 50.),
@@ -27,7 +39,7 @@ pub(super) fn rates(id: &str, tier: &str, input: u64) -> Option<TokenRates> {
         "batch" if id != "mythos-preview" => 0.5,
         "fast"
             if matches!(
-                id.as_str(),
+                id,
                 "opus"
                     | "opus-5-5"
                     | "opus-5-6"

@@ -1909,3 +1909,145 @@ fn confirmed_zero_and_unknown_have_distinct_histogram_entries() {
     assert_eq!(histogram.no_known_cost_count, 1);
     assert_eq!(histogram.buckets[0].count, 1);
 }
+
+#[test]
+fn live_and_saved_antigravity_charts_normalize_exclusive_input_without_double_counting() {
+    use crate::acp::live_usage::{LiveSegment, LiveUsage};
+    use crate::acp::provider::Provider as AcpProvider;
+    for provider in [AcpProvider::Antigravity, AcpProvider::OpenCode] {
+        let snapshot = LiveUsage {
+            provider,
+            prompts: [(
+                1,
+                vec![LiveSegment {
+                    model: Some("gemini-4-neon".into()),
+                    model_id: Some("opencode-go/gpt-6-luna".into()),
+                    input_tokens: Some(80_000),
+                    cached_input_tokens: 20_000,
+                    cache_write_input_tokens: Some(5_000),
+                    output_tokens: Some(10_000),
+                    ..Default::default()
+                }],
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let usage = live_chart_usage(&snapshot);
+        assert_eq!(usage.tokens_read, 105_000);
+        assert_eq!(uncached_read_tokens(usage), 80_000);
+        assert_eq!(display_token_total(usage), 115_000);
+    }
+
+    let (_work, root) = crate::test_support::temp_utf8_dir();
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let legacy_usage = StepUsageMetrics {
+        tokens_read: 80_000,
+        tokens_cached: 20_000,
+        tokens_written: 10_000,
+        ..Default::default()
+    };
+    let legacy_agg_only = step(
+        "plan",
+        HarnessKind::Antigravity,
+        "gemini-4-neon",
+        legacy_usage,
+        100,
+    );
+    let mut legacy_with_req = legacy_agg_only.clone();
+    legacy_with_req.request_usage = vec![RequestUsageRecord {
+        provider: Some("antigravity".into()),
+        model: Some("gemini-4-neon".into()),
+        input_tokens: 80_000,
+        cached_input_tokens: 20_000,
+        cache_write_input_tokens: Some(0),
+        output_tokens: 10_000,
+        ..Default::default()
+    }];
+    let filters = ChartsFilterState {
+        time: ChartsTimeFilter::All,
+        ..Default::default()
+    };
+    for s in [legacy_agg_only, legacy_with_req] {
+        let task = recent_task(&root, "plan", TaskStatus::Completed, now, vec![s]);
+        let data = aggregate_charts_for_test(&[task], &filters, now);
+        assert_eq!(data.totals.usage.tokens_read, 100_000);
+        assert_eq!(uncached_read_tokens(data.totals.usage), 80_000);
+        assert_eq!(display_token_total(data.totals.usage), 110_000);
+    }
+}
+
+#[test]
+fn opencode_ask_background_turns_reconcile_in_charts() {
+    let (_work, root) = crate::test_support::temp_utf8_dir();
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let mut app = TuiApp::new_with_defaults(root.clone(), None).unwrap();
+    let task_id = Uuid::new_v4();
+    let mut session = InteractiveSessionRecord::new(
+        InteractiveHarness::OpenCode,
+        "Ask".into(),
+        root,
+        None,
+        Vec::new(),
+        Vec::new(),
+        1,
+    );
+    session.updated_at = now;
+    session.ask = Some(AskSession {
+        key: AskKey {
+            task: task_id,
+            sequence: 1,
+        },
+        settings: HarnessOptions::default(),
+        thread_id: None,
+        first_turn: 0,
+        launches: BTreeMap::new(),
+        notices: BTreeMap::new(),
+    });
+    session.background_usage = vec![
+        RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("bg".into()),
+            turn_id: Some("paid".into()),
+            model_id: Some("opencode-go/gpt-6-luna".into()),
+            input_tokens: 1_000_000,
+            cache_write_input_tokens: Some(0),
+            reported_turn_usd: serde_json::Number::from_f64(2.0),
+            ..Default::default()
+        },
+        RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("bg".into()),
+            turn_id: Some("paid".into()),
+            model: Some("irrelevant-empty".into()),
+            ..Default::default()
+        },
+        RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("bg".into()),
+            turn_id: Some("go-zero".into()),
+            model_id: Some("opencode-go/gpt-6-luna".into()),
+            input_tokens: 1_000_000,
+            cache_write_input_tokens: Some(0),
+            reported_turn_usd: Some(0.into()),
+            ..Default::default()
+        },
+        RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("bg".into()),
+            turn_id: Some("console-zero".into()),
+            model_id: Some("opencode/gpt-6-luna".into()),
+            input_tokens: 1_000_000,
+            cache_write_input_tokens: Some(0),
+            reported_turn_usd: Some(0.into()),
+            ..Default::default()
+        },
+    ];
+    app.interactive_sessions.push(session);
+    assert!(app.update_ask_contributions(now));
+    let replies = &app.charts.ask_replies[&task_id];
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[0].model, "opencode-go/gpt-6-luna");
+    assert_eq!(replies[0].contribution.known_cost_usd, Some(2.0));
+    assert_eq!(replies[1].contribution.known_cost_usd, Some(0.2));
+    assert_eq!(replies[2].contribution.known_cost_usd, Some(0.0));
+}

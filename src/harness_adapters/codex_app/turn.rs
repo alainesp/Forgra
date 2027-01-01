@@ -124,6 +124,8 @@ pub(super) async fn run_codex_app_server_turn(
         actual_invocation.service_tier.as_deref(),
         request.options.model.as_deref(),
         Some(request.options.codex_speed().requested_label()),
+        actual_invocation.provider.as_deref(),
+        Some("openai"),
     );
     let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
     let wait_result = {
@@ -832,11 +834,17 @@ async fn handle_codex_turn_message(
                 if service_tier.is_some() {
                     runtime.actual_invocation.service_tier = service_tier.clone();
                 }
+                let provider = effective_provider_from_settings(&params);
+                if provider.is_some() {
+                    runtime.actual_invocation.provider = provider.clone();
+                }
                 runtime.usage_tracker.set_context(
                     model.as_deref(),
                     service_tier.as_deref(),
                     runtime.request.options.model.as_deref(),
                     Some(runtime.request.options.codex_speed().requested_label()),
+                    provider.as_deref(),
+                    Some("openai"),
                 );
             }
             handle_codex_notification(
@@ -1353,6 +1361,8 @@ async fn start_continuation(
         runtime.actual_invocation.service_tier.as_deref(),
         runtime.request.options.model.as_deref(),
         Some(runtime.request.options.codex_speed().requested_label()),
+        runtime.actual_invocation.provider.as_deref(),
+        Some("openai"),
     );
     Ok(())
 }
@@ -1469,6 +1479,17 @@ fn effective_model_from_settings(params: &Value) -> Option<String> {
     nested_string_field(Some(settings), "model")
         .or_else(|| nested_string_field(Some(settings), "modelId"))
         .or_else(|| nested_string_field(Some(settings), "model_id"))
+}
+
+fn effective_provider_from_settings(params: &Value) -> Option<String> {
+    let settings = params.get("threadSettings").unwrap_or(params);
+    ["modelProvider", "provider", "model_provider"]
+        .into_iter()
+        .find_map(|key| {
+            nested_string_field(Some(settings), key)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
 }
 
 #[cfg(test)]

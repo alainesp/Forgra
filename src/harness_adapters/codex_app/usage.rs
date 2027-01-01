@@ -14,6 +14,7 @@ pub(crate) struct CodexUsageTracker {
     observed_provider: Option<String>,
     observed_service_tier: Option<String>,
     fallback_model: Option<String>,
+    fallback_provider: Option<String>,
     fallback_service_tier: Option<String>,
     completed_tool_item_ids: BTreeSet<String>,
     context_compactions: CodexContextCompactionTracker,
@@ -68,6 +69,8 @@ impl CodexUsageTracker {
         observed_service_tier: Option<&str>,
         fallback_model: Option<&str>,
         fallback_service_tier: Option<&str>,
+        observed_provider: Option<&str>,
+        fallback_provider: Option<&str>,
     ) {
         if let Some(model) = normalized_value(observed_model) {
             self.observed_model = Some(model);
@@ -75,7 +78,11 @@ impl CodexUsageTracker {
         if let Some(service_tier) = normalized_value(observed_service_tier) {
             self.observed_service_tier = Some(service_tier);
         }
+        if let Some(provider) = normalized_value(observed_provider) {
+            self.observed_provider = Some(provider);
+        }
         self.fallback_model = normalized_value(fallback_model);
+        self.fallback_provider = normalized_value(fallback_provider);
         self.fallback_service_tier = normalized_value(fallback_service_tier);
     }
 
@@ -302,12 +309,16 @@ impl CodexUsageTracker {
                 .to_owned(),
             );
         }
+        let provider = self
+            .observed_provider
+            .clone()
+            .or_else(|| self.fallback_provider.clone());
         let mixed_gap = incomplete_reasons
             .iter()
             .any(|r| r == "request_boundaries_unknown")
             && self.request_usage.iter().any(|previous| {
                 previous.thread_id == thread_id
-                    && (previous.model != model || previous.provider != self.observed_provider)
+                    && (previous.model != model || previous.provider != provider)
             });
         let model = if mixed_gap {
             incomplete_reasons.push("observed_model_missing".to_owned());
@@ -340,7 +351,7 @@ impl CodexUsageTracker {
             cache_write_input_tokens: counts.cache_write_input_tokens,
             model,
             service_tier,
-            provider: self.observed_provider.clone(),
+            provider,
             cumulative_watermark,
             incomplete_reasons,
             ..RequestUsageRecord::default()
@@ -553,7 +564,7 @@ mod tests {
         for path in ["/tokenUsage/last", "/tokenUsage", ""] {
             for name in ["serviceTier", "service_tier", "serviceTierName"] {
                 let mut tracker = CodexUsageTracker::default();
-                tracker.set_context(Some("gpt-6-astra"), Some("fast"), None, None);
+                tracker.set_context(Some("gpt-6-astra"), Some("fast"), None, None, None, None);
                 let mut notification = input_token_notification(100_000);
                 notification["serviceTier"] = json!("fast");
                 if path == "/tokenUsage/last" {
@@ -576,7 +587,7 @@ mod tests {
     #[test]
     fn codex_usage_tracker_preserves_observed_tier_when_usage_tier_is_absent() {
         let mut tracker = CodexUsageTracker::default();
-        tracker.set_context(Some("gpt-6-astra"), Some("fast"), None, None);
+        tracker.set_context(Some("gpt-6-astra"), Some("fast"), None, None, None, None);
         tracker.observe_notification(
             "thread/tokenUsage/updated",
             &input_token_notification(100_000),
@@ -597,7 +608,14 @@ mod tests {
         ] {
             for cache_writes_present in [true, false] {
                 let mut tracker = CodexUsageTracker::default();
-                tracker.set_context(Some("gpt-6-astra"), Some("standard"), None, None);
+                tracker.set_context(
+                    Some("gpt-6-astra"),
+                    Some("standard"),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
                 let mut request = input_token_notification(100_000);
                 let mut reset = input_token_notification(0);
                 reset["tokenUsage"]["last"] = last.clone();
@@ -791,7 +809,14 @@ mod tests {
     #[test]
     fn codex_usage_tracker_detects_gaps_and_resets_without_losing_or_duplicating_usage() {
         let mut tracker = CodexUsageTracker::default();
-        tracker.set_context(Some("gpt-6-astra"), Some("standard"), None, None);
+        tracker.set_context(
+            Some("gpt-6-astra"),
+            Some("standard"),
+            None,
+            None,
+            None,
+            None,
+        );
         for (total, last, turn) in [
             (100, 100, "turn-1"),
             (150, 20, "turn-2"),
@@ -837,7 +862,14 @@ mod tests {
     #[test]
     fn codex_usage_tracker_uses_cumulative_delta_when_last_exceeds_it() {
         let mut tracker = CodexUsageTracker::default();
-        tracker.set_context(Some("gpt-6-astra"), Some("standard"), None, None);
+        tracker.set_context(
+            Some("gpt-6-astra"),
+            Some("standard"),
+            None,
+            None,
+            None,
+            None,
+        );
         for (total, last, turn) in [(100, 100, "turn-1"), (120, 50, "turn-2")] {
             tracker.observe_notification(
                 "thread/tokenUsage/updated",
@@ -874,7 +906,14 @@ mod tests {
     #[test]
     fn codex_usage_tracker_labels_missing_request_and_cumulative_fields() {
         let mut tracker = CodexUsageTracker::default();
-        tracker.set_context(Some("gpt-6-astra"), Some("standard"), None, None);
+        tracker.set_context(
+            Some("gpt-6-astra"),
+            Some("standard"),
+            None,
+            None,
+            None,
+            None,
+        );
         tracker.observe_notification(
             "thread/tokenUsage/updated",
             &json!({
@@ -917,7 +956,7 @@ mod tests {
             ..RequestUsageRecord::default()
         };
         let mut tracker = CodexUsageTracker::seeded_from(&[previous]);
-        tracker.set_context(Some("gpt-6-astra"), Some("fast"), None, None);
+        tracker.set_context(Some("gpt-6-astra"), Some("fast"), None, None, None, None);
         tracker.observe_notification(
             "thread/tokenUsage/updated",
             &json!({
@@ -995,6 +1034,60 @@ mod tests {
         assert_eq!(records[0].service_tier.as_deref(), Some("default"));
         assert_eq!(records[1].model.as_deref(), Some("future-model"));
         assert_eq!(records[1].service_tier.as_deref(), Some("future-tier"));
+    }
+
+    #[test]
+    fn codex_usage_tracker_records_fallback_and_observed_providers() {
+        let report = |total: u64| {
+            json!({
+                "threadId": "thread-1",
+                "turnId": format!("turn-{total}"),
+                "tokenUsage": {
+                    "total": {
+                        "inputTokens": total,
+                        "outputTokens": 0,
+                        "cachedInputTokens": 0,
+                        "cacheWriteInputTokens": 0
+                    },
+                    "last": {
+                        "inputTokens": total,
+                        "outputTokens": 0,
+                        "cachedInputTokens": 0,
+                        "cacheWriteInputTokens": 0
+                    }
+                }
+            })
+        };
+        let mut tracker = CodexUsageTracker::default();
+        tracker.set_context(
+            Some("gpt-6-astra"),
+            Some("standard"),
+            None,
+            None,
+            None,
+            Some("openai"),
+        );
+        tracker.observe_notification("thread/tokenUsage/updated", &report(10));
+        assert_eq!(
+            tracker.request_usage()[0].provider.as_deref(),
+            Some("openai")
+        );
+        tracker.set_context(None, None, None, None, Some("custom"), Some("fallback"));
+        tracker.observe_notification(
+            "thread/settings/updated",
+            &json!({"threadSettings": {"model": "gpt-6-astra"}}),
+        );
+        tracker.observe_notification("thread/tokenUsage/updated", &report(20));
+        assert_eq!(
+            tracker.request_usage()[1].provider.as_deref(),
+            Some("custom")
+        );
+        tracker.set_context(None, None, None, None, None, None);
+        tracker.observe_notification("thread/tokenUsage/updated", &report(30));
+        assert_eq!(
+            tracker.request_usage()[2].provider.as_deref(),
+            Some("custom")
+        );
     }
 
     #[test]

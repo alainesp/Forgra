@@ -403,6 +403,7 @@ pub(in crate::tui) struct DashboardCostProjection {
     pub(in crate::tui) priceable_attempts: usize,
     pub(in crate::tui) unpriceable_attempts: usize,
     pub(in crate::tui) incomplete: bool,
+    pub(in crate::tui) non_copilot_usd: bool,
     pub(in crate::tui) unpriced_usage: StepUsageMetrics,
 }
 
@@ -414,15 +415,14 @@ impl DashboardCostProjection {
                 if let Some(cost) = result.amount() {
                     self.known_usd += cost;
                     self.priceable_attempts = self.priceable_attempts.saturating_add(1);
-                } else {
+                    self.non_copilot_usd |= result.non_copilot_usd;
+                }
+                if result.amount().is_none() || result.is_partial() {
                     self.unpriceable_attempts = self.unpriceable_attempts.saturating_add(1);
                 }
                 self.incomplete |= result.is_incomplete() || result.catalog_estimated;
                 self.unpriced_usage
                     .saturating_add_assign(result.unpriced_usage);
-                if result.is_partial() {
-                    self.unpriceable_attempts = self.unpriceable_attempts.saturating_add(1);
-                }
             }
             None => {
                 self.unpriceable_attempts = self.unpriceable_attempts.saturating_add(1);
@@ -440,6 +440,7 @@ impl DashboardCostProjection {
             .unpriceable_attempts
             .saturating_add(other.unpriceable_attempts);
         self.incomplete |= other.incomplete;
+        self.non_copilot_usd |= other.non_copilot_usd;
         self.unpriced_usage
             .saturating_add_assign(other.unpriced_usage);
     }
@@ -473,15 +474,12 @@ pub(in crate::tui) struct TranscriptUsage {
 impl TranscriptUsage {
     fn add(
         &mut self,
-        mut usage: crate::artifacts::StepUsageMetrics,
+        usage: crate::artifacts::StepUsageMetrics,
         records: &[crate::artifacts::RequestUsageRecord],
         cost: Option<task_cost::UsageCostResult>,
+        provider: task_cost::Provider,
     ) {
-        if !task_cost::token_usage_present(usage) {
-            for record in records {
-                usage.saturating_add_assign(record.usage());
-            }
-        }
+        let usage = task_cost::normalize_aggregate_usage(usage, records, provider);
         if task_cost::token_usage_present(usage)
             || records
                 .iter()
@@ -1103,10 +1101,16 @@ fn load_dashboard_task_projection(
                     execution.execution_dir,
                     transcript.request.filename()
                 );
+                let provider = task_cost::lookup_provider(
+                    record.provider.as_deref(),
+                    Some(record.harness),
+                    None,
+                );
                 projection.transcripts.entry(path).or_default().add(
                     record.usage,
                     &record.request_usage,
                     cost.clone(),
+                    provider,
                 );
                 if attached_explanations.insert(request_id) {
                     let contribution = task_cost::AttemptUsage::from_cost(
@@ -1158,13 +1162,22 @@ fn load_dashboard_task_projection(
                 execution: execution.sequence,
                 invocation: summary.invocation_index,
             };
+            let summary_provider = task_cost::lookup_provider(
+                summary.actual_provider.as_deref(),
+                Some(summary.harness),
+                None,
+            );
             execution_projection.parts.invocations.insert(
                 key.clone(),
                 DashboardInvocationUsage {
                     running_acp,
                     usage: task_cost::AttemptUsage::from_cost(
                         cost.clone(),
-                        task_cost::usage_tokens(summary.usage, &summary.request_usage),
+                        task_cost::usage_tokens_for_provider(
+                            summary.usage,
+                            &summary.request_usage,
+                            summary_provider,
+                        ),
                     ),
                 },
             );
@@ -1345,10 +1358,19 @@ fn load_dashboard_task_projection(
                         .map_or_else(|| "transcript.md".to_owned(), |t| t.request.filename())
                 };
             let path = format!("{}/{}", destination.execution_dir, filename);
+            let invocation_provider = task_cost::lookup_provider(
+                invocation
+                    .actual
+                    .as_ref()
+                    .and_then(|actual| actual.provider.as_deref()),
+                Some(invocation.harness),
+                None,
+            );
             projection.transcripts.entry(path).or_default().add(
                 invocation.usage,
                 &invocation.request_usage,
                 cost.clone(),
+                invocation_provider,
             );
             step.cost.add_invocation(cost.as_ref());
             if active {
@@ -1501,29 +1523,18 @@ fn load_dashboard_task_projection(
             {
                 let path = format!("{}/transcript.md", execution.execution_dir);
                 projection.transcripts.entry(path).or_default().add(
-                    task_cost::main_step_usage(step_metadata).unwrap_or_default(),
+                    task_cost::raw_main_step_usage(step_metadata).unwrap_or_default(),
                     task_cost::step_request_usage(step_metadata),
                     task_cost::main_step_cost(step_metadata, period),
+                    task_cost::step_provider(step_metadata),
                 );
             }
             step.context_window_compactions = step_metadata.usage.context_window_compactions;
             if (step_metadata.attempts > 0 && step_metadata.harness.is_some())
                 || step_metadata.latest_harness_invocation.is_some()
             {
-                match estimate_step_cost_result_at(step_metadata, period) {
-                    Some(result) => {
-                        if let Some(cost) = result.amount() {
-                            step.cost.known_usd += cost;
-                            step.cost.priceable_attempts = 1;
-                            step.cost.unpriceable_attempts = usize::from(result.is_partial());
-                        } else {
-                            step.cost.unpriceable_attempts = 1;
-                        }
-                        step.cost.incomplete = result.is_incomplete() || result.catalog_estimated;
-                        step.cost.unpriced_usage = result.unpriced_usage;
-                    }
-                    None => step.cost.unpriceable_attempts = 1,
-                }
+                step.cost
+                    .add_invocation(estimate_step_cost_result_at(step_metadata, period).as_ref());
             }
         }
         projection.context_window_compactions = projection
@@ -2930,5 +2941,94 @@ mod tests {
         std::fs::write(expanded_dir.join("lib.rs"), b"pub fn hi() {}\n").unwrap();
         let after_expanded = project_refresh_signature(&root, &root, true, &expanded, None);
         assert_ne!(before, after_expanded);
+    }
+
+    #[test]
+    fn projection_normalizes_legacy_antigravity_transcripts_and_preserves_fallback_copilot_charges()
+    {
+        let legacy_usage = crate::artifacts::StepUsageMetrics {
+            tokens_read: 80_000,
+            tokens_cached: 20_000,
+            tokens_written: 10_000,
+            ..Default::default()
+        };
+        let mut agg_only = TranscriptUsage::default();
+        agg_only.add(legacy_usage, &[], None, task_cost::Provider::Antigravity);
+        assert_eq!(agg_only.tokens.tokens_read, 100_000);
+        assert_eq!(agg_only.tokens.tokens_cached, 20_000);
+
+        let record = crate::artifacts::RequestUsageRecord {
+            provider: Some("antigravity".into()),
+            model: Some("gemini-4-neon".into()),
+            input_tokens: 80_000,
+            cached_input_tokens: 20_000,
+            cache_write_input_tokens: Some(0),
+            output_tokens: 10_000,
+            ..Default::default()
+        };
+        let mut with_req = TranscriptUsage::default();
+        with_req.add(
+            legacy_usage,
+            std::slice::from_ref(&record),
+            None,
+            task_cost::Provider::Antigravity,
+        );
+        assert_eq!(with_req.tokens.tokens_read, 100_000);
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let copilot_record = crate::artifacts::RequestUsageRecord {
+            provider: Some("copilot".into()),
+            model_id: Some("unknown-model".into()),
+            copilot_provenance: Some("acp/assistant.usage".into()),
+            input_tokens: 1_000,
+            reported_turn_usd: Some(0.into()),
+            copilot_nano_aiu: Some(250_000_000),
+            copilot_premium_requests: Some(2.into()),
+            ..Default::default()
+        };
+        let mut metadata = crate::artifacts::TaskMetadata::new(
+            "ask",
+            root.clone(),
+            None,
+            crate::artifacts::TaskKind::Workflow,
+            1,
+        );
+        metadata.steps.push(crate::artifacts::StepTaskMetadata {
+            id: "ask".into(),
+            harness: Some(HarnessKind::Copilot),
+            mode: crate::workflows::types::StepMode::ReadOnly,
+            status: crate::artifacts::StepStatus::Completed,
+            attempts: 1,
+            worktree: None,
+            artifact: None,
+            patch: None,
+            pending_question: None,
+            auxiliary_artifacts: Vec::new(),
+            warnings: Vec::new(),
+            latest_harness_invocation: None,
+            usage: copilot_record.usage(),
+            request_usage: vec![copilot_record],
+            eta_threshold_reached: false,
+            explanation_usage: Vec::new(),
+            retry_state: Default::default(),
+            error: None,
+            accumulated_elapsed_ms: 0,
+            started_at: None,
+            completed_at: None,
+        });
+        let task = RecentTask {
+            task_dir: root,
+            metadata,
+        };
+        let signature = dashboard_audit_signature(&task);
+        let projection = load_dashboard_task_projection(&task, &signature, PricingPeriod::Verified);
+        assert_eq!(
+            projection.steps["ask"].cost.copilot.text().as_deref(),
+            Some("0.25 AI credits · 2 premium requests")
+        );
+        assert_eq!(
+            projection.cost.copilot.text().as_deref(),
+            Some("0.25 AI credits · 2 premium requests")
+        );
     }
 }

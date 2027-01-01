@@ -983,24 +983,7 @@ pub(super) fn interactive_session_usage(
 ) -> projections::TranscriptUsage {
     let mut total = projections::TranscriptUsage::default();
     for turn in record.turns.iter().filter(|turn| !turn.status.is_pending()) {
-        let mut usage = if task_cost::token_usage_present(turn.usage) {
-            turn.usage
-        } else {
-            let mut usage = StepUsageMetrics::default();
-            for request in &turn.request_usage {
-                usage.saturating_add_assign(request.usage());
-            }
-            usage
-        };
-        for explanation in &turn.explanation_usage {
-            if task_cost::token_usage_present(explanation.usage) {
-                usage.saturating_add_assign(explanation.usage);
-            } else {
-                for request in &explanation.request_usage {
-                    usage.saturating_add_assign(request.usage());
-                }
-            }
-        }
+        let usage = task_cost::turn_tokens(turn, record.harness);
         let has_reported_usd = turn
             .request_usage
             .iter()
@@ -1019,20 +1002,9 @@ pub(super) fn interactive_session_usage(
         total.tokens.saturating_add_assign(usage);
         total.cost.merge_invocation(cost);
     }
-    for request in &record.background_usage {
-        let usage = request.usage();
-        if !task_cost::token_usage_present(usage)
-            && request.reported_turn_usd.is_none()
-            && request.reported_turn_usd_partial.is_none()
-        {
-            continue;
-        }
-        total.tokens.saturating_add_assign(usage);
-        total
-            .cost
-            .merge_invocation(Some(task_cost::estimate_background_request_cost(
-                request, period,
-            )));
+    for turn in task_cost::estimate_background_usage_turns(&record.background_usage, period) {
+        total.tokens.saturating_add_assign(turn.usage);
+        total.cost.merge_invocation(Some(turn.cost));
     }
     total
 }
@@ -3658,5 +3630,79 @@ mod tests {
         let ask_usage = interactive_session_usage(&ask, PricingPeriod::Verified);
         assert_eq!(ask_usage.tokens.tokens_read, 100_000);
         assert_eq!(ask_usage.cost.text().as_deref(), Some("$1.00"));
+    }
+
+    #[test]
+    fn interactive_session_usage_normalizes_legacy_antigravity_and_reconciles_background_turns() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+
+        let mut agy = usage_session(InteractiveHarness::Antigravity, &root);
+        // Legacy aggregate-only turn (exclusive tokens_read).
+        push_usage_turn(
+            &mut agy,
+            InteractiveSessionTurnStatus::Completed,
+            Some("gemini-4-neon"),
+            None,
+            StepUsageMetrics {
+                tokens_read: 80_000,
+                tokens_cached: 20_000,
+                tokens_written: 10_000,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+        // Legacy turn with request_usage and exclusive aggregate.
+        push_usage_turn(
+            &mut agy,
+            InteractiveSessionTurnStatus::Completed,
+            Some("gemini-4-neon"),
+            None,
+            StepUsageMetrics {
+                tokens_read: 80_000,
+                tokens_cached: 20_000,
+                tokens_written: 10_000,
+                ..Default::default()
+            },
+            vec![RequestUsageRecord {
+                provider: Some("antigravity".into()),
+                model: Some("gemini-4-neon".into()),
+                input_tokens: 80_000,
+                cached_input_tokens: 20_000,
+                cache_write_input_tokens: Some(0),
+                output_tokens: 10_000,
+                ..Default::default()
+            }],
+        );
+        let agy_usage = interactive_session_usage(&agy, PricingPeriod::Verified);
+        assert_eq!(agy_usage.tokens.tokens_read, 200_000);
+        assert_eq!(agy_usage.tokens.tokens_cached, 40_000);
+
+        let mut oc = usage_session(InteractiveHarness::OpenCode, &root);
+        oc.background_usage = vec![
+            RequestUsageRecord {
+                provider: Some("opencode".into()),
+                thread_id: Some("bg".into()),
+                turn_id: Some("paid".into()),
+                model_id: Some("opencode-go/gpt-6-luna".into()),
+                input_tokens: 1_000_000,
+                cached_input_tokens: 250_000,
+                cache_write_input_tokens: Some(0),
+                reported_turn_usd: serde_json::Number::from_f64(2.0),
+                ..Default::default()
+            },
+            RequestUsageRecord {
+                provider: Some("opencode".into()),
+                thread_id: Some("bg".into()),
+                turn_id: Some("go-zero".into()),
+                model_id: Some("opencode-go/gpt-6-luna".into()),
+                input_tokens: 1_000_000,
+                cache_write_input_tokens: Some(0),
+                reported_turn_usd: Some(0.into()),
+                ..Default::default()
+            },
+        ];
+        let oc_usage = interactive_session_usage(&oc, PricingPeriod::Verified);
+        assert_eq!(oc_usage.tokens.tokens_read, 2_250_000);
+        assert_eq!(oc_usage.cost.text().as_deref(), Some("~$2.20"));
     }
 }

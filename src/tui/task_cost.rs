@@ -12,7 +12,7 @@ use crate::artifacts::{
 use crate::workflows::types::HarnessKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Provider {
+pub(super) enum Provider {
     Muse,
     OpenAi,
     Anthropic,
@@ -130,6 +130,16 @@ impl CopilotCharges {
             }
         }
     }
+    pub(in crate::tui) fn counters_text(self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(v) = self.nano_aiu {
+            parts.push(format!("{} AI credits", v as f64 / 1e9));
+        }
+        if let Some(v) = self.premium {
+            parts.push(format!("{v} premium requests"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
     pub(in crate::tui) fn text(self) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(v) = self.usd {
@@ -161,6 +171,8 @@ pub(in crate::tui) struct UsageCostResult {
     /// Some component was priced from the bundled model-vendor catalog instead
     /// of an authoritative provider-reported charge.
     pub(in crate::tui) catalog_estimated: bool,
+    /// A priced non-Copilot component contributed USD to this total.
+    pub(in crate::tui) non_copilot_usd: bool,
     // A confirmed Go zero is spend evidence even when display pricing fails.
     spend_usd: Option<f64>,
 }
@@ -180,6 +192,7 @@ impl UsageCostResult {
         self.reported_usd_partial |= other.reported_usd_partial;
         self.text_estimated |= other.text_estimated;
         self.catalog_estimated |= other.catalog_estimated;
+        self.non_copilot_usd |= other.non_copilot_usd;
         if let Some(spend) = other.spend_usd {
             *self.spend_usd.get_or_insert(0.0) += spend;
         }
@@ -223,24 +236,56 @@ impl UsageCostResult {
     }
 
     pub(in crate::tui) fn text(&self) -> Option<String> {
-        let charges = self.copilot.text();
         let Some(amount) = self.amount() else {
-            return charges;
+            return self.copilot.text();
         };
-        let total = format_cost(
+        Some(format_cost_with_copilot(
             amount,
             self.text_estimated,
             self.is_incomplete() || self.catalog_estimated,
             self.is_partial(),
-        );
-        match charges {
-            Some(charges) if Some(amount) == self.copilot.usd.or(self.copilot.estimate) => {
-                Some(charges)
-            }
-            Some(charges) => Some(format!("{total} · Copilot {charges}")),
-            None => Some(total),
+            self.copilot,
+            self.non_copilot_usd,
+        ))
+    }
+}
+
+pub(in crate::tui) fn format_cost_with_copilot(
+    amount: f64,
+    text_estimated: bool,
+    incomplete: bool,
+    partial: bool,
+    copilot: CopilotCharges,
+    non_copilot_usd: bool,
+) -> String {
+    if !non_copilot_usd
+        && amount > 0.0
+        && copilot.usd == Some(amount)
+        && !partial
+        && !text_estimated
+        && !incomplete
+    {
+        let mut charges = copilot;
+        if charges
+            .estimate
+            .is_some_and(|estimate| (estimate - amount).abs() < 1e-9)
+        {
+            charges.estimate = None;
+        }
+        if let Some(text) = charges.text() {
+            return text;
         }
     }
+    let mut text = format_cost(amount, text_estimated, incomplete, partial);
+    if let Some(counters) = copilot.counters_text() {
+        if non_copilot_usd {
+            text.push_str(" · Copilot ");
+        } else {
+            text.push_str(" · ");
+        }
+        text.push_str(&counters);
+    }
+    text
 }
 
 pub(in crate::tui) fn format_cost(
@@ -496,7 +541,21 @@ fn request_token_missing(record: &RequestUsageRecord, reason: &str) -> bool {
         .any(|value| value == reason)
 }
 
-pub(super) fn usage_tokens(usage: StepUsageMetrics, records: &[RequestUsageRecord]) -> UsageTokens {
+#[cfg(test)]
+fn usage_tokens(usage: StepUsageMetrics, records: &[RequestUsageRecord]) -> UsageTokens {
+    usage_tokens_for_provider(usage, records, Provider::Unknown)
+}
+
+pub(in crate::tui) fn usage_tokens_for_provider(
+    usage: StepUsageMetrics,
+    records: &[RequestUsageRecord],
+    fallback_provider: Provider,
+) -> UsageTokens {
+    let usage = if token_usage_present(usage) {
+        normalize_aggregate_usage(usage, records, fallback_provider)
+    } else {
+        usage
+    };
     if records.is_empty() {
         if !token_usage_present(usage) {
             return UsageTokens::default();
@@ -516,13 +575,15 @@ pub(super) fn usage_tokens(usage: StepUsageMetrics, records: &[RequestUsageRecor
             missing_input = true;
         } else {
             any_input = true;
-            input = input.saturating_add(record.input_tokens);
+            input = input
+                .saturating_add(record_usage_with_fallback(record, fallback_provider).tokens_read);
         }
         let output_missing = request_token_missing(record, "output_tokens_missing");
         missing_output |= output_missing;
         // OpenCode can report reasoning before the visible output count.
         if !output_missing
-            || (record.provider.as_deref() == Some("opencode") && record.output_tokens > 0)
+            || (effective_request_provider(record, fallback_provider) == Provider::OpenCode
+                && record.output_tokens > 0)
         {
             any_output = true;
             output = output.saturating_add(record.output_tokens);
@@ -570,21 +631,40 @@ pub(super) fn usage_tokens(usage: StepUsageMetrics, records: &[RequestUsageRecor
 }
 
 pub(super) fn invocation_tokens(invocation: &HarnessInvocationAudit) -> UsageTokens {
-    usage_tokens(invocation.usage, &invocation.request_usage)
+    let provider = lookup_provider(
+        invocation
+            .actual
+            .as_ref()
+            .and_then(|actual| actual.provider.as_deref()),
+        Some(invocation.harness),
+        None,
+    );
+    usage_tokens_for_provider(invocation.usage, &invocation.request_usage, provider)
 }
 
 pub(super) fn explanation_tokens(record: &crate::artifacts::ExplanationUsage) -> UsageTokens {
-    usage_tokens(record.usage, &record.request_usage)
+    let provider = lookup_provider(record.provider.as_deref(), Some(record.harness), None);
+    usage_tokens_for_provider(record.usage, &record.request_usage, provider)
 }
 
 pub(super) fn step_attempt_tokens(step: &StepTaskMetadata) -> UsageTokens {
+    let provider = step_provider(step);
     let request_usage = step_request_usage(step);
     let mut tokens = if !request_usage.is_empty() {
-        usage_tokens(step.usage, request_usage)
+        usage_tokens_for_provider(step.usage, request_usage, provider)
     } else if token_usage_present(step.usage) {
-        usage_tokens(step.usage, &[])
+        usage_tokens_for_provider(step.usage, &[], provider)
     } else if let Some(invocation) = &step.latest_harness_invocation {
-        usage_tokens(invocation.usage, &invocation.request_usage)
+        let invocation_provider = lookup_provider(
+            invocation.actual_provider.as_deref(),
+            Some(invocation.harness),
+            None,
+        );
+        usage_tokens_for_provider(
+            invocation.usage,
+            &invocation.request_usage,
+            invocation_provider,
+        )
     } else {
         UsageTokens::default()
     };
@@ -592,6 +672,15 @@ pub(super) fn step_attempt_tokens(step: &StepTaskMetadata) -> UsageTokens {
         tokens.merge(&explanation_tokens(record));
     }
     tokens
+}
+
+pub(in crate::tui) fn step_provider(step: &StepTaskMetadata) -> Provider {
+    let invocation = step.latest_harness_invocation.as_ref();
+    lookup_provider(
+        invocation.and_then(|invocation| invocation.actual_provider.as_deref()),
+        invocation.map(|invocation| invocation.harness),
+        step.harness,
+    )
 }
 
 fn live_token(reported: Option<u64>, chars: u64, covered: &mut bool) -> TokenCount {
@@ -613,11 +702,21 @@ pub(in crate::tui) fn estimate_live_acp_tokens(
         let mut input_covered = false;
         let mut output_covered = false;
         for segment in segments.iter().rev() {
-            let input = live_token(
+            let mut input = live_token(
                 segment.input_tokens,
                 segment.input_chars,
                 &mut input_covered,
             );
+            if matches!(
+                snapshot.provider,
+                crate::acp::provider::Provider::OpenCode
+                    | crate::acp::provider::Provider::Antigravity
+            ) {
+                let cached = segment
+                    .cached_input_tokens
+                    .saturating_add(segment.cache_write_input_tokens.unwrap_or_default());
+                input = input.combine(TokenCount::recorded(cached));
+            }
             let output = live_token(
                 segment.output_tokens,
                 segment.output_chars,
@@ -681,7 +780,9 @@ pub(in crate::tui) fn estimate_live_acp_cost(
         usd.is_finite() && (*usd > 0.0 || (*usd == 0.0 && snapshot.reported_usd_final))
     });
     if open_code && let Some(usd) = reported.filter(|usd| *usd > 0.0) {
-        return reported_cost(usd, snapshot.reported_usd_final);
+        let mut result = reported_cost(usd, snapshot.reported_usd_final);
+        result.non_copilot_usd = true;
+        return result;
     }
     let mut total = UsageCostResult::default();
     let mut go_usage = false;
@@ -693,6 +794,7 @@ pub(in crate::tui) fn estimate_live_acp_cost(
         let mut output_covered = false;
         for segment in segments.iter().rev() {
             let mut record = RequestUsageRecord {
+                provider: Some(snapshot.provider.harness_kind().harness_id().to_owned()),
                 model: segment.model.clone(),
                 model_id: segment.model_id.clone(),
                 input_tokens: live_tokens(
@@ -743,12 +845,31 @@ pub(in crate::tui) fn estimate_live_acp_cost(
             total.merge(cost);
         }
     }
-    if open_code || !complete || total.amount().is_none() {
-        let charge = reported.map(|usd| reported_cost(usd, snapshot.reported_usd_final));
+    let copilot = provider == Provider::Copilot;
+    if open_code
+        || provider == Provider::Anthropic
+        || copilot
+        || !complete
+        || total.amount().is_none()
+    {
+        let estimate = total.amount();
+        let charge = reported.map(|usd| {
+            let mut charge = reported_cost(usd, snapshot.reported_usd_final);
+            if !copilot {
+                charge.non_copilot_usd = true;
+            }
+            charge
+        });
         let charges = total.copilot;
-        let mut result = reconcile_turn_cost(total, charge, go_usage);
+        let mut result = reconcile_turn_cost(total, charge, copilot || go_usage);
         if result.copilot != charges {
             result.copilot.add(charges);
+        }
+        if copilot {
+            result.copilot.estimate = estimate;
+            result.copilot.usd = result
+                .spend_usd
+                .filter(|usd| *usd > 0.0 && !result.reported_usd_partial);
         }
         return result;
     }
@@ -796,8 +917,7 @@ pub(super) fn explanation_cost(
     period: PricingPeriod,
 ) -> Option<UsageCostResult> {
     CostLookup {
-        provider: lookup_provider(record.provider.as_deref(), Some(record.harness), None)
-            .unwrap_or(Provider::Unknown),
+        provider: lookup_provider(record.provider.as_deref(), Some(record.harness), None),
         model: record.model.as_deref(),
         model_requested: record.model_requested,
         service_tier: record.service_tier.as_deref(),
@@ -832,7 +952,11 @@ pub(super) fn main_step_cost(
     // aggregate tokens cannot inherit that model when the step was retried.
     if matches!(
         lookup.provider,
-        Provider::Antigravity | Provider::OpenCode | Provider::Anthropic | Provider::Copilot
+        Provider::OpenAi
+            | Provider::Antigravity
+            | Provider::OpenCode
+            | Provider::Anthropic
+            | Provider::Copilot
     ) && let Some(latest) = &step.latest_harness_invocation
         && (latest.invocation_index > 1 || step.attempts > 1)
     {
@@ -843,11 +967,18 @@ pub(super) fn main_step_cost(
             }
             .estimate(period)
             .unwrap_or_default();
-            cost.unpriced_usage
-                .saturating_add_assign(token_usage_residual(lookup.usage, latest.usage));
+            let mut residual = token_usage_residual(lookup.usage, latest.usage);
+            if lookup.provider == Provider::Antigravity {
+                residual.tokens_read = residual
+                    .tokens_read
+                    .saturating_add(residual.tokens_cached)
+                    .saturating_add(residual.tokens_cache_written);
+            }
+            cost.unpriced_usage.saturating_add_assign(residual);
             return Some(cost);
         }
-        let represented = aggregate_request_usage(lookup.request_usage);
+        let represented =
+            aggregate_request_usage_with_fallback(lookup.request_usage, lookup.provider);
         let mut cost = CostLookup {
             usage: StepUsageMetrics::default(),
             ..lookup
@@ -855,11 +986,13 @@ pub(super) fn main_step_cost(
         .estimate(period)
         .unwrap_or_default();
         if token_usage_present(lookup.usage) {
-            if token_usage_exceeds(represented, lookup.usage) {
+            let usage =
+                normalize_aggregate_usage(lookup.usage, lookup.request_usage, lookup.provider);
+            if token_usage_exceeds(represented, usage) {
                 cost.add_incomplete_reason("request_usage_exceeds_aggregate");
             }
             cost.unpriced_usage
-                .saturating_add_assign(token_usage_residual(lookup.usage, represented));
+                .saturating_add_assign(token_usage_residual(usage, represented));
         }
         return Some(cost);
     }
@@ -969,11 +1102,16 @@ pub(in crate::tui) fn estimate_harness_invocations_cost_result(
         if let Some(result) = CostLookup::from_harness_invocation(invocation).estimate(period) {
             total.merge(result);
         } else {
-            let usage = if token_usage_present(invocation.usage) {
-                invocation.usage
-            } else {
-                aggregate_request_usage(&invocation.request_usage)
-            };
+            let provider = lookup_provider(
+                invocation
+                    .actual
+                    .as_ref()
+                    .and_then(|actual| actual.provider.as_deref()),
+                Some(invocation.harness),
+                None,
+            );
+            let usage =
+                normalize_aggregate_usage(invocation.usage, &invocation.request_usage, provider);
             total.unpriced_usage.saturating_add_assign(usage);
         }
     }
@@ -990,18 +1128,18 @@ pub(in crate::tui) fn estimate_invocation_summary_cost_result(
     if !token_usage_present(summary.usage) && summary.request_usage.is_empty() {
         return None;
     }
+    let provider = lookup_provider(
+        summary.actual_provider.as_deref(),
+        Some(summary.harness),
+        None,
+    );
     CostLookup {
         usage: if token_usage_present(summary.usage) {
             summary.usage
         } else {
-            aggregate_request_usage(&summary.request_usage)
+            aggregate_request_usage_with_fallback(&summary.request_usage, provider)
         },
-        provider: lookup_provider(
-            summary.actual_provider.as_deref(),
-            Some(summary.harness),
-            None,
-        )
-        .unwrap_or(Provider::Unknown),
+        provider,
         model: summary
             .actual_model
             .as_deref()
@@ -1039,34 +1177,92 @@ pub(super) fn step_request_usage(step: &StepTaskMetadata) -> &[RequestUsageRecor
 pub(in crate::tui) fn step_token_usage(step: &StepTaskMetadata) -> Option<StepUsageMetrics> {
     let mut usage = main_step_usage(step);
     for record in &step.explanation_usage {
+        let provider = lookup_provider(record.provider.as_deref(), Some(record.harness), None);
         usage
             .get_or_insert_default()
-            .saturating_add_assign(record.usage);
+            .saturating_add_assign(normalize_aggregate_usage(
+                record.usage,
+                &record.request_usage,
+                provider,
+            ));
     }
     usage
 }
 
-pub(super) fn turn_tokens(turn: &super::InteractiveSessionTurnRecord) -> StepUsageMetrics {
-    let mut usage = turn.usage;
+pub(super) fn turn_tokens(
+    turn: &super::InteractiveSessionTurnRecord,
+    harness: super::InteractiveHarness,
+) -> StepUsageMetrics {
+    let provider = provider_from_harness(harness.harness_kind()).unwrap_or(Provider::Unknown);
+    let mut usage = normalize_aggregate_usage(turn.usage, &turn.request_usage, provider);
     for record in &turn.explanation_usage {
-        usage.saturating_add_assign(record.usage);
+        let explanation_provider =
+            lookup_provider(record.provider.as_deref(), Some(record.harness), None);
+        usage.saturating_add_assign(normalize_aggregate_usage(
+            record.usage,
+            &record.request_usage,
+            explanation_provider,
+        ));
     }
     usage
 }
 
-pub(super) fn main_step_usage(step: &StepTaskMetadata) -> Option<StepUsageMetrics> {
+pub(in crate::tui) fn raw_main_step_usage(step: &StepTaskMetadata) -> Option<StepUsageMetrics> {
+    let provider = step_provider(step);
     if token_usage_present(step.usage) {
         return Some(step.usage);
     }
     if !step.request_usage.is_empty() {
-        return Some(aggregate_request_usage(&step.request_usage));
+        return Some(aggregate_request_usage_with_fallback(
+            &step.request_usage,
+            provider,
+        ));
     }
     let invocation = step.latest_harness_invocation.as_ref()?;
     if token_usage_present(invocation.usage) {
         return Some(invocation.usage);
     }
-    (!invocation.request_usage.is_empty())
-        .then(|| aggregate_request_usage(&invocation.request_usage))
+    let invocation_provider = lookup_provider(
+        invocation.actual_provider.as_deref(),
+        Some(invocation.harness),
+        None,
+    );
+    (!invocation.request_usage.is_empty()).then(|| {
+        aggregate_request_usage_with_fallback(&invocation.request_usage, invocation_provider)
+    })
+}
+
+pub(super) fn main_step_usage(step: &StepTaskMetadata) -> Option<StepUsageMetrics> {
+    let provider = step_provider(step);
+    if token_usage_present(step.usage) {
+        return Some(normalize_aggregate_usage(
+            step.usage,
+            step_request_usage(step),
+            provider,
+        ));
+    }
+    if !step.request_usage.is_empty() {
+        return Some(aggregate_request_usage_with_fallback(
+            &step.request_usage,
+            provider,
+        ));
+    }
+    let invocation = step.latest_harness_invocation.as_ref()?;
+    let invocation_provider = lookup_provider(
+        invocation.actual_provider.as_deref(),
+        Some(invocation.harness),
+        None,
+    );
+    if token_usage_present(invocation.usage) {
+        return Some(normalize_aggregate_usage(
+            invocation.usage,
+            &invocation.request_usage,
+            invocation_provider,
+        ));
+    }
+    (!invocation.request_usage.is_empty()).then(|| {
+        aggregate_request_usage_with_fallback(&invocation.request_usage, invocation_provider)
+    })
 }
 
 pub(super) fn token_usage_present(usage: StepUsageMetrics) -> bool {
@@ -1076,6 +1272,7 @@ pub(super) fn token_usage_present(usage: StepUsageMetrics) -> bool {
         || usage.tokens_written > 0
 }
 
+#[cfg(test)]
 fn aggregate_request_usage(records: &[RequestUsageRecord]) -> StepUsageMetrics {
     let mut usage = StepUsageMetrics::default();
     for record in records {
@@ -1084,7 +1281,125 @@ fn aggregate_request_usage(records: &[RequestUsageRecord]) -> StepUsageMetrics {
     usage
 }
 
-fn provider_from_harness(harness: HarnessKind) -> Option<Provider> {
+pub(in crate::tui) fn record_usage_with_fallback(
+    record: &RequestUsageRecord,
+    fallback_provider: Provider,
+) -> StepUsageMetrics {
+    let mut usage = record.usage();
+    let already_normalized = record
+        .provider
+        .as_deref()
+        .is_some_and(crate::artifacts::is_exclusive_input_provider);
+    if !already_normalized
+        && matches!(
+            effective_request_provider(record, fallback_provider),
+            Provider::OpenCode | Provider::Antigravity
+        )
+    {
+        usage.tokens_read = usage
+            .tokens_read
+            .saturating_add(record.cached_input_tokens)
+            .saturating_add(record.cache_writes().unwrap_or_default());
+    }
+    usage
+}
+
+fn aggregate_request_usage_with_fallback(
+    records: &[RequestUsageRecord],
+    fallback_provider: Provider,
+) -> StepUsageMetrics {
+    let mut usage = StepUsageMetrics::default();
+    for record in records {
+        usage.saturating_add_assign(record_usage_with_fallback(record, fallback_provider));
+    }
+    usage
+}
+
+fn legacy_exclusive_cache_delta(
+    records: &[RequestUsageRecord],
+    fallback_provider: Provider,
+) -> u64 {
+    records
+        .iter()
+        .filter(
+            |record| match effective_request_provider(record, fallback_provider) {
+                // Pre-normalization Antigravity runs persisted exclusive aggregate
+                // reads even when `record.provider` was set.
+                Provider::Antigravity => true,
+                // OpenCode records with an explicit OpenCode provider were already
+                // normalized into aggregate reads when written; only missing or
+                // legacy upstream-prefixed providers were saved unnormalized.
+                Provider::OpenCode => {
+                    fallback_provider == Provider::OpenCode
+                        && !record
+                            .provider
+                            .as_deref()
+                            .is_some_and(crate::artifacts::is_exclusive_input_provider)
+                }
+                _ => false,
+            },
+        )
+        .fold(0_u64, |total, record| {
+            total
+                .saturating_add(record.cached_input_tokens)
+                .saturating_add(record.cache_writes().unwrap_or_default())
+        })
+}
+
+pub(in crate::tui) fn normalize_aggregate_usage(
+    mut usage: StepUsageMetrics,
+    records: &[RequestUsageRecord],
+    fallback_provider: Provider,
+) -> StepUsageMetrics {
+    if !token_usage_present(usage) {
+        if records.is_empty() {
+            return usage;
+        }
+        return aggregate_request_usage_with_fallback(records, fallback_provider);
+    }
+    if records.is_empty() {
+        if fallback_provider == Provider::Antigravity {
+            usage.tokens_read = usage
+                .tokens_read
+                .saturating_add(usage.tokens_cached)
+                .saturating_add(usage.tokens_cache_written);
+        }
+        return usage;
+    }
+    let represented = aggregate_request_usage_with_fallback(records, fallback_provider);
+    let cache_delta = legacy_exclusive_cache_delta(records, fallback_provider);
+    let raw_represented_read = represented.tokens_read.saturating_sub(cache_delta);
+    let legacy_exclusive = cache_delta > 0
+        && usage.tokens_read < represented.tokens_read
+        && usage.tokens_read >= raw_represented_read;
+    let below_cache_categories = fallback_provider == Provider::Antigravity
+        && usage.tokens_read >= raw_represented_read
+        && usage.tokens_read
+            < usage
+                .tokens_cached
+                .saturating_add(usage.tokens_cache_written);
+    if legacy_exclusive || below_cache_categories {
+        let residual = if fallback_provider == Provider::Antigravity {
+            usage
+                .tokens_cached
+                .saturating_sub(represented.tokens_cached)
+                .saturating_add(
+                    usage
+                        .tokens_cache_written
+                        .saturating_sub(represented.tokens_cache_written),
+                )
+        } else {
+            0
+        };
+        usage.tokens_read = usage
+            .tokens_read
+            .saturating_add(cache_delta)
+            .saturating_add(residual);
+    }
+    usage
+}
+
+pub(in crate::tui) fn provider_from_harness(harness: HarnessKind) -> Option<Provider> {
     match harness.real_kind() {
         HarnessKind::Codex => Some(Provider::OpenAi),
         HarnessKind::Antigravity => Some(Provider::Antigravity),
@@ -1115,6 +1430,55 @@ fn provider_from_id(provider: &str) -> Option<Provider> {
     }
 }
 
+fn is_legacy_opencode_upstream_provider(raw: &str, request: &RequestUsageRecord) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.as_str(),
+            "antigravity" | "agy" | "copilot" | "claude" | "codex" | "muse"
+        )
+        || trimmed == muse::BACKEND
+    {
+        return false;
+    }
+    if matches!(
+        trimmed.as_str(),
+        "opencode" | "opencode-go" | "opencode-go/"
+    ) {
+        return true;
+    }
+    let prefix = format!("{trimmed}/");
+    if [request.model.as_deref(), request.model_id.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|model| model.trim().to_ascii_lowercase().starts_with(&prefix))
+    {
+        return true;
+    }
+    if matches!(
+        trimmed.as_str(),
+        "anthropic" | "google" | "google-ai-studio" | "gemini"
+    ) {
+        return true;
+    }
+    trimmed == "openai"
+        && (request.reported_turn_usd.is_some() || request.reported_turn_usd_partial.is_some())
+}
+
+fn effective_request_provider(
+    request: &RequestUsageRecord,
+    fallback_provider: Provider,
+) -> Provider {
+    let Some(raw) = request.provider.as_deref() else {
+        return fallback_provider;
+    };
+    if fallback_provider == Provider::OpenCode && is_legacy_opencode_upstream_provider(raw, request)
+    {
+        return Provider::OpenCode;
+    }
+    provider_from_id(raw).unwrap_or(Provider::Unknown)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CostLookup<'a> {
     usage: StepUsageMetrics,
@@ -1129,13 +1493,8 @@ impl<'a> CostLookup<'a> {
     fn from_step(step: &'a StepTaskMetadata) -> Option<Self> {
         let invocation = step.latest_harness_invocation.as_ref();
         Some(Self {
-            usage: main_step_usage(step)?,
-            provider: lookup_provider(
-                invocation.and_then(|invocation| invocation.actual_provider.as_deref()),
-                invocation.map(|invocation| invocation.harness),
-                step.harness,
-            )
-            .unwrap_or(Provider::Unknown),
+            usage: raw_main_step_usage(step)?,
+            provider: step_provider(step),
             model_requested: invocation.is_some_and(|i| i.actual_model.is_none()),
             model: invocation
                 .and_then(|invocation| invocation.actual_model.as_deref())
@@ -1153,19 +1512,19 @@ impl<'a> CostLookup<'a> {
 
     fn from_harness_invocation(invocation: &'a HarnessInvocationAudit) -> Self {
         let actual = invocation.actual.as_ref();
+        let provider = lookup_provider(
+            actual.and_then(|actual| actual.provider.as_deref()),
+            Some(invocation.harness),
+            None,
+        );
         Self {
             model_requested: actual.is_none_or(|a| a.model.is_none()),
             usage: if token_usage_present(invocation.usage) {
                 invocation.usage
             } else {
-                aggregate_request_usage(&invocation.request_usage)
+                aggregate_request_usage_with_fallback(&invocation.request_usage, provider)
             },
-            provider: lookup_provider(
-                actual.and_then(|actual| actual.provider.as_deref()),
-                Some(invocation.harness),
-                None,
-            )
-            .unwrap_or(Provider::Unknown),
+            provider,
             model: actual
                 .and_then(|actual| actual.model.as_deref())
                 .or(invocation.requested_model.as_deref()),
@@ -1201,22 +1560,22 @@ impl<'a> CostLookup<'a> {
     }
 }
 
-fn lookup_provider(
+pub(in crate::tui) fn lookup_provider(
     actual_provider: Option<&str>,
     invocation_harness: Option<HarnessKind>,
     step_harness: Option<HarnessKind>,
-) -> Option<Provider> {
+) -> Provider {
     let harness = invocation_harness.or(step_harness);
     if harness.is_some_and(|harness| harness.real_kind() == HarnessKind::OpenCode) {
-        return Some(Provider::OpenCode);
+        return Provider::OpenCode;
     }
     if let Some(provider) = actual_provider {
-        return Some(provider_from_id(provider).unwrap_or(Provider::Unknown));
+        return provider_from_id(provider).unwrap_or(Provider::Unknown);
     }
-    if let Some(provider) = invocation_harness.and_then(provider_from_harness) {
-        return Some(provider);
-    }
-    step_harness.and_then(provider_from_harness)
+    invocation_harness
+        .and_then(provider_from_harness)
+        .or_else(|| step_harness.and_then(provider_from_harness))
+        .unwrap_or(Provider::Unknown)
 }
 
 #[cfg(test)]
@@ -1310,6 +1669,14 @@ fn opencode_record_model(request: &RequestUsageRecord) -> Option<&str> {
     opencode_identity(request).filter(|model| opencode::contains(model))
 }
 
+pub(in crate::tui) fn chunk_request_turns(
+    records: &[RequestUsageRecord],
+) -> impl Iterator<Item = &[RequestUsageRecord]> {
+    records.chunk_by(|left, right| {
+        left.turn_id.is_some() && left.turn_id == right.turn_id && left.thread_id == right.thread_id
+    })
+}
+
 fn estimate_cost_result(
     usage: StepUsageMetrics,
     request_usage: &[RequestUsageRecord],
@@ -1324,14 +1691,11 @@ fn estimate_cost_result(
         let mut represented_usage = StepUsageMetrics::default();
         // Step metadata concatenates invocation snapshots. A reported ACP charge
         // covers its own Forgra turn, including any steering or recovery prompts.
-        for turn in request_usage.chunk_by(|left, right| {
-            left.turn_id.is_some()
-                && left.turn_id == right.turn_id
-                && left.thread_id == right.thread_id
-        }) {
+        for turn in chunk_request_turns(request_usage) {
             let mut subtotal = UsageCostResult::default();
             for request in turn {
-                represented_usage.saturating_add_assign(request.usage());
+                represented_usage
+                    .saturating_add_assign(record_usage_with_fallback(request, provider));
                 subtotal.merge(estimate_request_cost(
                     request,
                     provider,
@@ -1340,29 +1704,41 @@ fn estimate_cost_result(
                     period,
                 ));
             }
-            let copilot = turn.iter().all(|r| {
-                r.provider
-                    .as_deref()
-                    .map_or(provider == Provider::Copilot, |p| p == "copilot")
-            });
+            let turn_open_code = turn
+                .iter()
+                .all(|r| effective_request_provider(r, provider) == Provider::OpenCode);
+            let turn_copilot = turn
+                .iter()
+                .all(|r| effective_request_provider(r, provider) == Provider::Copilot);
+            let turn_native_muse = turn
+                .iter()
+                .all(|r| effective_request_provider(r, provider) == Provider::Muse);
+            let turn_anthropic = turn
+                .iter()
+                .all(|r| effective_request_provider(r, provider) == Provider::Anthropic);
             let estimate = subtotal.amount();
-            let native_muse = !open_code
-                && turn
-                    .iter()
-                    .all(|r| r.provider.as_deref() == Some(muse::BACKEND));
-            if copilot
-                || native_muse
-                || open_code
+            if turn_copilot
+                || turn_native_muse
+                || turn_open_code
+                || turn_anthropic
                 || subtotal.amount().is_none()
                 || subtotal.is_partial()
             {
+                let reported = reported_turn_cost(turn).map(|mut charge| {
+                    if !turn_copilot {
+                        charge.non_copilot_usd = true;
+                    }
+                    charge
+                });
                 subtotal = reconcile_turn_cost(
                     subtotal,
-                    reported_turn_cost(turn),
-                    native_muse || (open_code && turn.iter().any(has_go_usage)),
+                    reported,
+                    turn_native_muse
+                        || turn_copilot
+                        || (turn_open_code && turn.iter().any(has_go_usage)),
                 );
             }
-            if copilot {
+            if turn_copilot {
                 // Session charges are recorded once, on the first request of the turn.
                 let first = &turn[0];
                 subtotal.copilot = CopilotCharges {
@@ -1373,7 +1749,7 @@ fn estimate_cost_result(
                         .and_then(serde_json::Number::as_f64),
                     usd: subtotal
                         .spend_usd
-                        .filter(|_| !subtotal.reported_usd_partial),
+                        .filter(|usd| *usd > 0.0 && !subtotal.reported_usd_partial),
                     estimate,
                 };
             }
@@ -1389,6 +1765,7 @@ fn estimate_cost_result(
             }
         }
         if token_usage_present(usage) {
+            let usage = normalize_aggregate_usage(usage, request_usage, provider);
             if token_usage_exceeds(represented_usage, usage) {
                 total.add_incomplete_reason("request_usage_exceeds_aggregate");
             }
@@ -1396,19 +1773,18 @@ fn estimate_cost_result(
             if token_usage_present(residual) {
                 let residual_model = model.filter(|model| {
                     if open_code {
-                        request_usage
-                            .iter()
-                            .all(|r| opencode_record_model(r) == Some(*model))
+                        request_usage.iter().all(|r| {
+                            effective_request_provider(r, provider) == Provider::OpenCode
+                                && opencode_record_model(r) == Some(*model)
+                        })
                     } else {
                         request_usage.iter().all(|r| {
                             r.model.as_deref().is_none_or(|id| id == *model)
-                                && r.provider
-                                    .as_deref()
-                                    .is_none_or(|id| provider_from_id(id) == Some(provider))
+                                && effective_request_provider(r, provider) == provider
                         })
                     }
                 });
-                let mut record = aggregate_fallback_record(residual, provider);
+                let mut record = aggregate_fallback_record(residual, provider, true);
                 if open_code && let Some(model) = residual_model {
                     record.model_id = Some(model.to_owned());
                 }
@@ -1426,7 +1802,7 @@ fn estimate_cost_result(
     if !token_usage_present(usage) {
         return None;
     }
-    let mut record = aggregate_fallback_record(usage, provider);
+    let mut record = aggregate_fallback_record(usage, provider, provider != Provider::Antigravity);
     if open_code && let Some(model) = model {
         record.model_id = Some(model.to_owned());
     }
@@ -1443,24 +1819,30 @@ fn estimate_cost_result(
     Some(result)
 }
 
-fn aggregate_fallback_record(usage: StepUsageMetrics, provider: Provider) -> RequestUsageRecord {
+fn aggregate_fallback_record(
+    usage: StepUsageMetrics,
+    provider: Provider,
+    input_is_inclusive: bool,
+) -> RequestUsageRecord {
     let cache_write_input_tokens =
         (usage.tokens_cache_written > 0).then_some(usage.tokens_cache_written);
     let mut incomplete_reasons = vec!["request_boundaries_unknown".to_owned()];
     if cache_write_input_tokens.is_none() {
         incomplete_reasons.push("cache_write_tokens_missing".to_owned());
     }
-    // OpenCode aggregate usage is normalized to inclusive input at the
-    // RequestUsageRecord boundary; reconstruct the provider's exclusive
-    // input before estimate_request_cost adds the cache categories once.
-    let input_tokens = if provider == Provider::OpenCode {
-        usage
-            .tokens_read
-            .saturating_sub(usage.tokens_cached)
-            .saturating_sub(usage.tokens_cache_written)
-    } else {
-        usage.tokens_read
-    };
+    // OpenCode and Antigravity aggregate usage is normalized to inclusive
+    // input; reconstruct the provider's exclusive input before
+    // estimate_request_cost adds the cache categories once. Legacy
+    // Antigravity aggregates are already exclusive.
+    let input_tokens =
+        if matches!(provider, Provider::OpenCode | Provider::Antigravity) && input_is_inclusive {
+            usage
+                .tokens_read
+                .saturating_sub(usage.tokens_cached)
+                .saturating_sub(usage.tokens_cache_written)
+        } else {
+            usage.tokens_read
+        };
     RequestUsageRecord {
         input_tokens,
         output_tokens: usage.tokens_written,
@@ -1483,7 +1865,7 @@ pub(in crate::tui) fn historical_acp_aggregate(
         return None;
     }
     let lookup = CostLookup::from_harness_invocation(invocation);
-    let mut record = aggregate_fallback_record(invocation.usage, Provider::Antigravity);
+    let mut record = aggregate_fallback_record(invocation.usage, Provider::Antigravity, false);
     record.provider = Some(
         invocation
             .actual
@@ -1531,17 +1913,49 @@ fn token_usage_residual(
     }
 }
 
-pub(in crate::tui) fn estimate_background_request_cost(
-    request: &RequestUsageRecord,
+pub(in crate::tui) struct BackgroundUsageTurn {
+    pub(in crate::tui) model: Option<String>,
+    pub(in crate::tui) usage: StepUsageMetrics,
+    pub(in crate::tui) cost: UsageCostResult,
+}
+
+pub(in crate::tui) fn estimate_background_usage_turns(
+    records: &[RequestUsageRecord],
     period: PricingPeriod,
-) -> UsageCostResult {
-    estimate_request_cost(
-        request,
-        Provider::OpenCode,
-        request.model_id.as_deref(),
-        None,
-        period,
-    )
+) -> Vec<BackgroundUsageTurn> {
+    let relevant = |record: &RequestUsageRecord| {
+        token_usage_present(record_usage_with_fallback(record, Provider::OpenCode))
+            || record.reported_turn_usd.is_some()
+            || record.reported_turn_usd_partial.is_some()
+    };
+    let mut turns = Vec::new();
+    for chunk in chunk_request_turns(records) {
+        let filtered: std::borrow::Cow<'_, [RequestUsageRecord]> = if chunk.iter().all(relevant) {
+            std::borrow::Cow::Borrowed(chunk)
+        } else {
+            let kept: Vec<_> = chunk.iter().filter(|r| relevant(r)).cloned().collect();
+            if kept.is_empty() {
+                continue;
+            }
+            std::borrow::Cow::Owned(kept)
+        };
+        let model = filtered
+            .iter()
+            .rev()
+            .find_map(|request| request.model.clone().or_else(|| request.model_id.clone()));
+        let usage = aggregate_request_usage_with_fallback(&filtered, Provider::OpenCode);
+        let cost = estimate_cost_result(
+            StepUsageMetrics::default(),
+            &filtered,
+            Provider::OpenCode,
+            None,
+            None,
+            period,
+        )
+        .unwrap_or_default();
+        turns.push(BackgroundUsageTurn { model, usage, cost });
+    }
+    turns
 }
 
 fn estimate_request_cost(
@@ -1555,23 +1969,14 @@ fn estimate_request_cost(
     for reason in &request.incomplete_reasons {
         result.add_incomplete_reason(reason.clone());
     }
-    let usage = request.usage();
-    let provider = if fallback_provider == Provider::OpenCode {
-        // Older OpenCode records used the upstream model prefix as the
-        // provider. Keep the OpenCode identity intact and never reinterpret
-        // those upstream IDs as direct billing providers.
-        Provider::OpenCode
-    } else {
-        request
-            .provider
-            .as_deref()
-            .map(|id| provider_from_id(id).unwrap_or(Provider::Unknown))
-            .unwrap_or(fallback_provider)
-    };
+    let usage = record_usage_with_fallback(request, fallback_provider);
+    let provider = effective_request_provider(request, fallback_provider);
     let open_code = provider == Provider::OpenCode;
-    // ACP OpenCode input excludes cache reads and writes. Include all three
-    // categories for context bands, but price each category only once.
-    let total_input = if open_code {
+    let exclusive_input = matches!(provider, Provider::OpenCode | Provider::Antigravity);
+    // ACP OpenCode and Antigravity input excludes cache reads and writes.
+    // Include all three categories for context bands, but price each category
+    // only once.
+    let total_input = if exclusive_input {
         request
             .input_tokens
             .saturating_add(usage.tokens_cached)
@@ -1616,31 +2021,33 @@ fn estimate_request_cost(
         .or_else(|| same_provider.then_some(fallback_service_tier).flatten());
     let rates = if provider == Provider::Copilot {
         result.catalog_estimated = true;
+        let copilot_tier = normalize_standard_tier(tier);
         request
             .model_id
             .as_deref()
             .filter(|_| request.copilot_provenance.as_deref() == Some("acp/assistant.usage"))
             .and_then(|id| {
                 if openai::contains(id) {
-                    openai::rates_for_request(id, None, request_input, period, &mut result)
-                        .map(|rates| (Provider::OpenAi, rates))
-                } else {
-                    text_model_rates(
-                        Provider::Anthropic,
+                    openai::rates_for_request(
                         id,
-                        tier,
-                        request_input.unwrap_or_default(),
+                        Some(copilot_tier),
+                        request_input,
                         period,
+                        &mut result,
                     )
-                    .or_else(|| {
-                        text_model_rates(
-                            Provider::Google,
-                            id,
-                            tier,
-                            request_input.unwrap_or_default(),
-                            period,
-                        )
-                    })
+                    .map(|rates| (Provider::OpenAi, rates))
+                } else {
+                    anthropic::exact_rates(id, copilot_tier, request_input.unwrap_or_default())
+                        .map(|rates| (Provider::Anthropic, rates))
+                        .or_else(|| {
+                            google::rates(
+                                id,
+                                copilot_tier,
+                                request_input.unwrap_or_default(),
+                                period,
+                            )
+                            .map(|rates| (Provider::Google, rates))
+                        })
                 }
             })
     } else if provider == Provider::Muse {
@@ -1747,7 +2154,7 @@ fn estimate_request_cost(
             "cache_write_retention_assumed_30m"
         });
     }
-    let ordinary_input = if open_code {
+    let ordinary_input = if exclusive_input {
         request.input_tokens
     } else {
         if request.cached_input_tokens.saturating_add(cache_writes) > request.input_tokens {
@@ -1780,7 +2187,9 @@ fn estimate_request_cost(
             .map(|rate| per_million_cost(long_writes, rate))
     };
     if cached_cost.is_none() || cache_write_cost.is_none() || long_cost.is_none() {
-        if !open_code && (!agy || long_cost.is_none()) {
+        let partial_muse =
+            provider == Provider::Muse && cached_cost.is_some() && long_cost.is_some();
+        if !open_code && !partial_muse && (!agy || long_cost.is_none()) {
             result.unpriced_usage = usage;
             return result;
         }
@@ -1793,15 +2202,20 @@ fn estimate_request_cost(
         if long_cost.is_none() {
             result.unpriced_usage.tokens_cache_written += long_writes;
         }
-        if agy {
+        if agy || provider == Provider::Muse {
             result.unpriced_usage.tokens_read = result
                 .unpriced_usage
                 .tokens_cached
                 .saturating_add(result.unpriced_usage.tokens_cache_written);
         }
-        if result.unpriced_usage == usage {
-            return result;
-        }
+    }
+    let any_priced_tokens = ordinary_input > 0
+        || request.output_tokens > 0
+        || (cached_cost.is_some() && request.cached_input_tokens > 0)
+        || (cache_write_cost.is_some() && cache_writes > long_writes)
+        || (long_cost.is_some() && long_writes > 0);
+    if !result.unpriced_usage.is_empty() && !any_priced_tokens {
+        return result;
     }
     result.amount_usd = long_cost.unwrap_or_default()
         + per_million_cost(ordinary_input, rates.input_per_million)
@@ -1814,7 +2228,17 @@ fn estimate_request_cost(
     } else {
         result.spend_usd = Some(result.amount_usd);
     }
+    if provider != Provider::Copilot {
+        result.non_copilot_usd = true;
+    }
     result
+}
+
+fn normalize_standard_tier(tier: Option<&str>) -> &str {
+    match tier.unwrap_or("standard") {
+        "default" | "auto" => "standard",
+        value => value,
+    }
 }
 
 fn text_model_rates(
@@ -1824,14 +2248,12 @@ fn text_model_rates(
     input: u64,
     period: PricingPeriod,
 ) -> Option<(Provider, TokenRates)> {
-    let tier = match tier.unwrap_or("standard") {
-        "default" | "auto" => "standard",
-        value => value,
-    };
+    let tier = normalize_standard_tier(tier);
     if provider == Provider::OpenCode {
         return opencode::rates(model, tier, input, period).map(|rates| (provider, rates));
     }
     if provider == Provider::Anthropic {
+        let model = anthropic_default_label_inner(model).unwrap_or(model);
         let model = normalize_model_id(model);
         return anthropic::rates(&model, tier, input).map(|rates| (provider, rates));
     }
@@ -1865,6 +2287,20 @@ fn text_model_rates(
             google::rates(lookup_id, tier, input, period).map(|rates| (Provider::Google, rates))
         })
     })
+}
+
+fn anthropic_default_label_inner(model: &str) -> Option<&str> {
+    let trimmed = model.trim();
+    let open = trimmed.find('(')?;
+    let close = trimmed.rfind(')')?;
+    if close != trimmed.len() - 1 || close <= open {
+        return None;
+    }
+    if !trimmed[..open].trim().eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let inner = trimmed[open + 1..close].trim();
+    (!inner.is_empty()).then_some(inner)
 }
 
 fn normalize_model_id(value: &str) -> String {
@@ -2180,11 +2616,11 @@ mod tests {
         segment.output_tokens = Some(0);
         assert_eq!(price(&segment, None).text().as_deref(), Some("≈$0.12"));
         segment.cached_input_tokens = 20_000;
-        assert_cost(price(&segment, None).amount(), 0.063);
+        assert_cost(price(&segment, None).amount(), 0.123);
         segment.cache_write_input_tokens = Some(10_000);
         let partial = price(&segment, None);
-        assert_cost(partial.amount(), 0.033);
-        assert_eq!(partial.text().as_deref(), Some("≈$0.03+"));
+        assert_cost(partial.amount(), 0.123);
+        assert_eq!(partial.text().as_deref(), Some("≈$0.12+"));
         assert_eq!(
             price(&segment, Some(0.02)).text().as_deref(),
             Some("$0.02+")
@@ -2193,7 +2629,7 @@ mod tests {
         segment.cache_write_input_tokens = Some(0);
         assert_eq!(
             price(&segment, Some(0.02)).text().as_deref(),
-            Some("~$0.06")
+            Some("~$0.12")
         );
         segment.input_tokens = Some(0);
         segment.cached_input_tokens = 0;
@@ -4764,5 +5200,797 @@ mod tests {
             .unwrap(),
             "≈$0.20+ · 10.2k in"
         );
+    }
+
+    #[test]
+    fn antigravity_exclusive_input_prices_cached_categories_and_long_context() {
+        let mut record = request_usage(
+            "gemini-3.1-pro-preview",
+            "standard",
+            150_000,
+            60_000,
+            Some(0),
+            0,
+        );
+        record.provider = Some("antigravity".into());
+        let result = estimate_request_cost(
+            &record,
+            Provider::Antigravity,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_cost(result.amount(), 0.624);
+        assert_eq!(result.unpriced_usage, StepUsageMetrics::default());
+        assert!(!result.is_partial());
+
+        let short = request_usage(
+            "gemini-3.1-pro-preview",
+            "standard",
+            100_000,
+            50_000,
+            Some(0),
+            0,
+        );
+        let short = estimate_request_cost(
+            &short,
+            Provider::Antigravity,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_cost(short.amount(), 0.21);
+
+        let mut cached_exceeds_input =
+            request_usage("gemini-4-neon", "standard", 10_000, 50_000, Some(0), 0);
+        cached_exceeds_input.provider = Some("antigravity".into());
+        let cached_heavy = estimate_request_cost(
+            &cached_exceeds_input,
+            Provider::Antigravity,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_cost(cached_heavy.amount(), 0.0375);
+        assert!(
+            !cached_heavy
+                .incomplete_reasons
+                .iter()
+                .any(|reason| reason == "input_token_categories_exceed_total")
+        );
+
+        let mut cache_write_long_context = request_usage(
+            "gemini-3.1-pro-preview",
+            "standard",
+            120_000,
+            50_000,
+            Some(40_000),
+            0,
+        );
+        cache_write_long_context.provider = Some("antigravity".into());
+        let long_with_writes = estimate_request_cost(
+            &cache_write_long_context,
+            Provider::Antigravity,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_cost(long_with_writes.amount(), 0.5);
+        assert_eq!(long_with_writes.unpriced_usage.tokens_cache_written, 40_000);
+        assert_eq!(long_with_writes.unpriced_usage.tokens_read, 40_000);
+    }
+
+    #[test]
+    fn antigravity_legacy_aggregate_only_matches_new_request_pricing_and_display() {
+        let legacy_usage = StepUsageMetrics {
+            tokens_read: 80_000,
+            tokens_written: 10_000,
+            tokens_cached: 20_000,
+            ..Default::default()
+        };
+        let mut legacy = step(
+            Some(HarnessKind::Antigravity),
+            Some("antigravity"),
+            Some("gemini-4-neon"),
+            None,
+            legacy_usage,
+        );
+        legacy.request_usage = Vec::new();
+        let mut current = legacy.clone();
+        current.usage = StepUsageMetrics {
+            tokens_read: 100_000,
+            tokens_written: 10_000,
+            tokens_cached: 20_000,
+            ..Default::default()
+        };
+        current.request_usage = vec![RequestUsageRecord {
+            provider: Some("antigravity".into()),
+            model: Some("gemini-4-neon".into()),
+            input_tokens: 80_000,
+            output_tokens: 10_000,
+            cached_input_tokens: 20_000,
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        }];
+        let legacy_cost = estimate_step_cost_result_at(&legacy, PricingPeriod::Verified).unwrap();
+        let current_cost = estimate_step_cost_result_at(&current, PricingPeriod::Verified).unwrap();
+        assert_cost(legacy_cost.amount(), 0.393);
+        assert_cost(current_cost.amount(), 0.393);
+        assert!(
+            !legacy_cost
+                .incomplete_reasons
+                .iter()
+                .any(|reason| reason == "request_usage_exceeds_aggregate")
+        );
+        assert_eq!(main_step_usage(&legacy).unwrap().tokens_read, 100_000);
+        assert_eq!(main_step_usage(&current).unwrap().tokens_read, 100_000);
+        let tokens = step_attempt_tokens(&legacy);
+        assert_eq!(tokens.input.value, Some(100_000));
+        assert_eq!(tokens.cached.value, Some(20_000));
+    }
+
+    #[test]
+    fn antigravity_legacy_saved_records_do_not_flag_exceeds_or_double_count_display() {
+        let mut step = step(
+            Some(HarnessKind::Antigravity),
+            Some("antigravity"),
+            Some("gemini-4-neon"),
+            None,
+            StepUsageMetrics {
+                tokens_read: 80_000,
+                tokens_written: 10_000,
+                tokens_cached: 20_000,
+                ..Default::default()
+            },
+        );
+        step.request_usage = vec![RequestUsageRecord {
+            provider: Some("antigravity".into()),
+            model: Some("gemini-4-neon".into()),
+            input_tokens: 80_000,
+            output_tokens: 10_000,
+            cached_input_tokens: 20_000,
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        }];
+        let cost = estimate_step_cost_result_at(&step, PricingPeriod::Verified).unwrap();
+        assert_cost(cost.amount(), 0.393);
+        assert!(
+            !cost
+                .incomplete_reasons
+                .iter()
+                .any(|reason| reason == "request_usage_exceeds_aggregate")
+        );
+        assert_eq!(main_step_usage(&step).unwrap().tokens_read, 100_000);
+        assert_eq!(step_token_usage(&step).unwrap().tokens_read, 100_000);
+        assert_eq!(step_attempt_tokens(&step).input.value, Some(100_000));
+
+        // Corrupt aggregates below the raw represented input must still flag exceedance,
+        // even when cached tokens exceed tokens_read.
+        let mut corrupt = step.clone();
+        corrupt.usage.tokens_read = 10_000;
+        corrupt.usage.tokens_cached = 200_000;
+        let corrupt_cost = estimate_step_cost_result_at(&corrupt, PricingPeriod::Verified).unwrap();
+        assert!(
+            corrupt_cost
+                .incomplete_reasons
+                .iter()
+                .any(|reason| reason == "request_usage_exceeds_aggregate")
+        );
+    }
+
+    #[test]
+    fn mixed_provider_step_prices_each_turn_with_its_own_provider() {
+        let turns = vec![
+            RequestUsageRecord {
+                provider: Some("antigravity".into()),
+                thread_id: Some("t".into()),
+                turn_id: Some("agy".into()),
+                model: Some("gemini-4-neon".into()),
+                input_tokens: 1_000_000,
+                cache_write_input_tokens: Some(0),
+                ..Default::default()
+            },
+            RequestUsageRecord {
+                provider: Some("openai".into()),
+                thread_id: Some("t".into()),
+                turn_id: Some("codex".into()),
+                model: Some("gpt-5.4-mini".into()),
+                input_tokens: 1_000_000,
+                cache_write_input_tokens: Some(0),
+                ..Default::default()
+            },
+            RequestUsageRecord {
+                provider: Some(muse::BACKEND.into()),
+                thread_id: Some("t".into()),
+                turn_id: Some("muse".into()),
+                model_id: Some("muse-ember-1.1".into()),
+                input_tokens: 1_000_000,
+                reported_turn_usd: Some(0.into()),
+                ..Default::default()
+            },
+            RequestUsageRecord {
+                provider: Some("claude".into()),
+                thread_id: Some("t".into()),
+                turn_id: Some("claude".into()),
+                model_id: Some("claude-opus-4-6".into()),
+                input_tokens: 100_000,
+                reported_turn_usd: serde_json::Number::from_f64(0.5),
+                ..Default::default()
+            },
+            RequestUsageRecord {
+                provider: Some("opencode".into()),
+                thread_id: Some("t".into()),
+                turn_id: Some("oc-go".into()),
+                model_id: Some("opencode-go/gpt-6-luna".into()),
+                input_tokens: 1_000_000,
+                cache_write_input_tokens: Some(0),
+                reported_turn_usd: Some(0.into()),
+                ..Default::default()
+            },
+            RequestUsageRecord {
+                provider: Some("opencode".into()),
+                thread_id: Some("t".into()),
+                turn_id: Some("oc-paid".into()),
+                model_id: Some("opencode/gpt-6-luna".into()),
+                input_tokens: 1_000_000,
+                cache_write_input_tokens: Some(0),
+                reported_turn_usd: serde_json::Number::from_f64(1.25),
+                ..Default::default()
+            },
+        ];
+        let aggregate = StepUsageMetrics {
+            tokens_read: 5_100_000,
+            ..Default::default()
+        };
+        for (harness, actual_provider, model) in [
+            (HarnessKind::OpenCode, "opencode", "opencode-go/gpt-6-luna"),
+            (HarnessKind::Codex, "openai", "gpt-5.4-mini"),
+        ] {
+            let mut mixed = step(
+                Some(harness),
+                Some(actual_provider),
+                Some(model),
+                None,
+                aggregate,
+            );
+            mixed.request_usage = turns.clone();
+            let cost = estimate_step_cost_result_at(&mixed, PricingPeriod::Verified).unwrap();
+            // 3.00 (agy) + 0.75 (codex) + 0.07 (muse) + 0.50 (claude) + 0.20 (oc-go >272k) + 1.25 (oc-paid)
+            assert_cost(cost.amount(), 5.77);
+        }
+
+        // Legacy OpenCode upstream "openai" prefix must stay OpenCode and never use direct OpenAI rates.
+        let legacy_openai = RequestUsageRecord {
+            provider: Some("openai".into()),
+            model_id: Some("openai/gpt-6-luna".into()),
+            input_tokens: 1_000_000,
+            cached_input_tokens: 200_000,
+            cache_write_input_tokens: Some(50_000),
+            ..Default::default()
+        };
+        let legacy_cost = estimate_request_cost(
+            &legacy_openai,
+            Provider::OpenCode,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_eq!(legacy_cost.amount(), None);
+        assert_eq!(legacy_cost.unpriced_usage.tokens_read, 1_250_000);
+    }
+
+    #[test]
+    fn codex_retried_step_keeps_unrecorded_earlier_attempt_unpriced() {
+        let mut with_requests = step(
+            Some(HarnessKind::Codex),
+            Some("openai"),
+            Some("gpt-5.4-mini"),
+            None,
+            StepUsageMetrics {
+                tokens_read: 1_500_000,
+                ..Default::default()
+            },
+        );
+        with_requests.attempts = 2;
+        with_requests.request_usage = vec![RequestUsageRecord {
+            provider: Some("openai".into()),
+            model: Some("gpt-5.4-mini".into()),
+            service_tier: Some("standard".into()),
+            input_tokens: 1_000_000,
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        }];
+        let cost = main_step_cost(&with_requests, PricingPeriod::Verified).unwrap();
+        assert_cost(cost.amount(), 0.75);
+        assert_eq!(cost.unpriced_usage.tokens_read, 500_000);
+        assert!(cost.is_partial());
+
+        let mut without_requests = step(
+            Some(HarnessKind::Codex),
+            Some("openai"),
+            Some("gpt-5.4-mini"),
+            None,
+            StepUsageMetrics {
+                tokens_read: 1_500_000,
+                ..Default::default()
+            },
+        );
+        without_requests.attempts = 2;
+        without_requests
+            .latest_harness_invocation
+            .as_mut()
+            .unwrap()
+            .usage = StepUsageMetrics {
+            tokens_read: 1_000_000,
+            ..Default::default()
+        };
+        let cost = main_step_cost(&without_requests, PricingPeriod::Verified).unwrap();
+        assert_cost(cost.amount(), 0.75);
+        assert_eq!(cost.unpriced_usage.tokens_read, 500_000);
+        assert!(cost.is_partial());
+    }
+
+    #[test]
+    fn usage_tokens_preserves_missing_flags_and_normalizes_exclusive_providers() {
+        use crate::acp::live_usage::{LiveSegment, LiveUsage};
+        use crate::acp::provider::Provider as AcpProvider;
+        let missing = RequestUsageRecord {
+            provider: Some("claude".into()),
+            input_tokens: 50,
+            output_tokens: 25,
+            incomplete_reasons: vec![
+                "input_tokens_missing".into(),
+                "output_tokens_missing".into(),
+            ],
+            ..Default::default()
+        };
+        let tokens = usage_tokens_for_provider(
+            StepUsageMetrics::default(),
+            std::slice::from_ref(&missing),
+            Provider::Anthropic,
+        );
+        assert_eq!(tokens.input.value, None);
+        assert_eq!(tokens.output.value, None);
+
+        // Legacy upstream-prefixed OpenCode records normalize aggregate and request reads.
+        let legacy_oc = RequestUsageRecord {
+            provider: Some("anthropic".into()),
+            model_id: Some("anthropic/claude-sonnet-4-6".into()),
+            input_tokens: 1_000,
+            cached_input_tokens: 400,
+            cache_write_input_tokens: Some(100),
+            output_tokens: 50,
+            ..Default::default()
+        };
+        let legacy_aggregate = StepUsageMetrics {
+            tokens_read: 1_000,
+            tokens_cached: 400,
+            tokens_cache_written: 100,
+            tokens_written: 50,
+            ..Default::default()
+        };
+        let oc_tokens = usage_tokens_for_provider(
+            legacy_aggregate,
+            std::slice::from_ref(&legacy_oc),
+            Provider::OpenCode,
+        );
+        assert_eq!(oc_tokens.input.value, Some(1_500));
+        assert_eq!(oc_tokens.cached.value, Some(400));
+        let normalized = normalize_aggregate_usage(
+            legacy_aggregate,
+            std::slice::from_ref(&legacy_oc),
+            Provider::OpenCode,
+        );
+        assert_eq!(normalized.tokens_read, 1_500);
+
+        for provider in [AcpProvider::OpenCode, AcpProvider::Antigravity] {
+            let live = LiveUsage {
+                provider,
+                prompts: [(
+                    1,
+                    vec![LiveSegment {
+                        model: Some("unknown-model".into()),
+                        input_chars: 400,
+                        cached_input_tokens: 500,
+                        cache_write_input_tokens: Some(200),
+                        ..Default::default()
+                    }],
+                )]
+                .into(),
+                ..Default::default()
+            };
+            let live_tokens = estimate_live_acp_tokens(&live);
+            assert_eq!(live_tokens.input.value, Some(800));
+            assert!(live_tokens.input.estimated);
+            let live_cost = estimate_live_acp_cost(&live, PricingPeriod::Verified);
+            assert_eq!(live_cost.unpriced_usage.tokens_read, 800);
+        }
+    }
+
+    #[test]
+    fn free_tier_partial_cache_writes_preserve_zero_price() {
+        let free = RequestUsageRecord {
+            provider: Some("antigravity".into()),
+            model: Some("gemini-3-flash-preview".into()),
+            service_tier: Some("free".into()),
+            input_tokens: 1_000,
+            cache_write_input_tokens: Some(100),
+            output_tokens: 50,
+            ..Default::default()
+        };
+        let cost = estimate_request_cost(
+            &free,
+            Provider::Antigravity,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_cost(cost.amount(), 0.0);
+        assert_eq!(cost.text().as_deref(), Some("~$0.00+"));
+        assert_eq!(cost.unpriced_usage.tokens_cache_written, 100);
+        assert_eq!(cost.unpriced_usage.tokens_read, 100);
+    }
+
+    #[test]
+    fn copilot_exact_vendor_ids_live_reconciliation_and_mixed_formatting() {
+        use crate::acp::live_usage::{LiveSegment, LiveUsage};
+        use crate::acp::provider::Provider as AcpProvider;
+        let copilot_record = |id: &str, tier: Option<&str>| RequestUsageRecord {
+            provider: Some("copilot".into()),
+            model_id: Some(id.into()),
+            service_tier: tier.map(str::to_owned),
+            copilot_provenance: Some("acp/assistant.usage".into()),
+            input_tokens: 100_000,
+            output_tokens: 10_000,
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        };
+        for (id, tier) in [
+            ("gpt-5.4-mini", None),
+            ("gpt-5.4-mini", Some("auto")),
+            ("gpt-5.4-mini", Some("default")),
+            ("claude-opus-4-6", None),
+            ("claude-sonnet-4-6", Some("default")),
+            ("claude-haiku-4-5", Some("auto")),
+            ("gemini-4-neon", None),
+            ("gemini-3.1-pro-preview", Some("default")),
+        ] {
+            let cost = estimate_request_cost(
+                &copilot_record(id, tier),
+                Provider::Copilot,
+                None,
+                None,
+                PricingPeriod::Verified,
+            );
+            assert!(cost.amount().is_some(), "{id} tier={tier:?}");
+            assert!(
+                !cost
+                    .incomplete_reasons
+                    .iter()
+                    .any(|r| r == "service_tier_unresolved"),
+                "{id} tier={tier:?}"
+            );
+        }
+        for rejected in [
+            "custom/claude-opus-4-6",
+            "Claude-Opus-4-6",
+            "claude-opus-4.6",
+            "opus",
+            "sonnet",
+            "haiku",
+            "claude-opus",
+            "Default (Opus)",
+            "gemini-4-neon-high",
+            "gemini-3.1-pro-preview-high",
+        ] {
+            let cost = estimate_request_cost(
+                &copilot_record(rejected, None),
+                Provider::Copilot,
+                None,
+                None,
+                PricingPeriod::Verified,
+            );
+            assert_eq!(cost.amount(), None, "{rejected}");
+        }
+
+        let live = |model_id: &str, reported_usd, final_usd| LiveUsage {
+            provider: AcpProvider::Copilot,
+            prompts: [(
+                1,
+                vec![LiveSegment {
+                    model_id: Some(model_id.into()),
+                    copilot_provenance: Some("acp/assistant.usage".into()),
+                    input_tokens: Some(100_000),
+                    output_tokens: Some(10_000),
+                    cache_write_input_tokens: Some(0),
+                    copilot_nano_aiu: Some(250_000_000),
+                    copilot_premium_requests: Some(2.into()),
+                    ..Default::default()
+                }],
+            )]
+            .into(),
+            reported_usd,
+            reported_usd_final: final_usd,
+            ..Default::default()
+        };
+        let sub_zero = estimate_live_acp_cost(
+            &live("gpt-5.4-mini", Some(0.0), true),
+            PricingPeriod::Verified,
+        );
+        assert_cost(sub_zero.amount(), 0.12);
+        assert_eq!(sub_zero.spend_amount(), Some(0.0));
+        assert_eq!(sub_zero.copilot.usd, None);
+        assert!(sub_zero.copilot.estimate.is_some());
+        assert_eq!(
+            sub_zero.text().as_deref(),
+            Some("~$0.12 · 0.25 AI credits · 2 premium requests")
+        );
+
+        let unpriceable_zero = estimate_live_acp_cost(
+            &live("unknown-model", Some(0.0), true),
+            PricingPeriod::Verified,
+        );
+        assert_eq!(unpriceable_zero.amount(), None);
+        assert_eq!(unpriceable_zero.spend_amount(), Some(0.0));
+        assert_eq!(
+            unpriceable_zero.text().as_deref(),
+            Some("0.25 AI credits · 2 premium requests")
+        );
+
+        let live_positive_final = estimate_live_acp_cost(
+            &live("gpt-5.4-mini", Some(1.0), true),
+            PricingPeriod::Verified,
+        );
+        assert_eq!(
+            live_positive_final.text().as_deref(),
+            Some("charged $1.0000 · 0.25 AI credits · 2 premium requests · API estimate $0.1200")
+        );
+
+        let live_partial_positive = estimate_live_acp_cost(
+            &live("gpt-5.4-mini", Some(1.0), false),
+            PricingPeriod::Verified,
+        );
+        assert_eq!(live_partial_positive.copilot.usd, None);
+        assert_eq!(
+            live_partial_positive.text().as_deref(),
+            Some("$1.00+ · 0.25 AI credits · 2 premium requests")
+        );
+
+        // Mixed-turn pure Copilot (charged + estimated) preserves ~ and never double-states USD.
+        let mut mixed_copilot = live_positive_final.clone();
+        mixed_copilot.merge(sub_zero.clone());
+        assert_eq!(
+            mixed_copilot.text().as_deref(),
+            Some("~$1.12 · 0.5 AI credits · 4 premium requests")
+        );
+
+        // Mixed-provider (Copilot + Codex) prefixes Copilot counters without repeating USD.
+        let mut mixed_provider = live_positive_final;
+        let codex = estimate_request_cost(
+            &request_usage("gpt-5.4-mini", "standard", 1_000_000, 0, Some(0), 0),
+            Provider::OpenAi,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        mixed_provider.merge(codex);
+        assert_eq!(
+            mixed_provider.text().as_deref(),
+            Some("$1.75 · Copilot 0.25 AI credits · 2 premium requests")
+        );
+    }
+
+    #[test]
+    fn muse_partial_cache_writes_keep_known_subtotal_and_all_unpriced_stays_unknown() {
+        let partial = RequestUsageRecord {
+            provider: Some(muse::BACKEND.into()),
+            model_id: Some("muse-ember-1.1".into()),
+            input_tokens: 1_000,
+            cached_input_tokens: 200,
+            cache_write_input_tokens: Some(300),
+            output_tokens: 100,
+            ..Default::default()
+        };
+        let cost = estimate_request_cost(
+            &partial,
+            Provider::Muse,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_cost(cost.amount(), 0.000_070_4);
+        assert_eq!(
+            cost.unpriced_usage,
+            StepUsageMetrics {
+                tokens_read: 300,
+                tokens_cache_written: 300,
+                ..Default::default()
+            }
+        );
+        assert_eq!(cost.text().as_deref(), Some("~<$0.01+"));
+        let all_unpriced = RequestUsageRecord {
+            provider: Some(muse::BACKEND.into()),
+            model_id: Some("muse-ember-1.1".into()),
+            input_tokens: 300,
+            cache_write_input_tokens: Some(300),
+            ..Default::default()
+        };
+        let cost = estimate_request_cost(
+            &all_unpriced,
+            Provider::Muse,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_eq!(cost.amount(), None);
+        assert_eq!(cost.unpriced_usage.tokens_cache_written, 300);
+        assert_eq!(cost.unpriced_usage.tokens_read, 300);
+    }
+
+    #[test]
+    fn copilot_subscription_zero_keeps_catalog_estimate_and_counters() {
+        let record = RequestUsageRecord {
+            provider: Some("copilot".into()),
+            model_id: Some("gpt-5.4-mini".into()),
+            copilot_provenance: Some("acp/assistant.usage".into()),
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cache_write_input_tokens: Some(0),
+            reported_turn_usd: Some(0.into()),
+            copilot_nano_aiu: Some(250_000_000),
+            copilot_premium_requests: Some(2.into()),
+            ..Default::default()
+        };
+        let cost = estimate_cost_result(
+            record.usage(),
+            std::slice::from_ref(&record),
+            Provider::Copilot,
+            None,
+            None,
+            PricingPeriod::Verified,
+        )
+        .unwrap();
+        assert_cost(cost.amount(), 0.0012);
+        assert_eq!(cost.spend_amount(), Some(0.0));
+        assert!(cost.catalog_estimated);
+        assert_eq!(cost.copilot.usd, None);
+        assert!(cost.copilot.estimate.is_some());
+        assert_eq!(
+            cost.text().as_deref(),
+            Some("~<$0.01 · 0.25 AI credits · 2 premium requests")
+        );
+        let unpriceable = RequestUsageRecord {
+            provider: Some("copilot".into()),
+            model_id: Some("unknown-model".into()),
+            copilot_provenance: Some("acp/assistant.usage".into()),
+            input_tokens: 1_000,
+            reported_turn_usd: Some(0.into()),
+            copilot_nano_aiu: Some(250_000_000),
+            ..Default::default()
+        };
+        let cost = estimate_cost_result(
+            unpriceable.usage(),
+            std::slice::from_ref(&unpriceable),
+            Provider::Copilot,
+            None,
+            None,
+            PricingPeriod::Verified,
+        )
+        .unwrap();
+        assert_eq!(cost.amount(), None);
+        assert_eq!(cost.spend_amount(), Some(0.0));
+        assert_eq!(cost.text().as_deref(), Some("0.25 AI credits"));
+    }
+
+    #[test]
+    fn claude_default_labels_and_reported_charge_take_precedence() {
+        use crate::acp::live_usage::{LiveSegment, LiveUsage};
+        use crate::acp::provider::Provider as AcpProvider;
+        let live = |model: &str, reported_usd, final_usd| LiveUsage {
+            provider: AcpProvider::Claude,
+            prompts: [(
+                1,
+                vec![LiveSegment {
+                    model: Some(model.into()),
+                    input_chars: 40_000,
+                    ..Default::default()
+                }],
+            )]
+            .into(),
+            reported_usd,
+            reported_usd_final: final_usd,
+            ..Default::default()
+        };
+        for model in [
+            "Default (Opus)",
+            "default (opus)",
+            "Default (Opus 4.6)",
+            "Default (Sonnet)",
+            "Default (Haiku)",
+        ] {
+            let cost = estimate_live_acp_cost(&live(model, None, false), PricingPeriod::Verified);
+            assert!(cost.amount().is_some(), "{model}");
+            assert_ne!(
+                cost.amount(),
+                estimate_live_acp_cost(
+                    &live("Default (recommended)", None, false),
+                    PricingPeriod::Verified
+                )
+                .amount(),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            estimate_live_acp_cost(
+                &live("Default (recommended)", None, false),
+                PricingPeriod::Verified
+            )
+            .amount(),
+            None
+        );
+        assert_eq!(
+            estimate_live_acp_cost(
+                &live("Default (Opus)", Some(0.5), true),
+                PricingPeriod::Verified
+            )
+            .text()
+            .as_deref(),
+            Some("$0.50")
+        );
+        let record = RequestUsageRecord {
+            provider: Some("claude".into()),
+            model_id: Some("claude-opus-4-6".into()),
+            input_tokens: 100_000,
+            output_tokens: 1_000,
+            reported_turn_usd: serde_json::Number::from_f64(0.5),
+            ..Default::default()
+        };
+        let cost = estimate_cost_result(
+            record.usage(),
+            std::slice::from_ref(&record),
+            Provider::Anthropic,
+            None,
+            None,
+            PricingPeriod::Verified,
+        )
+        .unwrap();
+        assert_eq!(cost.amount(), Some(0.5));
+        assert_eq!(cost.text().as_deref(), Some("$0.50"));
+    }
+
+    #[test]
+    fn opencode_background_turns_reconcile_reported_charges_and_go_zero() {
+        let base = |turn: &str, id: &str, provider: Option<&str>| RequestUsageRecord {
+            provider: provider.map(str::to_owned),
+            thread_id: Some("thread".into()),
+            turn_id: Some(turn.into()),
+            model_id: Some(id.into()),
+            input_tokens: 1_000_000,
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        };
+        let mut positive = base("a", "opencode-go/gpt-6-luna", Some("opencode"));
+        positive.reported_turn_usd = serde_json::Number::from_f64(2.0);
+        let mut go_zero = base("b", "opencode-go/gpt-6-luna", Some("opencode"));
+        go_zero.reported_turn_usd = Some(0.into());
+        let mut console_zero = base("c", "opencode/gpt-6-luna", Some("opencode"));
+        console_zero.reported_turn_usd = Some(0.into());
+        let mut partial = base("d", "opencode-go/deepseek-v4.1-flash", Some("opencode"));
+        partial.reported_turn_usd_partial = serde_json::Number::from_f64(0.03);
+        let empty = RequestUsageRecord {
+            thread_id: Some("thread".into()),
+            turn_id: Some("empty".into()),
+            ..Default::default()
+        };
+        let records = [positive, go_zero, console_zero, partial, empty];
+        let turns = estimate_background_usage_turns(&records, PricingPeriod::Verified);
+        assert_eq!(turns.len(), 4);
+        assert_eq!(turns[0].cost.amount(), Some(2.0));
+        assert_eq!(turns[1].cost.spend_amount(), Some(0.0));
+        assert!(turns[1].cost.amount().is_some());
+        assert_eq!(turns[2].cost.amount(), Some(0.0));
+        assert_eq!(turns[2].cost.spend_amount(), Some(0.0));
+        assert_eq!(turns[3].cost.text().as_deref(), Some("$0.03+"));
+        assert_eq!(turns[1].usage.tokens_read, 1_000_000);
     }
 }

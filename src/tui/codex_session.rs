@@ -6596,11 +6596,24 @@ fn set_codex_session_usage_context(
         .and_then(Value::as_str)
         .or_else(|| response.get("thread")?.get("model")?.as_str())
         .or_else(|| response.get("turn")?.get("model")?.as_str());
+    let provider = [
+        response.get("modelProvider"),
+        response.get("provider"),
+        response.get("thread").and_then(|t| t.get("modelProvider")),
+        response.get("thread").and_then(|t| t.get("provider")),
+        response.get("turn").and_then(|t| t.get("modelProvider")),
+        response.get("turn").and_then(|t| t.get("provider")),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_str);
     usage_tracker.set_context(
         model,
         effective_service_tier_from_value(response).as_deref(),
         options.harness_options.model.as_deref(),
         Some(codex_requested_service_tier_label(options)),
+        provider,
+        Some("openai"),
     );
 }
 

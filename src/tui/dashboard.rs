@@ -6076,6 +6076,7 @@ struct DashboardCostSummary {
     has_unpriceable_attempt: bool,
     incomplete: bool,
     text_estimated: bool,
+    non_copilot_usd: bool,
 }
 
 impl DashboardCostSummary {
@@ -6087,6 +6088,7 @@ impl DashboardCostSummary {
             has_unpriceable_attempt: projection.unpriceable_attempts > 0,
             incomplete: projection.incomplete,
             text_estimated: false,
+            non_copilot_usd: projection.non_copilot_usd,
         }
     }
 
@@ -6099,6 +6101,7 @@ impl DashboardCostSummary {
         self.copilot.add(result.copilot);
         if let Some(usd) = result.amount() {
             self.add_priceable(usd);
+            self.non_copilot_usd |= result.non_copilot_usd;
         }
         self.has_unpriceable_attempt |= result.is_partial() || result.amount().is_none();
         self.incomplete |= result.is_incomplete() || result.catalog_estimated;
@@ -6116,6 +6119,7 @@ impl DashboardCostSummary {
         self.has_unpriceable_attempt |= other.has_unpriceable_attempt;
         self.incomplete |= other.incomplete;
         self.text_estimated |= other.text_estimated;
+        self.non_copilot_usd |= other.non_copilot_usd;
     }
 
     fn text(self) -> String {
@@ -6125,11 +6129,13 @@ impl DashboardCostSummary {
             }
             return "$--".to_owned();
         }
-        format_cost(
+        crate::tui::task_cost::format_cost_with_copilot(
             self.total_usd,
             self.text_estimated,
             self.incomplete,
             self.has_unpriceable_attempt,
+            self.copilot,
+            self.non_copilot_usd,
         )
     }
 }
@@ -6371,18 +6377,11 @@ fn interactive_session_cost_summary_with_live(
             None => summary.add_unpriceable_attempt(),
         }
     }
-    for request in &record.background_usage {
-        let usage = request.usage();
-        if !crate::tui::task_cost::token_usage_present(usage)
-            && request.reported_turn_usd.is_none()
-            && request.reported_turn_usd_partial.is_none()
-        {
-            continue;
-        }
-        summary.add_cost_result(crate::tui::task_cost::estimate_background_request_cost(
-            request,
-            PricingPeriod::current(),
-        ));
+    for turn in crate::tui::task_cost::estimate_background_usage_turns(
+        &record.background_usage,
+        PricingPeriod::current(),
+    ) {
+        summary.add_cost_result(turn.cost);
     }
     summary
 }
@@ -6790,6 +6789,7 @@ fn dashboard_step_cost_text(
     }
     if let Some(saved) = saved
         && (saved.cost.priceable_attempts > 0
+            || saved.cost.copilot.text().is_some()
             || (cumulative_replan
                 && (saved.cost.unpriceable_attempts > 0 || saved.cost.incomplete)))
     {
@@ -15100,5 +15100,142 @@ mod tests {
                 "unexpected underline at {column}: {bottom}"
             );
         }
+    }
+
+    #[test]
+    fn dashboard_cost_summary_formats_copilot_and_reconciles_opencode_background_turns() {
+        let mut charged_copilot = RequestUsageRecord {
+            provider: Some("copilot".into()),
+            model_id: Some("gpt-5.4-mini".into()),
+            copilot_provenance: Some("acp/assistant.usage".into()),
+            input_tokens: 100_000,
+            output_tokens: 10_000,
+            cache_write_input_tokens: Some(0),
+            reported_turn_usd: Some(1.into()),
+            copilot_nano_aiu: Some(250_000_000),
+            copilot_premium_requests: Some(2.into()),
+            ..Default::default()
+        };
+        let make_step = |id: &str,
+                         harness: HarnessKind,
+                         mode: crate::workflows::types::StepMode,
+                         usage: StepUsageMetrics,
+                         request_usage: Vec<RequestUsageRecord>| {
+            crate::artifacts::StepTaskMetadata {
+                id: id.into(),
+                harness: Some(harness),
+                mode,
+                status: crate::artifacts::StepStatus::Completed,
+                attempts: 1,
+                worktree: None,
+                artifact: None,
+                patch: None,
+                pending_question: None,
+                auxiliary_artifacts: Vec::new(),
+                warnings: Vec::new(),
+                latest_harness_invocation: None,
+                usage,
+                request_usage,
+                eta_threshold_reached: false,
+                explanation_usage: Vec::new(),
+                retry_state: Default::default(),
+                error: None,
+                accumulated_elapsed_ms: 0,
+                started_at: None,
+                completed_at: None,
+            }
+        };
+        let mut charged_step = make_step(
+            "plan",
+            HarnessKind::Copilot,
+            crate::workflows::types::StepMode::ReadOnly,
+            charged_copilot.usage(),
+            vec![charged_copilot.clone()],
+        );
+        let charged = estimate_step_cost_result(&charged_step).unwrap();
+        let mut summary = DashboardCostSummary::default();
+        summary.add_cost_result(charged.clone());
+        assert_eq!(
+            summary.text(),
+            "charged $1.0000 · 0.25 AI credits · 2 premium requests · API estimate $0.1200"
+        );
+
+        // Subscription $0.00 keeps estimate + counters without repeating USD.
+        charged_copilot.reported_turn_usd = Some(0.into());
+        charged_step.request_usage = vec![charged_copilot.clone()];
+        let sub_zero = estimate_step_cost_result(&charged_step).unwrap();
+        let mut sub_summary = DashboardCostSummary::default();
+        sub_summary.add_cost_result(sub_zero.clone());
+        assert_eq!(
+            sub_summary.text(),
+            "~$0.12 · 0.25 AI credits · 2 premium requests"
+        );
+
+        // Unpriceable Copilot turn displays only counters.
+        let mut unpriceable = charged_copilot;
+        unpriceable.model_id = Some("unknown-model".into());
+        charged_step.request_usage = vec![unpriceable];
+        let mut unpriceable_summary = DashboardCostSummary::default();
+        unpriceable_summary.add_cost_result(estimate_step_cost_result(&charged_step).unwrap());
+        assert_eq!(
+            unpriceable_summary.text(),
+            "0.25 AI credits · 2 premium requests"
+        );
+
+        // Mixed-provider total (Copilot + Codex) prefixes Copilot counters without repeating USD.
+        let codex_step = make_step(
+            "implement",
+            HarnessKind::Codex,
+            crate::workflows::types::StepMode::Mutating,
+            StepUsageMetrics::default(),
+            vec![RequestUsageRecord {
+                provider: Some("openai".into()),
+                model: Some("gpt-5.4-mini".into()),
+                service_tier: Some("standard".into()),
+                input_tokens: 1_000_000,
+                cache_write_input_tokens: Some(0),
+                ..Default::default()
+            }],
+        );
+        let mut mixed = DashboardCostSummary::default();
+        mixed.add_cost_result(charged);
+        mixed.add_cost_result(estimate_step_cost_result(&codex_step).unwrap());
+        assert_eq!(
+            mixed.text(),
+            "$1.75 · Copilot 0.25 AI credits · 2 premium requests"
+        );
+
+        // OpenCode background_usage turns reconcile reported_turn_usd and Go/Console $0.00.
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut session = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::OpenCode,
+            "Background",
+            InteractiveSessionStatus::Completed,
+        );
+        session.background_usage = vec![
+            RequestUsageRecord {
+                provider: Some("opencode".into()),
+                thread_id: Some("bg".into()),
+                turn_id: Some("paid".into()),
+                model_id: Some("opencode-go/gpt-6-luna".into()),
+                input_tokens: 1_000_000,
+                cache_write_input_tokens: Some(0),
+                reported_turn_usd: serde_json::Number::from_f64(2.0),
+                ..Default::default()
+            },
+            RequestUsageRecord {
+                provider: Some("opencode".into()),
+                thread_id: Some("bg".into()),
+                turn_id: Some("console-zero".into()),
+                model_id: Some("opencode/gpt-6-luna".into()),
+                input_tokens: 1_000_000,
+                cache_write_input_tokens: Some(0),
+                reported_turn_usd: Some(0.into()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(interactive_session_cost_summary(&session).text(), "$2.00");
     }
 }

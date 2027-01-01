@@ -614,3 +614,43 @@ fn request_usage_cost_is_exclusive_and_sparse() {
         assert!(serde_json::from_value::<crate::artifacts::RequestUsageRecord>(invalid).is_err());
     }
 }
+
+#[test]
+fn request_usage_record_normalizes_exclusive_input_providers_only() {
+    for provider in [
+        "antigravity",
+        " AGY ",
+        "opencode",
+        "opencode-go",
+        "opencode-go/",
+    ] {
+        let record = crate::artifacts::RequestUsageRecord {
+            provider: Some(provider.into()),
+            input_tokens: 1_000,
+            cached_input_tokens: 400,
+            cache_write_input_tokens: Some(150),
+            output_tokens: 50,
+            ..Default::default()
+        };
+        let usage = record.usage();
+        assert_eq!(usage.tokens_read, 1_550, "{provider}");
+        assert_eq!(usage.tokens_cached, 400, "{provider}");
+        assert_eq!(usage.tokens_cache_written, 150, "{provider}");
+        assert_eq!(usage.tokens_written, 50, "{provider}");
+    }
+    for provider in ["openai", "claude", "copilot", "muse/meta"] {
+        let record = crate::artifacts::RequestUsageRecord {
+            provider: Some(provider.into()),
+            input_tokens: 1_000,
+            cached_input_tokens: 400,
+            cache_write_input_tokens: Some(150),
+            output_tokens: 50,
+            ..Default::default()
+        };
+        let usage = record.usage();
+        assert_eq!(usage.tokens_read, 1_000, "{provider}");
+        assert_eq!(usage.tokens_cached, 400, "{provider}");
+        assert_eq!(usage.tokens_cache_written, 150, "{provider}");
+        assert_eq!(usage.tokens_written, 50, "{provider}");
+    }
+}

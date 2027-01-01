@@ -18,7 +18,7 @@ The [native catalog](../src/tui/task_cost/muse.rs) uses [Meta standard pricing](
 | Ember 1.0 through 200,000 input tokens | 0.10 | 0.004 | 0.50 |
 | Ember 1.0 above 200,000 input tokens | 0.30 | 0.012 | 1.50 |
 
-Ember 1.0 requires a known request boundary. Total input includes cached tokens and sets the tier for the whole request. A positive reported charge takes precedence. A reported zero remains zero spend alongside the API-equivalent estimate. Allowance readings never set a price.
+Ember 1.0 requires a known request boundary. Total input includes cached tokens and sets the tier for the whole request. A positive reported charge takes precedence. A reported zero remains zero spend alongside the API-equivalent estimate. When native Muse reports cache writes but no published cache-write rate is available, Forgra preserves the known input, cached-read and output subtotal with the partial `+` marker and counts the cache writes as unpriced tokens; a request whose tokens are entirely unpriced cache writes stays unpriced instead of displaying `$0.00+`. Allowance readings never set a price.
 
 ## Model selection
 
@@ -42,9 +42,9 @@ Maintenance procedure: before revising static assignments, compare contemporaneo
 
 ## Copilot
 
-[Copilot ACP](copilot.md) reports session usage independently of subscription limits. Forgra keeps reported USD, AI credits, premium requests and estimated API equivalents separate. Credits use the difference between confirmed cumulative nano-AIU readings divided by one billion. Missing counters remain unknown. Replayed session history contributes no new usage.
+[Copilot ACP](copilot.md) reports session usage independently of subscription limits. Forgra keeps reported USD, AI credits, premium requests and estimated API equivalents separate. Credits use the difference between confirmed cumulative nano-AIU readings divided by one billion. Missing counters remain unknown. Replayed session history contributes no new usage. A confirmed `$0.00` `reported_turn_usd` is treated as subscription usage: the vendor-ID API estimate remains displayed while purchase spend stays `$0.00`, matching OpenCode Go and native Muse. For an unpriceable turn the amount stays unknown while the confirmed zero spend is still recorded. Copilot display shows AI credits and premium requests alongside the total without repeating a dollar amount already included.
 
-Only confirmed model identities with reviewed vendor rates are eligible for API estimates. A display name, Auto, mixed routing or a user-configured endpoint cannot establish that identity. No price or account quota is derived from the model multiplier. The Windows loopback qualification produced no billable evidence. Account windows and nonzero billing remain unqualified against GitHub.
+Only confirmed model identities with reviewed vendor rates are eligible for API estimates. Copilot matches exact canonical vendor IDs across OpenAI, Anthropic and Google families, including normalized `default`/`auto` tiers; display names, Auto, mixed routing, user-configured prefixes, uppercase or dot-rewritten IDs, bare aliases, effort suffixes and a user-configured endpoint cannot establish that identity. No price or account quota is derived from the model multiplier. The Windows loopback qualification produced no billable evidence. Account windows and nonzero billing remain unqualified against GitHub.
 
 ## OpenCode
 

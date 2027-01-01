@@ -374,7 +374,11 @@ fn usage(p: &Value, out: &Outcome) -> RequestUsageRecord {
     };
     let input_tokens = count(&p["promptTokens"], "input_tokens_missing");
     let output_tokens = count(&u["outputTokens"], "output_tokens_missing");
-    let cached_input_tokens = count(&u["cachedTokens"], "cached_input_tokens_missing");
+    let cached_value = u
+        .get("cacheReadTokens")
+        .filter(|v| !v.is_null())
+        .unwrap_or(&u["cachedTokens"]);
+    let cached_input_tokens = count(cached_value, "cached_input_tokens_missing");
     let reasoning_tokens = u["reasoningTokens"].as_u64();
     let model_id = p["modelId"]
         .as_str()
@@ -447,6 +451,17 @@ mod tests {
                 .contains(&"input_tokens_missing".to_string())
         );
         assert_eq!(incomplete.output_tokens, 10);
+    }
+
+    #[test]
+    fn muse_usage_prefers_cache_read_tokens_and_falls_back() {
+        let mut event = json!({"promptTokens":50,"totalTokens":60,"modelId":"muse-ember-1.1","usage":{"cachedTokens":20,"cacheReadTokens":12,"reasoningTokens":6,"outputTokens":10}});
+        let out = Outcome::default();
+        let record = usage(&event, &out);
+        assert_eq!(record.cached_input_tokens, 12);
+        event["usage"]["cacheReadTokens"] = Value::Null;
+        let record = usage(&event, &out);
+        assert_eq!(record.cached_input_tokens, 20);
     }
 
     use crate::harness_adapters::{HarnessExecution, HarnessRequest};

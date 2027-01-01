@@ -671,21 +671,28 @@ impl TurnUsage {
         }
         let update = &message["params"]["update"];
         if copilot {
-            // Copilot has only one active prompt. Only its final response has
-            // token counters. Context and dollar snapshots can arrive earlier.
             let params = &message["params"];
+            let data = &params["data"];
             if params["sessionId"] != session.session_id
                 || !super::current_prompt_update(params, outstanding)
                 || !super::current_prompt_update(update, outstanding)
             {
                 return;
             }
-            if let Some(prompt) = outstanding
-                .keys()
-                .next()
-                .and_then(|id| self.prompts.get_mut(id))
+            self.copilot.observe_checkpoint(message);
+            let prompt_id = if !super::current_prompt_update(data, outstanding) {
+                None
+            } else {
+                super::explicit_prompt_id(&[params, update, data]).or_else(|| {
+                    (outstanding.len() == 1)
+                        .then(|| outstanding.keys().next().copied())
+                        .flatten()
+                })
+            };
+            if let Some(id) = prompt_id
+                && let Some(prompt) = self.prompts.get_mut(&id)
             {
-                self.copilot.observe(message, &mut prompt.copilot);
+                self.copilot.observe_prompt(message, &mut prompt.copilot);
             }
         }
         if message["method"] != "session/update"
@@ -737,7 +744,9 @@ impl TurnUsage {
                 }
                 // Identifying the last outstanding prompt proves coverage regardless
                 // of completion order. Replaying an earlier total cannot extend it.
-                if self.accounting.last_observed_usd != Some(total) {
+                let fresh_balance = self.accounting.last_observed_usd != Some(total)
+                    || (sole_prompt && prompt.is_some());
+                if fresh_balance {
                     self.accounting.balance_prompts.clear();
                     if prompt.is_some() && outstanding.len() == 1 {
                         self.accounting.balance_prompts.extend(self.prompts.keys());
@@ -1005,6 +1014,148 @@ mod accounting_tests {
         confirm_model(&mut segments, "b/m", "Shared");
         assert_eq!(segments.len(), 2);
         assert_eq!(segments[1].model_id.as_deref(), Some("b/m"));
+    }
+
+    #[test]
+    fn copilot_overlapping_prompts_leave_untagged_events_unattributed() {
+        use serde_json::json;
+        let session: Session = serde_json::from_value(json!({
+            "session_id":"s", "cwd":".", "provider":"copilot",
+            "config":[{"id":"model","currentValue":"auto"}],
+            "copilot":{"read_only":true,"full_access":false,"pending":true}
+        }))
+        .unwrap();
+        let mut usage = TurnUsage::new(&session, None);
+        usage.start_prompt(1, &session, None, false, "primary");
+        let sole_primary = BTreeMap::from([(1, PromptKind::Primary)]);
+        usage.observe_message(
+            &json!({"method":"github.com/copilot/sessionEvent","params":{
+                "sessionId":"s","type":"assistant.usage",
+                "data":{"model":"claude-sonnet-4-6","isByok":false}
+            }}),
+            &sole_primary,
+            &session,
+        );
+        usage.start_prompt(2, &session, None, true, "steer");
+        let outstanding = BTreeMap::from([(1, PromptKind::Primary), (2, PromptKind::Steer)]);
+        for message in [
+            json!({"method":"github.com/copilot/sessionEvent","params":{
+                "sessionId":"s","type":"assistant.usage",
+                "data":{"model":"untagged-model","isByok":false}
+            }}),
+            json!({"method":"github.com/copilot/sessionEvent","params":{
+                "sessionId":"s","type":"assistant.usage",
+                "data":{"promptId":99,"model":"foreign-model","isByok":false}
+            }}),
+            json!({"method":"github.com/copilot/sessionEvent","params":{
+                "sessionId":"s","type":"session.usage_checkpoint",
+                "data":{"totalNanoAiu":250_000_000,"totalPremiumRequests":2}
+            }}),
+        ] {
+            usage.observe_message(&message, &outstanding, &session);
+        }
+        let records = usage.records(&session);
+        assert_eq!(records[0].model_id.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(
+            records[0].copilot_provenance.as_deref(),
+            Some("acp/assistant.usage")
+        );
+        assert_eq!(
+            records[1].copilot_provenance.as_deref(),
+            Some("acp/session")
+        );
+
+        let mut annotated = records[0].clone();
+        usage.copilot.annotate_charges(&session, &mut annotated);
+        assert_eq!(annotated.copilot_nano_aiu, Some(250_000_000));
+        assert_eq!(
+            annotated
+                .copilot_premium_requests
+                .as_ref()
+                .and_then(Number::as_f64),
+            Some(2.0)
+        );
+
+        usage.observe_message(
+            &json!({"method":"github.com/copilot/sessionEvent","params":{
+                "sessionId":"s","type":"assistant.usage",
+                "data":{"promptId":2,"model":"gpt-5.4-mini","isByok":false}
+            }}),
+            &outstanding,
+            &session,
+        );
+        let records = usage.records(&session);
+        assert_eq!(records[0].model_id.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(records[1].model_id.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(
+            records[1].copilot_provenance.as_deref(),
+            Some("acp/assistant.usage")
+        );
+
+        // Once primary finishes, untagged events attribute to the sole remaining prompt.
+        let sole_steer = BTreeMap::from([(2, PromptKind::Steer)]);
+        usage.observe_message(
+            &json!({"method":"github.com/copilot/sessionEvent","params":{
+                "sessionId":"s","type":"assistant.usage",
+                "data":{"model":"gpt-5.4-mini","isByok":false}
+            }}),
+            &sole_steer,
+            &session,
+        );
+        usage.observe_message(
+            &json!({"method":"session/update","params":{"sessionId":"s","update":{
+                "sessionUpdate":"usage_update","used":420,"size":1000
+            }}}),
+            &sole_steer,
+            &session,
+        );
+        let records = usage.records(&session);
+        assert_eq!(records[1].model_id.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(
+            records[1].copilot_provenance.as_deref(),
+            Some("acp/assistant.usage")
+        );
+        assert_eq!(records[1].context_used_tokens, Some(420));
+        assert_eq!(records[0].context_used_tokens, None);
+    }
+
+    #[test]
+    fn sequential_unchanged_balance_still_covers_every_prompt() {
+        use serde_json::json;
+        let session: Session = serde_json::from_value(json!({
+            "session_id":"s", "cwd":".", "provider":"claude"
+        }))
+        .unwrap();
+        for balance in [0.0, 0.2] {
+            let mut usage = TurnUsage::new(&session, None);
+            usage.start_prompt(1, &session, None, false, "first");
+            let first = BTreeMap::from([(1, PromptKind::Primary)]);
+            usage.observe_message(
+                &json!({"method":"session/update","params":{"sessionId":"s","update":{
+                    "sessionUpdate":"usage_update",
+                    "cost":{"currency":"USD","amount":balance},
+                    "usage":{"inputTokens":10,"outputTokens":2}
+                }}}),
+                &first,
+                &session,
+            );
+            usage.start_prompt(2, &session, None, false, "second");
+            let second = BTreeMap::from([(2, PromptKind::Primary)]);
+            usage.observe_message(
+                &json!({"method":"session/update","params":{"sessionId":"s","update":{
+                    "sessionUpdate":"usage_update",
+                    "cost":{"currency":"USD","amount":balance},
+                    "usage":{"inputTokens":20,"outputTokens":4}
+                }}}),
+                &second,
+                &session,
+            );
+            usage.mark_completed();
+            let (_, exact, partial) = usage.accounting.charges(false, &usage.prompts);
+            assert_eq!(exact.as_ref().and_then(Number::as_f64), Some(balance));
+            assert!(partial.is_none());
+            assert_eq!(usage.accounting.last_observed_usd, Some(balance));
+        }
     }
 
     #[test]

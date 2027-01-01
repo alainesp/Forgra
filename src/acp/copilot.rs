@@ -453,33 +453,37 @@ pub(super) struct PromptEvidence {
 }
 
 impl Accounting {
-    pub fn observe(&mut self, message: &Value, prompt: &mut PromptEvidence) {
+    pub fn observe_checkpoint(&mut self, message: &Value) {
+        let p = &message["params"];
+        let data = &p["data"];
+        if message["method"] == "github.com/copilot/sessionEvent"
+            && p["type"].as_str() == Some("session.usage_checkpoint")
+        {
+            self.checkpoint.get_or_insert_default().reconcile(&Totals {
+                nano_aiu: data["totalNanoAiu"].as_u64(),
+                premium: data["totalPremiumRequests"]
+                    .as_number()
+                    .filter(|v| v.as_f64().is_some_and(|n| n >= 0.0))
+                    .cloned(),
+            });
+        }
+    }
+
+    pub fn observe_prompt(&mut self, message: &Value, prompt: &mut PromptEvidence) {
         let p = &message["params"];
         let data = &p["data"];
         if message["method"] == "github.com/copilot/sessionEvent" {
-            match p["type"].as_str() {
-                Some("session.usage_checkpoint") => {
-                    self.checkpoint.get_or_insert_default().reconcile(&Totals {
-                        nano_aiu: data["totalNanoAiu"].as_u64(),
-                        premium: data["totalPremiumRequests"]
-                            .as_number()
-                            .filter(|v| v.as_f64().is_some_and(|n| n >= 0.0))
-                            .cloned(),
-                    });
+            if p["type"].as_str() == Some("assistant.usage") {
+                if let Some(model) = data["model"]
+                    .as_str()
+                    .filter(|m| !m.is_empty() && *m != "auto")
+                {
+                    prompt.mixed |= prompt.model.as_deref().is_some_and(|v| v != model)
+                        || data["isByok"] != false;
+                    prompt.model = Some(model.into());
+                } else {
+                    prompt.mixed = true;
                 }
-                Some("assistant.usage") => {
-                    if let Some(model) = data["model"]
-                        .as_str()
-                        .filter(|m| !m.is_empty() && *m != "auto")
-                    {
-                        prompt.mixed |= prompt.model.as_deref().is_some_and(|v| v != model)
-                            || data["isByok"] != false;
-                        prompt.model = Some(model.into());
-                    } else {
-                        prompt.mixed = true;
-                    }
-                }
-                _ => {}
             }
         } else if message["method"] == "session/update"
             && p["update"]["sessionUpdate"] == "usage_update"

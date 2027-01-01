@@ -10,6 +10,7 @@ use crate::ui_preview_store::{
 use crate::ui_preview_types::{UiCaptureKind, UiChangeSource};
 use crate::workflows::types::{HarnessKind, HarnessRole, ImplementationResult, StepArtifactFormat};
 use async_trait::async_trait;
+use ratatui::buffer::Buffer;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
@@ -90,13 +91,38 @@ fn preview_record(repo_root: &Utf8Path) -> UiPreviewRecord {
     }
 }
 
+fn test_run_profile() -> UiPreviewRunProfile {
+    UiPreviewRunProfile {
+        harness: HarnessKind::Codex,
+        model: Some("gpt-test".into()),
+        effort: Some("medium".into()),
+    }
+}
+
+fn ui_preview_panel_top_row(buffer: &Buffer) -> (u16, String) {
+    (0..buffer.area.height)
+        .find_map(|y| {
+            let row = buffer_row_text(buffer, y, 0, buffer.area.width);
+            (row.contains('┌') && row.contains("UI Preview")).then_some((y, row))
+        })
+        .expect("UI Preview panel top border row")
+}
+
 fn install_ready_preview(app: &mut TuiApp, record: UiPreviewRecord) -> u64 {
-    let mut tab = UiPreviewTab::new(
-        record.id,
-        record.target_label.clone(),
-        record.source.clone(),
-        None,
-    );
+    let profile = UiPreviewRunProfile {
+        harness: record.usage.harness,
+        model: record
+            .usage
+            .confirmed_model
+            .clone()
+            .or_else(|| record.usage.requested_model.clone()),
+        effort: record
+            .usage
+            .confirmed_effort
+            .clone()
+            .or_else(|| record.usage.requested_effort.clone()),
+    };
+    let mut tab = UiPreviewTab::new(record.id, record.source.clone(), None, profile);
     tab.status = UiPreviewTabStatus::Ready(std::sync::Arc::new(record));
     app.push_tab(MainTabKind::UiPreview(Box::new(tab)))
 }
@@ -385,9 +411,9 @@ fn ui_preview_workspace_state_persists_ready_only_and_restores_async() {
     // Loading tab should NOT be persisted.
     let loading_tab = UiPreviewTab::new(
         Uuid::new_v4(),
-        "Loading".into(),
         record.source.clone(),
         None,
+        test_run_profile(),
     );
     app.push_tab(MainTabKind::UiPreview(Box::new(loading_tab)));
     app.activate_tab_by_id(ready_tab_id);
@@ -657,4 +683,423 @@ fn ui_preview_role_policies_allow_writable_execution_across_harnesses() {
     assert!(policy.write);
     assert!(policy.shell);
     assert!(policy.trusted);
+}
+
+#[test]
+fn ui_preview_tab_title_never_shows_target_label_for_any_source_or_state() {
+    let (_temp, root) = temp_root();
+    let sources: Vec<(UiPreviewSourceSpec, &str)> = vec![
+        (
+            UiPreviewSourceSpec::TaskStep {
+                task_id: Uuid::new_v4(),
+                step_id: "implement".into(),
+                execution_sequence: Some(1),
+                title_hint: "implement".into(),
+            },
+            "implement",
+        ),
+        (
+            UiPreviewSourceSpec::CurrentChanges {
+                repo_root: root.clone(),
+                custom_instructions: None,
+            },
+            "Current",
+        ),
+        (
+            UiPreviewSourceSpec::BaseBranch {
+                repo_root: root.clone(),
+                ref_name: "feature-x".into(),
+                merge_base: "abc".into(),
+            },
+            "feature-x",
+        ),
+        (
+            UiPreviewSourceSpec::Commit {
+                repo_root: root.clone(),
+                sha: "deadbeefcafe".into(),
+            },
+            "deadbee",
+        ),
+    ];
+    for (source, forbidden) in sources {
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.skip_onboarding();
+        let tab = UiPreviewTab::new(Uuid::new_v4(), source, None, test_run_profile());
+        let tab_id = app.push_tab(MainTabKind::UiPreview(Box::new(tab)));
+        assert_eq!(
+            app.tab_by_id(tab_id).unwrap().title(),
+            "UI Preview",
+            "source leaked into tab title: {forbidden}"
+        );
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 140, 40);
+        let (top_y, top) = ui_preview_panel_top_row(&buffer);
+        let header = buffer_row_text(&buffer, top_y + 1, 0, buffer.area.width);
+        assert!(top.contains("UI Preview"), "{top}");
+        assert!(
+            !top.contains(forbidden),
+            "top border leaked {forbidden}: {top}"
+        );
+        assert!(
+            !header.contains(forbidden),
+            "header leaked {forbidden}: {header}"
+        );
+        assert!(!buffer_to_text(&buffer).contains(forbidden), "{forbidden}");
+        drop(_guard);
+    }
+
+    // A legacy v1 record whose stored title embeds the step label still
+    // renders with the plain title everywhere.
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.skip_onboarding();
+    let mut record = preview_record(&root);
+    record.title = "UI Preview: implement".into();
+    record.target_label = "implement".into();
+    let tab_id = install_ready_preview(&mut app, record);
+    assert_eq!(app.tab_by_id(tab_id).unwrap().title(), "UI Preview");
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    assert!(
+        !buffer_to_text(&buffer).contains("implement"),
+        "legacy record leaked its stored title"
+    );
+    drop(_guard);
+
+    // The tab strip title is plain in every state.
+    let source = UiPreviewSourceSpec::CurrentChanges {
+        repo_root: root.clone(),
+        custom_instructions: None,
+    };
+    let loading = UiPreviewTab::new(Uuid::new_v4(), source.clone(), None, test_run_profile());
+    let restoring = UiPreviewTab::restoring(Uuid::new_v4(), source.clone());
+    let mut failed = UiPreviewTab::restoring(Uuid::new_v4(), source.clone());
+    failed.status = UiPreviewTabStatus::Failed {
+        message: "boom".into(),
+        profile: None,
+        elapsed_ms: None,
+    };
+    let mut cancelled = UiPreviewTab::restoring(Uuid::new_v4(), source);
+    cancelled.status = UiPreviewTabStatus::Cancelled {
+        profile: None,
+        elapsed_ms: None,
+    };
+    for tab in [loading, restoring, failed, cancelled] {
+        let main_tab = MainTab::new(1, MainTabKind::UiPreview(Box::new(tab)));
+        assert_eq!(main_tab.title(), "UI Preview");
+    }
+}
+
+#[test]
+fn ui_preview_ready_top_border_shows_model_cost_and_time() {
+    let (_temp, root) = temp_root();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/ui.rs"), "line\n").unwrap();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.skip_onboarding();
+    let mut record = preview_record(&root);
+    record.usage.elapsed_ms = 42_000;
+    install_ready_preview(&mut app, record);
+
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let (top_y, top) = ui_preview_panel_top_row(&buffer);
+    assert!(top.contains("UI Preview"), "{top}");
+    assert!(top.contains("─ Codex / gpt-test / Medium ─"), "{top}");
+    assert!(top.contains("$0.01 · 42s"), "{top}");
+    assert!(top.contains("42s┐"), "{top}");
+    let (cx, cy) = text_position_in_row(&buffer, "Codex / gpt-test", top_y)
+        .expect("centered model on top border");
+    assert_eq!(
+        buffer[(cx, cy)].fg,
+        app.palette.muted,
+        "centered model must use muted style"
+    );
+    let (rx, ry) = text_position_in_row(&buffer, "$0.01", top_y).expect("cost on top border");
+    assert_eq!(
+        buffer[(rx, ry)].fg,
+        app.palette.muted,
+        "cost/time must use muted style"
+    );
+    // The single-row action bar sits directly under the border.
+    let header = buffer_row_text(&buffer, top_y + 1, 0, buffer.area.width);
+    assert!(header.contains("[ Re-run ]"), "{header}");
+    assert!(!header.contains("1 UI change"), "{header}");
+    let below = buffer_row_text(&buffer, top_y + 2, 0, buffer.area.width);
+    assert!(!below.contains("[ Re-run ]"), "{below}");
+    assert!(
+        buffer_to_text(&buffer).contains("UI Changes (1)"),
+        "sidebar count missing"
+    );
+    drop(_guard);
+
+    app.icon_mode = IconMode::Ascii;
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("$0.01 | 42s"), "{text}");
+    assert!(text.contains("Codex / gpt-test / Medium"), "{text}");
+    drop(_guard);
+}
+
+#[test]
+fn ui_preview_top_border_across_loading_failed_cancelled_and_restoring() {
+    let (_temp, root) = temp_root();
+    let source = UiPreviewSourceSpec::CurrentChanges {
+        repo_root: root.clone(),
+        custom_instructions: None,
+    };
+    let make_app = |tab: UiPreviewTab| {
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.skip_onboarding();
+        app.push_tab(MainTabKind::UiPreview(Box::new(tab)));
+        app
+    };
+
+    // Loading: live elapsed and the snapshotted profile on the border only.
+    let mut loading = UiPreviewTab::new(Uuid::new_v4(), source.clone(), None, test_run_profile());
+    if let UiPreviewTabStatus::Loading { started_at, .. } = &mut loading.status {
+        *started_at = Instant::now() - Duration::from_secs(14);
+    }
+    let mut app = make_app(loading);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let (top_y, top) = ui_preview_panel_top_row(&buffer);
+    assert!(top.contains("─ Codex / gpt-test / Medium ─"), "{top}");
+    assert!(top.contains("14s"), "{top}");
+    let header = buffer_row_text(&buffer, top_y + 1, 0, buffer.area.width);
+    assert!(header.contains("[ Cancel ]"), "{header}");
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Preparing isolated worktrees…"), "{text}");
+    assert!(
+        text.contains("Images are captured in isolated before/after worktrees."),
+        "{text}"
+    );
+    assert!(!text.contains("00:14"), "inline timer must be gone: {text}");
+    assert!(
+        !text.contains("UI Preview ·"),
+        "duplicated profile line must be gone: {text}"
+    );
+    drop(_guard);
+
+    // Failed after a run freezes the snapshotted profile and elapsed time.
+    let mut failed = UiPreviewTab::new(Uuid::new_v4(), source.clone(), None, test_run_profile());
+    failed.status = UiPreviewTabStatus::Failed {
+        message: "render exploded".into(),
+        profile: Some(test_run_profile()),
+        elapsed_ms: Some(83_000),
+    };
+    let mut app = make_app(failed);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let (top_y, top) = ui_preview_panel_top_row(&buffer);
+    assert!(top.contains("Codex / gpt-test / Medium"), "{top}");
+    assert!(top.contains("1m23s"), "{top}");
+    let header = buffer_row_text(&buffer, top_y + 1, 0, buffer.area.width);
+    assert!(header.contains("[ Re-run ]"), "{header}");
+    assert!(buffer_to_text(&buffer).contains("render exploded"));
+    drop(_guard);
+
+    // Cancelled after a run does the same.
+    let mut cancelled = UiPreviewTab::new(Uuid::new_v4(), source.clone(), None, test_run_profile());
+    cancelled.status = UiPreviewTabStatus::Cancelled {
+        profile: Some(test_run_profile()),
+        elapsed_ms: Some(42_000),
+    };
+    let mut app = make_app(cancelled);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let (_top_y, top) = ui_preview_panel_top_row(&buffer);
+    assert!(top.contains("Codex / gpt-test / Medium"), "{top}");
+    assert!(top.contains("42s"), "{top}");
+    drop(_guard);
+
+    // Restoring omits both border labels.
+    let mut app = make_app(UiPreviewTab::restoring(Uuid::new_v4(), source.clone()));
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let (_top_y, top) = ui_preview_panel_top_row(&buffer);
+    assert!(top.contains("UI Preview"), "{top}");
+    assert!(!top.contains("Codex"), "{top}");
+    assert!(!top.contains("0s"), "{top}");
+    assert!(!top.contains('$'), "{top}");
+    assert!(buffer_to_text(&buffer).contains("Restoring preview…"));
+    drop(_guard);
+
+    // A restore-load failure also omits both.
+    let mut failed = UiPreviewTab::restoring(Uuid::new_v4(), source);
+    failed.status = UiPreviewTabStatus::Failed {
+        message: "Saved UI preview is unavailable: missing".into(),
+        profile: None,
+        elapsed_ms: None,
+    };
+    let mut app = make_app(failed);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let (_top_y, top) = ui_preview_panel_top_row(&buffer);
+    assert!(!top.contains("Codex"), "{top}");
+    assert!(!top.contains("0s"), "{top}");
+    assert!(buffer_to_text(&buffer).contains("Saved UI preview is unavailable"));
+    drop(_guard);
+}
+
+#[test]
+fn ui_preview_top_border_narrow_pane_step_down_preserves_title_and_time() {
+    let (_temp, root) = temp_root();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/ui.rs"), "line\n").unwrap();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.skip_onboarding();
+    let mut record = preview_record(&root);
+    record.usage.elapsed_ms = 42_000;
+    install_ready_preview(&mut app, record);
+
+    let _guard = super::super::guarded_fs::forbid_io();
+    let mut prev_center = 4;
+    let mut prev_right = 2;
+    for width in [
+        170u16, 150, 130, 110, 90, 75, 60, 50, 42, 36, 32, 28, 24, 20,
+    ] {
+        let buffer = render_to_buffer(&mut app, width, 30);
+        let (_y, top) = ui_preview_panel_top_row(&buffer);
+        assert!(
+            top.contains("UI Preview"),
+            "width {width}: title overwritten: {top}"
+        );
+        assert!(
+            top.contains('┐'),
+            "width {width}: right corner overwritten: {top}"
+        );
+        if top.contains("gpt") || top.contains("42s") {
+            let after = top.split("UI Preview").nth(1).unwrap_or_default();
+            assert!(
+                after.starts_with('─'),
+                "width {width}: no border cell after title: {top}"
+            );
+        }
+        let center = if top.contains("Codex / gpt-test / Medium") {
+            4
+        } else if top.contains("gpt-test / Medium") {
+            3
+        } else if top.contains("gpt-test") {
+            2
+        } else if top.contains("gpt") && top.contains('…') {
+            1
+        } else {
+            0
+        };
+        let right = if top.contains("$0.01") {
+            let cost_at = top.find("$0.01").expect("cost");
+            let time_at = top.find("42s").expect("cost without time");
+            assert!(
+                cost_at < time_at,
+                "width {width}: cost must precede time: {top}"
+            );
+            2
+        } else if top.contains("42s") {
+            1
+        } else {
+            0
+        };
+        assert!(
+            center <= prev_center,
+            "width {width}: center rank increased {prev_center} -> {center}: {top}"
+        );
+        assert!(
+            right <= prev_right,
+            "width {width}: right rank increased {prev_right} -> {right}: {top}"
+        );
+        if width == 170 {
+            assert_eq!(center, 4, "{top}");
+            assert_eq!(right, 2, "{top}");
+        }
+        prev_center = center;
+        prev_right = right;
+    }
+    drop(_guard);
+
+    app.icon_mode = IconMode::Ascii;
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 44, 30);
+    let (_y, top) = ui_preview_panel_top_row(&buffer);
+    assert!(top.contains("UI Preview"), "{top}");
+    assert!(!top.contains('…'), "ASCII border must not use …: {top}");
+    drop(_guard);
+}
+
+#[test]
+fn ui_preview_model_and_right_candidates_build_step_down_labels() {
+    use super::super::ui_preview::{ui_preview_model_candidates, ui_preview_right_candidates};
+
+    let codex = ui_preview_model_candidates(
+        HarnessKind::Codex,
+        Some("gpt-test"),
+        Some("medium"),
+        IconMode::Unicode,
+    );
+    assert_eq!(
+        codex.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["Codex / gpt-test / Medium", "gpt-test / Medium", "gpt-test"]
+    );
+    assert_eq!(
+        ui_preview_model_candidates(HarnessKind::Codex, None, None, IconMode::Unicode)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec![
+            "Codex / Automatic / Automatic",
+            "Automatic / Automatic",
+            "Automatic"
+        ]
+    );
+    // Antigravity effort embedded in the model name is split out and titled.
+    assert_eq!(
+        ui_preview_model_candidates(
+            HarnessKind::Antigravity,
+            Some("gemini-helium-high"),
+            None,
+            IconMode::Unicode,
+        )
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>(),
+        vec!["Antigravity / Helium / High", "Helium / High", "Helium"]
+    );
+
+    let owned = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ui_preview_right_candidates(Some(42_000), Some(0.01), IconMode::Unicode),
+        owned(&["$0.01 · 42s", "42s"])
+    );
+    assert_eq!(
+        ui_preview_right_candidates(Some(42_000), Some(0.01), IconMode::Ascii),
+        owned(&["$0.01 | 42s", "42s"])
+    );
+    assert_eq!(
+        ui_preview_right_candidates(Some(83_000), None, IconMode::Unicode),
+        owned(&["1m23s"])
+    );
+    assert_eq!(
+        ui_preview_right_candidates(Some(3_905_000), None, IconMode::Unicode),
+        owned(&["1h05m"])
+    );
+    assert!(ui_preview_right_candidates(None, Some(0.01), IconMode::Unicode).is_empty());
+
+    // The shared fitter truncates the shortest candidate, then hides it.
+    assert_eq!(
+        fit_centered_model_header(&codex, 7, IconMode::Unicode).as_deref(),
+        Some("gpt-te…")
+    );
+    assert_eq!(
+        fit_centered_model_header(&codex, 6, IconMode::Ascii).as_deref(),
+        Some("gpt...")
+    );
+    assert_eq!(
+        fit_centered_model_header(&codex, 5, IconMode::Unicode),
+        None
+    );
 }

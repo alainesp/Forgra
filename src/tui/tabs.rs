@@ -2,6 +2,8 @@ use super::*;
 
 const BACKLOG_DETAIL_TITLE_DISPLAY_WIDTH: usize = 60;
 
+pub(super) const UI_PREVIEW_TAB_TITLE: &str = "UI Preview";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TabOpenMode {
     Preview,
@@ -85,25 +87,46 @@ impl UiPreviewZoom {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UiPreviewRunProfile {
+    pub(super) harness: HarnessKind,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
+}
+
+impl UiPreviewRunProfile {
+    pub(super) fn from_profile(profile: &HarnessProfile) -> Self {
+        Self {
+            harness: profile.harness,
+            model: profile.model.clone(),
+            effort: profile.effort.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum UiPreviewTabStatus {
     Loading {
         started_at: Instant,
         progress: String,
+        profile: UiPreviewRunProfile,
     },
     Restoring,
     Ready(std::sync::Arc<crate::ui_preview_store::UiPreviewRecord>),
     Failed {
         message: String,
+        profile: Option<UiPreviewRunProfile>,
+        elapsed_ms: Option<u64>,
     },
-    Cancelled,
+    Cancelled {
+        profile: Option<UiPreviewRunProfile>,
+        elapsed_ms: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct UiPreviewTab {
     pub(super) preview_id: Uuid,
-    pub(super) title: String,
-    pub(super) target_label: String,
     pub(super) source: crate::ui_preview_store::UiPreviewSourceSpec,
     pub(super) status: UiPreviewTabStatus,
     pub(super) selected_change: usize,
@@ -128,20 +151,39 @@ pub(super) struct UiPreviewTab {
 impl UiPreviewTab {
     pub(super) fn new(
         preview_id: Uuid,
-        target_label: String,
         source: crate::ui_preview_store::UiPreviewSourceSpec,
         destination: Option<Box<ImplementReturn>>,
+        profile: UiPreviewRunProfile,
     ) -> Self {
-        let title = format!("UI Preview: {target_label}");
-        Self {
+        Self::fresh(
             preview_id,
-            title,
-            target_label,
             source,
-            status: UiPreviewTabStatus::Loading {
+            destination,
+            UiPreviewTabStatus::Loading {
                 started_at: Instant::now(),
                 progress: "Preparing isolated worktrees…".into(),
+                profile,
             },
+        )
+    }
+
+    pub(super) fn restoring(
+        preview_id: Uuid,
+        source: crate::ui_preview_store::UiPreviewSourceSpec,
+    ) -> Self {
+        Self::fresh(preview_id, source, None, UiPreviewTabStatus::Restoring)
+    }
+
+    fn fresh(
+        preview_id: Uuid,
+        source: crate::ui_preview_store::UiPreviewSourceSpec,
+        destination: Option<Box<ImplementReturn>>,
+        status: UiPreviewTabStatus,
+    ) -> Self {
+        Self {
+            preview_id,
+            source,
+            status,
             selected_change: 0,
             selected_source: 0,
             list_scroll: 0,
@@ -293,7 +335,7 @@ impl MainTab {
             ),
             MainTabKind::CodexSession(tab) => tab.title.clone(),
             MainTabKind::Process(tab) => tab.title.clone(),
-            MainTabKind::UiPreview(tab) => tab.title.clone(),
+            MainTabKind::UiPreview(_) => UI_PREVIEW_TAB_TITLE.to_owned(),
         }
     }
 }

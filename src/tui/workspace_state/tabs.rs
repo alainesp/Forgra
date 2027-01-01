@@ -172,20 +172,17 @@ pub(super) fn main_tab_from_state(
             selected_change,
             zoom,
         } => {
-            let mut tab = UiPreviewTab::new(
+            let mut tab = UiPreviewTab::restoring(
                 *preview_id,
-                "Restoring".to_owned(),
                 crate::ui_preview_store::UiPreviewSourceSpec::CurrentChanges {
                     repo_root: context.git_base_dir.to_owned(),
                     custom_instructions: None,
                 },
-                None,
             );
             tab.selected_change = *selected_change;
             if let Some(zoom) = zoom.as_deref().and_then(UiPreviewZoom::from_id) {
                 tab.zoom = zoom;
             }
-            tab.status = UiPreviewTabStatus::Restoring;
             MainTabKind::UiPreview(Box::new(tab))
         }
         WorkspaceTabKindState::GitDiff {

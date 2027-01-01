@@ -120,36 +120,67 @@ struct ReadyRenderState {
     pane_focused: bool,
 }
 
-impl TuiApp {
-    fn ui_preview_usage_label(&self, record: &UiPreviewRecord) -> String {
-        let sep = if self.icon_mode == IconMode::Ascii {
-            "|"
-        } else {
-            "·"
-        };
-        let usage = &record.usage;
-        let model = usage
-            .confirmed_model
-            .as_deref()
-            .or(usage.requested_model.as_deref())
-            .unwrap_or("Automatic");
-        let effort = usage
-            .confirmed_effort
-            .as_deref()
-            .or(usage.requested_effort.as_deref())
-            .unwrap_or("Automatic");
-        let mut label = format!(
-            "{} / {} / {}",
-            usage.harness.display_name(),
-            model_label(model),
-            effort
-        );
-        if let Some(cost) = usage.cost_usd {
-            label.push_str(&format!(" {sep} ${cost:.2}"));
+pub(in crate::tui) fn ui_preview_model_candidates(
+    harness: HarnessKind,
+    model: Option<&str>,
+    effort: Option<&str>,
+    icon_mode: IconMode,
+) -> Vec<String> {
+    use crate::harness_catalog::antigravity::{model_choice, split_effort_suffix};
+    let provider = harness.real_kind().display_name();
+    let model_value = model.filter(|value| !value.trim().is_empty());
+    let (model_text, embedded_effort) = match model_value {
+        Some(value) if harness.real_kind() == HarnessKind::Antigravity => {
+            let (name, embedded) = model_choice(value, value);
+            let base = split_effort_suffix(name).map_or(name, |(base, _)| base);
+            (model_label(base), embedded)
         }
-        label
-    }
+        Some(value) => (model_label(value), None),
+        None => ("Automatic".to_owned(), None),
+    };
+    let effort_text = effort
+        .filter(|value| !value.trim().is_empty())
+        .or(embedded_effort)
+        .map_or_else(
+            || "Automatic".to_owned(),
+            |value| review_effort_label(value).to_owned(),
+        );
+    let mut candidates = Vec::new();
+    let mut push = |text: String| {
+        let text = model_execution::ascii(&sanitize_plain_text(&text), icon_mode);
+        if !text.trim().is_empty() && !candidates.contains(&text) {
+            candidates.push(text);
+        }
+    };
+    push(format!("{provider} / {model_text} / {effort_text}"));
+    push(format!("{model_text} / {effort_text}"));
+    push(model_text);
+    candidates
+}
 
+pub(in crate::tui) fn ui_preview_right_candidates(
+    elapsed_ms: Option<u64>,
+    cost_usd: Option<f64>,
+    icon_mode: IconMode,
+) -> Vec<String> {
+    let Some(elapsed_ms) = elapsed_ms else {
+        return Vec::new();
+    };
+    let time = super::super::dashboard::compact_duration(elapsed_ms / 1_000);
+    match cost_usd {
+        Some(cost) => {
+            let sep = if icon_mode == IconMode::Ascii {
+                "|"
+            } else {
+                "·"
+            };
+            vec![format!("${cost:.2} {sep} {time}"), time]
+        }
+        None => vec![time],
+    }
+}
+
+impl TuiApp {
     pub(in crate::tui) fn render_ui_preview_tab(
         &mut self,
         frame: &mut Frame<'_>,
@@ -160,14 +191,13 @@ impl TuiApp {
         let Some(index) = self.tab_index_by_id(tab_id) else {
             return;
         };
+        let icon_mode = self.icon_mode;
         // Snapshot immutable state before dropping the tab borrow so
         // `self.images.paint_box` can borrow `self.images` mutably.
         let (
             status_kind,
             record,
             preview_id,
-            title,
-            target_label,
             selected_change,
             selected_source,
             focus,
@@ -175,6 +205,11 @@ impl TuiApp {
             show_sidebar,
             has_destination,
             detail_scroll,
+            loading_progress,
+            spinner_elapsed_ms,
+            status_message,
+            model_candidates,
+            right_candidates,
         ) = {
             let MainTabKind::UiPreview(tab) = &mut self.tabs[index].kind else {
                 return;
@@ -195,14 +230,90 @@ impl TuiApp {
                 UiPreviewTabStatus::Restoring => 1,
                 UiPreviewTabStatus::Ready(_) => 2,
                 UiPreviewTabStatus::Failed { .. } => 3,
-                UiPreviewTabStatus::Cancelled => 4,
+                UiPreviewTabStatus::Cancelled { .. } => 4,
+            };
+            let profile_candidates = |profile: &UiPreviewRunProfile| {
+                ui_preview_model_candidates(
+                    profile.harness,
+                    profile.model.as_deref(),
+                    profile.effort.as_deref(),
+                    icon_mode,
+                )
+            };
+            let (progress, spinner_ms, message, candidates, right) = match &tab.status {
+                UiPreviewTabStatus::Loading {
+                    started_at,
+                    progress,
+                    profile,
+                } => {
+                    let elapsed =
+                        u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    (
+                        progress.clone(),
+                        elapsed,
+                        String::new(),
+                        profile_candidates(profile),
+                        ui_preview_right_candidates(Some(elapsed), None, icon_mode),
+                    )
+                }
+                UiPreviewTabStatus::Restoring => (
+                    "Restoring preview…".to_owned(),
+                    0,
+                    String::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                UiPreviewTabStatus::Ready(record) => {
+                    let usage = &record.usage;
+                    (
+                        String::new(),
+                        0,
+                        String::new(),
+                        ui_preview_model_candidates(
+                            usage.harness,
+                            usage
+                                .confirmed_model
+                                .as_deref()
+                                .or(usage.requested_model.as_deref()),
+                            usage
+                                .confirmed_effort
+                                .as_deref()
+                                .or(usage.requested_effort.as_deref()),
+                            icon_mode,
+                        ),
+                        ui_preview_right_candidates(
+                            Some(usage.elapsed_ms),
+                            usage.cost_usd,
+                            icon_mode,
+                        ),
+                    )
+                }
+                UiPreviewTabStatus::Failed {
+                    message,
+                    profile,
+                    elapsed_ms,
+                } => (
+                    String::new(),
+                    0,
+                    message.clone(),
+                    profile.as_ref().map_or_else(Vec::new, profile_candidates),
+                    ui_preview_right_candidates(*elapsed_ms, None, icon_mode),
+                ),
+                UiPreviewTabStatus::Cancelled {
+                    profile,
+                    elapsed_ms,
+                } => (
+                    String::new(),
+                    0,
+                    "UI preview cancelled.".to_owned(),
+                    profile.as_ref().map_or_else(Vec::new, profile_candidates),
+                    ui_preview_right_candidates(*elapsed_ms, None, icon_mode),
+                ),
             };
             (
                 kind,
                 tab.record().cloned(),
                 tab.preview_id,
-                tab.title.clone(),
-                tab.target_label.clone(),
                 tab.selected_change,
                 tab.selected_source,
                 tab.focus,
@@ -210,16 +321,65 @@ impl TuiApp {
                 tab.show_sidebar,
                 tab.destination.is_some(),
                 tab.detail_scroll,
+                progress,
+                spinner_ms,
+                message,
+                candidates,
+                right,
             )
         };
         let palette = self.palette;
         let ascii = self.icon_mode == IconMode::Ascii;
-        frame.render_widget(focused_panel_block(&title, pane_focused, palette), area);
+        frame.render_widget(
+            focused_panel_block(UI_PREVIEW_TAB_TITLE, pane_focused, palette),
+            area,
+        );
+        if area.width >= 3 && area.height >= 1 {
+            let left_width = display_width(UI_PREVIEW_TAB_TITLE);
+            let inner_border_width = usize::from(area.width.saturating_sub(2));
+            let left_end = area
+                .x
+                .saturating_add(1)
+                .saturating_add(left_width.min(usize::from(u16::MAX)) as u16)
+                .min(area.right().saturating_sub(1));
+            let right_start = right_candidates
+                .iter()
+                .find(|candidate| left_width + 1 + display_width(candidate) <= inner_border_width)
+                .map_or_else(
+                    || area.right().saturating_sub(1),
+                    |text| {
+                        let width = display_width(text).min(usize::from(u16::MAX)) as u16;
+                        let x = area.right().saturating_sub(1).saturating_sub(width);
+                        frame.render_widget(
+                            Paragraph::new(Span::styled(text.clone(), palette.muted_style())),
+                            Rect::new(x, area.y, width, 1),
+                        );
+                        x
+                    },
+                );
+            let gap = usize::from(right_start.saturating_sub(left_end));
+            // Two padding spaces plus one border cell on each side, matching
+            // `TASK_OUTPUT_MODEL_HEADER_BORDER_OVERHEAD` in `src/tui/tasks.rs`.
+            let max_text_width = gap.saturating_sub(4);
+            if let Some(text) =
+                fit_centered_model_header(&model_candidates, max_text_width, self.icon_mode)
+            {
+                let padded = format!(" {text} ");
+                let padded_width = display_width(&padded);
+                if gap >= padded_width {
+                    let x = left_end.saturating_add(((gap - padded_width) / 2) as u16);
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(padded, palette.muted_style())),
+                        Rect::new(x, area.y, padded_width.min(usize::from(u16::MAX)) as u16, 1),
+                    );
+                }
+            }
+        }
         let inner = inner_panel_rect(area);
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        let header_height = 2u16.min(inner.height);
+        let header_height = 1u16.min(inner.height);
         let header = Rect {
             height: header_height,
             ..inner
@@ -234,134 +394,79 @@ impl TuiApp {
         let mut cancel_rect = None;
         let mut close_rect = None;
         {
-            let count_text = record
-                .as_ref()
-                .map(|r| {
-                    format!(
-                        "{} UI change{}",
-                        r.changes.len(),
-                        if r.changes.len() == 1 { "" } else { "s" }
-                    )
-                })
-                .unwrap_or_default();
-            let tail = record
-                .as_ref()
-                .map(|r| self.ui_preview_usage_label(r))
-                .unwrap_or_default();
-            let left = format!("{target_label}  {count_text}  {tail}");
-            frame.render_widget(
-                Paragraph::new(truncate_line(&left, usize::from(header.width))),
-                Rect {
-                    height: 1,
-                    ..header
-                },
-            );
-            if header.height >= 2 {
-                let mut x = header.x;
-                let row = Rect {
-                    y: header.y + 1,
-                    height: 1,
-                    ..header
-                };
-                let mut button = |label: &str, out: &mut Option<Rect>| {
-                    let width =
-                        (display_width(label) as u16).min(row.width.saturating_sub(x - row.x));
-                    if width == 0 || x >= row.right() {
-                        return;
-                    }
-                    let rect = Rect { x, width, ..row };
-                    frame.render_widget(
-                        Paragraph::new(Line::from(Span::styled(
-                            label.to_owned(),
-                            Style::default().fg(palette.accent),
-                        ))),
-                        rect,
-                    );
-                    *out = Some(rect);
-                    x = x.saturating_add(width).saturating_add(2);
-                };
-                match status_kind {
-                    0 => button("[ Cancel ]", &mut cancel_rect),
-                    2..=4 => button("[ Re-run ]", &mut rerun_rect),
-                    _ => {}
+            let row = header;
+            let mut x = row.x;
+            let mut button = |label: &str, out: &mut Option<Rect>| {
+                let width = (display_width(label) as u16).min(row.width.saturating_sub(x - row.x));
+                if width == 0 || x >= row.right() {
+                    return;
                 }
-                if status_kind == 2 {
-                    let zoom_label = format!("[z: {}]", zoom.label());
-                    button(&zoom_label, &mut zoom_rect);
-                }
-                if has_destination {
-                    button("[ Back to Dialog ]", &mut close_rect);
-                }
-                let hint = "[l] Sidebar  [r] Re-run  [b]/[a] Open image  Enter: source";
-                if x < row.right() {
-                    frame.render_widget(
-                        Paragraph::new(Span::styled(
-                            truncate_line(hint, usize::from(row.right().saturating_sub(x))),
-                            Style::default().fg(palette.muted),
-                        )),
-                        Rect {
-                            x,
-                            width: row.right().saturating_sub(x),
-                            ..row
-                        },
-                    );
-                }
+                let rect = Rect { x, width, ..row };
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        label.to_owned(),
+                        Style::default().fg(palette.accent),
+                    ))),
+                    rect,
+                );
+                *out = Some(rect);
+                x = x.saturating_add(width).saturating_add(2);
+            };
+            match status_kind {
+                0 => button("[ Cancel ]", &mut cancel_rect),
+                2..=4 => button("[ Re-run ]", &mut rerun_rect),
+                _ => {}
+            }
+            if status_kind == 2 {
+                let zoom_label = format!("[z: {}]", zoom.label());
+                button(&zoom_label, &mut zoom_rect);
+            }
+            if has_destination {
+                button("[ Back to Dialog ]", &mut close_rect);
+            }
+            let hint = "[l] Sidebar  [r] Re-run  [b]/[a] Open image  Enter: source";
+            if x < row.right() {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        truncate_line(hint, usize::from(row.right().saturating_sub(x))),
+                        Style::default().fg(palette.muted),
+                    )),
+                    Rect {
+                        x,
+                        width: row.right().saturating_sub(x),
+                        ..row
+                    },
+                );
             }
         }
         match status_kind {
             0 | 1 => {
-                let (elapsed_ms, progress) = match &self.tabs[index].kind {
-                    MainTabKind::UiPreview(tab) => match &tab.status {
-                        UiPreviewTabStatus::Loading {
-                            started_at,
-                            progress,
-                        } => (started_at.elapsed().as_millis(), progress.clone()),
-                        _ => (0, "Restoring preview…".to_owned()),
-                    },
-                    _ => (0, String::new()),
-                };
-                let elapsed_secs = (elapsed_ms / 1000) as u64;
-                let frame_step = (elapsed_ms / 250) as usize;
-                let profile = self.effective_role_profile(HarnessRole::UiPreview);
-                let sep = if ascii { "|" } else { "·" };
-                let spin = if ascii {
-                    "-\\|/"
-                        .chars()
-                        .nth(frame_step % 4)
-                        .unwrap_or('-')
-                        .to_string()
+                if status_kind == 1 {
+                    frame.render_widget(Paragraph::new("Restoring preview…"), body);
                 } else {
-                    SPINNER[frame_step % SPINNER.len()].to_owned()
-                };
-                let lines = [
-                    format!(
-                        "{spin} {}  {:02}:{:02}",
-                        progress,
-                        elapsed_secs / 60,
-                        elapsed_secs % 60
-                    ),
-                    format!(
-                        "UI Preview {sep} {} / {} / {}",
-                        profile.harness.display_name(),
-                        profile.model.as_deref().unwrap_or("Automatic"),
-                        profile.effort.as_deref().unwrap_or("Automatic")
-                    ),
-                    "Images are captured in isolated before/after worktrees.".to_owned(),
-                ];
-                frame.render_widget(
-                    Paragraph::new(lines.join("\n")).wrap(Wrap { trim: true }),
-                    body,
-                );
+                    let frame_step = (spinner_elapsed_ms / 250) as usize;
+                    let spin = if ascii {
+                        "-\\|/"
+                            .chars()
+                            .nth(frame_step % 4)
+                            .unwrap_or('-')
+                            .to_string()
+                    } else {
+                        SPINNER[frame_step % SPINNER.len()].to_owned()
+                    };
+                    let lines = [
+                        format!("{spin} {loading_progress}"),
+                        "Images are captured in isolated before/after worktrees.".to_owned(),
+                    ];
+                    frame.render_widget(
+                        Paragraph::new(lines.join("\n")).wrap(Wrap { trim: true }),
+                        body,
+                    );
+                }
             }
             3 | 4 => {
-                let message = match &self.tabs[index].kind {
-                    MainTabKind::UiPreview(tab) => match &tab.status {
-                        UiPreviewTabStatus::Failed { message } => message.clone(),
-                        _ => "UI preview cancelled.".to_owned(),
-                    },
-                    _ => String::new(),
-                };
-                let text = format!("{message}\n\nUse [ Re-run ] above (or press r) to try again.");
+                let text =
+                    format!("{status_message}\n\nUse [ Re-run ] above (or press r) to try again.");
                 frame.render_widget(
                     Paragraph::new(text)
                         .style(Style::default().fg(palette.warning))
@@ -457,7 +562,7 @@ impl TuiApp {
             };
             frame.render_widget(
                 Block::default()
-                    .title("UI Changes")
+                    .title(format!("UI Changes ({})", record.changes.len()))
                     .borders(Borders::ALL)
                     .border_style(list_border),
                 list_area,
@@ -798,6 +903,8 @@ impl TuiApp {
         };
         self.cancel_ui_preview(old_preview_id);
         let preview_id = Uuid::new_v4();
+        let profile =
+            UiPreviewRunProfile::from_profile(&self.effective_role_profile(HarnessRole::UiPreview));
         if let MainTabKind::UiPreview(tab) = &mut self.tabs[index].kind {
             tab.preview_id = preview_id;
             tab.selected_change = 0;
@@ -806,6 +913,7 @@ impl TuiApp {
             tab.status = UiPreviewTabStatus::Loading {
                 started_at: Instant::now(),
                 progress: "Preparing isolated worktrees…".into(),
+                profile,
             };
         }
         self.spawn_ui_preview_job(preview_id, tab_id, source, true, tx);

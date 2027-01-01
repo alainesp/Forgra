@@ -13,6 +13,8 @@ mod picker;
 mod view;
 
 pub(super) use picker::{UiPreviewPicker, UiPreviewPickerRow};
+#[cfg(test)]
+pub(super) use view::{ui_preview_model_candidates, ui_preview_right_candidates};
 
 pub(super) const PREVIEW_TIMEOUT: Duration =
     Duration::from_secs(crate::ui_preview_store::UI_PREVIEW_TIMEOUT_SECS);
@@ -149,8 +151,9 @@ impl TuiApp {
             return false;
         }
         let preview_id = Uuid::new_v4();
-        let target_label = source.target_label();
-        let tab = UiPreviewTab::new(preview_id, target_label, source.clone(), destination);
+        let profile =
+            UiPreviewRunProfile::from_profile(&self.effective_role_profile(HarnessRole::UiPreview));
+        let tab = UiPreviewTab::new(preview_id, source.clone(), destination, profile);
         let tab_id = self.push_tab(MainTabKind::UiPreview(Box::new(tab)));
         self.focus_pane = FocusPane::Main;
         self.spawn_ui_preview_job(preview_id, tab_id, source, force_rerun, tx);
@@ -250,11 +253,20 @@ impl TuiApp {
         let Some(tab) = self.ui_preview_tab_mut(preview_id) else {
             return;
         };
+        let (profile, elapsed_ms) = match &tab.status {
+            UiPreviewTabStatus::Loading {
+                started_at,
+                profile,
+                ..
+            } => (
+                Some(profile.clone()),
+                Some(u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)),
+            ),
+            _ => (None, None),
+        };
         match outcome {
             UiPreviewRunOutcome::Completed(record) => {
                 tab.preview_id = record.id;
-                tab.target_label = record.target_label.clone();
-                tab.title = record.title.clone();
                 tab.selected_change = 0;
                 tab.selected_source = 0;
                 tab.detail_scroll = 0;
@@ -263,15 +275,22 @@ impl TuiApp {
             UiPreviewRunOutcome::Failed(message) => {
                 tab.status = UiPreviewTabStatus::Failed {
                     message: redact_transcript_text(&message),
+                    profile,
+                    elapsed_ms,
                 };
             }
             UiPreviewRunOutcome::TimedOut => {
                 tab.status = UiPreviewTabStatus::Failed {
                     message: "UI preview timed out after 10 minutes. Try a narrower target or the Custom instructions picker choice.".into(),
+                    profile,
+                    elapsed_ms,
                 };
             }
             UiPreviewRunOutcome::Cancelled => {
-                tab.status = UiPreviewTabStatus::Cancelled;
+                tab.status = UiPreviewTabStatus::Cancelled {
+                    profile,
+                    elapsed_ms,
+                };
             }
         }
     }
@@ -294,8 +313,6 @@ impl TuiApp {
         match result {
             Ok(record) => {
                 preview.source = record.source.clone();
-                preview.target_label = record.target_label.clone();
-                preview.title = record.title.clone();
                 preview.selected_change = preview
                     .selected_change
                     .min(record.changes.len().saturating_sub(1));
@@ -304,6 +321,8 @@ impl TuiApp {
             Err(message) => {
                 preview.status = UiPreviewTabStatus::Failed {
                     message: redact_transcript_text(&message),
+                    profile: None,
+                    elapsed_ms: None,
                 };
             }
         }
@@ -613,7 +632,7 @@ pub(super) async fn run_ui_preview_with_adapters(
             created_at: OffsetDateTime::now_utc(),
             cache_key,
             source,
-            title: format!("UI Preview: {target_label}"),
+            title: crate::tui::tabs::UI_PREVIEW_TAB_TITLE.into(),
             target_label,
             changed_files: prepared.changed_files.clone(),
             summary: parsed.summary,

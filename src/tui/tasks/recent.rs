@@ -1,4 +1,28 @@
-use super::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(not(test))]
+use std::fs;
+use std::time::SystemTime;
+
+use anyhow::{Context, Result};
+use camino::{Utf8Path, Utf8PathBuf};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::artifacts::{
+    ArtifactStore, StepStatus, TaskMetadata, TaskStatus, TranscriptEvent, TranscriptRequest,
+    TranscriptStatus, read_execution_task_metadata_or_quarantine, task_metadata_path, tasks_root,
+    utf8_path_buf,
+};
+use crate::tui::app::PendingFinish;
+use crate::tui::ask_chat::ask_executions;
+use crate::tui::config::{WorkspaceTabKindState, WorkspaceTabState};
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
+use crate::tui::harness_limits::StepQuota;
+use crate::tui::scheduler::preserve_tui_launch_manifest_for_recovered_task;
+use crate::tui::state::RecentTask;
+
+use super::STARTUP_INTERRUPTED_TASK_ERROR;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct RecentTaskMetadataSignature {
@@ -15,8 +39,7 @@ pub(in crate::tui) struct RecentTaskCacheEntry {
 #[derive(Debug, Default, Clone)]
 pub(in crate::tui) struct RecentTaskCache {
     pub(in crate::tui) entries: BTreeMap<Utf8PathBuf, RecentTaskCacheEntry>,
-    pub(in crate::tui) target_quota_models:
-        BTreeMap<Uuid, Vec<crate::tui::harness_limits::StepQuota>>,
+    pub(in crate::tui) target_quota_models: BTreeMap<Uuid, Vec<StepQuota>>,
 }
 
 #[cfg(test)]
@@ -29,7 +52,7 @@ pub(in crate::tui) fn scan_startup_tasks_for_restore(
     base: &Utf8Path,
     tabs: &[WorkspaceTabState],
 ) -> Result<(Vec<RecentTask>, RecentTaskCache)> {
-    let mut restored_ask = std::collections::HashMap::<Uuid, Vec<u32>>::new();
+    let mut restored_ask = HashMap::<Uuid, Vec<u32>>::new();
     for tab in tabs {
         if let WorkspaceTabKindState::Ask {
             task_id, sequence, ..
@@ -53,7 +76,7 @@ pub(in crate::tui) fn scan_startup_tasks_for_restore(
         task.step_executions
             .iter()
             .flat_map(|e| &e.transcripts)
-            .any(|t| t.status == crate::artifacts::TranscriptStatus::Running)
+            .any(|t| t.status == TranscriptStatus::Running)
     };
     let mut tasks = Vec::new();
     let mut skipped = Vec::new();
@@ -203,7 +226,7 @@ pub(in crate::tui) fn recover_running_tasks_on_startup(base: &Utf8Path) -> Resul
 #[cfg(test)]
 pub(in crate::tui) fn recover_startup_tasks(
     base: &Utf8Path,
-    finishes: &mut Vec<crate::tui::app::PendingFinish>,
+    finishes: &mut Vec<PendingFinish>,
     tabs: &[WorkspaceTabState],
 ) -> Result<usize> {
     let (mut tasks, mut cache) = scan_startup_tasks_for_restore(base, tabs)?;
@@ -214,10 +237,10 @@ pub(in crate::tui) fn recover_startup_tasks_from_scan(
     base: &Utf8Path,
     tasks: &mut [RecentTask],
     cache: &mut RecentTaskCache,
-    finishes: &mut Vec<crate::tui::app::PendingFinish>,
+    finishes: &mut Vec<PendingFinish>,
     tabs: &[WorkspaceTabState],
 ) -> Result<usize> {
-    let mut restored = std::collections::HashMap::<_, Vec<_>>::new();
+    let mut restored = HashMap::<_, Vec<_>>::new();
     for tab in tabs {
         if let WorkspaceTabKindState::Ask {
             task_id, sequence, ..
@@ -230,7 +253,7 @@ pub(in crate::tui) fn recover_startup_tasks_from_scan(
         task.step_executions
             .iter()
             .flat_map(|e| &e.transcripts)
-            .any(|t| t.status == crate::artifacts::TranscriptStatus::Running)
+            .any(|t| t.status == TranscriptStatus::Running)
     };
 
     let mut groups = vec![];
@@ -262,7 +285,7 @@ pub(in crate::tui) fn recover_startup_tasks_from_scan(
             Ok(true) => {
                 recovered += 1;
                 mutated = true;
-                finishes.push(crate::tui::app::PendingFinish {
+                finishes.push(PendingFinish {
                     task_id: metadata.id,
                     status: Some(metadata.status),
                     suppress_step_failure_dialog: true,
@@ -290,7 +313,6 @@ pub(in crate::tui) fn recover_startup_tasks_from_scan(
             };
             if unfinished {
                 store.mutate_current_metadata(|metadata| {
-                    use crate::artifacts::{TranscriptRequest, TranscriptStatus};
                     let mut changed = false;
                     for execution in &mut metadata.step_executions {
                         for index in 0..execution.transcripts.len() {
@@ -307,9 +329,7 @@ pub(in crate::tui) fn recover_startup_tasks_from_scan(
                             store.append_auxiliary_event(
                                 execution,
                                 record.request,
-                                &crate::artifacts::TranscriptEvent::agent(format!(
-                                    "\n{name} interrupted.\n"
-                                )),
+                                &TranscriptEvent::agent(format!("\n{name} interrupted.\n")),
                             )?;
                             execution.transcripts[index].status = TranscriptStatus::Interrupted;
                             changed = true;
@@ -370,8 +390,8 @@ fn mark_task_interrupted_on_startup(metadata: &mut TaskMetadata) {
     metadata.status = TaskStatus::Stopped;
     metadata.updated_at = interrupted_at;
     for step in &mut metadata.steps {
-        if step.status == crate::artifacts::StepStatus::Running {
-            step.status = crate::artifacts::StepStatus::Failed;
+        if step.status == StepStatus::Running {
+            step.status = StepStatus::Failed;
             step.error = Some(STARTUP_INTERRUPTED_TASK_ERROR.to_owned());
             step.completed_at = Some(interrupted_at);
         }
@@ -380,15 +400,34 @@ fn mark_task_interrupted_on_startup(metadata: &mut TaskMetadata) {
 
 #[cfg(test)]
 mod execution_layout_tests {
-    use super::*;
+    use camino::Utf8PathBuf;
+
+    use crate::artifacts::{
+        TaskKind, TaskMetadata, TaskStatus, task_metadata_path, task_root, tasks_root, write_json,
+    };
+    use crate::test_support::TestTempDir;
+    use crate::tui::guarded_fs::forbid_io;
+
+    use super::{
+        RecentTaskCache, load_recent_tasks, load_recent_tasks_cached, update_scanned_task_metadata,
+    };
+
+    fn write_task_metadata(root: &Utf8PathBuf, workflow_id: &str) -> (TaskMetadata, Utf8PathBuf) {
+        let metadata = TaskMetadata::new(workflow_id, root.clone(), None, TaskKind::Workflow, 1);
+        let task_dir = task_root(root, metadata.id);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let metadata_path = task_metadata_path(&task_dir);
+        write_json(&metadata_path, &metadata).unwrap();
+        (metadata, metadata_path)
+    }
 
     #[test]
     fn recent_task_discovery_silently_skips_unmarked_task_directories() {
-        let temp = crate::test_support::TestTempDir::new().unwrap();
+        let temp = TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let metadata = TaskMetadata::new("legacy", root.clone(), None, TaskKind::Workflow, 1);
         let task_dir = task_root(&root, metadata.id);
-        fs::create_dir_all(&task_dir).unwrap();
+        std::fs::create_dir_all(&task_dir).unwrap();
         let mut value = serde_json::to_value(&metadata).unwrap();
         value.as_object_mut().unwrap().remove("storage_layout");
         write_json(task_metadata_path(&task_dir), &value).unwrap();
@@ -396,5 +435,131 @@ mod execution_layout_tests {
         assert!(load_recent_tasks(&root).unwrap().is_empty());
         assert!(task_dir.exists());
         assert!(!task_dir.join(".corrupt").exists());
+    }
+
+    #[test]
+    fn recent_task_cache_reuses_entry_on_matching_signature_and_reloads_on_change() {
+        let temp = TestTempDir::new().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let (mut metadata, metadata_path) = write_task_metadata(&root, "short");
+
+        let mut cache = RecentTaskCache::default();
+        let loaded = load_recent_tasks_cached(&root, &mut cache).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].metadata.id, metadata.id);
+        assert!(cache.entries.contains_key(&metadata_path));
+
+        // Mutate the cached task without touching disk; matching signature must return cached data.
+        cache
+            .entries
+            .get_mut(&metadata_path)
+            .unwrap()
+            .task
+            .metadata
+            .workflow_id = "cached_override".to_owned();
+        let cached = load_recent_tasks_cached(&root, &mut cache).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].metadata.workflow_id, "cached_override");
+
+        // Rewrite disk metadata with a different byte length to force signature invalidation.
+        metadata.workflow_id = "reloaded_from_disk_after_change".to_owned();
+        write_json(&metadata_path, &metadata).unwrap();
+        let reloaded = load_recent_tasks_cached(&root, &mut cache).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(
+            reloaded[0].metadata.workflow_id,
+            "reloaded_from_disk_after_change"
+        );
+    }
+
+    #[test]
+    fn recent_task_cache_prunes_removed_entries_and_updates_scanned_metadata() {
+        let temp = TestTempDir::new().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let (mut first_meta, first_path) = write_task_metadata(&root, "first");
+        let (second_meta, second_path) = write_task_metadata(&root, "second");
+
+        let mut cache = RecentTaskCache::default();
+        let mut tasks = load_recent_tasks_cached(&root, &mut cache).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(cache.entries.len(), 2);
+
+        let first_task = tasks
+            .iter_mut()
+            .find(|task| task.metadata.id == first_meta.id)
+            .unwrap();
+        first_meta.status = TaskStatus::Completed;
+        first_meta.workflow_id = "first_updated_workflow_id".to_owned();
+        write_json(&first_path, &first_meta).unwrap();
+        update_scanned_task_metadata(first_task, first_meta.clone(), &mut cache);
+
+        assert_eq!(first_task.metadata.status, TaskStatus::Completed);
+        let cached_entry = cache.entries.get(&first_path).unwrap();
+        assert_eq!(cached_entry.task.metadata.status, TaskStatus::Completed);
+        assert_eq!(
+            cached_entry.task.metadata.workflow_id,
+            "first_updated_workflow_id"
+        );
+        assert_eq!(
+            cached_entry.signature.len,
+            std::fs::metadata(&first_path).unwrap().len()
+        );
+
+        // Removing task.json prunes that task immediately; removing a whole task dir prunes via retain.
+        std::fs::remove_file(&first_path).unwrap();
+        std::fs::remove_dir_all(task_root(&root, second_meta.id)).unwrap();
+        let remaining = load_recent_tasks_cached(&root, &mut cache).unwrap();
+        assert!(remaining.is_empty());
+        assert!(!cache.entries.contains_key(&first_path));
+        assert!(!cache.entries.contains_key(&second_path));
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn recent_task_discovery_quarantines_corrupt_metadata_and_evicts_cache() {
+        let temp = TestTempDir::new().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let (metadata, metadata_path) = write_task_metadata(&root, "quarantine_me");
+        let task_dir = task_root(&root, metadata.id);
+
+        let mut cache = RecentTaskCache::default();
+        assert_eq!(
+            load_recent_tasks_cached(&root, &mut cache).unwrap().len(),
+            1
+        );
+        assert!(cache.entries.contains_key(&metadata_path));
+
+        // Overwrite with invalid JSON of a different byte length to trigger reload & quarantine.
+        std::fs::write(&metadata_path, "{corrupt json").unwrap();
+        let tasks = load_recent_tasks_cached(&root, &mut cache).unwrap();
+        assert!(tasks.is_empty());
+        assert!(!cache.entries.contains_key(&metadata_path));
+        assert!(!metadata_path.exists());
+
+        let corrupt_dir = task_dir.join(".corrupt");
+        assert!(corrupt_dir.is_dir());
+        let quarantined: Vec<_> = std::fs::read_dir(&corrupt_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert!(
+            quarantined[0]
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("task.json.") && name.ends_with(".corrupt"))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "synchronous I/O during UI processing")]
+    fn load_recent_tasks_cached_respects_guarded_fs_tripwire() {
+        let temp = TestTempDir::new().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(tasks_root(&root)).unwrap();
+
+        let _guard = forbid_io();
+        let mut cache = RecentTaskCache::default();
+        let _ = load_recent_tasks_cached(&root, &mut cache);
     }
 }

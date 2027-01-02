@@ -1,6 +1,21 @@
-use super::*;
-use anyhow::ensure;
+use super::model::{
+    CheckpointSnapshotCache, DiffLine, DiffRow, DiffRowKind, GitContentSource, GitDiffContent,
+    GitDiffDocument, GitDiffSide, SavedDiff, SnapshotInfo, align_diff_lines, document_from_lines,
+    load_agent_worktree_git_diff_content, normalized_git_object_path,
+};
+use crate::artifacts::ArtifactStore;
+use crate::path_containment::ContainmentRoots;
+use crate::tui::explorer::FILE_SIZE_LIMIT;
+use crate::tui::git_panel::git_command::TUI_GIT_COMMAND_TIMEOUT;
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
+use crate::tui::preview_layout;
+use anyhow::{Context, Result, ensure};
+use camino::Utf8Path;
+#[cfg(not(test))]
+use std::fs;
 use std::io::{Read, Write};
+use std::sync::Mutex;
 
 const PATCH_LIMIT: u64 = 32 * 1024 * 1024;
 
@@ -8,7 +23,7 @@ pub(super) fn load(
     base: &Utf8Path,
     t: &SavedDiff,
     info: &mut SnapshotInfo,
-    checkpoint_cache: &std::sync::Mutex<CheckpointSnapshotCache>,
+    checkpoint_cache: &Mutex<CheckpointSnapshotCache>,
 ) -> GitDiffContent {
     if let Some(live) = &t.live {
         let content = load_agent_worktree_git_diff_content(base, live, info, checkpoint_cache);
@@ -42,7 +57,7 @@ fn snapshot(base: &Utf8Path, t: &SavedDiff, info: &mut SnapshotInfo) -> Result<G
         "patch redirects outside its execution"
     );
     let mut patch = Vec::new();
-    std::fs::File::open(path)?
+    fs::File::open(path)?
         .take(PATCH_LIMIT + 1)
         .read_to_end(&mut patch)?;
     ensure!(
@@ -383,7 +398,7 @@ fn render_section(repo: &Utf8Path, section: &ByteSection<'_>) -> Result<GitDiffC
             repo,
             &[before.to_owned()],
             FILE_SIZE_LIMIT,
-            super::git_panel::git_command::TUI_GIT_COMMAND_TIMEOUT,
+            TUI_GIT_COMMAND_TIMEOUT,
         )?
         .into_iter()
         .next()

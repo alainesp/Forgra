@@ -1,7 +1,8 @@
 //! Index the verified inline comparison without consulting the checkout or blobs.
-use super::{BTreeMap, BTreeSet, saved};
+use super::saved;
 use crate::task_runner::conflict_display_text;
 use crate::workflows::types::ImplementationFileLineStats;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum ConflictDiffKind {
@@ -211,7 +212,7 @@ fn line_stats(path: &str, body: &str) -> Option<ImplementationFileLineStats> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ConflictDiff, ConflictDiffKind};
 
     #[test]
     fn conflict_diff_groups_replacements_per_hunk_and_preserves_literal_markers() {

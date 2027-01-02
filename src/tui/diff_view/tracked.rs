@@ -1,6 +1,16 @@
-use super::*;
+use super::model::{
+    GitDiffContent, GitSideContentError, diff_bytes, document_from_lines, git_diff_sides,
+    git_side_lines, load_git_diff_side,
+};
 use crate::bounded_process::run_interactive;
+use crate::tui::explorer::FILE_SIZE_LIMIT;
+use crate::tui::git_panel::git_command::{TUI_GIT_COMMAND_TIMEOUT, run_tui_git_bytes_at};
+use crate::tui::git_panel::{GitChangeEntry, GitFileStatus};
+use crate::tui::tabs::FileContent;
+use anyhow::{Context, Result};
+use camino::Utf8Path;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::Arc;
 
 fn objects<'a>(bytes: &'a [u8], path: &str, staged: bool) -> Option<Vec<&'a str>> {
     let mut found = None;
@@ -122,7 +132,7 @@ pub(super) fn load(base: &Utf8Path, entry: &GitChangeEntry, path: &str) -> Optio
     let result = run_interactive(
         command,
         "git cat-file",
-        super::super::git_panel::git_command::TUI_GIT_COMMAND_TIMEOUT,
+        TUI_GIT_COMMAND_TIMEOUT,
         move |input, output| batch(input, output, &ids),
     );
     let mut files = match result {
@@ -157,7 +167,7 @@ pub(super) fn load(base: &Utf8Path, entry: &GitChangeEntry, path: &str) -> Optio
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FILE_SIZE_LIMIT, FileContent, batch, objects};
 
     #[test]
     fn mixed_and_ambiguous_records() {

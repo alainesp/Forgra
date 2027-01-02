@@ -11,7 +11,6 @@ mod picker;
 mod view;
 
 pub(super) use picker::{UiPreviewPicker, UiPreviewPickerRow};
-#[cfg(test)]
 pub(super) use view::{ui_preview_model_candidates, ui_preview_right_candidates};
 
 pub(super) const PREVIEW_TIMEOUT: Duration =

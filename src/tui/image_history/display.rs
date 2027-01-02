@@ -8,6 +8,7 @@ pub(in crate::tui) enum Scope {
     Step(Uuid, String, Option<u32>),
     Artifact(Utf8PathBuf),
     UiPreview(Uuid),
+    PlanVisual(Uuid),
 }
 
 #[derive(Default, Debug)]
@@ -121,7 +122,7 @@ impl Scope {
                     execution.sequence,
                 )?)?;
             }
-            Self::UiPreview(_) => {}
+            Self::UiPreview(_) | Self::PlanVisual(_) => {}
         }
         Ok(catalog)
     }
@@ -202,6 +203,7 @@ enum Reference {
     Current(String),
     Saved(Uuid, usize, Option<String>),
     UiPreviewFile { filename: String, digest: String },
+    PlanVisualFile { filename: String, digest: String },
 }
 
 // Preview keys need the immutable read identity only. The store's shared
@@ -257,9 +259,30 @@ impl OriginalRef {
         }
     }
 
+    /// Content-addressed Plan Visual Summary image under
+    /// `.forgra/plan-visuals/<visual_id>/images/<filename>`. Reads go through
+    /// `source::read`, enforcing containment, symlink/reparse rejection,
+    /// no hard links, size caps, and the SHA-256 digest recorded at ingest.
+    pub(in crate::tui) fn plan_visual(
+        base: &Utf8Path,
+        visual_id: Uuid,
+        filename: &str,
+        digest: &str,
+    ) -> Self {
+        Self {
+            base: base.to_owned(),
+            owner: Owner::PlanVisual { visual_id },
+            source: Reference::PlanVisualFile {
+                filename: filename.to_owned(),
+                digest: digest.to_owned(),
+            },
+        }
+    }
+
     pub(in crate::tui) fn preview_scope(&self) -> Scope {
         match self.owner {
             Owner::UiPreview { preview_id } => Scope::UiPreview(preview_id),
+            Owner::PlanVisual { visual_id } => Scope::PlanVisual(visual_id),
             _ => Scope::UiPreview(Uuid::nil()),
         }
     }
@@ -289,24 +312,25 @@ impl OriginalRef {
                 let Owner::UiPreview { preview_id } = self.owner else {
                     bail!("Invalid UI preview image owner");
                 };
-                ensure!(
-                    digest.len() == 64
-                        && digest.bytes().all(|b| b.is_ascii_hexdigit())
-                        && filename
-                            .split_once('.')
-                            .is_some_and(|(stem, ext)| stem == digest.as_str()
-                                && matches!(ext, "png" | "jpg" | "bmp" | "gif" | "webp")),
-                    "Invalid UI preview image reference"
-                );
-                let path = crate::ui_preview_store::preview_images_dir(&self.base, preview_id)
-                    .join(filename.as_str());
-                let bytes = source::read(&self.base, &path)?;
-                ensure!(sha256_hex(&bytes) == *digest, "UI preview image changed");
-                Ok(Resolved {
-                    path,
-                    bytes,
-                    provenance: Provenance::Saved,
-                })
+                read_content_addressed_image(
+                    &self.base,
+                    &crate::ui_preview_store::preview_images_dir(&self.base, preview_id),
+                    filename,
+                    digest,
+                    "UI preview",
+                )
+            }
+            Reference::PlanVisualFile { filename, digest } => {
+                let Owner::PlanVisual { visual_id } = self.owner else {
+                    bail!("Invalid plan visual image owner");
+                };
+                read_content_addressed_image(
+                    &self.base,
+                    &crate::plan_visual_store::summary_images_dir(&self.base, visual_id),
+                    filename,
+                    digest,
+                    "plan visual",
+                )
             }
             Reference::Current(path) => store.current_file(path),
             Reference::Saved(id, revision, digest) => {
@@ -358,6 +382,33 @@ impl OriginalRef {
         );
         Ok(Some(path))
     }
+}
+
+fn read_content_addressed_image(
+    base: &Utf8Path,
+    images_dir: &Utf8Path,
+    filename: &str,
+    digest: &str,
+    kind: &str,
+) -> Result<Resolved> {
+    ensure!(
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            && filename.split_once('.').is_some_and(|(stem, ext)| {
+                stem == digest && matches!(ext, "png" | "jpg" | "bmp" | "gif" | "webp")
+            }),
+        "Invalid {kind} image reference"
+    );
+    let path = images_dir.join(filename);
+    let bytes = source::read(base, &path)?;
+    ensure!(sha256_hex(&bytes) == digest, "Stored {kind} image changed");
+    Ok(Resolved {
+        path,
+        bytes,
+        provenance: Provenance::Saved,
+    })
 }
 
 fn check_extension(path: &Utf8Path, meta: &Original) -> Result<()> {

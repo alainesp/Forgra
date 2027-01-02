@@ -166,6 +166,7 @@ mod output_buffer;
 mod owner;
 mod panes;
 mod permissions;
+mod plan_visual;
 mod process;
 mod project_launcher;
 mod project_picker;
@@ -241,6 +242,7 @@ use self::workspace_state::*;
 
 pub use self::app::TuiApp;
 pub use self::config::{tui_config_path, tui_state_path};
+pub(crate) use self::markdown::{markdown_options, windows_destination};
 pub use self::runtime::run;
 pub(crate) use self::terminal::restore_terminal_after_panic;
 

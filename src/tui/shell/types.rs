@@ -476,6 +476,7 @@ pub(in crate::tui) enum CompletionResultDialogButton {
     OpenQueue,
     OpenRun,
     PreviewUi,
+    VisualSummary,
     Continue,
     Close,
 }
@@ -805,6 +806,7 @@ pub(in crate::tui) enum ApprovalButton {
     Continue,
     ViewDiffs,
     PreviewUi,
+    VisualSummary,
     Retry,
     Block,
 }
@@ -1284,6 +1286,7 @@ pub(in crate::tui) struct CodexSessionFoldClick {
 pub(in crate::tui) enum DialogBodySelectionTarget {
     Subtasks(Box<DialogBodySelectionTarget>, u32),
     Rating(Box<DialogBodySelectionTarget>),
+    VisualSummary(Box<DialogBodySelectionTarget>),
     Approval { task_id: Uuid, step_id: String },
     StepFailure { task_id: Uuid, step_id: String },
     CompletionResult { task_id: Uuid, step_id: String },

@@ -8,6 +8,7 @@ pub(super) const ATTACHMENTS_DIR: &str = "attachments";
 pub(super) const HISTORY_DIR: &str = "history";
 pub(super) const TMP_DIR: &str = "tmp";
 pub const UI_PREVIEWS_DIR: &str = "ui-previews";
+pub const PLAN_VISUALS_DIR: &str = "plan-visuals";
 pub(super) const TASK_METADATA_FILE: &str = "task.json";
 pub(super) const FINAL_PATCH_FILE: &str = "final.patch";
 pub(super) const RETRY_PREFLIGHT_PATCH: &str = "retry-preflight.patch";
@@ -29,6 +30,14 @@ pub fn ui_previews_root(base: &Utf8Path) -> Utf8PathBuf {
 
 pub fn ui_preview_dir(base: &Utf8Path, preview_id: Uuid) -> Utf8PathBuf {
     ui_previews_root(base).join(preview_id.to_string())
+}
+
+pub fn plan_visuals_root(base: &Utf8Path) -> Utf8PathBuf {
+    forgra_root(base).join(PLAN_VISUALS_DIR)
+}
+
+pub fn plan_visual_dir(base: &Utf8Path, visual_id: Uuid) -> Utf8PathBuf {
+    plan_visuals_root(base).join(visual_id.to_string())
 }
 
 pub fn task_root(base: &Utf8Path, task_id: Uuid) -> Utf8PathBuf {

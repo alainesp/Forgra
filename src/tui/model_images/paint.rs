@@ -63,13 +63,40 @@ impl Images {
         layout: &Projection,
         dialog: bool,
     ) {
+        self.paint_inner(frame, area, top, layout, dialog, dialog);
+    }
+
+    /// Paint an inline modal region (such as the Plan Visual Summary section)
+    /// registering modal hits (`dialog = true`) without overwriting
+    /// `self.graphics.dialog`, which remains owned by the Plan body.
+    pub fn paint_secondary_dialog(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        top: usize,
+        layout: &Projection,
+    ) {
+        self.paint_inner(frame, area, top, layout, true, false);
+    }
+
+    fn paint_inner(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        top: usize,
+        layout: &Projection,
+        dialog: bool,
+        record_dialog_projection: bool,
+    ) {
         let Some((index, _, format)) = &layout.stamp else {
             return;
         };
-        if dialog {
+        if record_dialog_projection {
             self.graphics.dialog = Some(layout.clone())
         }
-        self.queue.wanted.insert(Job::Index(index.clone()));
+        if !matches!(index.scope, Scope::PlanVisual(_)) {
+            self.queue.wanted.insert(Job::Index(index.clone()));
+        }
         let bottom = top + area.height as usize;
         let mut shift = 0;
         let mut prefetch = vec![];

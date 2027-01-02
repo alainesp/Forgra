@@ -304,7 +304,26 @@ impl CompletionResult {
         if text.trim().is_empty() {
             bail!("Result artifact '{relative}' is empty.");
         }
-        if markdown && id == "plan" {
+        if markdown && matches!(id, "plan" | "replan") {
+            if id == "replan" {
+                let plan_execution = run.metadata.latest_step_execution("plan");
+                let original = plan_execution.and_then(|plan| {
+                    let plan_relative = Utf8Path::new(&plan.execution_dir).join("plan.md");
+                    let plan_path = roots
+                        .resolve_existing_relative_file(
+                            &run.task_dir,
+                            &plan_relative,
+                            "plan artifact",
+                        )
+                        .ok()?;
+                    fs::read_to_string(plan_path).ok()
+                });
+                return Ok(Self::Plan(PlanDocument::for_replan(
+                    text,
+                    plan_execution,
+                    original,
+                )));
+            }
             return Ok(Self::Plan(PlanDocument::new(text, Some(execution))));
         }
         if markdown {

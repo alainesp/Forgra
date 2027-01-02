@@ -41,6 +41,7 @@ mod opencode_limits;
 mod panes;
 mod permissions;
 mod plan_dialogs;
+mod plan_visual;
 mod previews;
 mod progress_dialog;
 mod project_picker;

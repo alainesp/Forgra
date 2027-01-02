@@ -9,11 +9,11 @@ mod paint;
 mod prepare;
 #[cfg(test)]
 mod tests;
-pub(super) use layout::{Action, LabelId, Layout as Projection, Slots};
+pub(super) use layout::{Action, LabelId, Layout as Projection, Slots, VisualDiagramTarget};
 use paint::Graphics;
 pub(super) use paint::Press;
 pub(super) use prepare::Protocol;
-use prepare::{Format, Prepared};
+use prepare::{FitMode, Format, Prepared};
 
 const LIMIT: usize = 64 * 1024 * 1024;
 const MAX_CACHED_CATALOGS: usize = 64;
@@ -227,14 +227,24 @@ impl Images {
             width: area.width,
             height: area.height,
             ascii: self.ascii,
-            fill: false,
+            fit_mode: FitMode::Inline,
+        }
+    }
+    fn visual_summary_format(&self, area: Rect) -> Format {
+        Format {
+            fit_mode: FitMode::VisualSummary,
+            ..self.format(area)
         }
     }
     fn fill_format(&self, area: Rect) -> Format {
         Format {
-            fill: true,
+            fit_mode: FitMode::Fill,
             ..self.format(area)
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn take_kitty_cleanup(&mut self) -> String {
+        std::mem::take(&mut self.graphics.cleanup)
     }
     pub fn start_pending(
         &mut self,

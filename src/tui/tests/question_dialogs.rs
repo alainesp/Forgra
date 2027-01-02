@@ -249,6 +249,7 @@ fn render_explain_panel_with_anchor(
                 question,
                 UserQuestionDialogRenderOptions {
                     images: None,
+                    plan_visual: None,
                     panel: Some(panel),
                     feedback: None,
                     state,
@@ -1626,6 +1627,7 @@ fn render_permission_dialog(
                 question,
                 UserQuestionDialogRenderOptions {
                     images: None,
+                    plan_visual: None,
                     panel: None,
                     feedback: None,
                     state,
@@ -2408,6 +2410,7 @@ fn permission_dialog_repaints_without_io() {
                     &question,
                     UserQuestionDialogRenderOptions {
                         images: None,
+                        plan_visual: None,
                         panel: None,
                         feedback: None,
                         state: Some(state),

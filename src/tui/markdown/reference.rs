@@ -50,7 +50,7 @@ impl LinkCapture {
 
 // Markdown consumes backslashes before punctuation. Match the parsed destination
 // against its source so titles and closing delimiters stay outside the path.
-pub(in crate::tui) fn windows_destination<'a>(
+pub(crate) fn windows_destination<'a>(
     markup: &'a str,
     link_type: LinkType,
     parsed: &str,

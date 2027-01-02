@@ -76,12 +76,59 @@ pub enum UiPreviewExecutionResult {
     Cancelled,
 }
 
-fn redacted_error(error: &anyhow::Error) -> String {
+pub(crate) fn redacted_error(error: &anyhow::Error) -> String {
     let text = redact_transcript_text(&format!("{error:#}"));
     text.chars().take(600).collect()
 }
 
-fn event_detail(event: &crate::harness_adapters::HarnessStreamEvent) -> Option<String> {
+pub(crate) fn build_usage_summary(
+    request_id: Uuid,
+    harness: crate::workflows::types::HarnessKind,
+    requested_model: Option<String>,
+    requested_effort: Option<String>,
+    response: &HarnessResponse,
+    elapsed: Duration,
+) -> UiPreviewUsageSummary {
+    let usage = response.usage;
+    let actual = response.actual_invocation.as_ref();
+    let cost_usd = {
+        let snapshot = crate::artifacts::ExplanationUsage {
+            request_id,
+            evidence: None,
+            origin_index: 0,
+            started_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
+            harness,
+            provider: actual.and_then(|a| a.provider.clone()),
+            model_requested: actual.is_none_or(|a| a.model.is_none()),
+            model: actual
+                .and_then(|a| a.model.clone())
+                .or_else(|| requested_model.clone()),
+            service_tier: actual.and_then(|a| a.service_tier.clone()),
+            usage,
+            request_usage: response.request_usage.clone(),
+        };
+        crate::tui::task_cost::explanation_cost(
+            &snapshot,
+            crate::tui::task_cost::PricingPeriod::current(),
+        )
+        .and_then(|cost| cost.amount())
+    };
+    UiPreviewUsageSummary {
+        harness,
+        requested_model,
+        confirmed_model: actual.and_then(|a| a.model.clone()),
+        requested_effort,
+        confirmed_effort: actual.and_then(|a| a.effort.clone()),
+        input_tokens: (usage.tokens_read > 0).then_some(usage.tokens_read),
+        output_tokens: (usage.tokens_written > 0).then_some(usage.tokens_written),
+        cached_input_tokens: (usage.tokens_cached > 0).then_some(usage.tokens_cached),
+        cost_usd,
+        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+    }
+}
+
+pub(crate) fn event_detail(event: &crate::harness_adapters::HarnessStreamEvent) -> Option<String> {
     use crate::agent_progress::{Status, Update};
     use crate::harness_adapters::HarnessStreamEvent;
     match event {
@@ -558,45 +605,14 @@ async fn finish_with_response(
     if let Some(callback) = &config.progress_callback {
         callback("Saving preview images…".to_owned());
     }
-    let usage = response.usage;
-    let request_usage = response.request_usage.clone();
-    let actual = response.actual_invocation.clone();
-    let cost_usd = {
-        let snapshot = crate::artifacts::ExplanationUsage {
-            request_id: preview_id,
-            evidence: None,
-            origin_index: 0,
-            started_at: OffsetDateTime::now_utc(),
-            updated_at: OffsetDateTime::now_utc(),
-            harness,
-            provider: actual.as_ref().and_then(|a| a.provider.clone()),
-            model_requested: actual.as_ref().is_none_or(|a| a.model.is_none()),
-            model: actual
-                .as_ref()
-                .and_then(|a| a.model.clone())
-                .or_else(|| requested_model.clone()),
-            service_tier: actual.as_ref().and_then(|a| a.service_tier.clone()),
-            usage,
-            request_usage: request_usage.clone(),
-        };
-        crate::tui::task_cost::explanation_cost(
-            &snapshot,
-            crate::tui::task_cost::PricingPeriod::current(),
-        )
-        .and_then(|cost| cost.amount())
-    };
-    let usage_summary = UiPreviewUsageSummary {
+    let usage_summary = build_usage_summary(
+        preview_id,
         harness,
         requested_model,
-        confirmed_model: actual.as_ref().and_then(|a| a.model.clone()),
         requested_effort,
-        confirmed_effort: actual.as_ref().and_then(|a| a.effort.clone()),
-        input_tokens: (usage.tokens_read > 0).then_some(usage.tokens_read),
-        output_tokens: (usage.tokens_written > 0).then_some(usage.tokens_written),
-        cached_input_tokens: (usage.tokens_cached > 0).then_some(usage.tokens_cached),
-        cost_usd,
-        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    };
+        &response,
+        started.elapsed(),
+    );
     let base = config.base.clone();
     let mut keep_ids = config.keep_ids.clone();
     keep_ids.insert(preview_id);

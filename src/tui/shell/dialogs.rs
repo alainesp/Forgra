@@ -25,7 +25,9 @@ mod subtasks;
 use checkpoint::{CheckpointBuilder, LineStats, checkpoint_subsection_heading};
 pub(in crate::tui) use conflict::{ConflictLink, ConflictPresentation};
 pub(in crate::tui) use feature_suggestions::render_feature_suggestions_dialog;
-pub(in crate::tui) use plan::{PlanDocument, PlanReading};
+#[cfg(test)]
+pub(in crate::tui) use plan::VisualHeaderAction;
+pub(in crate::tui) use plan::{PlanDocument, PlanReading, PlanVisualRenderCtx};
 pub(in crate::tui) use subtask_details::SubtaskDetailsDialog;
 pub(in crate::tui) use subtasks::SubtasksDialog;
 
@@ -94,6 +96,12 @@ const STEP_PREVIEW_BUTTONS_WITH_PREVIEW: [CompletionResultDialogButton; 3] = [
     CompletionResultDialogButton::Close,
 ];
 const STEP_PREVIEW_UI_LABEL: &str = "[ Preview UI ]";
+const STEP_PREVIEW_BUTTONS_WITH_VISUAL: [CompletionResultDialogButton; 3] = [
+    CompletionResultDialogButton::OpenRun,
+    CompletionResultDialogButton::VisualSummary,
+    CompletionResultDialogButton::Close,
+];
+const STEP_PREVIEW_VISUAL_SUMMARY_LABEL: &str = "[ Visual Summary ]";
 const ASK_RESULT_BUTTONS: [CompletionResultDialogButton; 3] = [
     CompletionResultDialogButton::OpenRun,
     CompletionResultDialogButton::Continue,
@@ -124,6 +132,20 @@ const APPROVAL_BUTTONS_WITH_VIEW_DIFFS: [ApprovalButton; 3] = [
     ApprovalButton::Block,
 ];
 const APPROVAL_PREVIEW_UI_LABEL: &str = "[ Preview UI ]";
+const APPROVAL_VISUAL_SUMMARY_LABEL: &str = "[ Visual Summary ]";
+const APPROVAL_BUTTONS_PLAN_WITH_VISUAL: [ApprovalButton; 4] = [
+    ApprovalButton::Continue,
+    ApprovalButton::VisualSummary,
+    ApprovalButton::Retry,
+    ApprovalButton::Block,
+];
+const APPROVAL_BUTTONS_PLAN_SPLIT_WITH_VISUAL: [ApprovalButton; 5] = [
+    ApprovalButton::Continue,
+    ApprovalButton::RunSubtasks,
+    ApprovalButton::VisualSummary,
+    ApprovalButton::Retry,
+    ApprovalButton::Block,
+];
 const APPROVAL_BUTTONS_WITH_PREVIEW_AND_RETRY: [ApprovalButton; 4] = [
     ApprovalButton::Continue,
     ApprovalButton::PreviewUi,
@@ -182,6 +204,7 @@ enum TaskStepDialogButtonAction {
     Continue,
     OpenRun,
     PreviewUi,
+    VisualSummary,
     Dismiss,
 }
 
@@ -258,6 +281,10 @@ impl CompletionResultDialog {
             }
     }
 
+    pub(in crate::tui) fn supports_visual_summary(&self) -> bool {
+        matches!(self.result, CompletionResult::Plan(_))
+    }
+
     pub(super) fn queue_fix_origin(&self) -> Option<crate::diagnostic::Origin> {
         self.fix_origin.filter(|origin| origin.item.is_some())
     }
@@ -272,6 +299,8 @@ impl CompletionResultDialog {
             &[Continue, Close]
         } else if self.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION {
             &[CompletionResultDialogButton::Close]
+        } else if self.origin.is_some() && self.supports_visual_summary() {
+            &STEP_PREVIEW_BUTTONS_WITH_VISUAL
         } else if self.origin.is_some() && self.supports_preview_ui() {
             &STEP_PREVIEW_BUTTONS_WITH_PREVIEW
         } else if self.origin.is_some() {
@@ -341,6 +370,7 @@ impl CompletionResultDialogButton {
         match self {
             Self::OpenRun => TaskStepDialogButtonAction::OpenRun,
             Self::PreviewUi => TaskStepDialogButtonAction::PreviewUi,
+            Self::VisualSummary => TaskStepDialogButtonAction::VisualSummary,
             Self::ApproveFix => TaskStepDialogButtonAction::ApproveFix,
             Self::TryAgain => TaskStepDialogButtonAction::TryAgain,
             Self::OpenQueue => TaskStepDialogButtonAction::OpenQueue,
@@ -1140,6 +1170,7 @@ pub(in crate::tui) fn render_step_failure_dialog(
 
 pub(in crate::tui) struct CompletionResultDialogRenderOptions<'a> {
     pub(in crate::tui) images: Option<&'a mut model_images::Images>,
+    pub(in crate::tui) plan_visual: Option<plan::PlanVisualRenderCtx<'a>>,
     pub(in crate::tui) focused_button: CompletionResultDialogButton,
     pub(in crate::tui) reading: &'a mut DialogReading,
     pub(in crate::tui) selection: Option<&'a mut DialogBodySelectionState>,
@@ -1155,7 +1186,8 @@ pub(in crate::tui) fn render_completion_result_dialog(
     options: CompletionResultDialogRenderOptions<'_>,
 ) -> CompletionResultDialogHits {
     let CompletionResultDialogRenderOptions {
-        images,
+        mut images,
+        plan_visual,
         focused_button,
         reading,
         selection,
@@ -1195,6 +1227,15 @@ pub(in crate::tui) fn render_completion_result_dialog(
         _ if dialog.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION => {
             (&[COMPLETION_RESULT_CLOSE_LABEL], 0)
         }
+        51.. if preview && dialog.supports_visual_summary() => (
+            &[
+                STEP_PREVIEW_OPEN_LABEL,
+                STEP_PREVIEW_VISUAL_SUMMARY_LABEL,
+                COMPLETION_RESULT_CLOSE_LABEL,
+            ],
+            COMPLETION_RESULT_BUTTON_GAP.len() as u16,
+        ),
+        _ if preview && dialog.supports_visual_summary() => (&["Artifacts", "Visual", "Close"], 1),
         47.. if preview && dialog.supports_preview_ui() => (
             &[
                 STEP_PREVIEW_OPEN_LABEL,
@@ -1284,9 +1325,15 @@ pub(in crate::tui) fn render_completion_result_dialog(
                 progress: |(body, _), n| body_progress(body, n),
             };
             match &dialog.result {
-                CompletionResult::Plan(plan) => {
-                    plan.fit_rating(&dialog.plan_reading, w, area, (palette, icon_mode), layout)
-                }
+                CompletionResult::Plan(plan) => plan.fit_rating(
+                    &dialog.plan_reading,
+                    w,
+                    area,
+                    (palette, icon_mode),
+                    plan_visual.as_ref(),
+                    images.as_deref(),
+                    layout,
+                ),
                 _ => layout,
             }
         },
@@ -1306,6 +1353,8 @@ pub(in crate::tui) fn render_completion_result_dialog(
             &mut dialog.plan_reading,
             &mut selection,
             (palette, icon_mode),
+            plan_visual.as_ref(),
+            images.as_deref_mut(),
         ) else {
             return CompletionResultDialogHits::default();
         };
@@ -1342,7 +1391,6 @@ pub(in crate::tui) fn render_completion_result_dialog(
     };
     let content_area = Rect::new(inner.x, inner.y, inner.width, body_height);
     let mut body = body;
-    let mut images = images;
     if let Some(images) = images.as_deref_mut()
         && !matches!(
             dialog.result,
@@ -1431,6 +1479,12 @@ pub(in crate::tui) fn render_completion_result_dialog(
         if area.width > 0 {
             let style = if button == CompletionResultDialogButton::OpenRun {
                 primary_dialog_button_style(palette)
+            } else if matches!(
+                button,
+                CompletionResultDialogButton::PreviewUi
+                    | CompletionResultDialogButton::VisualSummary
+            ) {
+                Style::default().fg(palette.accent)
             } else {
                 palette.muted_style()
             };
@@ -1941,6 +1995,9 @@ fn completion_body(
     icons: IconMode,
 ) -> SelectableDialogBody {
     let mut body = match (&dialog.result, &dialog.ui_preview_summary) {
+        (CompletionResult::Plan(plan), _) => {
+            plan.approval_body(dialog.plan_reading.show_changes, width, palette, icons)
+        }
         (CompletionResult::Git(message), Some(summary)) => SelectableDialogBody::from_exact_text(
             commit_message_with_ui_preview_text(message, Some(summary), palette),
             width as usize,
@@ -4533,6 +4590,7 @@ pub(in crate::tui) fn render_user_question_dialog(
 ) -> UserQuestionDialogHits {
     let UserQuestionDialogRenderOptions {
         images,
+        plan_visual,
         mut panel,
         feedback,
         mut state,
@@ -4559,6 +4617,7 @@ pub(in crate::tui) fn render_user_question_dialog(
             question,
             ApprovalDialogRenderOptions {
                 images,
+                plan_visual,
                 feedback,
                 state: state.as_deref_mut(),
                 selection,
@@ -5089,6 +5148,7 @@ pub(in crate::tui) fn render_user_question_dialog(
 
 pub(in crate::tui) struct UserQuestionDialogRenderOptions<'a> {
     pub(in crate::tui) images: Option<&'a mut model_images::Images>,
+    pub(in crate::tui) plan_visual: Option<plan::PlanVisualRenderCtx<'a>>,
     pub(in crate::tui) panel: Option<&'a mut explain::Panel>,
     pub(in crate::tui) feedback: Option<&'a DialogTextEditState>,
     pub(in crate::tui) state: Option<&'a mut UserQuestionUiState>,
@@ -6794,6 +6854,7 @@ fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) 
         ApprovalButton::Continue => APPROVAL_CONTINUE_LABEL,
         ApprovalButton::ViewDiffs => APPROVAL_VIEW_DIFFS_LABEL,
         ApprovalButton::PreviewUi => APPROVAL_PREVIEW_UI_LABEL,
+        ApprovalButton::VisualSummary => APPROVAL_VISUAL_SUMMARY_LABEL,
         ApprovalButton::Retry if review_checklist(question).is_some() => "[ Rework ]",
         ApprovalButton::Block if review_checklist(question).is_some() => "[ Block ]",
         ApprovalButton::Retry => APPROVAL_RETRY_LABEL,
@@ -6815,9 +6876,10 @@ fn approval_question_display_text(question: &str) -> std::borrow::Cow<'_, str> {
 fn approval_button_base_style(button: ApprovalButton, palette: ThemePalette) -> Style {
     match button {
         ApprovalButton::Continue => primary_dialog_button_style(palette),
-        ApprovalButton::RunSubtasks | ApprovalButton::ViewDiffs | ApprovalButton::PreviewUi => {
-            Style::default().fg(palette.accent)
-        }
+        ApprovalButton::RunSubtasks
+        | ApprovalButton::ViewDiffs
+        | ApprovalButton::PreviewUi
+        | ApprovalButton::VisualSummary => Style::default().fg(palette.accent),
         ApprovalButton::Retry => Style::default().fg(palette.warning),
         ApprovalButton::Block => Style::default().fg(palette.error),
     }
@@ -7067,6 +7129,7 @@ pub(in crate::tui) struct ApprovalDialogRenderResult {
 
 pub(in crate::tui) struct ApprovalDialogRenderOptions<'a> {
     pub(in crate::tui) images: Option<&'a mut model_images::Images>,
+    pub(in crate::tui) plan_visual: Option<plan::PlanVisualRenderCtx<'a>>,
     pub(in crate::tui) feedback: Option<&'a DialogTextEditState>,
     pub(in crate::tui) state: Option<&'a mut UserQuestionUiState>,
     pub(in crate::tui) reading: &'a mut DialogReading,
@@ -7099,6 +7162,10 @@ fn wrapped_approval_buttons(
             "Run subtasks"
         } else if button == ApprovalButton::PreviewUi && width < 48 {
             "Preview UI"
+        } else if button == ApprovalButton::VisualSummary && width < 34 {
+            "Visual"
+        } else if button == ApprovalButton::VisualSummary && width < 48 {
+            "Visual Summary"
         } else {
             label
         };
@@ -7123,7 +7190,8 @@ pub(in crate::tui) fn render_approval_dialog(
     options: ApprovalDialogRenderOptions<'_>,
 ) -> ApprovalDialogRenderResult {
     let ApprovalDialogRenderOptions {
-        images,
+        mut images,
+        plan_visual,
         feedback,
         mut state,
         reading,
@@ -7201,17 +7269,14 @@ pub(in crate::tui) fn render_approval_dialog(
             state.as_deref(),
         );
 
-        let button_rows = if (checklist.is_some()
-            || question.step_id == "replan"
-            || question
-                .plan()
-                .is_some_and(|p| p.split.is_some() || p.replan_eligible))
-            && feedback.is_none()
-        {
-            wrapped_approval_buttons(question, content_width)
-        } else {
-            Vec::new()
-        };
+        let button_rows =
+            if (checklist.is_some() || question.step_id == "replan" || question.plan().is_some())
+                && feedback.is_none()
+            {
+                wrapped_approval_buttons(question, content_width)
+            } else {
+                Vec::new()
+            };
         let extra = button_rows.len().saturating_sub(1) as u16;
         let controls = approval_dialog_footer_height(feedback.is_some(), show_question) + extra;
         let limit = area
@@ -7265,9 +7330,15 @@ pub(in crate::tui) fn render_approval_dialog(
             progress: |(body, ..), n| body_progress(body, n),
         };
         match question.plan().zip(state.as_deref()) {
-            Some((plan, s)) => {
-                plan.fit_rating(&s.plan_reading, width, area, (palette, icon_mode), layout)
-            }
+            Some((plan, s)) => plan.fit_rating(
+                &s.plan_reading,
+                width,
+                area,
+                (palette, icon_mode),
+                plan_visual.as_ref(),
+                images.as_deref(),
+                layout,
+            ),
             None => layout,
         }
     };
@@ -7320,6 +7391,8 @@ pub(in crate::tui) fn render_approval_dialog(
             &mut s.plan_reading,
             &mut selection,
             (palette, icon_mode),
+            plan_visual.as_ref(),
+            images.as_deref_mut(),
         ) else {
             return ApprovalDialogRenderResult {
                 approval_buttons: vec![],
@@ -7375,7 +7448,6 @@ pub(in crate::tui) fn render_approval_dialog(
         info,
     );
     let mut body = body;
-    let mut images = images;
     if let (Some(images), Some((step, sequence))) = (images.as_deref_mut(), image_owner) {
         images.result(
             &mut body,
@@ -7399,6 +7471,10 @@ pub(in crate::tui) fn render_approval_dialog(
             state.plan_reading.compare_button = None;
             state.plan_reading.hit = None;
             state.plan_reading.focus_rating = false;
+            state.plan_reading.visual_hit = None;
+            state.plan_reading.visual_header_toggle = None;
+            state.plan_reading.visual_action_button = None;
+            state.plan_reading.focus_visual = false;
         }
         0
     } else if let Some(state) = state.as_deref_mut() {
@@ -7601,7 +7677,7 @@ pub(in crate::tui) fn render_approval_dialog(
         let mut cursor_target = render_dialog_text_box(frame, input_area, feedback, None, palette);
         if state
             .as_deref()
-            .is_some_and(|s| s.plan_reading.focus_rating)
+            .is_some_and(|s| s.plan_reading.focus_rating || s.plan_reading.focus_visual)
         {
             cursor_target = None;
         }
@@ -8544,12 +8620,7 @@ fn approval_dialog_buttons_for_question(
             UserQuestionPresentation::PlanApproval { .. }
         )
     {
-        return Some(&[
-            ApprovalButton::Continue,
-            ApprovalButton::RunSubtasks,
-            ApprovalButton::Retry,
-            ApprovalButton::Block,
-        ]);
+        return Some(&APPROVAL_BUTTONS_PLAN_SPLIT_WITH_VISUAL);
     }
     if question.failed_git
         || question.failed_plan
@@ -8557,6 +8628,14 @@ fn approval_dialog_buttons_for_question(
         || tests_retry_required(question)
     {
         return Some(&[ApprovalButton::Retry, ApprovalButton::Block]);
+    }
+    if question.plan().is_some()
+        && matches!(
+            question.presentation,
+            UserQuestionPresentation::PlanApproval { .. }
+        )
+    {
+        return Some(&APPROVAL_BUTTONS_PLAN_WITH_VISUAL);
     }
     match (
         approval_question_supports_view_diffs(question),
@@ -8704,7 +8783,15 @@ impl TuiApp {
         if self
             .dialog_body_selection
             .as_ref()
-            .is_some_and(|selection| &selection.target == target || matches!(&selection.target,DialogBodySelectionTarget::Rating(t) if t.as_ref()==target))
+            .is_some_and(|selection| {
+                &selection.target == target
+                    || matches!(
+                        &selection.target,
+                        DialogBodySelectionTarget::Rating(t)
+                            | DialogBodySelectionTarget::VisualSummary(t)
+                            if t.as_ref() == target
+                    )
+            })
         {
             self.dialog_body_selection = None;
         }
@@ -8999,6 +9086,35 @@ impl TuiApp {
         }
     }
 
+    fn visual_summary_dialog_body_model(
+        &self,
+        reading: &PlanReading,
+        key: plan_visual::PlanVisualKey,
+        target: DialogBodySelectionTarget,
+    ) -> Option<(
+        DialogBodySelectionTarget,
+        SelectableDialogBody,
+        Rect,
+        usize,
+        usize,
+    )> {
+        let hit = reading.visual_hit.as_ref()?;
+        let state = self.plan_visuals.get(&key)?;
+        let mut body =
+            plan::visual_summary_body(state, hit.text_area.width, self.palette, self.icon_mode);
+        if let Some(layout) = &reading.visual_projection {
+            body.insert_images(layout.clone(), hit.text_area.width);
+        }
+        let row_count = body.row_count();
+        Some((
+            reading.target(target),
+            body,
+            hit.text_area,
+            hit.scroll,
+            row_count,
+        ))
+    }
+
     fn active_task_step_dialog_body_model(
         &self,
         kind: TaskStepDialogKind,
@@ -9024,20 +9140,29 @@ impl TuiApp {
             }
             TaskStepDialogKind::CompletionResult => {
                 let dialog = self.pending_completion_result_dialog()?;
-                if let CompletionResult::Plan(plan) = &dialog.result
-                    && dialog.plan_reading.focus_rating
-                {
-                    let hit = dialog.plan_reading.hit.as_ref()?;
-                    let body = plan.rating_body(hit.text_area.width, self.palette, self.icon_mode);
-                    return Some((
-                        dialog
-                            .plan_reading
-                            .target(completion_result_body_selection_target(dialog)),
-                        body,
-                        hit.text_area,
-                        hit.scroll,
-                        hit.row_count,
-                    ));
+                if let CompletionResult::Plan(plan) = &dialog.result {
+                    if dialog.plan_reading.focus_visual {
+                        let key = plan_visual::plan_visual_key_for_completion(dialog)?;
+                        return self.visual_summary_dialog_body_model(
+                            &dialog.plan_reading,
+                            key,
+                            completion_result_body_selection_target(dialog),
+                        );
+                    }
+                    if dialog.plan_reading.focus_rating {
+                        let hit = dialog.plan_reading.hit.as_ref()?;
+                        let body =
+                            plan.rating_body(hit.text_area.width, self.palette, self.icon_mode);
+                        return Some((
+                            dialog
+                                .plan_reading
+                                .target(completion_result_body_selection_target(dialog)),
+                            body,
+                            hit.text_area,
+                            hit.scroll,
+                            hit.row_count,
+                        ));
+                    }
                 }
                 let hit = self.layout.completion_result_body_hit.as_ref()?;
                 let identity = TaskStepDialogIdentity::from_dialog(dialog);
@@ -9056,13 +9181,16 @@ impl TuiApp {
     pub(in crate::tui) fn scroll_to_dialog_heading(&mut self, row: usize) {
         match self.current_visible_modal_dialog() {
             Some(VisibleModalDialog::CompletionResult) => {
-                if !self.scroll_to_rating_heading(true, row) {
+                if !self.scroll_to_visual_heading(true, row)
+                    && !self.scroll_to_rating_heading(true, row)
+                {
                     self.set_completion_result_dialog_scroll(row);
                 }
             }
             Some(VisibleModalDialog::StepFailure) => self.set_step_failure_dialog_scroll(row),
             _ => {
-                if !self.scroll_to_rating_heading(false, row)
+                if !self.scroll_to_visual_heading(false, row)
+                    && !self.scroll_to_rating_heading(false, row)
                     && let Some(question) = self.pending_user_question_dialog()
                 {
                     self.set_approval_body_scroll(&question, row);
@@ -9106,24 +9234,29 @@ impl TuiApp {
                     let target = approval_body_selection_target(&question);
                     if let Some(plan) = question.plan()
                         && let Some(r) = self.user_question_state.as_ref().map(|s| &s.plan_reading)
-                        && r.focus_rating
                     {
-                        let hit = r.hit.as_ref()?;
-                        let body = plan
-                            .editable_body(
-                                &r.editor,
-                                hit.text_area.width,
-                                self.palette,
-                                self.icon_mode,
-                            )
-                            .0;
-                        return Some((
-                            r.target(target),
-                            body,
-                            hit.text_area,
-                            hit.scroll,
-                            hit.row_count,
-                        ));
+                        if r.focus_visual {
+                            let key = plan_visual::plan_visual_key_for_question(&question)?;
+                            return self.visual_summary_dialog_body_model(r, key, target);
+                        }
+                        if r.focus_rating {
+                            let hit = r.hit.as_ref()?;
+                            let body = plan
+                                .editable_body(
+                                    &r.editor,
+                                    hit.text_area.width,
+                                    self.palette,
+                                    self.icon_mode,
+                                )
+                                .0;
+                            return Some((
+                                r.target(target),
+                                body,
+                                hit.text_area,
+                                hit.scroll,
+                                hit.row_count,
+                            ));
+                        }
                     }
                     let hit = self.layout.approval_body_hit.as_ref()?;
                     let (mut body, ..) = approval_dialog_body(
@@ -9452,9 +9585,13 @@ impl TuiApp {
             }
             TaskStepDialogKind::CompletionResult => {
                 let index = self.active_completion_result_dialog_index()?;
-                self.completion_result_dialogs
-                    .remove(index)
-                    .map(|dialog| TaskStepDialogIdentity::from_dialog(&dialog))
+                let dialog = self.completion_result_dialogs.remove(index)?;
+                self.cancel_plan_visual_for_dialog_close(
+                    dialog.task_id,
+                    &dialog.step_id,
+                    dialog.execution,
+                );
+                Some(TaskStepDialogIdentity::from_dialog(&dialog))
             }
         }
     }
@@ -9528,7 +9665,8 @@ impl TuiApp {
             (TaskStepDialogKind::StepFailure, TaskStepDialogButtonAction::Dismiss) => {
                 self.dismiss_step_failure_dialog();
             }
-            (TaskStepDialogKind::StepFailure, TaskStepDialogButtonAction::PreviewUi) => {}
+            (TaskStepDialogKind::StepFailure, TaskStepDialogButtonAction::PreviewUi)
+            | (TaskStepDialogKind::StepFailure, TaskStepDialogButtonAction::VisualSummary) => {}
             (_, TaskStepDialogButtonAction::ApproveFix) => {
                 if self.ensure_workspace_owner("approve Fix changes")
                     && let Some(sender) = self
@@ -9591,6 +9729,9 @@ impl TuiApp {
                         self.dismiss_completion_result_dialog();
                     }
                 }
+            }
+            (TaskStepDialogKind::CompletionResult, TaskStepDialogButtonAction::VisualSummary) => {
+                self.toggle_plan_visual_button(true);
             }
             (TaskStepDialogKind::CompletionResult, TaskStepDialogButtonAction::Dismiss) => {
                 self.dismiss_completion_result_dialog();
@@ -9950,7 +10091,7 @@ impl TuiApp {
             .and_then(|index| self.completion_result_dialogs.get_mut(index))
     }
 
-    fn active_completion_result_dialog_index(&self) -> Option<usize> {
+    pub(in crate::tui) fn active_completion_result_dialog_index(&self) -> Option<usize> {
         active_task_step_dialog_index(
             TaskStepDialogKind::CompletionResult,
             self.visible_non_question_modal.as_ref(),
@@ -9971,7 +10112,23 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn handle_completion_result_dialog_key(&mut self, key: KeyEvent) {
-        if self.plan_dialog_key(true, key, false) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        let comparison_available = self
+            .pending_completion_result_dialog()
+            .is_some_and(|dialog| {
+                matches!(&dialog.result, CompletionResult::Plan(plan) if plan.has_comparison())
+            });
+        if self.plan_dialog_key(true, key, comparison_available) {
+            return;
+        }
+        if comparison_available
+            && key.kind == KeyEventKind::Press
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && matches!(key.code, KeyCode::Char('v' | 'V'))
+        {
+            self.toggle_replan_comparison(true);
             return;
         }
         self.handle_task_step_dialog_key(TaskStepDialogKind::CompletionResult, key);
@@ -11163,6 +11320,17 @@ impl TuiApp {
             }
             draft.plan_reading.execution = execution;
             draft.plan_reading.focus_rating = false;
+            draft.plan_reading.focus_visual = false;
+            draft.plan_reading.visual_hit = None;
+            draft.plan_reading.visual_header_toggle = None;
+            draft.plan_reading.visual_action_button = None;
+            draft.plan_reading.visual_diagram_targets.clear();
+            if plan_visual::plan_visual_key_for_question(question)
+                .is_none_or(|k| !self.plan_visuals.contains_key(&k))
+            {
+                draft.plan_reading.visual_expanded = false;
+                draft.plan_reading.visual_user_collapsed = false;
+            }
             if saved.is_none() {
                 draft.plan_reading.editor.refactor =
                     question.plan().and_then(|p| p.refactor_override);
@@ -11271,6 +11439,7 @@ impl TuiApp {
     }
 
     fn dismiss_user_question_dialog(&mut self, question: &UserQuestionDialog) {
+        self.cancel_plan_visual_for_question(question);
         let selection_target = approval_body_selection_target(question);
         self.clear_dialog_body_selection_target(&selection_target);
         if question.key.workflow_task_id().is_some() {
@@ -12649,6 +12818,7 @@ impl TuiApp {
                         ),
                     )?;
                 }
+                self.cancel_plan_visual_for_question(&question);
                 self.plan_approval_feedback = None;
                 let selection_target = approval_body_selection_target(&question);
                 self.clear_dialog_body_selection_target(&selection_target);
@@ -12845,7 +13015,7 @@ impl TuiApp {
         if self
             .user_question_state
             .as_ref()
-            .is_some_and(|s| s.plan_reading.focus_rating)
+            .is_some_and(|s| s.plan_reading.focus_rating || s.plan_reading.focus_visual)
         {
             return;
         }
@@ -13383,6 +13553,10 @@ impl TuiApp {
             self.submit_split();
             return Ok(());
         }
+        if button == ApprovalButton::VisualSummary {
+            self.toggle_plan_visual_button(false);
+            return Ok(());
+        }
         if button != ApprovalButton::ViewDiffs
             && button != ApprovalButton::PreviewUi
             && !self.ensure_workspace_owner("answer task questions")
@@ -13397,7 +13571,7 @@ impl TuiApp {
         }
         let key_id = user_question_key(question);
         match button {
-            ApprovalButton::RunSubtasks => unreachable!(),
+            ApprovalButton::RunSubtasks | ApprovalButton::VisualSummary => unreachable!(),
             ApprovalButton::Continue => {
                 let reason = self.answer_resume_reason(question.task_id);
                 let blocking_override = review_checklist(question)
@@ -13436,6 +13610,7 @@ impl TuiApp {
                     self.error_message = Some(format!("{error:#}"));
                     return Ok(());
                 }
+                self.cancel_plan_visual_for_question(question);
                 let selection_target = approval_body_selection_target(question);
                 self.clear_dialog_body_selection_target(&selection_target);
                 self.dismissed_user_questions.remove(&key_id);
@@ -13542,6 +13717,7 @@ impl TuiApp {
                 });
             }
             ApprovalButton::Block => {
+                self.cancel_plan_visual_for_question(question);
                 let selection_target = approval_body_selection_target(question);
                 self.clear_dialog_body_selection_target(&selection_target);
                 dismiss_checkpoint_for_dashboard(

@@ -34,6 +34,8 @@ pub(crate) mod log_redaction;
 mod muse;
 mod opencode_limits;
 pub(crate) mod path_containment;
+pub(crate) mod plan_visual_runner;
+pub mod plan_visual_store;
 pub(crate) mod pr_ui_preview;
 pub(crate) mod project_environment;
 pub mod prompt_catalog;

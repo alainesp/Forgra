@@ -10,9 +10,10 @@ pub(super) mod navigation;
 pub(super) use layout::*;
 mod mermaid;
 mod reference;
-pub(super) use reference::windows_destination;
+pub(crate) use reference::windows_destination;
 mod renderer;
-pub(super) use renderer::{bare_urls, markdown_options};
+pub(super) use renderer::bare_urls;
+pub(crate) use renderer::markdown_options;
 mod table;
 
 #[cfg(test)]

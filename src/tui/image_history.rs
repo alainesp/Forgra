@@ -119,6 +119,9 @@ pub(super) enum Owner {
     UiPreview {
         preview_id: Uuid,
     },
+    PlanVisual {
+        visual_id: Uuid,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -453,6 +456,9 @@ impl ImageStore {
                 .join(group.to_string()),
             Owner::UiPreview { preview_id } => {
                 crate::ui_preview_store::preview_images_dir(base, *preview_id)
+            }
+            Owner::PlanVisual { visual_id } => {
+                crate::plan_visual_store::summary_images_dir(base, *visual_id)
             }
         };
         direct(base, &dir)?;

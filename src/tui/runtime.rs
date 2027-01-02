@@ -23,6 +23,10 @@ impl TuiApp {
             || self.dashboard_composer_busy()
             || self.explanations.values().any(explain::Panel::loading)
             || !self.ui_preview_jobs.is_empty()
+            || self
+                .plan_visuals
+                .values()
+                .any(plan_visual::PlanVisualState::is_loading)
             || self.has_running_dashboard_animation()
             || self.has_backlog_sync_animation()
             || (self.dashboard_empty_wordmark_animating && self.dashboard_pane_visible())
@@ -1390,6 +1394,7 @@ async fn run_loop(
             );
         });
     }
+    app.start_plan_visual_maintenance();
     app.start_project_registration(&app_tx);
     app.start_onboarding_git_check(&app_tx);
     if app.owns_workspace() {

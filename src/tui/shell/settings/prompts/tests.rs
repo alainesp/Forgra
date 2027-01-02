@@ -413,7 +413,7 @@ fn adaptive_breakpoints_render_1_2_and_3_pane_layouts_cleanly() {
             .iter()
             .any(|h| matches!(h.kind, PromptHitKind::WorkspaceTab(_)))
     );
-    assert!(medium.contains("35 prompts"), "{medium}");
+    assert!(medium.contains("36 prompts"), "{medium}");
 
     // >=148 cols: 3-pane live authoring + live Reference pane + NO redundant VariableChip bar.
     let wide = render_settings_for_test(&mut app, 160, 30, 1, 1);

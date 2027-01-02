@@ -37,6 +37,14 @@ pub struct TuiApp {
     pub(super) ui_preview_jobs:
         std::collections::HashMap<Uuid, super::ui_preview::UiPreviewJobHandle>,
     pub(super) ui_preview_picker: Option<super::ui_preview::UiPreviewPicker>,
+    pub(super) plan_visuals: std::collections::HashMap<
+        super::plan_visual::PlanVisualKey,
+        super::plan_visual::PlanVisualState,
+    >,
+    #[cfg(test)]
+    pub(super) plan_visual_adapters: Option<HarnessAdapterMap>,
+    #[cfg(test)]
+    pub(super) plan_visual_timeout: Option<Duration>,
     pub(super) workflow_steering: composer::steering::State,
     pub(super) recovery_picker: Option<(Uuid, usize)>,
     pub(super) interactive_sessions: Vec<InteractiveSessionRecord>,
@@ -655,6 +663,11 @@ impl TuiApp {
             review_picker: None,
             ui_preview_jobs: std::collections::HashMap::new(),
             ui_preview_picker: None,
+            plan_visuals: std::collections::HashMap::new(),
+            #[cfg(test)]
+            plan_visual_adapters: None,
+            #[cfg(test)]
+            plan_visual_timeout: None,
             workflow_steering: Default::default(),
             recovery_picker: None,
             tree,

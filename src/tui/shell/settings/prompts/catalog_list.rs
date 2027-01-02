@@ -27,6 +27,7 @@ pub(super) const ASK_AND_INTERACTIVE_ORDER: &[&str] = &[
     "tui.question.explain",
     "tui.task.why",
     "tui.ui_preview",
+    "tui.plan_visual_summary",
 ];
 
 pub(super) const CODEBASE_AND_BATCH_ORDER: &[&str] = &[

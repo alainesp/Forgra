@@ -309,7 +309,15 @@ pub(in crate::tui) enum LabelId {
     Embedded(usize),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct VisualDiagramTarget {
+    pub(in crate::tui) row_start: usize,
+    pub(in crate::tui) row_end: usize,
+    pub(in crate::tui) source: OriginalRef,
+    pub(in crate::tui) digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Placement {
     pub(super) id: LabelId,
     pub(super) at: usize,
@@ -325,7 +333,7 @@ impl Placement {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::tui) struct Layout {
     pub(super) stamp: Option<(Index, u64, Format)>,
     pub(super) placements: Vec<Placement>,
@@ -536,6 +544,199 @@ impl Images {
         );
         body.insert_images(next, area.width);
     }
+    /// Estimate extra vertical rows needed for inline Plan Visual Summary
+    /// diagrams during dialog sizing without mutating cache or touching disk.
+    pub fn plan_visual_extra_rows(
+        &self,
+        area: Rect,
+        record: &crate::plan_visual_store::PlanVisualRecord,
+    ) -> usize {
+        let format = self.visual_summary_format(area);
+        record
+            .images
+            .iter()
+            .map(|slot| match slot {
+                crate::plan_visual_store::PlanVisualImageSlot::Available(asset) => format
+                    .fit((asset.width, asset.height))
+                    .map_or(0, |fit| usize::from(fit.size.height)),
+                crate::plan_visual_store::PlanVisualImageSlot::Unavailable { .. } => 1,
+            })
+            .sum()
+    }
+
+    /// Project Plan Visual Summary Markdown image embeds directly from the
+    /// in-memory `PlanVisualRecord` without enqueueing any `Job::Index`
+    /// filesystem scan. Strictly matches Markdown image embeds (`!ordinary`)
+    /// against `record.images` in order, applying the taller visual-summary
+    /// height budget and returning ordered targets for keyboard viewer launch.
+    pub fn plan_visual(
+        &mut self,
+        body: &mut SelectableTextBody,
+        area: Rect,
+        base: &Utf8Path,
+        record: &crate::plan_visual_store::PlanVisualRecord,
+    ) -> Vec<VisualDiagramTarget> {
+        use crate::plan_visual_store::PlanVisualImageSlot;
+
+        let mut slots = Slots {
+            result: true,
+            embedded_only: true,
+            ..Default::default()
+        };
+        slots.collect(&body.documents);
+        let format = self.visual_summary_format(area);
+        let index = slots.index(Scope::PlanVisual(record.id));
+        let mut layout = Layout {
+            stamp: Some((index, self.epoch, format)),
+            placements: Vec::new(),
+        };
+
+        let mut embed_ordinal = 0usize;
+        for (slot_ordinal, item) in slots.embedded.iter().enumerate() {
+            if item.ordinary {
+                continue;
+            }
+            let slot = record
+                .images
+                .get(embed_ordinal)
+                .or_else(|| {
+                    item.dest
+                        .strip_prefix("plan-visual:unavailable/")
+                        .and_then(|idx| idx.parse::<usize>().ok())
+                        .and_then(|idx| record.images.get(idx))
+                })
+                .or_else(|| {
+                    let normalized = item
+                        .dest
+                        .trim()
+                        .strip_prefix("./")
+                        .unwrap_or(item.dest.trim());
+                    record.images.iter().find(|candidate| match candidate {
+                        PlanVisualImageSlot::Available(asset) => {
+                            asset.original_relative_path == normalized
+                        }
+                        PlanVisualImageSlot::Unavailable {
+                            original_relative_path,
+                            ..
+                        } => original_relative_path == normalized,
+                    })
+                });
+            embed_ordinal += 1;
+
+            let placement = match slot {
+                Some(PlanVisualImageSlot::Available(asset)) => {
+                    let original =
+                        OriginalRef::plan_visual(base, record.id, &asset.filename, &asset.digest);
+                    let key = (format.mode != ModelImages::Labels).then(|| Preview {
+                        source: original.clone(),
+                        format,
+                    });
+                    if let Some(reason) = key.as_ref().and_then(|k| self.failures.get(k).cloned()) {
+                        Placement {
+                            id: LabelId::Embedded(slot_ordinal),
+                            at: item.after,
+                            labels: item.labels.clone(),
+                            label: Some(clamp_label(
+                                format!("[image unavailable: {reason}]"),
+                                format.width,
+                            )),
+                            action: Action::Notice(reason),
+                            key,
+                            size: ratatui::layout::Size::default(),
+                        }
+                    } else {
+                        let size = key
+                            .as_ref()
+                            .and_then(|_| format.fit((asset.width, asset.height)))
+                            .map(|fit| fit.size)
+                            .unwrap_or_default();
+                        Placement {
+                            id: LabelId::Embedded(slot_ordinal),
+                            at: item.after,
+                            labels: item.labels.clone(),
+                            label: None,
+                            action: Action::Open(original, Some(asset.digest.clone())),
+                            key,
+                            size,
+                        }
+                    }
+                }
+                Some(PlanVisualImageSlot::Unavailable { reason, .. }) => Placement {
+                    id: LabelId::Embedded(slot_ordinal),
+                    at: item.after,
+                    labels: item.labels.clone(),
+                    label: Some(clamp_label(
+                        format!("[image unavailable: {reason}]"),
+                        format.width,
+                    )),
+                    action: Action::Notice(reason.clone()),
+                    key: None,
+                    size: ratatui::layout::Size::default(),
+                },
+                None => Placement {
+                    id: LabelId::Embedded(slot_ordinal),
+                    at: item.after,
+                    labels: item.labels.clone(),
+                    label: Some(clamp_label(
+                        "[image unavailable: missing asset]".into(),
+                        format.width,
+                    )),
+                    action: Action::Notice("missing asset".into()),
+                    key: None,
+                    size: ratatui::layout::Size::default(),
+                },
+            };
+            layout.placements.push(placement);
+        }
+
+        layout.placements.sort_by_key(|p| {
+            let order = match p.id {
+                LabelId::Embedded(i) => i,
+                LabelId::Receipt(_) => usize::MAX,
+            };
+            (p.at, order)
+        });
+
+        let mut targets = Vec::new();
+        let mut shift = 0usize;
+        for p in &layout.placements {
+            let mut row = p.at + shift;
+            if p.label.is_some() {
+                row += 1;
+                shift += 1;
+            }
+            let height = usize::from(p.size.height);
+            let img_start = row;
+            let img_end = row + height;
+            shift += height;
+            if let Action::Open(source, Some(digest)) = &p.action {
+                let first_label = p.labels.first().map(|(line, _)| layout.map(*line));
+                let last_label = p.labels.last().map(|(line, _)| layout.map(*line) + 1);
+                let row_start = first_label.map_or(img_start, |label_row| {
+                    if height > 0 {
+                        label_row.min(img_start)
+                    } else {
+                        label_row
+                    }
+                });
+                let row_end = if height > 0 {
+                    last_label.map_or(img_end, |label_end| label_end.max(img_end))
+                } else {
+                    last_label.unwrap_or(row_start + 1)
+                };
+                targets.push(VisualDiagramTarget {
+                    row_start,
+                    row_end,
+                    source: source.clone(),
+                    digest: digest.clone(),
+                });
+            }
+        }
+
+        body.insert_images(layout, area.width);
+        targets
+    }
+
     pub fn project(&mut self, slots: &Slots, scope: Scope, area: Rect, end: usize) -> Layout {
         if slots.empty() {
             return Layout::default();
@@ -908,10 +1109,7 @@ impl Images {
             .map(|f| f.size)
             .unwrap_or_default();
         if let Some(text) = &mut label {
-            *text = text.chars().filter(|c| !c.is_control()).take(120).collect();
-            while text.width() > usize::from(format.width) {
-                text.pop();
-            }
+            *text = clamp_label(std::mem::take(text), format.width);
         }
         Placement {
             id,
@@ -923,4 +1121,12 @@ impl Images {
             labels: vec![],
         }
     }
+}
+
+fn clamp_label(raw: String, width: u16) -> String {
+    let mut text: String = raw.chars().filter(|c| !c.is_control()).take(120).collect();
+    while text.width() > usize::from(width) {
+        text.pop();
+    }
+    text
 }

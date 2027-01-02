@@ -209,7 +209,11 @@ impl TuiApp {
     ) {
         if let Some((area, scroll, rows)) = rating.or(lower) {
             if rating.is_none() {
-                if matches!(target, DialogBodySelectionTarget::Rating(_)) {
+                if matches!(
+                    target,
+                    DialogBodySelectionTarget::Rating(_)
+                        | DialogBodySelectionTarget::VisualSummary(_)
+                ) {
                     // Resizing to a single dialog returned focus to the plan.
                     self.clear_dialog_body_selection();
                     return;
@@ -247,6 +251,7 @@ impl TuiApp {
         self.tree.anchor = None;
         self.notifications.pause(Instant::now());
         self.prune_explanations();
+        self.prune_stale_plan_visuals();
         self.finish_commit_generation_for_frame();
         self.reset_cursor_target();
         let root = frame.area();
@@ -350,6 +355,12 @@ impl TuiApp {
                 self.dialog_anchor_for_user_question(&question, frame, run_dialog_anchor);
             let palette = self.palette;
             let icon_mode = self.icon_mode;
+            let plan_visual = plan_visual::plan_visual_key_for_question(&question)
+                .and_then(|key| self.plan_visuals.get(&key))
+                .map(|state| PlanVisualRenderCtx {
+                    state,
+                    state_dir: &self.state_dir,
+                });
             let hits = render_user_question_dialog(
                 frame,
                 root,
@@ -360,6 +371,7 @@ impl TuiApp {
                         .filter(|_| !self.user_question_submission_pending_for(&question.key))
                         .map(|id| self.explanations.entry(id).or_default()),
                     images: Some(&mut self.images),
+                    plan_visual,
                     feedback: feedback.as_ref(),
                     state: self.user_question_state.as_mut(),
                     reading: &mut reading,
@@ -488,6 +500,12 @@ impl TuiApp {
                 self.dialog_anchor_for_user_question(&question, frame, run_dialog_anchor);
             let palette = self.palette;
             let icon_mode = self.icon_mode;
+            let plan_visual = plan_visual::plan_visual_key_for_question(&question)
+                .and_then(|key| self.plan_visuals.get(&key))
+                .map(|state| PlanVisualRenderCtx {
+                    state,
+                    state_dir: &self.state_dir,
+                });
             let hits = render_user_question_dialog(
                 frame,
                 root,
@@ -498,6 +516,7 @@ impl TuiApp {
                         .filter(|_| !self.user_question_submission_pending_for(&question.key))
                         .map(|id| self.explanations.entry(id).or_default()),
                     images: Some(&mut self.images),
+                    plan_visual,
                     feedback: feedback.as_ref(),
                     state: self.user_question_state.as_mut(),
                     reading: &mut reading,
@@ -691,16 +710,27 @@ impl TuiApp {
             let palette = self.palette;
             let icon_mode = self.icon_mode;
             let mut images = std::mem::take(&mut self.images);
+            let dialog_index = self
+                .active_completion_result_dialog_index()
+                .expect("completion dialog existed");
+            let plan_visual_key = plan_visual::plan_visual_key_for_completion(
+                &self.completion_result_dialogs[dialog_index],
+            );
+            let plan_visual = plan_visual_key
+                .and_then(|key| self.plan_visuals.get(&key))
+                .map(|state| PlanVisualRenderCtx {
+                    state,
+                    state_dir: &self.state_dir,
+                });
             let hits = {
-                let dialog = self
-                    .pending_completion_result_dialog_mut()
-                    .expect("completion dialog existed");
+                let dialog = &mut self.completion_result_dialogs[dialog_index];
                 render_completion_result_dialog(
                     frame,
                     root,
                     dialog,
                     CompletionResultDialogRenderOptions {
                         images: Some(&mut images),
+                        plan_visual,
                         focused_button,
                         reading: &mut reading,
                         selection: dialog_selection.as_mut(),

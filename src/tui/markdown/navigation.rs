@@ -219,7 +219,9 @@ impl TuiApp {
     fn document_hit(&self, x: u16, y: u16) -> Option<Hit> {
         if self.current_visible_modal_dialog().is_some() {
             let (mut target, body, area, scroll, _) = self.active_dialog_body_model()?;
-            while let DialogBodySelectionTarget::Rating(inner) = target {
+            while let DialogBodySelectionTarget::Rating(inner)
+            | DialogBodySelectionTarget::VisualSummary(inner) = target
+            {
                 target = *inner;
             }
             let task = match target {
@@ -492,7 +494,7 @@ impl TuiApp {
                     let task = match &scope {
                         ImageScope::Session(_, ask) => ask.map(|key| (key.task, "ask".to_owned())),
                         ImageScope::Step(id, step, _) => Some((*id, step.clone())),
-                        ImageScope::UiPreview(_) => None,
+                        ImageScope::UiPreview(_) | ImageScope::PlanVisual(_) => None,
                         ImageScope::Artifact(path) => self.recent_tasks.iter().find_map(|r| {
                             let e = r.metadata.step_executions.iter().find(|e| {
                                 Some(r.task_dir.join(&e.execution_dir).as_path()) == path.parent()

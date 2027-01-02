@@ -144,6 +144,7 @@ impl ImageStore {
             }
             Owner::Inherited { .. } => bail!("No current source for fork history"),
             Owner::UiPreview { .. } => bail!("UI preview images have no local source"),
+            Owner::PlanVisual { .. } => bail!("Plan visual summary images have no local source"),
         };
         resolve::read_image(&self.base, owner, dest, access == Access::Current)
     }

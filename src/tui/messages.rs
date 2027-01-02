@@ -63,6 +63,16 @@ pub(super) enum TuiMessage {
         preview_id: Uuid,
         result: Result<Box<crate::ui_preview_store::UiPreviewRecord>, String>,
     },
+    PlanVisualProgress {
+        key: plan_visual::PlanVisualKey,
+        visual_id: Uuid,
+        detail: String,
+    },
+    PlanVisualFinished {
+        key: plan_visual::PlanVisualKey,
+        visual_id: Uuid,
+        outcome: plan_visual::PlanVisualRunOutcome,
+    },
     DoctorFinished(DoctorReport),
     MuseRecheckFinished {
         id: u64,
@@ -457,6 +467,8 @@ impl TuiMessage {
             | Self::UiPreviewPickerRows(..)
             | Self::UiPreviewProgress { .. }
             | Self::UiPreviewLoaded { .. }
+            | Self::PlanVisualProgress { .. }
+            | Self::PlanVisualFinished { .. }
             | Self::MuseFreshReady { .. }
             | Self::Onboarding(_) => TuiMessageEffects::redraw(),
             Self::UiPreviewFinished {
@@ -594,6 +606,16 @@ impl TuiApp {
                 preview_id,
                 result,
             } => self.ui_preview_loaded(tab_id, preview_id, result),
+            TuiMessage::PlanVisualProgress {
+                key,
+                visual_id,
+                detail,
+            } => self.plan_visual_progress(key, visual_id, detail),
+            TuiMessage::PlanVisualFinished {
+                key,
+                visual_id,
+                outcome,
+            } => self.plan_visual_finished(key, visual_id, outcome),
             TuiMessage::OpenCode(id, result) => self.opencode_result(id, *result),
             TuiMessage::PromptSettings(message) => self.handle_prompt_settings_message(message),
             TuiMessage::Efforts(model, result) => {

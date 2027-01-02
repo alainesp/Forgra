@@ -1013,7 +1013,7 @@ pub(in crate::tui) fn bare_urls(text: &str) -> impl Iterator<Item = (usize, &str
     })
 }
 
-pub(in crate::tui) fn markdown_options() -> Options {
+pub(crate) fn markdown_options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_STRIKETHROUGH

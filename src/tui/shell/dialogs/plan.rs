@@ -15,6 +15,41 @@ pub(super) struct SplitIdentity {
     assessment: crate::artifacts::Assessment,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum VisualHeaderAction {
+    Cancel,
+    ReRun,
+    Retry,
+}
+
+impl VisualHeaderAction {
+    fn style(self, palette: ThemePalette) -> Style {
+        match self {
+            Self::Cancel => Style::default().fg(palette.warning),
+            Self::ReRun | Self::Retry => Style::default().fg(palette.accent),
+        }
+    }
+}
+
+fn visual_header_left_label(arrow: &str, inner_w: usize, action_w: usize) -> String {
+    if inner_w >= action_w + 19 {
+        format!("{arrow} Visual Summary")
+    } else if inner_w >= action_w + 11 {
+        format!("{arrow} Visual")
+    } else if inner_w >= 2 {
+        arrow.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+pub(in crate::tui) struct PlanVisualRenderCtx<'a> {
+    pub(in crate::tui) state: &'a plan_visual::PlanVisualState,
+    pub(in crate::tui) state_dir: &'a Utf8Path,
+}
+
+const VISUAL_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct PlanDocument {
     pub(super) run_label: String,
@@ -22,6 +57,7 @@ pub(in crate::tui) struct PlanDocument {
     pub(super) refactor_override: Option<bool>,
     pub(super) split: Option<std::sync::Arc<SplitIdentity>>,
     pub(super) suggestions: Option<(usize, std::sync::Arc<str>)>,
+    pub(in crate::tui) markdown_digest: String,
     markdown: String,
     origin: Option<(u32, String)>,
     changes: Option<String>,
@@ -54,7 +90,7 @@ fn plan_diff(original: &str, revised: &str) -> String {
 }
 
 impl UserQuestionDialog {
-    pub(super) fn plan(&self) -> Option<&PlanDocument> {
+    pub(in crate::tui) fn plan(&self) -> Option<&PlanDocument> {
         match self.checkpoint_body.as_ref()? {
             CheckpointBody::Plan { document, .. } => document.as_ref(),
             _ => None,
@@ -169,7 +205,28 @@ impl PlanDocument {
     pub(super) fn new(markdown: String, execution: Option<&StepExecutionRecord>) -> Self {
         Self::load(true, markdown, execution)
     }
+
+    pub(super) fn for_replan(
+        markdown: String,
+        plan_execution: Option<&StepExecutionRecord>,
+        original_plan: Option<String>,
+    ) -> Self {
+        let mut doc = Self::load(false, markdown, plan_execution);
+        if let Some(original) = original_plan {
+            doc.changes = Some(plan_diff(&original, &doc.markdown));
+            if let Some(plan) = plan_execution {
+                doc.origin = Some((plan.sequence, original));
+            }
+        }
+        doc
+    }
+
+    pub(in crate::tui) fn markdown_text(&self) -> &str {
+        &self.markdown
+    }
+
     fn load(original: bool, markdown: String, execution: Option<&StepExecutionRecord>) -> Self {
+        let markdown_digest = crate::hashing::sha256_hex(markdown.as_bytes());
         let assessment = execution
             .filter(|e| e.step_id == "plan")
             .and_then(|e| e.difficulty.as_ref());
@@ -201,6 +258,7 @@ impl PlanDocument {
             refactor_override: None,
             split: None,
             suggestions,
+            markdown_digest,
             score: assessment.and_then(|a| a.score()),
             forecast: model_execution::Forecast::new(execution),
             unavailable,
@@ -238,7 +296,7 @@ impl PlanDocument {
         body
     }
 
-    pub(super) fn has_comparison(&self) -> bool {
+    pub(in crate::tui) fn has_comparison(&self) -> bool {
         self.changes.is_some()
     }
 
@@ -265,17 +323,46 @@ impl PlanDocument {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn fit_rating<T>(
         &self,
         reading: &PlanReading,
         width: u16,
         area: Rect,
         theme: (ThemePalette, IconMode),
+        visual: Option<&PlanVisualRenderCtx<'_>>,
+        images: Option<&model_images::Images>,
         mut layout: Reading<T>,
     ) -> Reading<T> {
         // Keep enough room to expand a rating even for a one-line plan.
         if self.reason().is_some() && area.height >= 12 {
             layout.baseline = layout.baseline.max(11);
+        }
+        let limit = usize::from(area.height) * 9 / 10;
+        if reading.visual_expanded
+            && let Some(ctx) = visual
+        {
+            let content_width = width.saturating_sub(4).max(1);
+            let max_upper = (limit * 55 / 100).max(5);
+            let body = visual_summary_body(ctx.state, content_width, theme.0, theme.1);
+            let extra = match (ctx.state, images) {
+                (plan_visual::PlanVisualState::Ready(record), Some(images)) => images
+                    .plan_visual_extra_rows(
+                        Rect::new(0, 0, content_width, max_upper.saturating_sub(2) as u16),
+                        record,
+                    ),
+                _ => 0,
+            };
+            let upper = (body.row_count() + extra + 2).clamp(5, max_upper);
+            let target_baseline = ((upper * 100) / 55).min(limit) as u16;
+            layout.baseline = layout
+                .baseline
+                .max(target_baseline.max(14.min(limit as u16)));
+            layout.chrome += upper as u16;
+            return layout;
+        }
+        if visual.is_some() {
+            layout.chrome += 1;
         }
         if reading.expanded && self.reason().is_some() {
             let (body, _) = self.editable_body(
@@ -284,7 +371,6 @@ impl PlanDocument {
                 theme.0,
                 theme.1,
             );
-            let limit = usize::from(area.height) * 9 / 10;
             let upper = (body.row_count() + 2).min(limit * 2 / 5);
             // A short plan can leave room to show more of the rating.
             layout.baseline = layout.baseline.max((upper * 5).div_ceil(2) as u16);
@@ -293,6 +379,7 @@ impl PlanDocument {
         layout
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn split(
         &self,
         frame: &mut Frame<'_>,
@@ -300,9 +387,44 @@ impl PlanDocument {
         reading: &mut PlanReading,
         selection: &mut Option<&mut DialogBodySelectionState>,
         theme: (ThemePalette, IconMode),
+        visual: Option<&PlanVisualRenderCtx<'_>>,
+        images: Option<&mut model_images::Images>,
     ) -> Option<Rect> {
         let (popup, minimum) = layout;
         let (palette, icons) = theme;
+        if let Some(h) = &reading.visual_hit
+            && h.max_scroll > 0
+        {
+            reading.visual_at_end = h.max_scroll == reading.visual_scroll;
+        }
+        reading.visual_hit = None;
+        reading.visual_header_toggle = None;
+        reading.visual_action_button = None;
+        reading.visual_diagram_targets.clear();
+
+        if let Some(ctx) = visual
+            && reading.visual_expanded
+        {
+            reading.expanded = false;
+            reading.compact = false;
+            reading.focus_rating = false;
+            reading.editor.hits.clear();
+            reading.hit = None;
+            reading.button = None;
+            reading.compare_button = None;
+            reading.subtask_button = None;
+            return render_expanded_visual_summary(
+                frame, popup, minimum, reading, selection, palette, icons, ctx, images,
+            );
+        }
+
+        reading.visual_compact = false;
+        reading.visual_projection = None;
+        if reading.focus_visual {
+            selection.take();
+            reading.focus_visual = false;
+        }
+
         if let Some(h) = &reading.hit
             && h.max_scroll > 0
         {
@@ -325,102 +447,122 @@ impl PlanDocument {
         } else {
             reading.expanded
         };
-        if !visible || self.reason().is_none() {
+        let remaining = if !visible || self.reason().is_none() {
             if reading.focus_rating {
                 selection.take();
             }
             reading.focus_rating = false;
-            return Some(popup);
-        }
-        let width = popup.width.saturating_sub(4).max(1);
-        let (body, hits) = self.editable_body(&reading.editor, width, palette, icons);
-        let height = if reading.compact {
-            popup.height
+            popup
         } else {
-            (body.row_count() + 2).min(cap as usize) as u16
-        };
-        let upper = Rect { height, ..popup };
-        let text_area = inset_rect(inner_panel_rect(upper), 1, 0);
-        let mut selected = if reading.focus_rating {
-            selection.take()
-        } else {
-            None
-        };
-        reflow_reading(
-            &mut reading.rating,
-            width,
-            &body,
-            None,
-            |w| self.editable_body(&reading.editor, w, palette, icons).0,
-            &mut reading.scroll,
-            selected.as_deref_mut(),
-        );
-        let max_scroll = body.max_scroll(text_area.height);
-        reading.scroll = if reading.at_end {
-            max_scroll
-        } else {
-            reading.scroll.min(max_scroll)
-        };
-        let before_reveal = reading.scroll;
-        reading
-            .editor
-            .reveal(&hits, &mut reading.scroll, text_area.height, max_scroll);
-        if reading.scroll != before_reveal {
-            reading.rating.desired = reading.scroll;
-            reading.rating.column = 0;
-        }
-        reading.rating.rendered = reading.scroll;
-        reading.hit = Some(DialogBodyHit {
-            dialog_area: upper,
-            content_area: text_area,
-            text_area,
-            viewport_height: text_area.height,
-            scroll: reading.scroll,
-            row_count: body.row_count(),
-            max_scroll,
-        });
-        let mut border = Block::default()
-            .borders(Borders::ALL)
-            .border_style(reading.style(true, palette));
-        if max_scroll > 0 {
-            border = border.title_bottom(
-                Line::styled(
-                    format!(
-                        " {}-{}/{} ",
-                        reading.scroll + 1,
-                        (reading.scroll + text_area.height as usize).min(body.row_count()),
-                        body.row_count()
-                    ),
-                    palette.muted_style(),
-                )
-                .right_aligned(),
+            let width = popup.width.saturating_sub(4).max(1);
+            let (body, hits) = self.editable_body(&reading.editor, width, palette, icons);
+            let height = if reading.compact {
+                popup.height
+            } else {
+                (body.row_count() + 2).min(cap as usize) as u16
+            };
+            let upper = Rect { height, ..popup };
+            let text_area = inset_rect(inner_panel_rect(upper), 1, 0);
+            let mut selected = if reading.focus_rating {
+                selection.take()
+            } else {
+                None
+            };
+            reflow_reading(
+                &mut reading.rating,
+                width,
+                &body,
+                None,
+                |w| self.editable_body(&reading.editor, w, palette, icons).0,
+                &mut reading.scroll,
+                selected.as_deref_mut(),
             );
+            let max_scroll = body.max_scroll(text_area.height);
+            reading.scroll = if reading.at_end {
+                max_scroll
+            } else {
+                reading.scroll.min(max_scroll)
+            };
+            let before_reveal = reading.scroll;
+            reading
+                .editor
+                .reveal(&hits, &mut reading.scroll, text_area.height, max_scroll);
+            if reading.scroll != before_reveal {
+                reading.rating.desired = reading.scroll;
+                reading.rating.column = 0;
+            }
+            reading.rating.rendered = reading.scroll;
+            reading.hit = Some(DialogBodyHit {
+                dialog_area: upper,
+                content_area: text_area,
+                text_area,
+                viewport_height: text_area.height,
+                scroll: reading.scroll,
+                row_count: body.row_count(),
+                max_scroll,
+            });
+            let mut border = Block::default()
+                .borders(Borders::ALL)
+                .border_style(reading.style(true, palette));
+            if max_scroll > 0 {
+                border = border.title_bottom(
+                    Line::styled(
+                        format!(
+                            " {}-{}/{} ",
+                            reading.scroll + 1,
+                            (reading.scroll + text_area.height as usize).min(body.row_count()),
+                            body.row_count()
+                        ),
+                        palette.muted_style(),
+                    )
+                    .right_aligned(),
+                );
+            }
+            let title = Line::styled("Why this rating?", palette.text_style());
+            frame.render_widget(
+                self.title(border, title, upper, reading, palette, icons, false),
+                upper,
+            );
+            render_selectable_body(
+                frame,
+                text_area,
+                &body,
+                reading.scroll,
+                selected.as_deref(),
+                palette,
+            );
+            reading.editor.decorate(
+                frame,
+                text_area,
+                reading.scroll,
+                &hits,
+                reading.focus_rating,
+            );
+            if reading.compact {
+                return None;
+            }
+            Rect {
+                y: upper.bottom(),
+                height: popup.height - height,
+                ..popup
+            }
+        };
+
+        if let Some(ctx) = visual
+            && remaining.height > minimum + 1
+        {
+            let bar = Rect {
+                height: 1,
+                ..remaining
+            };
+            render_collapsed_visual_bar(frame, bar, reading, ctx.state, palette, icons);
+            return Some(Rect {
+                y: bar.bottom(),
+                height: remaining.height - 1,
+                ..remaining
+            });
         }
-        let title = Line::styled("Why this rating?", palette.text_style());
-        frame.render_widget(
-            self.title(border, title, upper, reading, palette, icons, false),
-            upper,
-        );
-        render_selectable_body(
-            frame,
-            text_area,
-            &body,
-            reading.scroll,
-            selected.as_deref(),
-            palette,
-        );
-        reading.editor.decorate(
-            frame,
-            text_area,
-            reading.scroll,
-            &hits,
-            reading.focus_rating,
-        );
-        (!reading.compact).then_some(Rect {
-            y: upper.bottom(),
-            height: popup.height - height,
-            ..popup
-        })
+        Some(remaining)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -457,6 +599,9 @@ impl PlanDocument {
                 .title(left);
         }
         if self.reason().is_none() {
+            if reading.visual_hit.is_some() {
+                border = border.border_style(reading.style(false, palette));
+            }
             if self.changes.is_some() {
                 append_comparison_action(
                     &mut left,
@@ -680,18 +825,67 @@ pub(in crate::tui) struct PlanReading {
     pub(super) button: Option<Rect>,
     pub(in crate::tui) compare_button: Option<Rect>,
     subtask_button: Option<Rect>,
+    pub(in crate::tui) visual_expanded: bool,
+    pub(in crate::tui) visual_user_collapsed: bool,
+    pub(in crate::tui) focus_visual: bool,
+    pub(in crate::tui) visual_compact: bool,
+    pub(in crate::tui) visual_scroll: usize,
+    visual_at_end: bool,
+    visual_reading: DialogReading,
+    pub(in crate::tui) visual_projection: Option<model_images::Projection>,
+    pub(in crate::tui) visual_hit: Option<DialogBodyHit>,
+    pub(in crate::tui) visual_header_toggle: Option<Rect>,
+    pub(in crate::tui) visual_action_button: Option<(Rect, VisualHeaderAction)>,
+    pub(in crate::tui) visual_diagram_targets: Vec<model_images::VisualDiagramTarget>,
 }
 
 impl PlanReading {
     pub(in crate::tui) fn focused_hit(&self) -> Option<(Rect, usize, usize)> {
+        if self.focus_visual {
+            let hit = self.visual_hit.as_ref()?;
+            return Some((hit.text_area, hit.scroll, hit.row_count));
+        }
         let hit = self.hit.as_ref()?;
         self.focus_rating
             .then_some((hit.text_area, hit.scroll, hit.row_count))
     }
 
+    pub(in crate::tui) fn open_visual_summary(&mut self) {
+        self.visual_expanded = true;
+        self.visual_user_collapsed = false;
+        self.expanded = false;
+        self.compact = false;
+        self.focus_rating = false;
+    }
+
+    pub(in crate::tui) fn close_visual_summary(&mut self) {
+        self.visual_expanded = false;
+        self.visual_user_collapsed = true;
+        self.focus_visual = false;
+    }
+
+    pub(in crate::tui) fn toggle_visual_summary(&mut self) -> bool {
+        if self.visual_expanded {
+            self.close_visual_summary();
+            false
+        } else {
+            self.open_visual_summary();
+            true
+        }
+    }
+
+    pub(in crate::tui) fn reset_visual_reading(&mut self) {
+        self.visual_scroll = 0;
+        self.visual_at_end = false;
+        self.visual_reading = DialogReading::default();
+        self.visual_projection = None;
+        self.visual_diagram_targets.clear();
+        self.focus_visual = false;
+    }
+
     fn style(&self, rating: bool, palette: ThemePalette) -> Style {
         let style = palette.border_style();
-        if self.focus_rating == rating {
+        if !self.focus_visual && self.focus_rating == rating {
             style.fg(palette.accent)
         } else {
             style
@@ -699,6 +893,16 @@ impl PlanReading {
     }
 
     fn toggle(&mut self) {
+        let expanding = if self.compact {
+            !self.focus_rating
+        } else {
+            !self.expanded
+        };
+        if expanding {
+            self.visual_expanded = false;
+            self.visual_user_collapsed = true;
+            self.focus_visual = false;
+        }
         if self.compact {
             self.focus_rating = !self.focus_rating;
         } else {
@@ -713,11 +917,22 @@ impl PlanReading {
         }
     }
 
+    fn visual_scroll_by(&mut self, delta: isize) {
+        if let Some(hit) = &self.visual_hit {
+            self.visual_scroll = self
+                .visual_scroll
+                .saturating_add_signed(delta)
+                .min(hit.max_scroll);
+        }
+    }
+
     pub(in crate::tui) fn target(
         &self,
         target: DialogBodySelectionTarget,
     ) -> DialogBodySelectionTarget {
-        if self.focus_rating {
+        if self.focus_visual {
+            DialogBodySelectionTarget::VisualSummary(Box::new(target))
+        } else if self.focus_rating {
             DialogBodySelectionTarget::Rating(Box::new(target))
         } else {
             target
@@ -725,13 +940,555 @@ impl PlanReading {
     }
 }
 
+fn visual_summary_display_markdown(
+    record: &crate::plan_visual_store::PlanVisualRecord,
+) -> std::borrow::Cow<'_, str> {
+    if record.warnings.is_empty() {
+        return std::borrow::Cow::Borrowed(&record.markdown);
+    }
+    let mut out = String::from("> [!WARNING]\n");
+    for warning in &record.warnings {
+        for line in warning.lines() {
+            out.push_str("> ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    out.push_str(&record.markdown);
+    std::borrow::Cow::Owned(out)
+}
+
+pub(super) fn visual_summary_body(
+    state: &plan_visual::PlanVisualState,
+    width: u16,
+    palette: ThemePalette,
+    icons: IconMode,
+) -> SelectableDialogBody {
+    match state {
+        plan_visual::PlanVisualState::Ready(record) => {
+            let markdown = visual_summary_display_markdown(record);
+            let mut body = completion_markdown_body(&markdown, width, palette, icons);
+            body.preserve_markdown_on_select_all();
+            body
+        }
+        plan_visual::PlanVisualState::Loading {
+            started_at,
+            progress,
+            profile,
+            checking_cache,
+            ..
+        } => {
+            let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let step = (elapsed_ms / 250) as usize;
+            let spin = if icons == IconMode::Ascii {
+                "-\\|/".chars().nth(step % 4).unwrap_or('-').to_string()
+            } else {
+                VISUAL_SPINNER[step % VISUAL_SPINNER.len()].to_owned()
+            };
+            let heading = if *checking_cache {
+                "Checking cache…"
+            } else {
+                "Generating visual summary…"
+            };
+            let model_line = ui_preview::ui_preview_model_candidates(
+                profile.harness,
+                profile.model.as_deref(),
+                profile.effort.as_deref(),
+                icons,
+            )
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| profile.harness.real_kind().display_name().to_owned());
+            let mut text = Text::from(vec![
+                Line::styled(
+                    format!("{spin} {heading}"),
+                    palette.text_style().add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(format!("Model: {model_line}"), palette.muted_style()),
+            ]);
+            let trimmed_progress = progress.trim();
+            if !trimmed_progress.is_empty() && trimmed_progress != heading {
+                text.push_line(Line::default());
+                text.push_line(Line::styled(
+                    trimmed_progress.to_owned(),
+                    palette.muted_style(),
+                ));
+            }
+            SelectableDialogBody::from_exact_text(text, usize::from(width.max(1)))
+        }
+        plan_visual::PlanVisualState::Failed { message, .. } => {
+            let mut text = Text::styled(message.clone(), Style::default().fg(palette.warning));
+            text.push_line(Line::default());
+            text.push_line(Line::styled(
+                "Use [ Retry ] or press R to try again.",
+                palette.muted_style(),
+            ));
+            SelectableDialogBody::from_exact_text(text, usize::from(width.max(1)))
+        }
+        plan_visual::PlanVisualState::TimedOut { .. } => {
+            let timeout_label = ui_preview::format_timeout_label(
+                crate::plan_visual_store::PLAN_VISUAL_TIMEOUT_SECS,
+            );
+            let mut text = Text::styled(
+                format!("Visual summary timed out after {timeout_label}."),
+                Style::default().fg(palette.warning),
+            );
+            text.push_line(Line::default());
+            text.push_line(Line::styled(
+                "Use [ Retry ] or press R to try again.",
+                palette.muted_style(),
+            ));
+            SelectableDialogBody::from_exact_text(text, usize::from(width.max(1)))
+        }
+        plan_visual::PlanVisualState::Cancelled { .. } => {
+            let mut text = Text::styled("Visual summary cancelled.", palette.muted_style());
+            text.push_line(Line::default());
+            text.push_line(Line::styled(
+                "Use [ Retry ] or press R to try again.",
+                palette.muted_style(),
+            ));
+            SelectableDialogBody::from_exact_text(text, usize::from(width.max(1)))
+        }
+    }
+}
+
+fn visual_header_parts(
+    state: &plan_visual::PlanVisualState,
+    icons: IconMode,
+) -> (Vec<String>, Vec<String>, (&'static str, VisualHeaderAction)) {
+    let profile_candidates = |profile: &UiPreviewRunProfile| {
+        ui_preview::ui_preview_model_candidates(
+            profile.harness,
+            profile.model.as_deref(),
+            profile.effort.as_deref(),
+            icons,
+        )
+    };
+    match state {
+        plan_visual::PlanVisualState::Loading {
+            started_at,
+            profile,
+            ..
+        } => {
+            let elapsed = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            (
+                profile_candidates(profile),
+                ui_preview::ui_preview_right_candidates(Some(elapsed), None, icons),
+                ("[ Cancel ]", VisualHeaderAction::Cancel),
+            )
+        }
+        plan_visual::PlanVisualState::Ready(record) => {
+            let usage = &record.usage;
+            (
+                ui_preview::ui_preview_model_candidates(
+                    usage.harness,
+                    usage
+                        .confirmed_model
+                        .as_deref()
+                        .or(usage.requested_model.as_deref()),
+                    usage
+                        .confirmed_effort
+                        .as_deref()
+                        .or(usage.requested_effort.as_deref()),
+                    icons,
+                ),
+                ui_preview::ui_preview_right_candidates(
+                    Some(usage.elapsed_ms),
+                    usage.cost_usd,
+                    icons,
+                ),
+                ("[ Re-run ]", VisualHeaderAction::ReRun),
+            )
+        }
+        plan_visual::PlanVisualState::Failed {
+            profile,
+            elapsed_ms,
+            ..
+        }
+        | plan_visual::PlanVisualState::TimedOut {
+            profile,
+            elapsed_ms,
+        }
+        | plan_visual::PlanVisualState::Cancelled {
+            profile,
+            elapsed_ms,
+        } => (
+            profile.as_ref().map_or_else(Vec::new, profile_candidates),
+            ui_preview::ui_preview_right_candidates(*elapsed_ms, None, icons),
+            ("[ Retry ]", VisualHeaderAction::Retry),
+        ),
+    }
+}
+
+fn fit_visual_metadata(
+    model_candidates: &[String],
+    right_candidates: &[String],
+    budget: usize,
+    icons: IconMode,
+) -> Option<String> {
+    if budget == 0 {
+        return None;
+    }
+    let sep = if icons == IconMode::Ascii {
+        " | "
+    } else {
+        " · "
+    };
+    for model in model_candidates {
+        for right in right_candidates {
+            let combined = format!("{model}{sep}{right}");
+            if UnicodeWidthStr::width(combined.as_str()) <= budget {
+                return Some(combined);
+            }
+        }
+    }
+    for right in right_candidates {
+        if UnicodeWidthStr::width(right.as_str()) <= budget {
+            return Some(right.clone());
+        }
+    }
+    for model in model_candidates {
+        if UnicodeWidthStr::width(model.as_str()) <= budget {
+            return Some(model.clone());
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_expanded_visual_summary(
+    frame: &mut Frame<'_>,
+    popup: Rect,
+    minimum: u16,
+    reading: &mut PlanReading,
+    selection: &mut Option<&mut DialogBodySelectionState>,
+    palette: ThemePalette,
+    icons: IconMode,
+    ctx: &PlanVisualRenderCtx<'_>,
+    mut images: Option<&mut model_images::Images>,
+) -> Option<Rect> {
+    let cap =
+        ((u32::from(popup.height) * 55 / 100) as u16).min(popup.height.saturating_sub(minimum));
+    reading.visual_compact = cap < 5;
+    if reading.visual_compact {
+        reading.focus_visual = true;
+    }
+    let text_width = popup.width.saturating_sub(4).max(1);
+    let format_height = if reading.visual_compact {
+        popup.height.saturating_sub(2)
+    } else {
+        cap.saturating_sub(2)
+    }
+    .max(1);
+
+    let mut body = visual_summary_body(ctx.state, text_width, palette, icons);
+    let targets = match (ctx.state, images.as_deref_mut()) {
+        (plan_visual::PlanVisualState::Ready(record), Some(images)) => images.plan_visual(
+            &mut body,
+            Rect::new(0, 0, text_width, format_height),
+            ctx.state_dir,
+            record,
+        ),
+        _ => Vec::new(),
+    };
+
+    let height = if reading.visual_compact {
+        popup.height
+    } else {
+        let cap_usize = usize::from(cap);
+        let min_h = match ctx.state {
+            plan_visual::PlanVisualState::Ready(_) => 6usize.min(cap_usize),
+            _ => 5usize.min(cap_usize),
+        };
+        (body.row_count() + 2).clamp(min_h, cap_usize) as u16
+    }
+    .min(popup.height);
+
+    let upper = Rect { height, ..popup };
+    let text_area = inset_rect(inner_panel_rect(upper), 1, 0);
+    let mut selected = if reading.focus_visual {
+        selection.take()
+    } else {
+        None
+    };
+    reflow_reading(
+        &mut reading.visual_reading,
+        text_width,
+        &body,
+        reading.visual_projection.as_ref(),
+        |w| visual_summary_body(ctx.state, w, palette, icons),
+        &mut reading.visual_scroll,
+        selected.as_deref_mut(),
+    );
+    let max_scroll = body.max_scroll(text_area.height);
+    reading.visual_scroll = if reading.visual_at_end {
+        max_scroll
+    } else {
+        reading.visual_scroll.min(max_scroll)
+    };
+    reading.visual_reading.rendered = reading.visual_scroll;
+    reading.visual_hit = Some(DialogBodyHit {
+        dialog_area: upper,
+        content_area: text_area,
+        text_area,
+        viewport_height: text_area.height,
+        scroll: reading.visual_scroll,
+        row_count: body.row_count(),
+        max_scroll,
+    });
+    reading.visual_diagram_targets = targets;
+
+    let border_style = if reading.focus_visual {
+        palette.border_style().fg(palette.accent)
+    } else {
+        palette.border_style()
+    };
+    let mut border = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style);
+
+    let inner_w = usize::from(upper.width.saturating_sub(2));
+    let arrow = if icons == IconMode::Ascii { "v" } else { "▾" };
+    let (model_candidates, right_candidates, (action_label, action_kind)) =
+        visual_header_parts(ctx.state, icons);
+    let action_w = UnicodeWidthStr::width(action_label);
+
+    let left_label = visual_header_left_label(arrow, inner_w, action_w);
+    let left_w = UnicodeWidthStr::width(left_label.as_str());
+    if left_w > 0 {
+        reading.visual_header_toggle = Some(Rect::new(
+            upper.x.saturating_add(1),
+            upper.y,
+            left_w as u16,
+            1,
+        ));
+        border = border.title(Line::styled(
+            left_label,
+            palette.text_style().add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if inner_w > left_w + 1 && inner_w.saturating_sub(left_w + 1) >= action_w {
+        let mut right_spans = Vec::new();
+        let meta_budget = inner_w.saturating_sub(left_w + 2 + action_w + 1);
+        if let Some(meta) =
+            fit_visual_metadata(&model_candidates, &right_candidates, meta_budget, icons)
+        {
+            right_spans.push(Span::styled(format!("{meta} "), palette.muted_style()));
+        }
+        right_spans.push(Span::styled(action_label, action_kind.style(palette)));
+        let action_x = upper
+            .right()
+            .saturating_sub(1)
+            .saturating_sub(action_w as u16);
+        reading.visual_action_button = Some((
+            Rect::new(action_x, upper.y, action_w as u16, 1),
+            action_kind,
+        ));
+        border = border.title_top(Line::from(right_spans).right_aligned());
+    }
+
+    let counter_text = (max_scroll > 0).then(|| {
+        format!(
+            " {}-{}/{} ",
+            reading.visual_scroll + 1,
+            (reading.visual_scroll + text_area.height as usize).min(body.row_count()),
+            body.row_count()
+        )
+    });
+    if let Some(counter) = &counter_text {
+        border = border
+            .title_bottom(Line::styled(counter.clone(), palette.muted_style()).right_aligned());
+    }
+    if reading.focus_visual {
+        let sep = if icons == IconMode::Ascii { "|" } else { "·" };
+        let has_diagrams = !reading.visual_diagram_targets.is_empty();
+        let rerun_hint = match ctx.state {
+            plan_visual::PlanVisualState::Loading { .. } => None,
+            plan_visual::PlanVisualState::Ready(_) => Some("R re-run"),
+            plan_visual::PlanVisualState::Failed { .. }
+            | plan_visual::PlanVisualState::TimedOut { .. }
+            | plan_visual::PlanVisualState::Cancelled { .. } => Some("R retry"),
+        };
+        let hint_candidates: Vec<String> = if reading.visual_compact {
+            match (has_diagrams, rerun_hint) {
+                (true, Some(r)) => vec![
+                    format!(" Esc back {sep} O open {sep} {r} "),
+                    format!(" Esc back {sep} O open "),
+                    " Esc back ".to_owned(),
+                ],
+                (true, None) => vec![format!(" Esc back {sep} O open "), " Esc back ".to_owned()],
+                (false, Some(r)) => vec![format!(" Esc back {sep} {r} "), " Esc back ".to_owned()],
+                (false, None) => vec![" Esc back ".to_owned()],
+            }
+        } else {
+            match (has_diagrams, rerun_hint) {
+                (true, Some(r)) => vec![
+                    format!(" Tab plan {sep} O open {sep} 1-3 diagram {sep} {r} "),
+                    format!(" Tab plan {sep} O open {sep} {r} "),
+                    format!(" Tab {sep} O open "),
+                    " Tab ".to_owned(),
+                ],
+                (true, None) => vec![
+                    format!(" Tab plan {sep} O open {sep} 1-3 diagram "),
+                    format!(" Tab {sep} O open "),
+                    " Tab ".to_owned(),
+                ],
+                (false, Some(r)) => vec![format!(" Tab plan {sep} {r} "), " Tab plan ".to_owned()],
+                (false, None) => vec![" Tab plan ".to_owned()],
+            }
+        };
+        let counter_w = counter_text.as_deref().map_or(0, UnicodeWidthStr::width);
+        let hint_budget = inner_w.saturating_sub(counter_w + 1);
+        if let Some(hint) = hint_candidates
+            .into_iter()
+            .find(|candidate| UnicodeWidthStr::width(candidate.as_str()) <= hint_budget)
+        {
+            border = border.title_bottom(Line::styled(hint, palette.muted_style()));
+        }
+    }
+
+    frame.render_widget(border, upper);
+    render_selectable_body(
+        frame,
+        text_area,
+        &body,
+        reading.visual_scroll,
+        selected.as_deref(),
+        palette,
+    );
+    if matches!(ctx.state, plan_visual::PlanVisualState::Ready(_)) {
+        if let Some(images) = images {
+            images.paint_secondary_dialog(frame, text_area, reading.visual_scroll, &body.images);
+        }
+        reading.visual_projection = Some(body.images);
+    } else {
+        reading.visual_projection = None;
+    }
+
+    (!reading.visual_compact).then_some(Rect {
+        y: upper.bottom(),
+        height: popup.height.saturating_sub(height),
+        ..popup
+    })
+}
+
+fn render_collapsed_visual_bar(
+    frame: &mut Frame<'_>,
+    bar: Rect,
+    reading: &mut PlanReading,
+    state: &plan_visual::PlanVisualState,
+    palette: ThemePalette,
+    icons: IconMode,
+) {
+    if bar.width < 4 || bar.height == 0 {
+        return;
+    }
+    let arrow = if icons == IconMode::Ascii { ">" } else { "▸" };
+    let (_, right_candidates, (action_label, action_kind)) = visual_header_parts(state, icons);
+    let inner_x = bar.x.saturating_add(1);
+    let inner_right = bar.right().saturating_sub(1);
+    let inner_w = usize::from(inner_right.saturating_sub(inner_x));
+    let action_w = UnicodeWidthStr::width(action_label);
+
+    let left_label = visual_header_left_label(arrow, inner_w, action_w);
+    let left_w = UnicodeWidthStr::width(left_label.as_str()).min(inner_w);
+    let left_rect = Rect::new(inner_x, bar.y, left_w as u16, 1);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            left_label,
+            palette.text_style().add_modifier(Modifier::BOLD),
+        )),
+        left_rect,
+    );
+    reading.visual_header_toggle = Some(left_rect);
+
+    let mut right_edge = inner_right;
+    if inner_w > left_w + 1 && inner_w.saturating_sub(left_w + 1) >= action_w {
+        let action_x = inner_right.saturating_sub(action_w as u16);
+        let action_rect = Rect::new(action_x, bar.y, action_w as u16, 1);
+        frame.render_widget(
+            Paragraph::new(Span::styled(action_label, action_kind.style(palette))),
+            action_rect,
+        );
+        reading.visual_action_button = Some((action_rect, action_kind));
+        right_edge = action_x.saturating_sub(1);
+    }
+
+    let status_x = left_rect.right().saturating_add(2);
+    if status_x < right_edge {
+        let budget = usize::from(right_edge.saturating_sub(status_x));
+        let (status_text, status_style) = match state {
+            plan_visual::PlanVisualState::Loading {
+                started_at,
+                checking_cache,
+                ..
+            } => {
+                let elapsed =
+                    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX) / 1_000;
+                let time = super::super::super::dashboard::compact_duration(elapsed);
+                let text = if *checking_cache {
+                    "Checking cache…".to_owned()
+                } else {
+                    format!("Generating… {time}")
+                };
+                (text, palette.muted_style())
+            }
+            plan_visual::PlanVisualState::Ready(_) => (
+                right_candidates
+                    .into_iter()
+                    .find(|c| UnicodeWidthStr::width(c.as_str()) <= budget)
+                    .unwrap_or_default(),
+                palette.muted_style(),
+            ),
+            plan_visual::PlanVisualState::Failed { .. } => {
+                ("Failed".to_owned(), Style::default().fg(palette.warning))
+            }
+            plan_visual::PlanVisualState::TimedOut { .. } => {
+                ("Timed out".to_owned(), Style::default().fg(palette.warning))
+            }
+            plan_visual::PlanVisualState::Cancelled { .. } => {
+                ("Cancelled".to_owned(), palette.muted_style())
+            }
+        };
+        if !status_text.is_empty() && UnicodeWidthStr::width(status_text.as_str()) <= budget {
+            let status_w = UnicodeWidthStr::width(status_text.as_str()) as u16;
+            frame.render_widget(
+                Paragraph::new(Span::styled(status_text, status_style)),
+                Rect::new(status_x, bar.y, status_w, 1),
+            );
+        }
+    }
+}
+
 impl TuiApp {
+    pub(in crate::tui) fn plan_reading_mut(&mut self, preview: bool) -> Option<&mut PlanReading> {
+        if preview {
+            Some(&mut self.pending_completion_result_dialog_mut()?.plan_reading)
+        } else {
+            let question = self.pending_user_question_dialog()?;
+            Some(&mut self.ensure_user_question_state(&question).plan_reading)
+        }
+    }
+
     fn plan_state_mut(&mut self, preview: bool) -> Option<&mut PlanReading> {
         if preview {
             Some(&mut self.pending_completion_result_dialog_mut()?.plan_reading)
         } else {
             Some(&mut self.user_question_state.as_mut()?.plan_reading)
         }
+    }
+
+    pub(super) fn scroll_to_visual_heading(&mut self, preview: bool, row: usize) -> bool {
+        if let Some(reading) = self.plan_state_mut(preview)
+            && reading.focus_visual
+            && let Some(hit) = &reading.visual_hit
+        {
+            reading.visual_scroll = row.min(hit.max_scroll);
+            return true;
+        }
+        false
     }
 
     pub(super) fn scroll_to_rating_heading(&mut self, preview: bool, row: usize) -> bool {
@@ -763,21 +1520,52 @@ impl TuiApp {
                 .as_ref()
                 .is_some_and(|h| point_in_rect(x, y, h.dialog_area))
         };
-        let Some(r) = self.plan_state_mut(preview) else {
-            return false;
+        let (
+            visual_action,
+            visual_toggle,
+            in_visual,
+            has_visual_panel,
+            visual_compact,
+            was_focus_visual,
+        ) = {
+            let Some(r) = self.plan_state_mut(preview) else {
+                return false;
+            };
+            (
+                r.visual_action_button
+                    .filter(|(area, _)| point_in_rect(x, y, *area))
+                    .map(|(_, action)| action),
+                r.visual_header_toggle
+                    .is_some_and(|area| point_in_rect(x, y, area)),
+                r.visual_hit
+                    .as_ref()
+                    .is_some_and(|h| point_in_rect(x, y, h.dialog_area)),
+                r.visual_hit.is_some(),
+                r.visual_compact,
+                r.focus_visual,
+            )
         };
-        if r.editor.mouse(x, y, delta) {
-            return true;
-        }
-        let rating = r
-            .hit
-            .as_ref()
-            .is_some_and(|h| point_in_rect(x, y, h.dialog_area));
         if let Some(delta) = delta {
+            if in_visual {
+                if let Some(r) = self.plan_state_mut(preview) {
+                    r.visual_scroll_by(delta.saturating_mul(3));
+                }
+                return true;
+            }
+            let Some(r) = self.plan_state_mut(preview) else {
+                return false;
+            };
+            if r.editor.mouse(x, y, Some(delta)) {
+                return true;
+            }
+            let rating = r
+                .hit
+                .as_ref()
+                .is_some_and(|h| point_in_rect(x, y, h.dialog_area));
             if rating {
                 r.scroll_by(delta.saturating_mul(3));
             }
-            if in_plan && r.button.is_some() {
+            if in_plan && (r.button.is_some() || has_visual_panel) {
                 if preview {
                     self.scroll_completion_result_dialog_by_rows(delta.saturating_mul(3));
                 } else {
@@ -787,6 +1575,53 @@ impl TuiApp {
             }
             return rating;
         }
+        if let Some(action) = visual_action {
+            self.mouse.image_press = None;
+            match action {
+                VisualHeaderAction::Cancel => self.cancel_plan_visual_for_active(preview),
+                VisualHeaderAction::ReRun | VisualHeaderAction::Retry => {
+                    self.trigger_plan_visual_summary(preview, true);
+                }
+            }
+            self.clear_dialog_body_selection();
+            return true;
+        }
+        if visual_toggle {
+            self.mouse.image_press = None;
+            if let Some(r) = self.plan_state_mut(preview) {
+                r.toggle_visual_summary();
+            }
+            self.clear_dialog_body_selection();
+            return true;
+        }
+        if in_visual {
+            if !visual_compact && !was_focus_visual {
+                if let Some(r) = self.plan_state_mut(preview) {
+                    r.focus_visual = true;
+                    r.focus_rating = false;
+                }
+                self.clear_dialog_body_selection();
+            }
+            // Return `false` so text selection drag and diagram `image_press`
+            // clicks inside the Visual Summary continue cleanly.
+            return false;
+        }
+        if in_plan && was_focus_visual && !visual_compact {
+            if let Some(r) = self.plan_state_mut(preview) {
+                r.focus_visual = false;
+            }
+            self.clear_dialog_body_selection();
+        }
+        let Some(r) = self.plan_state_mut(preview) else {
+            return false;
+        };
+        if r.editor.mouse(x, y, None) {
+            return true;
+        }
+        let rating = r
+            .hit
+            .as_ref()
+            .is_some_and(|h| point_in_rect(x, y, h.dialog_area));
         if r.subtask_button
             .is_some_and(|area| point_in_rect(x, y, area))
         {
@@ -820,6 +1655,7 @@ impl TuiApp {
             reading.show_changes = !reading.show_changes;
             reading.current = Default::default();
             reading.focus_rating = false;
+            reading.focus_visual = false;
             dialog.body_scroll = 0;
         } else {
             let Some(state) = self.user_question_state.as_mut() else {
@@ -828,6 +1664,7 @@ impl TuiApp {
             state.plan_reading.show_changes = !state.plan_reading.show_changes;
             state.plan_reading.current = Default::default();
             state.plan_reading.focus_rating = false;
+            state.plan_reading.focus_visual = false;
             state.approval_body_scroll = 0;
         }
         true
@@ -905,6 +1742,7 @@ impl TuiApp {
                 .unwrap_or_default(),
             refactor: edits.and_then(|e| e.refactor),
         };
+        self.cancel_plan_visual_for_question(&q);
         self.splitting = Some(q.key.clone());
         let base = self.state_dir.clone();
         tokio::task::spawn_blocking(move || {
@@ -931,13 +1769,131 @@ impl TuiApp {
         key: KeyEvent,
         comparison_available: bool,
     ) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
         let editing = !preview && self.plan_approval_feedback.is_some();
+        let mods = key.modifiers - KeyModifiers::SHIFT;
+        {
+            let Some(r) = self.plan_state_mut(preview) else {
+                return false;
+            };
+            if r.editor.picker_key(key) {
+                return true;
+            }
+            if key.code == KeyCode::Esc && r.visual_compact && r.visual_expanded {
+                r.close_visual_summary();
+                self.clear_dialog_body_selection();
+                return true;
+            }
+            if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+                && !r.visual_compact
+                && r.visual_hit.is_some()
+            {
+                r.focus_visual = !r.focus_visual;
+                r.focus_rating = false;
+                self.clear_dialog_body_selection();
+                return true;
+            }
+        }
+        let visual_focus_action = self.plan_state_mut(preview).and_then(|r| {
+            if !r.focus_visual || key.code == KeyCode::Esc {
+                return None;
+            }
+            let page = r
+                .visual_hit
+                .as_ref()
+                .map_or(1, |h| h.viewport_height.max(1) as isize);
+            let viewport = r
+                .visual_hit
+                .as_ref()
+                .map_or(0, |h| usize::from(h.viewport_height));
+            let scroll = r.visual_scroll;
+            if mods.is_empty() {
+                match key.code {
+                    KeyCode::Up => {
+                        r.visual_scroll_by(-1);
+                        return Some(VisualFocusKeyAction::Handled);
+                    }
+                    KeyCode::Down => {
+                        r.visual_scroll_by(1);
+                        return Some(VisualFocusKeyAction::Handled);
+                    }
+                    KeyCode::PageUp => {
+                        r.visual_scroll_by(-page);
+                        return Some(VisualFocusKeyAction::Handled);
+                    }
+                    KeyCode::PageDown => {
+                        r.visual_scroll_by(page);
+                        return Some(VisualFocusKeyAction::Handled);
+                    }
+                    KeyCode::Home => {
+                        r.visual_scroll_by(isize::MIN);
+                        return Some(VisualFocusKeyAction::Handled);
+                    }
+                    KeyCode::End => {
+                        r.visual_scroll_by(isize::MAX);
+                        return Some(VisualFocusKeyAction::Handled);
+                    }
+                    KeyCode::Char('o' | 'O') | KeyCode::Enter => {
+                        let visible_end = scroll.saturating_add(viewport.max(1));
+                        let target = r
+                            .visual_diagram_targets
+                            .iter()
+                            .find(|target| {
+                                target.row_end > scroll && target.row_start < visible_end
+                            })
+                            .or_else(|| r.visual_diagram_targets.first())
+                            .cloned();
+                        return Some(match target {
+                            Some(target) => {
+                                VisualFocusKeyAction::OpenDiagram(target.source, target.digest)
+                            }
+                            None => VisualFocusKeyAction::Handled,
+                        });
+                    }
+                    KeyCode::Char(c @ ('1' | '2' | '3')) => {
+                        let index = usize::from((c as u8) - b'1');
+                        let target = r.visual_diagram_targets.get(index).cloned();
+                        return Some(match target {
+                            Some(target) => {
+                                VisualFocusKeyAction::OpenDiagram(target.source, target.digest)
+                            }
+                            None => VisualFocusKeyAction::Handled,
+                        });
+                    }
+                    KeyCode::Char('r' | 'R') => {
+                        return Some(VisualFocusKeyAction::Rerun);
+                    }
+                    _ => {}
+                }
+            }
+            Some(VisualFocusKeyAction::SelectionKey)
+        });
+        if let Some(action) = visual_focus_action {
+            match action {
+                VisualFocusKeyAction::Handled => {}
+                VisualFocusKeyAction::OpenDiagram(source, digest) => {
+                    self.open_registered_image(source, Some(digest));
+                }
+                VisualFocusKeyAction::Rerun => {
+                    let can_rerun = self
+                        .active_plan_visual_key(preview)
+                        .and_then(|key| self.plan_visuals.get(&key))
+                        .is_some_and(|state| !state.is_loading());
+                    if can_rerun {
+                        self.trigger_plan_visual_summary(preview, true);
+                    }
+                }
+                VisualFocusKeyAction::SelectionKey => {
+                    self.handle_dialog_body_selection_key(key);
+                }
+            }
+            return true;
+        }
         let Some(r) = self.plan_state_mut(preview) else {
             return false;
         };
-        if r.editor.picker_key(key) {
-            return true;
-        }
         if !preview
             && !editing
             && key.kind == KeyEventKind::Press
@@ -953,7 +1909,6 @@ impl TuiApp {
         {
             return false;
         }
-        let mods = key.modifiers - KeyModifiers::SHIFT;
         if key.kind == KeyEventKind::Press
             && matches!(key.code, KeyCode::Char('t' | 'T'))
             && (mods == KeyModifiers::ALT || (!editing && mods.is_empty()))
@@ -1016,6 +1971,13 @@ impl TuiApp {
     }
 }
 
+enum VisualFocusKeyAction {
+    Handled,
+    OpenDiagram(image_history::display::OriginalRef, String),
+    Rerun,
+    SelectionKey,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1040,6 +2002,7 @@ mod tests {
             changes: None,
             unavailable: None,
             forecast: Default::default(),
+            markdown_digest: String::new(),
             markdown: "# Plan".into(),
             score: None,
             classification: Some((Difficulty::High, "reason".into())),

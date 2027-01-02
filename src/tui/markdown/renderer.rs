@@ -1,32 +1,44 @@
 use std::ops::Range;
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
 
-use super::reference::LinkCapture;
-use super::table::TableState;
-use super::{MarkdownLink, Run, RunKind, SharedLink, wrap};
-use super::{
-    MarkdownPreviewOptions, MarkdownPreviewText, MarkdownSourceLineSpan, merge_optional_source_span,
+use super::fences::recover_nested_fences;
+use super::layout::{soft_wrap_semantic_line, wrap};
+use super::mermaid;
+use super::model::{
+    MarkdownLink, MarkdownPreviewOptions, MarkdownSourceLineSpan, Run, RunKind, SemanticAnsiLine,
+    SemanticColor, SemanticMarkdownDocument, SemanticMarkdownPalette, SemanticModifiers,
+    SemanticSpan, SemanticStyle, SharedLink, TableState, merge_optional_source_span,
 };
-use super::{mermaid, render_mermaid_lines};
-use crate::tui::config::ThemePalette;
-use crate::tui::syntax::highlight_code_lines;
+use super::reference::LinkCapture;
 
-#[derive(Debug)]
-pub(super) struct MarkdownRenderer {
-    palette: ThemePalette,
+pub(super) type CodeHighlighter<'a> =
+    &'a dyn Fn(Option<&str>, &[String], SemanticMarkdownPalette) -> Vec<Vec<SemanticSpan>>;
+
+fn plain_code_lines(
+    _language: Option<&str>,
+    lines: &[String],
+    palette: SemanticMarkdownPalette,
+) -> Vec<Vec<SemanticSpan>> {
+    lines
+        .iter()
+        .map(|line| vec![SemanticSpan::styled(line.clone(), palette.text_style())])
+        .collect()
+}
+
+pub(super) struct MarkdownRenderer<'a> {
+    palette: SemanticMarkdownPalette,
+    highlighter: CodeHighlighter<'a>,
     pub(super) forecast: bool,
     pub(super) diagram_height: Option<usize>,
     options: MarkdownPreviewOptions,
-    lines: Vec<Line<'static>>,
+    lines: Vec<SemanticAnsiLine>,
     line_source_spans: Vec<Option<MarkdownSourceLineSpan>>,
     current: Vec<Run>,
     layout: Vec<Vec<Run>>,
     range: Range<usize>,
     link: Option<SharedLink>,
-    alert: Vec<Option<ratatui::style::Color>>,
+    alert: Vec<Option<SemanticColor>>,
 
     current_source_span: Option<MarkdownSourceLineSpan>,
     event_source_span: Option<MarkdownSourceLineSpan>,
@@ -88,12 +100,13 @@ impl ImageAltCapture {
     }
 }
 
-impl MarkdownRenderer {
-    pub(super) fn new(palette: ThemePalette, options: MarkdownPreviewOptions) -> Self {
+impl<'a> MarkdownRenderer<'a> {
+    pub(super) fn new(palette: SemanticMarkdownPalette, options: MarkdownPreviewOptions) -> Self {
         Self {
+            palette,
+            highlighter: &plain_code_lines,
             forecast: false,
             diagram_height: None,
-            palette: palette.document(),
             layout: vec![],
             range: 0..0,
             link: None,
@@ -118,19 +131,19 @@ impl MarkdownRenderer {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn render(self, source: &str) -> Text<'static> {
-        self.render_with_source_spans(source).text
+    pub(super) fn with_code_highlighter(mut self, highlighter: CodeHighlighter<'a>) -> Self {
+        self.highlighter = highlighter;
+        self
     }
 
-    pub(super) fn render_with_source_spans(mut self, source: &str) -> MarkdownPreviewText {
+    pub(super) fn render_semantic(mut self, source: &str) -> SemanticMarkdownDocument {
         let mut link = None;
         self.source_line_starts = source_line_starts(source);
         self.source_lines = source.split('\n').map(str::to_owned).collect();
         // Parser-only shadow: same layout and offsets as `source`, with
         // recovered outer fences switched to the other fence character.
         // The original source remains authoritative for text and spans.
-        let recovered = super::fences::recover_nested_fences(source);
+        let recovered = recover_nested_fences(source);
         let shadow = &recovered.source;
         let mut parser = Parser::new_ext(shadow, markdown_options()).into_offset_iter();
         let mut pending = None;
@@ -220,9 +233,9 @@ impl MarkdownRenderer {
         }
         self.event_source_span = None;
         self.flush_current_line();
-        MarkdownPreviewText {
+        SemanticMarkdownDocument {
+            lines: self.lines,
             layout: self.layout,
-            text: Text::from(self.lines),
             source_lines: self.source_lines,
             line_source_spans: self.line_source_spans,
             recovered_unclosed_starts: recovered.unclosed_starts,
@@ -248,11 +261,11 @@ impl MarkdownRenderer {
             Event::Rule => {
                 self.push_blank_line();
                 self.push_mapped_line(
-                    Line::from(Span::styled(
+                    SemanticAnsiLine::styled(
                         if self.options.ascii { "-" } else { "─" }
                             .repeat(self.options.max_width.unwrap_or(40).max(1)),
                         self.palette.muted_style(),
-                    )),
+                    ),
                     self.event_source_span,
                 );
                 self.push_blank_line();
@@ -318,7 +331,9 @@ impl MarkdownRenderer {
                     });
                     self.append_styled_text(
                         label,
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        SemanticStyle::default()
+                            .fg(color)
+                            .add_modifier(SemanticModifiers::BOLD),
                     );
                     self.flush_current_line();
                 }
@@ -589,7 +604,7 @@ impl MarkdownRenderer {
         }
         let mut style = self.inline_style().fg(self.palette.warning);
         if !self.options.color {
-            style = style.add_modifier(Modifier::REVERSED);
+            style = style.add_modifier(SemanticModifiers::REVERSED);
         }
         let mut run = Run::decoration(code, style);
         // Whole headings and table rows retain their enclosing Markdown.
@@ -602,7 +617,7 @@ impl MarkdownRenderer {
         self.append_run(run);
     }
 
-    fn append_styled_text(&mut self, text: &str, style: Style) {
+    fn append_styled_text(&mut self, text: &str, style: SemanticStyle) {
         if text.is_empty() {
             return;
         }
@@ -686,20 +701,23 @@ impl MarkdownRenderer {
         }
         prefix
     }
+
     fn width(&self) -> usize {
         self.options.max_width.unwrap_or(usize::MAX).max(1)
     }
+
     fn borders(&self) -> Vec<Run> {
         self.alert
             .iter()
             .map(|c| {
                 Run::decoration(
                     if self.options.ascii { "| " } else { "│ " },
-                    Style::default().fg(c.unwrap_or(self.palette.muted)),
+                    SemanticStyle::default().fg(c.unwrap_or(self.palette.muted)),
                 )
             })
             .collect()
     }
+
     fn flush_current_line(&mut self) {
         if self.current.is_empty() {
             return;
@@ -718,16 +736,16 @@ impl MarkdownRenderer {
             line.extend(row);
             self.push_runs(line, span);
             for r in prefix.iter_mut().skip(self.quote_depth) {
-                r.span.content = " ".repeat(r.width()).into();
+                r.span.content = " ".repeat(r.width());
                 r.source = None;
             }
         }
     }
+
     fn push_runs(&mut self, mut runs: Vec<Run>, span: Option<MarkdownSourceLineSpan>) {
         if !self.options.color {
             for r in &mut runs {
-                r.span.style.fg = None;
-                r.span.style.bg = None;
+                r.span.style.strip_color();
             }
         }
         // Prefixes can consume the entire viewport before the first content cell.
@@ -742,8 +760,8 @@ impl MarkdownRenderer {
     }
 
     fn push_layout_row(&mut self, runs: Vec<Run>, span: Option<MarkdownSourceLineSpan>) {
-        self.lines.push(Line::from(
-            runs.iter().map(|r| r.span.clone()).collect::<Vec<_>>(),
+        self.lines.push(SemanticAnsiLine::from_spans(
+            runs.iter().map(|r| r.span.clone()).collect(),
         ));
         self.layout.push(runs);
         self.line_source_spans.push(span);
@@ -751,32 +769,26 @@ impl MarkdownRenderer {
 
     fn push_blank_line(&mut self) {
         self.flush_current_line();
-        if self
-            .lines
-            .last()
-            .is_some_and(|line| line.spans.iter().all(|span| span.content.is_empty()))
-        {
+        if self.lines.last().is_some_and(SemanticAnsiLine::is_blank) {
             return;
         }
         if !self.lines.is_empty() {
-            self.push_mapped_line(Line::from(""), None);
+            self.push_mapped_line(SemanticAnsiLine::raw(""), None);
         }
     }
 
     fn push_mapped_line(
         &mut self,
-        line: Line<'static>,
+        mut line: SemanticAnsiLine,
         source_span: Option<MarkdownSourceLineSpan>,
     ) {
-        let mut line = line;
         if !self.options.color {
             for span in &mut line.spans {
-                span.style.fg = None;
-                span.style.bg = None;
+                span.style.strip_color();
             }
         }
         if line.width() > self.width() {
-            let rows = super::soft_wrap_line(&line, self.width().min(u16::MAX as usize) as u16);
+            let rows = soft_wrap_semantic_line(&line, self.width().min(u16::MAX as usize));
             for row in rows {
                 self.layout.push(vec![]);
                 self.lines.push(row);
@@ -803,40 +815,45 @@ impl MarkdownRenderer {
         }
     }
 
-    fn inline_style(&self) -> Style {
+    fn inline_style(&self) -> SemanticStyle {
         let mut style = if self.heading.is_some() {
             self.heading_style()
         } else {
             self.palette.text_style()
         };
         if self.emphasis > 0 {
-            style = style.add_modifier(Modifier::ITALIC);
+            style = style.add_modifier(SemanticModifiers::ITALIC);
         }
         if self.strong > 0 {
-            style = style.add_modifier(Modifier::BOLD);
+            style = style.add_modifier(SemanticModifiers::BOLD);
         }
         if self.strikethrough > 0 {
-            style = style.add_modifier(Modifier::CROSSED_OUT);
+            style = style.add_modifier(SemanticModifiers::CROSSED_OUT);
         }
         if self.link.is_some() {
             style = style
                 .fg(self.palette.sky())
-                .add_modifier(Modifier::UNDERLINED);
+                .add_modifier(SemanticModifiers::UNDERLINED);
         }
         style
     }
 
-    fn heading_style(&self) -> Style {
-        let style = self.palette.text_style().add_modifier(Modifier::BOLD);
+    fn heading_style(&self) -> SemanticStyle {
+        let style = self
+            .palette
+            .text_style()
+            .add_modifier(SemanticModifiers::BOLD);
         match self.heading.map(heading_depth) {
             Some(1) => style
                 .fg(self.palette.accent)
-                .add_modifier(Modifier::UNDERLINED),
+                .add_modifier(SemanticModifiers::UNDERLINED),
             Some(2) => style.fg(self.palette.renamed),
             Some(3) => style.fg(self.palette.sky()),
             Some(4) => style,
             Some(5) => style.fg(self.palette.muted),
-            _ => style.fg(self.palette.muted).add_modifier(Modifier::DIM),
+            _ => style
+                .fg(self.palette.muted)
+                .add_modifier(SemanticModifiers::DIM),
         }
     }
 
@@ -859,14 +876,14 @@ impl MarkdownRenderer {
         source_span: Option<MarkdownSourceLineSpan>,
     ) {
         self.push_blank_line();
-        for (i, mut spans) in highlight_code_lines(language, lines, self.palette)
+        for (i, mut spans) in (self.highlighter)(language, lines, self.palette)
             .into_iter()
             .enumerate()
         {
             let mut prefix = self.line_prefix();
             prefix.push(Run::decoration(
                 if self.options.ascii { "| " } else { "│ " },
-                Style::default().fg(self.palette.accent),
+                SemanticStyle::default().fg(self.palette.accent),
             ));
             let mut offset = source_span
                 .and_then(|s| {
@@ -882,7 +899,7 @@ impl MarkdownRenderer {
                 .unwrap_or_default();
             // Syntax highlighting can emit no spans for a blank code line.
             if spans.is_empty() {
-                spans.push(Span::raw(""));
+                spans.push(SemanticSpan::raw(""));
             }
             let runs = spans
                 .into_iter()
@@ -905,7 +922,7 @@ impl MarkdownRenderer {
                 self.push_runs(line, source_span);
                 if !self.lists.is_empty() {
                     let marker = &mut prefix[self.quote_depth];
-                    marker.span.content = " ".repeat(marker.width()).into();
+                    marker.span.content = " ".repeat(marker.width());
                     marker.source = None;
                 }
             }
@@ -918,7 +935,7 @@ impl MarkdownRenderer {
         if self.diagram_height.is_some() && mermaid::is_complex_flowchart(source) {
             return;
         }
-        match render_mermaid_lines(source, self.palette, self.options) {
+        match mermaid::render_mermaid_lines(source, self.palette.text_style(), self.options) {
             Ok(lines) => {
                 if let Some(height) = self.diagram_height
                     && (lines.len() > height
@@ -942,12 +959,12 @@ impl MarkdownRenderer {
             Err(_) if self.diagram_height.is_some() => return,
             Err(error) => {
                 self.push_mapped_line(
-                    Line::from(Span::styled(
+                    SemanticAnsiLine::styled(
                         format!("Mermaid render failed: {error}"),
-                        Style::default()
+                        SemanticStyle::default()
                             .fg(self.palette.error)
-                            .add_modifier(Modifier::BOLD),
-                    )),
+                            .add_modifier(SemanticModifiers::BOLD),
+                    ),
                     source_span,
                 );
                 self.render_plain_code_block(

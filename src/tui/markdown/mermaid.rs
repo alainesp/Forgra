@@ -1,8 +1,5 @@
-use ratatui::text::Line;
-
-use super::MarkdownPreviewOptions;
 use super::ansi::ansi_sgr_lines;
-use crate::tui::config::ThemePalette;
+use super::model::{MarkdownPreviewOptions, SemanticAnsiLine, SemanticStyle};
 
 pub(super) const COMPLEX_FLOWCHART_STATEMENT_THRESHOLD: usize = 40;
 
@@ -19,12 +16,12 @@ pub(super) fn fenced_source_lines(source: &str) -> Vec<String> {
 
 pub(super) fn render_mermaid_lines(
     source: &str,
-    palette: ThemePalette,
+    base_style: SemanticStyle,
     options: MarkdownPreviewOptions,
-) -> std::result::Result<Vec<Line<'static>>, mermaid_text::Error> {
+) -> std::result::Result<Vec<SemanticAnsiLine>, mermaid_text::Error> {
     let rendered =
         mermaid_text::render_with_options(source, &mermaid_render_options(source, options))?;
-    Ok(ansi_sgr_lines(&rendered, palette.text_style()))
+    Ok(ansi_sgr_lines(&rendered, base_style))
 }
 
 pub(super) fn mermaid_render_options(

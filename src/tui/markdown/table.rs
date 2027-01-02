@@ -1,6 +1,11 @@
-use super::{MarkdownSourceLineSpan, Run, ThemePalette, wrap};
+use std::ops::Range;
+
 use pulldown_cmark::Alignment;
-use ratatui::style::Modifier;
+
+use super::layout::wrap;
+use super::model::{
+    MarkdownSourceLineSpan, Run, SemanticMarkdownPalette, SemanticModifiers, SemanticStyle,
+};
 
 #[derive(Debug)]
 pub(super) struct TableState {
@@ -22,12 +27,12 @@ impl TableState {
     pub fn start_cell(&mut self) {
         self.rows.last_mut().unwrap().push(vec![]);
     }
-    pub fn finish_cell(&mut self, source: std::ops::Range<usize>) {
+    pub fn finish_cell(&mut self, source: Range<usize>) {
         let cell = self.rows.last_mut().unwrap().last_mut().unwrap();
         if cell.is_empty() {
             // Anchor the empty field itself, independently of alignment padding
             // or a stacked label. It still counts towards a complete row.
-            let mut empty = Run::decoration("", Default::default());
+            let mut empty = Run::decoration("", SemanticStyle::default());
             empty.source = Some(source);
             cell.push(empty);
         }
@@ -37,7 +42,7 @@ impl TableState {
     }
     pub fn render_lines(
         &self,
-        p: ThemePalette,
+        p: SemanticMarkdownPalette,
         width: usize,
         ascii: bool,
         forecast: bool,
@@ -61,7 +66,7 @@ impl TableState {
         let header = p
             .text_style()
             .fg(if forecast { p.text } else { p.accent })
-            .add_modifier(Modifier::BOLD);
+            .add_modifier(SemanticModifiers::BOLD);
         let minimum = sizes
             .iter()
             .map(|&size| if forecast { size } else { size.min(8) })

@@ -1,7 +1,6 @@
-use ratatui::style::{Color, Style};
-use ratatui::text::{Line, Span};
+use super::model::{SemanticAnsiLine, SemanticColor, SemanticSpan, SemanticStyle};
 
-pub(super) fn ansi_sgr_lines(source: &str, base_style: Style) -> Vec<Line<'static>> {
+pub(super) fn ansi_sgr_lines(source: &str, base_style: SemanticStyle) -> Vec<SemanticAnsiLine> {
     let mut lines = Vec::new();
     let mut spans = Vec::new();
     let mut buffer = String::new();
@@ -12,7 +11,7 @@ pub(super) fn ansi_sgr_lines(source: &str, base_style: Style) -> Vec<Line<'stati
         match ch {
             '\n' => {
                 flush_ansi_span(&mut spans, &mut buffer, style);
-                lines.push(Line::from(std::mem::take(&mut spans)));
+                lines.push(SemanticAnsiLine::from_spans(std::mem::take(&mut spans)));
             }
             '\x1b' => {
                 flush_ansi_span(&mut spans, &mut buffer, style);
@@ -24,20 +23,23 @@ pub(super) fn ansi_sgr_lines(source: &str, base_style: Style) -> Vec<Line<'stati
 
     flush_ansi_span(&mut spans, &mut buffer, style);
     if !spans.is_empty() || lines.is_empty() || !source.ends_with('\n') {
-        lines.push(Line::from(spans));
+        lines.push(SemanticAnsiLine::from_spans(spans));
     }
     lines
 }
 
-fn flush_ansi_span(spans: &mut Vec<Span<'static>>, buffer: &mut String, style: Style) {
+fn flush_ansi_span(spans: &mut Vec<SemanticSpan>, buffer: &mut String, style: SemanticStyle) {
     if buffer.is_empty() {
         return;
     }
-    spans.push(Span::styled(std::mem::take(buffer), style));
+    spans.push(SemanticSpan::styled(std::mem::take(buffer), style));
 }
 
-fn consume_ansi_escape<I>(chars: &mut std::iter::Peekable<I>, style: &mut Style, base_style: Style)
-where
+fn consume_ansi_escape<I>(
+    chars: &mut std::iter::Peekable<I>,
+    style: &mut SemanticStyle,
+    base_style: SemanticStyle,
+) where
     I: Iterator<Item = char>,
 {
     match chars.next() {
@@ -47,8 +49,11 @@ where
     }
 }
 
-fn consume_csi_escape<I>(chars: &mut std::iter::Peekable<I>, style: &mut Style, base_style: Style)
-where
+fn consume_csi_escape<I>(
+    chars: &mut std::iter::Peekable<I>,
+    style: &mut SemanticStyle,
+    base_style: SemanticStyle,
+) where
     I: Iterator<Item = char>,
 {
     let mut parameters = String::new();
@@ -78,7 +83,7 @@ where
     }
 }
 
-fn apply_sgr_parameters(parameters: &str, style: &mut Style, base_style: Style) {
+fn apply_sgr_parameters(parameters: &str, style: &mut SemanticStyle, base_style: SemanticStyle) {
     let values = if parameters.is_empty() {
         vec![Some(0)]
     } else {
@@ -122,8 +127,8 @@ fn apply_sgr_parameters(parameters: &str, style: &mut Style, base_style: Style) 
     }
 }
 
-fn apply_sgr_truecolor(style: &mut Style, code: u16, red: u8, green: u8, blue: u8) {
-    let color = Color::Rgb(red, green, blue);
+fn apply_sgr_truecolor(style: &mut SemanticStyle, code: u16, red: u8, green: u8, blue: u8) {
+    let color = SemanticColor::Rgb(red, green, blue);
     match code {
         38 => style.fg = Some(color),
         48 => style.bg = Some(color),

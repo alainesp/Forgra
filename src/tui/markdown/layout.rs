@@ -1,72 +1,20 @@
-use super::*;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+
+use percent_encoding::percent_decode_str;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-#[derive(Debug)]
-pub(in crate::tui) struct MarkdownLink {
-    pub range: Range<usize>,
-    pub destination: String,
-    pub definition: Option<Range<usize>>,
-}
+use super::model::{
+    DocumentLink, MarkdownPosition, MarkdownSourceLineSpan, Run, RunKind, SemanticAnsiLine,
+    SemanticSpan, SemanticStyle, SharedLink,
+};
 
-pub(in crate::tui) type SharedLink = std::sync::Arc<MarkdownLink>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RunKind {
-    Text,
-    ListMarker,
-    InlineCode {
-        standalone: bool,
-    },
-    Code,
-    /// Diagram cells select their original fenced source as a single unit.
-    Diagram,
-}
-
-#[derive(Debug, Clone)]
-pub(in crate::tui) struct Run {
-    pub span: Span<'static>,
-    /// UTF-8 bytes in the original document. Borders, padding, and hints have no source.
-    pub source: Option<Range<usize>>,
-    /// All pieces of the label and hint share the complete link range and destination.
-    pub link: Option<SharedLink>,
-
-    pub(super) kind: RunKind,
-}
-
-impl Run {
-    pub(in crate::tui) fn decoration(text: impl Into<String>, style: Style) -> Self {
-        Self {
-            span: Span::styled(text.into(), style),
-            source: None,
-            link: None,
-            kind: RunKind::Text,
-        }
-    }
-    pub(in crate::tui) fn slice(&self, part: Range<usize>) -> Self {
-        let source = self.source.as_ref().map(|r| {
-            if self.kind != RunKind::Diagram && r.len() == self.span.content.len() {
-                r.start + part.start..r.start + part.end
-            } else {
-                r.clone()
-            }
-        });
-        Self {
-            span: Span::styled(self.span.content[part].to_owned(), self.span.style),
-            source,
-            link: self.link.clone(),
-            kind: self.kind,
-        }
-    }
-    pub(in crate::tui) fn width(&self) -> usize {
-        markdown_width(&self.span.content)
-    }
-}
+const TAB_STOP_WIDTH: usize = 4;
 
 // Markdown uses the selectable renderer's zero-width tabs. UnicodeWidthStr
 // otherwise counts each tab as one column, shifting selection and hit regions.
-fn markdown_width(text: &str) -> usize {
+pub(super) fn markdown_width(text: &str) -> usize {
     text.split('\t').map(UnicodeWidthStr::width).sum()
 }
 
@@ -75,7 +23,7 @@ pub(super) fn wrap(runs: Vec<Run>, width: usize) -> Vec<Vec<Run>> {
     let mut row = Vec::new();
     let mut used = 0;
     for run in runs {
-        let text = run.span.content.as_ref();
+        let text = run.span.content.as_str();
         if used + run.width() <= width {
             used += run.width();
             row.push(run);
@@ -125,42 +73,213 @@ pub(super) fn wrap(runs: Vec<Run>, width: usize) -> Vec<Vec<Run>> {
     rows
 }
 
-impl ThemePalette {
-    pub(in crate::tui) fn document(self) -> Self {
-        Self {
-            accent: self.markdown_accent,
-            renamed: self.markdown_renamed,
-            warning: self.markdown_warning,
-            ..self
-        }
-    }
+#[derive(Clone)]
+struct StyledWrapChar {
+    ch: char,
+    style: SemanticStyle,
+    width: usize,
+}
 
-    pub(super) fn sky(self) -> Color {
-        self.markdown_link
+fn tab_stop_spaces(column: usize) -> usize {
+    TAB_STOP_WIDTH - (column % TAB_STOP_WIDTH)
+}
+
+fn wrap_char_width_at(ch: char, column: usize) -> usize {
+    if ch == '\t' {
+        tab_stop_spaces(column)
+    } else {
+        UnicodeWidthChar::width(ch).unwrap_or(0)
     }
 }
 
-type Position = SelectableTextPosition;
+fn styled_wrap_chars(line: &SemanticAnsiLine) -> Vec<StyledWrapChar> {
+    let mut chars = Vec::new();
+    let mut column = 0_usize;
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            let width = wrap_char_width_at(ch, column);
+            chars.push(StyledWrapChar {
+                ch,
+                style: span.style,
+                width,
+            });
+            column = column.saturating_add(width);
+        }
+    }
+    chars
+}
 
-impl MarkdownPreviewText {
-    fn fragments(&self, base: usize) -> impl Iterator<Item = (Position, &Run)> {
-        self.layout.iter().enumerate().flat_map(move |(i, row)| {
-            let mut column = 0;
-            row.iter().map(move |r| {
-                let pos = Position {
-                    row: base + i,
-                    column,
-                };
-                column += r.width();
-                (pos, r)
-            })
+fn semantic_line_from_styled_wrap_chars(chars: Vec<StyledWrapChar>) -> SemanticAnsiLine {
+    let mut spans: Vec<SemanticSpan> = Vec::new();
+    for unit in chars {
+        if unit.ch == '\t' {
+            if let Some(last) = spans.last_mut()
+                && last.style == unit.style
+            {
+                for _ in 0..unit.width {
+                    last.content.push(' ');
+                }
+            } else {
+                spans.push(SemanticSpan::styled(" ".repeat(unit.width), unit.style));
+            }
+            continue;
+        }
+        if let Some(last) = spans.last_mut()
+            && last.style == unit.style
+        {
+            last.content.push(unit.ch);
+            continue;
+        }
+        spans.push(SemanticSpan::styled(unit.ch.to_string(), unit.style));
+    }
+    SemanticAnsiLine::from_spans(spans)
+}
+
+pub(super) fn soft_wrap_semantic_line(
+    line: &SemanticAnsiLine,
+    max_width: usize,
+) -> Vec<SemanticAnsiLine> {
+    if max_width == 0 {
+        return vec![SemanticAnsiLine::default()];
+    }
+    let chars = styled_wrap_chars(line);
+    if chars.is_empty() {
+        return vec![SemanticAnsiLine::default()];
+    }
+    let indent_len = chars
+        .iter()
+        .take_while(|unit| unit.ch == ' ' || unit.ch == '\t')
+        .count();
+    let indent_width = chars
+        .iter()
+        .take(indent_len)
+        .map(|unit| unit.width)
+        .sum::<usize>();
+    let continuation_prefix = if indent_len > 0 && indent_width < max_width {
+        chars[..indent_len].to_vec()
+    } else {
+        Vec::new()
+    };
+    let continuation_prefix_width = continuation_prefix
+        .iter()
+        .map(|unit| unit.width)
+        .sum::<usize>();
+    let mut rows = Vec::new();
+    let mut position = 0_usize;
+    let mut first_row = true;
+    while position < chars.len() {
+        let prefix = if first_row {
+            Vec::new()
+        } else {
+            continuation_prefix.clone()
+        };
+        let prefix_width = if first_row {
+            0
+        } else {
+            continuation_prefix_width
+        };
+        let mut row_width = prefix_width;
+        let row_start = position;
+        let mut cursor = position;
+        let mut last_break = None;
+        while cursor < chars.len() {
+            let char_width = chars[cursor].width;
+            if row_width.saturating_add(char_width) > max_width {
+                if cursor == row_start {
+                    cursor = cursor.saturating_add(1);
+                }
+                break;
+            }
+            row_width = row_width.saturating_add(char_width);
+            cursor += 1;
+            if chars[cursor.saturating_sub(1)].ch.is_whitespace() {
+                last_break = Some(cursor);
+            }
+            if row_width == max_width {
+                break;
+            }
+        }
+        if cursor <= row_start {
+            cursor = row_start.saturating_add(1).min(chars.len());
+        }
+        let mut row_end = cursor;
+        let mut next_position = cursor;
+        if cursor < chars.len()
+            && let Some(break_after) = last_break.filter(|break_after| *break_after > row_start)
+        {
+            row_end = break_after;
+            while row_end > row_start && chars[row_end - 1].ch.is_whitespace() {
+                row_end -= 1;
+            }
+            next_position = break_after;
+            while next_position < chars.len() && chars[next_position].ch.is_whitespace() {
+                next_position += 1;
+            }
+        }
+        if row_end <= row_start {
+            row_end = cursor;
+            next_position = cursor;
+        }
+        let mut row_chars = prefix;
+        row_chars.extend_from_slice(&chars[row_start..row_end]);
+        rows.push(semantic_line_from_styled_wrap_chars(row_chars));
+        position = next_position;
+        first_row = false;
+    }
+    rows
+}
+
+fn layout_fragments(
+    layout: &[Vec<Run>],
+    base: usize,
+) -> impl Iterator<Item = (MarkdownPosition, &Run)> {
+    layout.iter().enumerate().flat_map(move |(i, row)| {
+        let mut column = 0;
+        row.iter().map(move |r| {
+            let pos = MarkdownPosition {
+                row: base + i,
+                column,
+            };
+            column += r.width();
+            (pos, r)
         })
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SemanticLayoutRef<'a> {
+    layout: &'a [Vec<Run>],
+    source_lines: &'a [String],
+    line_source_spans: &'a [Option<MarkdownSourceLineSpan>],
+    recovered_unclosed_starts: &'a [usize],
+}
+
+impl<'a> SemanticLayoutRef<'a> {
+    pub(super) fn new(
+        layout: &'a [Vec<Run>],
+        source_lines: &'a [String],
+        line_source_spans: &'a [Option<MarkdownSourceLineSpan>],
+        recovered_unclosed_starts: &'a [usize],
+    ) -> Self {
+        Self {
+            layout,
+            source_lines,
+            line_source_spans,
+            recovered_unclosed_starts,
+        }
     }
 
-    pub(in crate::tui) fn offset_at(&self, base: usize, pos: Position) -> Option<usize> {
+    pub(super) fn fragments(
+        &self,
+        base: usize,
+    ) -> impl Iterator<Item = (MarkdownPosition, &'a Run)> {
+        layout_fragments(self.layout, base)
+    }
+
+    pub(super) fn offset_at(&self, base: usize, pos: MarkdownPosition) -> Option<usize> {
         let mut column = 0;
         let mut last = None;
-        for run in self.layout.get(pos.row - base)? {
+        for run in self.layout.get(pos.row.checked_sub(base)?)? {
             let left = column;
             column += run.width();
             if let Some(r) = &run.source {
@@ -188,12 +307,13 @@ impl MarkdownPreviewText {
         }
         last
     }
-    pub(in crate::tui) fn position_of(&self, base: usize, offset: usize) -> Option<Position> {
+
+    pub(super) fn position_of(&self, base: usize, offset: usize) -> Option<MarkdownPosition> {
         for (mut pos, run) in self.fragments(base) {
             if let Some(r) = &run.source
                 && (r.start..=r.end).contains(&offset)
             {
-                let text = run.span.content.as_ref();
+                let text = run.span.content.as_str();
                 pos.column += markdown_width(text.get(..offset - r.start).unwrap_or(text));
                 // An anchor before a zero-width leading tab includes the gutter.
                 // At the first letter's column the tab would be skipped on copy.
@@ -206,7 +326,7 @@ impl MarkdownPreviewText {
         None
     }
 
-    pub(in crate::tui) fn link_at(&self, row: usize, column: usize) -> Option<String> {
+    pub(super) fn link_at(&self, row: usize, column: usize) -> Option<String> {
         let mut x = 0;
         for r in self.layout.get(row)? {
             x += r.width();
@@ -217,11 +337,11 @@ impl MarkdownPreviewText {
         None
     }
 
-    pub(in crate::tui) fn copy_fragment(
+    pub(super) fn copy_fragment(
         &self,
         base: usize,
-        start: Position,
-        end: Position,
+        start: MarkdownPosition,
+        end: MarkdownPosition,
         all: bool,
     ) -> String {
         let source = self.source_lines.join("\n");
@@ -230,7 +350,7 @@ impl MarkdownPreviewText {
         }
         let span = |row: usize| {
             self.line_source_spans
-                .get(row - base)
+                .get(row.checked_sub(base)?)
                 .copied()
                 .flatten()
                 .filter(|s| s.end < self.source_lines.len())
@@ -244,7 +364,7 @@ impl MarkdownPreviewText {
         let mut code = true;
         let mut inline = true;
         let mut links: Vec<(Range<usize>, &SharedLink)> = Vec::new();
-        let mut incomplete = std::collections::HashSet::new();
+        let mut incomplete = HashSet::new();
         let mut before = None;
         let mut after = None;
         for (mut pos, run) in self.fragments(base) {
@@ -265,7 +385,7 @@ impl MarkdownPreviewText {
             let Some(range) = &run.source else { continue };
             // Independently wrapped table columns can interleave pieces of one label.
             if let Some(link) = &run.link {
-                let limit = Position {
+                let limit = MarkdownPosition {
                     column: pos.column + run.width(),
                     ..pos
                 };
@@ -276,7 +396,7 @@ impl MarkdownPreviewText {
             if after.is_some() {
                 continue;
             }
-            let text = run.span.content.as_ref();
+            let text = run.span.content.as_str();
             // Blank code lines and empty table cells delimit a complete selection
             // even though they contribute no visible grapheme.
             let blank = text.is_empty().then_some((0, ""));
@@ -382,7 +502,7 @@ impl MarkdownPreviewText {
         let partial = |range: Range<usize>| {
             let mut copied = String::new();
             let mut cursor = range.start;
-            let mut emitted = std::collections::HashSet::new();
+            let mut emitted = HashSet::new();
             for (part, link) in &links {
                 if range.contains(&part.start)
                     && part.end <= range.end
@@ -435,7 +555,7 @@ impl MarkdownPreviewText {
         } else {
             copied = partial(0..plain.len());
         }
-        let mut included = std::collections::HashSet::new();
+        let mut included = HashSet::new();
         for (_, link) in links {
             if complete(link)
                 && let Some(def) = &link.definition
@@ -451,71 +571,30 @@ impl MarkdownPreviewText {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(in crate::tui) struct DocumentLink {
-    pub row: usize,
-    pub columns: Range<usize>,
-    pub link: SharedLink,
-    pub anchor_row: Option<usize>,
-}
-pub(in crate::tui) fn document_links(
-    documents: &[(usize, MarkdownPreviewText)],
+pub(super) fn collect_document_links<'a, T>(
+    documents: &'a [(usize, T)],
+    layout_of: impl Fn(&'a T) -> &'a [Vec<Run>],
+    heading_rows_of: impl Fn(&'a T, usize) -> HashMap<String, usize>,
 ) -> Vec<DocumentLink> {
-    documents
-        .iter()
-        .flat_map(|(base, doc)| {
-            let mut headings = None;
-            doc.fragments(*base).filter_map(move |(pos, r)| {
-                let link = r.link.as_ref()?;
-                let anchor_row = link.destination.strip_prefix('#').and_then(|name| {
-                    let rows = headings.get_or_insert_with(|| doc.heading_rows(*base));
-                    let name = percent_encoding::percent_decode_str(name)
-                        .decode_utf8()
-                        .ok()?;
-                    rows.get(name.as_ref()).copied()
-                });
-                Some(DocumentLink {
-                    anchor_row,
-                    row: pos.row,
-                    columns: pos.column..pos.column + r.width(),
-                    link: link.clone(),
-                })
-            })
-        })
-        .collect()
-}
-#[derive(Debug, Clone)]
-pub(in crate::tui) struct TaskLinkHit {
-    pub area: Rect,
-    pub task: (Uuid, String),
-    pub tab: u64,
-    pub link: SharedLink,
-    pub anchor_row: Option<usize>,
-}
-impl DocumentLink {
-    pub(in crate::tui) fn hit(
-        &self,
-        area: Rect,
-        scroll: usize,
-        tab: u64,
-        task: Uuid,
-        step: &str,
-    ) -> Option<TaskLinkHit> {
-        let y = self.row.checked_sub(scroll)?;
-        if y >= area.height as usize || self.columns.end > area.width as usize {
-            return None;
+    let mut links = Vec::new();
+    for (base, doc) in documents {
+        let mut headings = None;
+        for (pos, r) in layout_fragments(layout_of(doc), *base) {
+            let Some(link) = r.link.as_ref() else {
+                continue;
+            };
+            let anchor_row = link.destination.strip_prefix('#').and_then(|name| {
+                let rows = headings.get_or_insert_with(|| heading_rows_of(doc, *base));
+                let name = percent_decode_str(name).decode_utf8().ok()?;
+                rows.get(name.as_ref()).copied()
+            });
+            links.push(DocumentLink {
+                anchor_row,
+                row: pos.row,
+                columns: pos.column..pos.column + r.width(),
+                link: link.clone(),
+            });
         }
-        Some(TaskLinkHit {
-            area: Rect::new(
-                area.x + self.columns.start as u16,
-                area.y + y as u16,
-                self.columns.len() as u16,
-                1,
-            ),
-            task: (task, step.into()),
-            tab,
-            link: self.link.clone(),
-            anchor_row: self.anchor_row,
-        })
     }
+    links
 }

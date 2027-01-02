@@ -1,10 +1,31 @@
 use std::fmt::Write as _;
 
-use ratatui::style::Color;
-use ratatui::text::Text;
+use camino::Utf8Path;
+use pulldown_cmark::Alignment;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
 
-use super::mermaid::{COMPLEX_FLOWCHART_STATEMENT_THRESHOLD, mermaid_render_options};
-use super::*;
+use super::ansi as semantic_ansi;
+use super::layout::soft_wrap_semantic_line;
+use super::mermaid::{
+    self as semantic_mermaid, COMPLEX_FLOWCHART_STATEMENT_THRESHOLD, mermaid_render_options,
+};
+use super::model::{
+    MarkdownPosition, MarkdownSourceLineSpan, Run, SemanticAnsiLine, SemanticColor,
+    SemanticMarkdownPalette, SemanticModifiers, SemanticSpan, SemanticStyle, TableState,
+};
+use super::renderer::MarkdownRenderer;
+use super::{
+    MarkdownPreviewOptions, MarkdownPreviewText, SharedLink, ansi_sgr_lines,
+    assistant_markdown_text, assistant_preview, document_links, is_markdown_path,
+    markdown_preview_text, markdown_preview_text_with_source_map, render_mermaid_lines,
+    subtask_preview,
+};
+use crate::tui::config::ThemePalette;
+use crate::tui::selectable_text::{
+    SelectableTextBody, SelectableTextPosition, SelectableTextRange,
+};
+use crate::tui::shared::soft_wrap_line;
 
 #[test]
 fn markdown_path_detection_is_extension_based() {
@@ -919,6 +940,12 @@ fn markdown_wrapped_urls_and_stacked_headers() {
             table.layout[0][0]
                 .span
                 .style
+                .modifiers
+                .contains(SemanticModifiers::ITALIC | SemanticModifiers::UNDERLINED)
+        );
+        assert!(
+            table.text.lines[0].spans[0]
+                .style
                 .add_modifier
                 .contains(Modifier::ITALIC | Modifier::UNDERLINED)
         );
@@ -1266,4 +1293,490 @@ fn markdown_nested_fence_container_copy() {
             "{source}"
         );
     }
+}
+
+#[test]
+fn semantic_ansi_sgr_lines_parses_truecolor_resets_osc_and_trailing_newlines() {
+    let base = SemanticStyle::default()
+        .fg(SemanticColor::Gray)
+        .bg(SemanticColor::Black);
+    let source = concat!(
+        "\x1b]0;ignored title\x07",
+        "plain ",
+        "\x1b[38;2;10;20;30;48;2;40;50;60mrgb",
+        "\x1b[39m fg-reset",
+        "\x1b[49m bg-reset",
+        "\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\",
+        "\x1b[0m\n",
+        "\x1b[38;2;1;2;3mnext\x1b[m end\n"
+    );
+
+    let lines = semantic_ansi::ansi_sgr_lines(source, base);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        lines[0].spans,
+        vec![
+            SemanticSpan::styled("plain ", base),
+            SemanticSpan::styled(
+                "rgb",
+                SemanticStyle::default()
+                    .fg(SemanticColor::Rgb(10, 20, 30))
+                    .bg(SemanticColor::Rgb(40, 50, 60)),
+            ),
+            SemanticSpan::styled(
+                " fg-reset",
+                SemanticStyle::default()
+                    .fg(SemanticColor::Gray)
+                    .bg(SemanticColor::Rgb(40, 50, 60)),
+            ),
+            SemanticSpan::styled(" bg-reset", base),
+            SemanticSpan::styled("link", base),
+        ]
+    );
+    assert_eq!(
+        lines[1].spans,
+        vec![
+            SemanticSpan::styled(
+                "next",
+                SemanticStyle::default()
+                    .fg(SemanticColor::Rgb(1, 2, 3))
+                    .bg(SemanticColor::Black),
+            ),
+            SemanticSpan::styled(" end", base),
+        ]
+    );
+
+    // Without trailing newline, final empty or non-empty line is preserved.
+    let no_trailing = semantic_ansi::ansi_sgr_lines("a\nb", base);
+    assert_eq!(no_trailing.len(), 2);
+    assert_eq!(no_trailing[1].spans, vec![SemanticSpan::styled("b", base)]);
+
+    let empty = semantic_ansi::ansi_sgr_lines("", base);
+    assert_eq!(empty, vec![SemanticAnsiLine::default()]);
+
+    // TUI adapter matches semantic parser converted via `Line::from`.
+    let ratatui_lines = ansi_sgr_lines(source, Style::from(base));
+    let expected_lines = lines.into_iter().map(Line::from).collect::<Vec<_>>();
+    assert_eq!(ratatui_lines, expected_lines);
+}
+
+#[test]
+fn semantic_mermaid_render_lines_produces_unicode_and_ascii_lines() {
+    let base = SemanticStyle::default().fg(SemanticColor::White);
+    let source = "graph LR\n  A[Build] --> B[Test]\n";
+
+    let unicode =
+        semantic_mermaid::render_mermaid_lines(source, base, MarkdownPreviewOptions::default())
+            .expect("unicode mermaid should render");
+    let unicode_plain = unicode
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_str())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(unicode_plain.contains("Build"));
+    assert!(unicode_plain.contains("Test"));
+    assert!(unicode_plain.contains('┌'));
+
+    let ascii = semantic_mermaid::render_mermaid_lines(
+        source,
+        base,
+        MarkdownPreviewOptions {
+            ascii: true,
+            ..Default::default()
+        },
+    )
+    .expect("ascii mermaid should render");
+    let ascii_plain = ascii
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_str())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(ascii_plain.contains("Build"));
+    assert!(ascii_plain.contains('+'));
+    assert!(ascii_plain.is_ascii());
+
+    // TUI wrapper matches semantic producer converted via `Line::from`.
+    let palette = ThemePalette::default();
+    let expected = semantic_mermaid::render_mermaid_lines(
+        source,
+        palette.text_style().into(),
+        MarkdownPreviewOptions::default(),
+    )
+    .unwrap()
+    .into_iter()
+    .map(Line::from)
+    .collect::<Vec<_>>();
+    let adapted = render_mermaid_lines(source, palette, MarkdownPreviewOptions::default()).unwrap();
+    assert_eq!(adapted, expected);
+}
+
+#[test]
+fn semantic_table_state_renders_wide_narrow_stacked_and_forecast_modes() {
+    let palette = SemanticMarkdownPalette {
+        text: SemanticColor::White,
+        muted: SemanticColor::Gray,
+        accent: SemanticColor::Cyan,
+        renamed: SemanticColor::Magenta,
+        warning: SemanticColor::Yellow,
+        error: SemanticColor::Red,
+        success: SemanticColor::Green,
+        link: SemanticColor::LightBlue,
+    };
+
+    let mut table = TableState::new(
+        vec![Alignment::Left, Alignment::Right],
+        Some(MarkdownSourceLineSpan { start: 3, end: 5 }),
+    );
+    table.start_row();
+    table.start_cell();
+    table.append(Run::decoration("Metric", palette.text_style()));
+    table.finish_cell(0..6);
+    table.start_cell();
+    table.append(Run::decoration("Score", palette.text_style()));
+    table.finish_cell(9..14);
+
+    table.start_row();
+    table.start_cell();
+    let mut cell = Run::decoration("Speed", palette.text_style());
+    cell.source = Some(20..25);
+    table.append(cell);
+    table.finish_cell(20..25);
+    table.start_cell();
+    table.finish_cell(28..28);
+
+    let row_text = |runs: &[Run]| -> String {
+        runs.iter()
+            .map(|r| r.span.content.as_str())
+            .collect::<String>()
+    };
+
+    let wide = table.render_lines(palette, 40, false, false);
+    assert_eq!(wide.len(), 3);
+    assert_eq!(row_text(&wide[0].1), "Metric │ Score");
+    assert_eq!(wide[0].1[0].span.style.fg, Some(SemanticColor::Cyan));
+    assert!(
+        wide[0].1[0]
+            .span
+            .style
+            .modifiers
+            .contains(SemanticModifiers::BOLD)
+    );
+    assert!(row_text(&wide[1].1).chars().all(|ch| ch == '─'));
+    assert_eq!(row_text(&wide[2].1), "Speed  │      ");
+    assert!(wide[2].1.iter().any(|r| r.source == Some(28..28)));
+
+    let stacked = table.render_lines(palette, 8, false, false);
+    let stacked_lines = stacked
+        .iter()
+        .map(|(_, runs)| row_text(runs))
+        .collect::<Vec<_>>();
+    assert!(
+        stacked_lines.iter().any(|line| line.starts_with("Metric:")),
+        "{stacked_lines:?}"
+    );
+    assert!(
+        stacked_lines.iter().any(|line| line.starts_with("Score:")),
+        "{stacked_lines:?}"
+    );
+    assert_eq!(stacked[0].1[0].source, None);
+
+    let forecast = table.render_lines(palette, 40, true, true);
+    assert_eq!(forecast.len(), 2);
+    assert_eq!(row_text(&forecast[0].1), "Metric  Score");
+    assert_eq!(forecast[0].1[0].span.style.fg, Some(SemanticColor::White));
+    assert!(
+        forecast[0].1[0]
+            .span
+            .style
+            .modifiers
+            .contains(SemanticModifiers::BOLD)
+    );
+    assert_eq!(row_text(&forecast[1].1), "Speed        ");
+}
+
+#[test]
+fn semantic_renderer_produces_document_and_layout_ref_without_io() {
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let palette = SemanticMarkdownPalette::from(ThemePalette::default());
+
+    let source = "# Title\n\nSee [docs](src/lib.rs#L10) and `cmd`.\n\n```rust\nlet x = 1;\n```\n\n```markdown\n```rust\nfn open() {}\n```\n";
+    let plain_doc =
+        MarkdownRenderer::new(palette, MarkdownPreviewOptions::default()).render_semantic(source);
+
+    assert!(!plain_doc.lines.is_empty());
+    assert_eq!(plain_doc.lines.len(), plain_doc.layout.len());
+    assert_eq!(plain_doc.lines.len(), plain_doc.line_source_spans.len());
+    assert!(!plain_doc.recovered_unclosed_starts.is_empty());
+
+    let code_row = plain_doc
+        .lines
+        .iter()
+        .position(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.content.contains("let x = 1;"))
+        })
+        .expect("plain code row exists");
+    let code_span = plain_doc.lines[code_row]
+        .spans
+        .iter()
+        .find(|span| span.content.contains("let x = 1;"))
+        .unwrap();
+    assert_eq!(code_span.style, palette.text_style());
+
+    let layout = plain_doc.layout_ref();
+    let link_row = plain_doc
+        .lines
+        .iter()
+        .position(|line| line.spans.iter().any(|span| span.content == "docs"))
+        .expect("link row exists");
+    assert_eq!(
+        layout.link_at(link_row, 4).as_deref(),
+        Some("src/lib.rs#L10")
+    );
+    let offset = layout
+        .offset_at(
+            0,
+            MarkdownPosition {
+                row: link_row,
+                column: 4,
+            },
+        )
+        .expect("offset at link");
+    let mapped = layout.position_of(0, offset).expect("position_of offset");
+    assert_eq!(mapped.row, link_row);
+    assert_eq!(
+        layout.copy_fragment(
+            0,
+            MarkdownPosition {
+                row: link_row,
+                column: 4,
+            },
+            MarkdownPosition {
+                row: link_row,
+                column: 8,
+            },
+            false,
+        ),
+        "[docs](src/lib.rs#L10)"
+    );
+    let open_row = plain_doc
+        .lines
+        .iter()
+        .position(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.content.contains("fn open() {}"))
+        })
+        .expect("recovered fence row exists");
+    assert_eq!(
+        layout.copy_fragment(
+            0,
+            MarkdownPosition {
+                row: open_row - 1,
+                column: 0,
+            },
+            MarkdownPosition {
+                row: open_row + 1,
+                column: 100,
+            },
+            false,
+        ),
+        "```rust\nfn open() {}\n```"
+    );
+
+    // Custom injected semantic highlighter populates custom styles without ratatui.
+    let custom_style = SemanticStyle::default()
+        .fg(SemanticColor::Rgb(12, 34, 56))
+        .add_modifier(SemanticModifiers::ITALIC);
+    let custom_highlighter =
+        |_lang: Option<&str>, lines: &[String], _palette: SemanticMarkdownPalette| {
+            lines
+                .iter()
+                .map(|line| vec![SemanticSpan::styled(line.clone(), custom_style)])
+                .collect()
+        };
+    let custom_doc = MarkdownRenderer::new(palette, MarkdownPreviewOptions::default())
+        .with_code_highlighter(&custom_highlighter)
+        .render_semantic("```rust\nlet y = 2;\n```");
+    let styled_code_span = custom_doc
+        .lines
+        .iter()
+        .flat_map(|line| &line.spans)
+        .find(|span| span.content == "let y = 2;")
+        .expect("highlighted span");
+    assert_eq!(styled_code_span.style, custom_style);
+
+    // `color: false` strips fg/bg from runs and mapped lines while reversing inline code.
+    let mono_doc = MarkdownRenderer::new(
+        palette,
+        MarkdownPreviewOptions {
+            color: false,
+            ascii: true,
+            max_width: Some(20),
+        },
+    )
+    .render_semantic("`cmd`\n\n---\n\n```mermaid\ninvalid\n```");
+    assert!(
+        mono_doc
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .all(|span| span.style.fg.is_none() && span.style.bg.is_none())
+    );
+    assert!(
+        mono_doc
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .any(|span| {
+                span.content == "cmd" && span.style.modifiers.contains(SemanticModifiers::REVERSED)
+            })
+    );
+}
+
+#[test]
+fn semantic_ratatui_conversions_are_lossless() {
+    let colors = [
+        SemanticColor::Reset,
+        SemanticColor::Black,
+        SemanticColor::Red,
+        SemanticColor::Green,
+        SemanticColor::Yellow,
+        SemanticColor::Blue,
+        SemanticColor::Magenta,
+        SemanticColor::Cyan,
+        SemanticColor::Gray,
+        SemanticColor::DarkGray,
+        SemanticColor::LightRed,
+        SemanticColor::LightGreen,
+        SemanticColor::LightYellow,
+        SemanticColor::LightBlue,
+        SemanticColor::LightMagenta,
+        SemanticColor::LightCyan,
+        SemanticColor::White,
+        SemanticColor::Rgb(12, 34, 56),
+        SemanticColor::Indexed(196),
+    ];
+    for color in colors {
+        let rt = Color::from(color);
+        assert_eq!(SemanticColor::from(rt), color);
+    }
+
+    let modifiers = [
+        SemanticModifiers::EMPTY,
+        SemanticModifiers::BOLD,
+        SemanticModifiers::DIM,
+        SemanticModifiers::ITALIC,
+        SemanticModifiers::UNDERLINED,
+        SemanticModifiers::SLOW_BLINK,
+        SemanticModifiers::RAPID_BLINK,
+        SemanticModifiers::REVERSED,
+        SemanticModifiers::HIDDEN,
+        SemanticModifiers::CROSSED_OUT,
+        SemanticModifiers::BOLD | SemanticModifiers::ITALIC | SemanticModifiers::UNDERLINED,
+        SemanticModifiers::from_bits_truncate(u16::MAX),
+    ];
+    for modifier in modifiers {
+        let rt = Modifier::from(modifier);
+        let round_tripped = SemanticModifiers::from(rt);
+        assert_eq!(round_tripped, modifier);
+        assert_eq!(round_tripped.bits(), modifier.bits());
+    }
+
+    let style = SemanticStyle::default()
+        .fg(SemanticColor::Rgb(100, 150, 200))
+        .bg(SemanticColor::Indexed(42))
+        .add_modifier(SemanticModifiers::BOLD | SemanticModifiers::CROSSED_OUT);
+    let rt_style = Style::from(style);
+    assert_eq!(SemanticStyle::from(rt_style), style);
+
+    let span = SemanticSpan::styled("hello 界", style);
+    let rt_span = Span::from(span.clone());
+    assert_eq!(span.width(), rt_span.width());
+    assert_eq!(SemanticSpan::from(rt_span), span);
+
+    let line = SemanticAnsiLine::from_spans(vec![
+        SemanticSpan::raw("lead "),
+        SemanticSpan::styled("tail", style),
+    ]);
+    let rt_line = Line::from(line.clone());
+    assert_eq!(line.width(), rt_line.width());
+    assert_eq!(rt_line.spans.len(), 2);
+    assert_eq!(SemanticSpan::from(rt_line.spans[1].clone()), line.spans[1]);
+}
+
+#[test]
+fn soft_wrap_semantic_line_matches_shared_soft_wrap_line_and_wraps_mermaid_errors() {
+    let style_a = SemanticStyle::default().fg(SemanticColor::Cyan);
+    let style_b = SemanticStyle::default()
+        .fg(SemanticColor::Yellow)
+        .add_modifier(SemanticModifiers::BOLD);
+    let cases = vec![
+        SemanticAnsiLine::default(),
+        SemanticAnsiLine::raw(""),
+        SemanticAnsiLine::raw("hello world from semantic wrapper"),
+        SemanticAnsiLine::raw("    indented paragraph that wraps across multiple rows"),
+        SemanticAnsiLine::raw("\tindented with tab and several words"),
+        SemanticAnsiLine::raw("界界界界界 abcdefghijkl"),
+        SemanticAnsiLine::from_spans(vec![
+            SemanticSpan::styled("#define ", style_a),
+            SemanticSpan::styled("DCC_MAX_KEY_LENGTH", style_b),
+            SemanticSpan::styled("\t27", style_a),
+        ]),
+        SemanticAnsiLine::from_spans(vec![
+            SemanticSpan::styled("  ", style_a),
+            SemanticSpan::styled("alpha ", style_a),
+            SemanticSpan::styled("beta ", style_b),
+            SemanticSpan::styled("gamma delta", style_a),
+        ]),
+    ];
+
+    for line in &cases {
+        let rt_line = Line::from(line.clone());
+        for width in [0usize, 1, 5, 8, 12, 20, 40] {
+            let semantic_wrapped = soft_wrap_semantic_line(line, width)
+                .into_iter()
+                .map(Line::from)
+                .collect::<Vec<_>>();
+            let shared_wrapped = soft_wrap_line(&rt_line, width as u16);
+            assert_eq!(
+                semantic_wrapped, shared_wrapped,
+                "mismatch for line={line:?} width={width}"
+            );
+        }
+    }
+
+    let palette = SemanticMarkdownPalette::from(ThemePalette::default());
+    let error_doc = MarkdownRenderer::new(
+        palette,
+        MarkdownPreviewOptions {
+            max_width: Some(12),
+            ascii: true,
+            color: true,
+        },
+    )
+    .render_semantic("```mermaid\nnot-a-diagram\n```");
+    assert!(
+        error_doc.lines.iter().all(|line| line.width() <= 12),
+        "all wrapped banner and fallback lines must fit max_width: {:?}",
+        error_doc.lines
+    );
+    assert!(error_doc.lines.iter().any(|line| {
+        line.spans.iter().any(|span| {
+            span.content.contains("Mermaid")
+                && span.style.fg == Some(palette.error)
+                && span.style.modifiers.contains(SemanticModifiers::BOLD)
+        })
+    }));
 }

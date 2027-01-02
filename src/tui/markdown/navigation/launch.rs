@@ -1,5 +1,17 @@
-use super::*;
-use resolve::Target;
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
+#[cfg(not(test))]
+use std::fs;
+use std::io::Read;
+
+use anyhow::{Result, anyhow, bail, ensure};
+use camino::{Utf8Path, Utf8PathBuf};
+use url::Url;
+
+use super::resolve::Target;
+use crate::tui::tasks::launch_file_manager;
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
+use crate::tui::tasks::linux_open_command;
 
 #[cfg(windows)]
 fn launch(url: &str) -> Result<()> {
@@ -58,7 +70,7 @@ pub(super) fn system(request: &Request) -> Result<()> {
         #[cfg(all(unix, not(target_os = "macos"), not(test)))]
         Request::Registered(path) => {
             use std::process::Stdio;
-            let status = tasks::linux_open_command(path)?
+            let status = linux_open_command(path)?
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -68,7 +80,7 @@ pub(super) fn system(request: &Request) -> Result<()> {
         }
         #[cfg(any(windows, target_os = "macos", test))]
         Request::Registered(path) => launch(path.as_str()),
-        Request::Directory(dir) | Request::Reveal(dir) => tasks::launch_file_manager(dir),
+        Request::Directory(dir) | Request::Reveal(dir) => launch_file_manager(dir),
     }
 }
 
@@ -119,25 +131,19 @@ pub(super) fn execute(
 pub(super) fn background(
     request: Request,
     target: Option<Target>,
-    tx: Option<mpsc::UnboundedSender<TuiMessage>>,
     open: impl Fn(&Request) -> Result<()> + Send + 'static,
+    on_result: impl FnOnce(Result<Option<String>>) + Send + 'static,
 ) -> Result<()> {
     std::thread::Builder::new()
         .name("forgra-link".into())
         .spawn(move || {
-            let message = match execute(request, target, open) {
-                Err(e) => TuiMessage::LinkError(format!("Cannot open link: {e:#}")),
-                Ok(Some(status)) => TuiMessage::LinkStatus(status),
-                Ok(None) => return,
-            };
-            if let Some(tx) = tx {
-                let _ = tx.send(message);
-            }
+            on_result(execute(request, target, open));
         })?;
     Ok(())
 }
 
-pub(super) enum Action {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) enum Action {
     External(Request),
     Preview,
     Source(usize),
@@ -243,16 +249,17 @@ fn unsafe_file(path: &Utf8Path) -> bool {
 }
 
 pub(super) fn unsafe_format(path: &Utf8Path) -> Result<bool> {
-    use std::io::Read;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if path.metadata()?.permissions().mode() & 0o111 != 0 {
+        if fs::metadata(path)?.permissions().mode() & 0o111 != 0 {
             return Ok(true);
         }
     }
     let mut header = [0; 32];
-    let n = std::fs::File::open(path)?.read(&mut header)?;
+    #[cfg(test)]
+    crate::tui::guarded_fs::check();
+    let n = fs::File::open(path)?.read(&mut header)?;
     let bytes = &header[..n];
     Ok([
         b"MZ".as_slice(),
@@ -301,8 +308,7 @@ pub(super) fn select(target: &Target, line: Option<usize>, fragment: &str) -> Re
         if !html {
             return Ok(Action::External(Request::Registered(path.clone())));
         }
-        let mut url =
-            url::Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Invalid HTML path"))?;
+        let mut url = Url::from_file_path(path).map_err(|_| anyhow!("Invalid HTML path"))?;
         if !fragment.is_empty() {
             url.set_fragment(Some(&fragment.replace('%', "%25")));
         }

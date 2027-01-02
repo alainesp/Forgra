@@ -1,7 +1,95 @@
-use super::*;
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
+#[cfg(not(test))]
+use std::fs;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+use uuid::Uuid;
+
+use crate::artifacts::{ArtifactStore, TaskStatus};
 use crate::git::{GitRepo, task_target_relative_path};
-use crate::tui::{ask_chat::AskKey, chat_tree};
-use anyhow::Context;
+use crate::path_containment::ContainmentRoots;
+use crate::tui::ask_chat::AskKey;
+use crate::tui::chat_tree;
+use crate::tui::image_history;
+use crate::tui::markdown::is_markdown_path;
+use crate::tui::tasks::canonical_file_manager_dir;
+
+pub(super) fn decode(raw: &str) -> Result<String> {
+    for (index, _) in raw.match_indices('%') {
+        ensure!(
+            raw.as_bytes()
+                .get(index + 1..index + 3)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)),
+            "Invalid percent escape"
+        );
+    }
+    let text = percent_encoding::percent_decode_str(raw).decode_utf8()?;
+    ensure!(!text.contains(char::is_control), "Invalid link character");
+    Ok(text.into_owned())
+}
+
+pub(in crate::tui) fn is_rooted_windows_drive_path(raw: &str) -> bool {
+    cfg!(windows)
+        && matches!(
+            raw.as_bytes(),
+            [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()
+        )
+}
+
+pub(super) fn decoded_local_path(raw: &str) -> Result<String> {
+    let rooted_drive = is_rooted_windows_drive_path(raw);
+    let file = raw
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:"));
+    let raw = if file {
+        ensure!(
+            raw[5..].starts_with("///") && !raw.contains('?'),
+            "Expected local file URL"
+        );
+        &raw[7..]
+    } else {
+        raw
+    };
+    let mut decoded = decode(raw)?.replace('\\', "/");
+    ensure!(!decoded.starts_with("//"), "Remote path");
+    if (file || rooted_drive) && decoded.as_bytes().get(2) == Some(&b':') {
+        decoded.remove(0);
+    }
+    let drive = decoded.as_bytes().get(1) == Some(&b':');
+    ensure!(
+        !decoded.starts_with('/') || cfg!(unix),
+        "Ambiguous rooted path"
+    );
+    if drive {
+        ensure!(
+            decoded.as_bytes()[0].is_ascii_alphabetic() && decoded[2..].starts_with('/'),
+            "Invalid drive path"
+        );
+    }
+    ensure!(
+        !(file || drive) || Utf8Path::new(&decoded).is_absolute(),
+        "Invalid local path"
+    );
+    Ok(decoded)
+}
+
+fn path_try_exists(path: &Utf8Path) -> std::io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn path_is_dir(path: &Utf8Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+fn path_is_file(path: &Utf8Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Owner {
@@ -54,7 +142,7 @@ impl Scope {
             .map_or(step, |e| e.step_id.clone());
         let record = meta
             .step(&step)
-            .ok_or_else(|| anyhow::anyhow!("Unknown task step"))?;
+            .ok_or_else(|| anyhow!("Unknown task step"))?;
         let tree = if let Some(tree) = record.worktree.as_ref() {
             Some(tree)
         } else {
@@ -72,8 +160,8 @@ impl Scope {
         );
         ensure!(completed || tree.is_some(), "Task worktree unavailable");
         let repo = GitRepo::require(&meta.target)?;
-        let checkout = tasks::canonical_file_manager_dir(&repo.root)?;
-        let base = tasks::canonical_file_manager_dir(&self.checkout)?;
+        let checkout = canonical_file_manager_dir(&repo.root)?;
+        let base = canonical_file_manager_dir(&self.checkout)?;
         // A managed checkout shares task records with its owning workspace.
         // Only a verified lease may take us outside the current checkout.
         let in_checkout = checkout.starts_with(&base);
@@ -81,12 +169,12 @@ impl Scope {
             ordinary(checkout.strip_prefix(base)?)?;
         } else {
             ensure!(
-                checkout == tasks::canonical_file_manager_dir(&self.workspace)?,
+                checkout == canonical_file_manager_dir(&self.workspace)?,
                 "Task repository outside workspace"
             );
         }
         let relative = task_target_relative_path(&repo.root, &meta.target)?;
-        ordinary(tasks::canonical_file_manager_dir(&meta.target)?.strip_prefix(&checkout)?)?;
+        ordinary(canonical_file_manager_dir(&meta.target)?.strip_prefix(&checkout)?)?;
         ordinary(&relative)?;
         let mut lease = None;
         self.root = repo.root.clone();
@@ -97,9 +185,9 @@ impl Scope {
                         == Some(crate::artifacts::worktrees_root(&repo.root, id).as_path()),
                 "Invalid worktree record"
             );
-            if tree.try_exists()? {
+            if path_try_exists(tree)? {
                 ensure!(
-                    tasks::canonical_file_manager_dir(tree)?
+                    canonical_file_manager_dir(tree)?
                         == checkout.join(tree.strip_prefix(&repo.root)?),
                     "Redirected worktree"
                 );
@@ -122,7 +210,7 @@ impl Scope {
             "Task worktree unavailable"
         );
         let cwd = self.root.join(relative);
-        ensure!(cwd.is_dir(), "Missing task working directory");
+        ensure!(path_is_dir(&cwd), "Missing task working directory");
         self.owner = Owner::Task {
             id,
             step,
@@ -132,10 +220,11 @@ impl Scope {
         Ok((self, cwd))
     }
 
-    pub(super) fn current(&self) -> bool {
+    pub(in crate::tui) fn current(&self) -> bool {
         matches!(self.owner, Owner::Task { lease: None, .. })
     }
-    pub(super) fn leased(&self) -> bool {
+
+    pub(in crate::tui) fn leased(&self) -> bool {
         matches!(
             self.owner,
             Owner::Task { lease: Some(_), .. }
@@ -145,6 +234,7 @@ impl Scope {
                 }
         )
     }
+
     fn verify(&self) -> Result<()> {
         let mut fresh = self.clone();
         fresh.root = self.checkout.clone();
@@ -223,7 +313,7 @@ fn check_worktrees(root: &Utf8Path, path: &Utf8Path) -> Result<()> {
     // A linked Git worktree can live outside Forgra's own pool. Never
     // borrow another checkout's lease via the absolute-path exception.
     for dir in path.ancestors().skip(1).take_while(|dir| *dir != root) {
-        match dir.join(".git").symlink_metadata() {
+        match fs::symlink_metadata(dir.join(".git")) {
             Ok(meta) => ensure!(
                 meta.is_dir() && !crate::path_containment::redirected(&meta),
                 "Unauthorized worktree"
@@ -298,9 +388,9 @@ pub(in crate::tui) fn read_image(
             ensure!(
                 meta.id == id
                     && execution.sequence == sequence
-                    && !crate::artifacts::task_root(base, id)
-                        .join("interactive-owner.json")
-                        .try_exists()?
+                    && !path_try_exists(
+                        &crate::artifacts::task_root(base, id).join("interactive-owner.json"),
+                    )?
                     && meta
                         .step(&owner.step_id)
                         .is_some_and(|s| s.attempts == owner.attempt),
@@ -316,8 +406,10 @@ pub(in crate::tui) fn read_image(
     let _pin = if scope.leased() {
         let gitfile = scope.root.join(".git");
         direct(base, &gitfile)?;
-        ensure!(gitfile.is_file(), "Invalid worktree gitfile");
-        let pin = std::fs::File::open(gitfile)?;
+        ensure!(path_is_file(&gitfile), "Invalid worktree gitfile");
+        #[cfg(test)]
+        crate::tui::guarded_fs::check();
+        let pin = fs::File::open(gitfile)?;
         pin.try_lock_shared()
             .context("Worktree is being reassigned")?;
         scope.verify()?;
@@ -398,7 +490,7 @@ fn output(relative: &Utf8Path) -> Result<()> {
     let first = relative
         .iter()
         .next()
-        .ok_or_else(|| anyhow::anyhow!("Protected runtime root"))?
+        .ok_or_else(|| anyhow!("Protected runtime root"))?
         .to_ascii_lowercase();
     ensure!(
         !matches!(
@@ -454,12 +546,12 @@ fn normalize(root: &Utf8Path, candidate: &Utf8Path) -> Result<Utf8PathBuf> {
     let mut path = root.to_owned();
     for part in candidate.strip_prefix(root)?.components() {
         match part {
-            camino::Utf8Component::CurDir => {}
-            camino::Utf8Component::ParentDir => {
+            Utf8Component::CurDir => {}
+            Utf8Component::ParentDir => {
                 ensure!(path != root, "Link escapes root");
                 path.pop();
             }
-            camino::Utf8Component::Normal(name) => {
+            Utf8Component::Normal(name) => {
                 ensure!(
                     !name.ends_with(['.', ' '])
                         && !name.contains(':')
@@ -475,14 +567,14 @@ fn normalize(root: &Utf8Path, candidate: &Utf8Path) -> Result<Utf8PathBuf> {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Target {
-    pub(super) scope: Scope,
-    pub(super) requested: Utf8PathBuf,
-    pub(super) path: Utf8PathBuf,
-    pub(super) directory: bool,
-    pub(super) privileged: bool,
+pub(in crate::tui) struct Target {
+    pub(in crate::tui) scope: Scope,
+    pub(in crate::tui) requested: Utf8PathBuf,
+    pub(in crate::tui) path: Utf8PathBuf,
+    pub(in crate::tui) directory: bool,
+    pub(in crate::tui) privileged: bool,
     workspace_output: bool,
-    pub(super) relative: Utf8PathBuf,
+    pub(in crate::tui) relative: Utf8PathBuf,
 }
 
 impl Target {
@@ -506,25 +598,20 @@ impl Target {
         };
         policy(rel)?;
         let roots = ContainmentRoots::from_existing_dirs([(root.as_path(), "link root")])?;
-        let canonical_root = tasks::canonical_file_manager_dir(root)?;
+        let canonical_root = canonical_file_manager_dir(root)?;
         if workspace_output {
             // Even a chain of redirects ending at the expected path is not an output.
             let mut component = root.clone();
             for name in rel.iter() {
                 component.push(name);
-                let meta = component.symlink_metadata()?;
-                ensure!(!meta.is_symlink(), "Redirected workspace output");
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    ensure!(
-                        meta.file_attributes() & 0x400 == 0,
-                        "Redirected workspace output"
-                    );
-                }
+                let meta = fs::symlink_metadata(&component)?;
+                ensure!(
+                    !crate::path_containment::redirected(&meta),
+                    "Redirected workspace output"
+                );
             }
         }
-        let directory = requested.metadata()?.is_dir();
+        let directory = fs::metadata(&requested)?.is_dir();
         let path = if directory {
             roots.resolve_existing_dir(&requested, "linked directory")?
         } else {
@@ -547,7 +634,7 @@ impl Target {
         })
     }
 
-    pub(super) fn verify(&self) -> Result<()> {
+    pub(in crate::tui) fn verify(&self) -> Result<()> {
         let actual = Self::check(
             self.scope.clone(),
             self.requested.clone(),
@@ -565,7 +652,7 @@ impl Target {
         let canonical = self.scope.root.join(&self.relative);
         let parent = canonical
             .parent()
-            .ok_or_else(|| anyhow::anyhow!("No containing folder"))?;
+            .ok_or_else(|| anyhow!("No containing folder"))?;
         let folder = Self::check(
             self.scope.clone(),
             parent.to_owned(),
@@ -590,7 +677,7 @@ fn authorize_artifact(
     let runtime = workspace.join(".forgra");
     let report = document
         .filter(|p| p.starts_with(runtime.join("reports")) && is_markdown_path(p))
-        .ok_or_else(|| anyhow::anyhow!("Task files require a report"))?;
+        .ok_or_else(|| anyhow!("Task files require a report"))?;
     let checked = |p: &Utf8Path| -> Result<()> {
         let t = Target::check(scope.clone(), p.to_owned(), true, true)?;
         ensure!(!t.directory, "Expected file");
@@ -627,91 +714,98 @@ fn authorize_artifact(
     Ok(())
 }
 
-impl TuiApp {
-    pub(super) fn resolve_link(&self, hit: &Hit, path: &Utf8Path) -> Result<Target> {
-        let workspace = &self.state_dir;
-        let runtime = workspace.join(".forgra");
-        let mut scope = Scope {
-            workspace: workspace.clone(),
-            checkout: self.git_base_dir().to_owned(),
-            root: self.git_base_dir().to_owned(),
-            owner: Owner::Stable,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct ChatLinkOrigin<'a> {
+    pub(in crate::tui) session_id: Uuid,
+    pub(in crate::tui) cwd: &'a Utf8Path,
+    pub(in crate::tui) ask: Option<AskKey>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::tui) struct ResolveContext<'a> {
+    pub(in crate::tui) workspace: &'a Utf8Path,
+    pub(in crate::tui) checkout: &'a Utf8Path,
+    pub(in crate::tui) base_dir: &'a Utf8Path,
+    pub(in crate::tui) document: Option<&'a Utf8Path>,
+    pub(in crate::tui) link_scope: Option<&'a (Scope, Utf8PathBuf)>,
+    pub(in crate::tui) chat: Option<ChatLinkOrigin<'a>>,
+    pub(in crate::tui) task: Option<(Uuid, &'a str)>,
+}
+
+pub(in crate::tui) fn resolve_link(ctx: &ResolveContext<'_>, path: &Utf8Path) -> Result<Target> {
+    let workspace = ctx.workspace;
+    let runtime = workspace.join(".forgra");
+    let mut scope = Scope {
+        workspace: workspace.to_owned(),
+        checkout: ctx.checkout.to_owned(),
+        root: ctx.checkout.to_owned(),
+        owner: Owner::Stable,
+    };
+    let document = ctx.document;
+    let ask = ctx.chat.and_then(|chat| chat.ask);
+    let path = path
+        .strip_prefix(".")
+        .ok()
+        .filter(|p| !p.as_str().is_empty())
+        .unwrap_or(path);
+    let explicit = path.starts_with(".forgra");
+    let managed = path.starts_with(runtime.join("worktrees"));
+    let from_output = document
+        .is_some_and(|d| d.starts_with(&runtime) && !d.starts_with(runtime.join("worktrees")));
+    if explicit || (path.starts_with(&runtime) && !managed) || (from_output && path.is_relative()) {
+        scope.root = workspace.to_owned();
+        let candidate = if explicit {
+            workspace.join(path)
+        } else if path.is_absolute() {
+            path.to_owned()
+        } else {
+            let parent = document
+                .and_then(Utf8Path::parent)
+                .ok_or_else(|| anyhow!("Invalid document path"))?;
+            parent.join(path)
         };
-        let kind = self.tab_by_id(hit.id).map(|t| &t.kind);
-        let file = match kind {
-            Some(MainTabKind::File(f)) if matches!(hit.surface, Surface::Document) => Some(f),
-            _ => None,
-        };
-        let document = file.map(|f| f.path.as_path());
-        let chat = match kind {
-            Some(MainTabKind::CodexSession(t)) if matches!(hit.surface, Surface::Chat) => {
-                Some((t.session_id, t.cwd.as_path(), t.ask))
-            }
-            Some(MainTabKind::File(f)) if matches!(hit.surface, Surface::Chat) => self
-                .interactive_sessions
-                .iter()
-                .find(|r| r.transcript_path.as_ref() == Some(&f.path))
-                .map(|r| (r.id, r.cwd.as_path(), r.ask.as_ref().map(|a| a.key))),
-            _ => None,
-        };
-        let ask = chat.and_then(|(_, _, a)| a);
-        let path = path
-            .strip_prefix(".")
-            .ok()
-            .filter(|p| !p.as_str().is_empty())
-            .unwrap_or(path);
-        let explicit = path.starts_with(".forgra");
-        let managed = path.starts_with(runtime.join("worktrees"));
-        let from_output = document
-            .is_some_and(|d| d.starts_with(&runtime) && !d.starts_with(runtime.join("worktrees")));
-        if explicit
-            || (path.starts_with(&runtime) && !managed)
-            || (from_output && path.is_relative())
-        {
-            scope.root = workspace.clone();
-            let candidate = if explicit {
-                workspace.join(path)
-            } else if path.is_absolute() {
-                path.to_owned()
-            } else {
-                let doc = document.unwrap();
-                doc.parent().unwrap().join(path)
-            };
-            let normalized = normalize(workspace, &candidate)?;
-            let task = normalized.strip_prefix(runtime.join("tasks")).ok();
-            let privileged = task.is_some();
-            if let Some(task) = task {
-                authorize_artifact(&scope, document, task, &normalized)?;
-            }
-            return Target::check(scope, normalized, true, privileged);
+        let normalized = normalize(workspace, &candidate)?;
+        let task = normalized.strip_prefix(runtime.join("tasks")).ok();
+        let privileged = task.is_some();
+        if let Some(task) = task {
+            authorize_artifact(&scope, document, task, &normalized)?;
         }
-        let mut cwd = self.base_dir.clone();
-        if let Some((previous, relative)) = file.and_then(|f| f.link_scope.as_deref()) {
-            previous.verify()?;
-            scope = previous.clone();
-            cwd = scope
-                .root
-                .join(relative.parent().unwrap_or(Utf8Path::new("")));
-        } else if let Some((id, step)) = &hit.task {
-            (scope, cwd) = scope.task(*id, step.clone(), ask)?;
-        } else if let Some((id, dir, _)) = chat {
-            scope = scope.chat(id, dir)?;
-            cwd = dir.to_owned();
-        } else if let Some(doc) = document {
-            cwd = doc.parent().unwrap().to_owned();
-        }
-        ensure!(
-            !(scope.current() && path.is_absolute()),
-            "Task worktree unavailable"
-        );
-        let normalized = normalize(&scope.root, &cwd.join(path))?;
-        Target::check(scope, normalized, false, false)
+        return Target::check(scope, normalized, true, privileged);
     }
+    let mut cwd = ctx.base_dir.to_owned();
+    if let Some((previous, relative)) = ctx.link_scope {
+        previous.verify()?;
+        scope = previous.clone();
+        cwd = scope
+            .root
+            .join(relative.parent().unwrap_or(Utf8Path::new("")));
+    } else if let Some((id, step)) = ctx.task {
+        (scope, cwd) = scope.task(id, step.to_owned(), ask)?;
+    } else if let Some(chat) = ctx.chat {
+        scope = scope.chat(chat.session_id, chat.cwd)?;
+        cwd = chat.cwd.to_owned();
+    } else if let Some(doc) = document {
+        cwd = doc
+            .parent()
+            .ok_or_else(|| anyhow!("Invalid document path"))?
+            .to_owned();
+    }
+    ensure!(
+        !(scope.current() && path.is_absolute()),
+        "Task worktree unavailable"
+    );
+    let normalized = normalize(&scope.root, &cwd.join(path))?;
+    Target::check(scope, normalized, false, false)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use camino::{Utf8Path, Utf8PathBuf};
+
+    use super::super::launch::{self, Action};
+    use super::{Owner, Scope, Target, output};
+    use crate::tui::guarded_fs as fs;
+
     #[test]
     fn markdown_worker_rechecks_destination_before_launch() {
         let temp = crate::test_support::TestTempDir::new().unwrap();
@@ -723,7 +817,7 @@ mod tests {
             owner: Owner::Stable,
         };
         let path = root.join("media.zip");
-        std::fs::write(&path, b"PK\0").unwrap();
+        fs::write(&path, b"PK\0").unwrap();
         let target = Target::check(scope, path.clone(), false, false).unwrap();
         let Action::External(request) = launch::select(&target, None, "").unwrap() else {
             panic!()
@@ -733,8 +827,8 @@ mod tests {
             wait.recv().unwrap();
             launch::execute(request, Some(target), |_| panic!("launched replacement"))
         });
-        std::fs::rename(&path, root.join("previous.zip")).unwrap();
-        std::fs::create_dir(path).unwrap();
+        fs::rename(&path, root.join("previous.zip")).unwrap();
+        fs::create_dir(path).unwrap();
         send.send(()).unwrap();
         assert!(worker.join().unwrap().is_err());
     }

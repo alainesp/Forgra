@@ -335,6 +335,30 @@ impl ColorValue {
             Self::Rgb(red, green, blue) => format!("#{red:02x}{green:02x}{blue:02x}"),
         }
     }
+
+    pub(crate) fn to_github_hex(self) -> Option<String> {
+        let hex = match self {
+            Self::Reset => return None,
+            Self::Rgb(r, g, b) => return Some(format!("{r:02x}{g:02x}{b:02x}")),
+            Self::Black => "000000",
+            Self::Red => "d73a4a",
+            Self::Green => "2da44e",
+            Self::Yellow => "d29922",
+            Self::Blue => "0969da",
+            Self::Magenta => "8250df",
+            Self::Cyan => "1b7c83",
+            Self::Gray => "6e7781",
+            Self::DarkGray => "57606a",
+            Self::LightRed => "ff6b6b",
+            Self::LightGreen => "56d364",
+            Self::LightYellow => "e3b341",
+            Self::LightBlue => "58a6ff",
+            Self::LightMagenta => "bc8cff",
+            Self::LightCyan => "39c5cf",
+            Self::White => "ffffff",
+        };
+        Some(hex.to_owned())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2501,6 +2525,47 @@ mod tests {
     }
 
     #[test]
+    fn color_value_to_github_hex_maps_all_variants() {
+        assert_eq!(ColorValue::Reset.to_github_hex(), None);
+        assert_eq!(
+            ColorValue::Rgb(0x0a, 0xbc, 0x05).to_github_hex().as_deref(),
+            Some("0abc05")
+        );
+
+        let named_cases = [
+            (ColorValue::Black, "000000"),
+            (ColorValue::Red, "d73a4a"),
+            (ColorValue::Green, "2da44e"),
+            (ColorValue::Yellow, "d29922"),
+            (ColorValue::Blue, "0969da"),
+            (ColorValue::Magenta, "8250df"),
+            (ColorValue::Cyan, "1b7c83"),
+            (ColorValue::Gray, "6e7781"),
+            (ColorValue::DarkGray, "57606a"),
+            (ColorValue::LightRed, "ff6b6b"),
+            (ColorValue::LightGreen, "56d364"),
+            (ColorValue::LightYellow, "e3b341"),
+            (ColorValue::LightBlue, "58a6ff"),
+            (ColorValue::LightMagenta, "bc8cff"),
+            (ColorValue::LightCyan, "39c5cf"),
+            (ColorValue::White, "ffffff"),
+        ];
+        for (variant, expected) in named_cases {
+            let hex = variant
+                .to_github_hex()
+                .expect("concrete ANSI color should map to hex");
+            assert_eq!(hex, expected, "{variant:?}");
+            assert_eq!(hex.len(), 6, "{variant:?}");
+            assert!(!hex.starts_with('#'), "{variant:?}");
+            assert!(
+                hex.bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                "{variant:?} -> {hex}"
+            );
+        }
+    }
+
+    #[test]
     fn update_labels_if_unchanged_handles_updated_unchanged_concurrent_and_corrupt() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let path = tui_config_path(&root);
@@ -2576,5 +2641,50 @@ mod tests {
         assert!(read_raw_labels_snapshot(&root).is_err());
         assert!(update_labels_if_unchanged(&root, None, first).is_err());
         assert_eq!(fs::read(&path).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn effective_label_definitions_handles_absent_empty_and_custom_lists() {
+        let default_expected: Vec<ValidatedLabelDefinition> = DEFAULT_LABEL_DEFINITIONS
+            .iter()
+            .map(|(name, color)| ValidatedLabelDefinition {
+                name: (*name).to_owned(),
+                color: *color,
+                remote_name: None,
+                description: None,
+            })
+            .collect();
+        assert_eq!(effective_label_definitions(None), default_expected);
+
+        let absent_labels = parse_and_validate_strict("{}").unwrap();
+        assert_eq!(
+            effective_label_definitions(Some(&absent_labels)),
+            default_expected
+        );
+
+        let empty_labels = parse_and_validate_strict(r#"{"labels":[]}"#).unwrap();
+        assert!(effective_label_definitions(Some(&empty_labels)).is_empty());
+
+        let custom = parse_and_validate_strict(
+            r##"{"labels":[{"name":"custom","color":"#12AB34"},{"name":"plain","color":"reset"}]}"##,
+        )
+        .unwrap();
+        assert_eq!(
+            effective_label_definitions(Some(&custom)),
+            vec![
+                ValidatedLabelDefinition {
+                    name: "custom".to_owned(),
+                    color: ColorValue::Rgb(0x12, 0xab, 0x34),
+                    remote_name: None,
+                    description: None,
+                },
+                ValidatedLabelDefinition {
+                    name: "plain".to_owned(),
+                    color: ColorValue::Reset,
+                    remote_name: None,
+                    description: None,
+                },
+            ]
+        );
     }
 }

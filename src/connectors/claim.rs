@@ -724,7 +724,7 @@ pub(crate) fn claim_verified_remote_issue_with_refs(
             issue_number,
             issue,
             me,
-        } => claim_github_issue(&tracker, &repo, issue_number, &issue, &me, clients),
+        } => claim_github_issue(base, &tracker, &repo, issue_number, &issue, &me, clients),
         VerifiedTrackerClaimTarget::Linear { issue, viewer } => (
             claim_linear_issue(&connector_id, &tracker, &issue, &viewer, clients),
             None,
@@ -836,6 +836,7 @@ pub(crate) fn claim_verified_remote_issue_with_refs(
 }
 
 fn claim_github_issue(
+    base: &Utf8Path,
     tracker: &TrackerConnectorConfig,
     repo: &GitHubRepo,
     issue_number: u64,
@@ -881,7 +882,9 @@ fn claim_github_issue(
         {
             report.status_set = Some(in_progress.to_owned());
         } else {
-            match api.add_issue_labels(repo, issue_number, &[in_progress.to_owned()]) {
+            let labels = [in_progress.to_owned()];
+            crate::github::ensure_github_labels_with_configured_colors(base, api, repo, &labels);
+            match api.add_issue_labels(repo, issue_number, &labels) {
                 Ok(_) => report.status_set = Some(in_progress.to_owned()),
                 Err(error) => report.warnings.push(format!(
                     "Failed to add label '{in_progress}' to GitHub issue {}#{issue_number}: {error:#}",
@@ -1319,9 +1322,12 @@ mod tests {
         user: Mutex<Option<GitHubUser>>,
         issue: Mutex<Option<GitHubIssue>>,
         assigned: Mutex<Vec<(GitHubRepo, u64, Vec<String>)>>,
+        created_labels: Mutex<Vec<(GitHubRepo, String, String)>>,
         added_labels: Mutex<Vec<(GitHubRepo, u64, Vec<String>)>>,
         removed_labels: Mutex<Vec<(GitHubRepo, u64, String)>>,
+        call_order: Mutex<Vec<String>>,
         assign_err: Option<String>,
+        create_label_err: Option<String>,
         add_label_err: Option<String>,
         remove_label_err: Option<String>,
     }
@@ -1363,6 +1369,10 @@ mod tests {
             issue_number: u64,
             labels: &[String],
         ) -> Result<Vec<GitHubLabel>> {
+            self.call_order
+                .lock()
+                .unwrap()
+                .push("add_issue_labels".to_owned());
             if let Some(err) = &self.add_label_err {
                 bail!("{err}");
             }
@@ -1379,6 +1389,22 @@ mod tests {
                     description: None,
                 })
                 .collect())
+        }
+
+        fn create_label(&self, repo: &GitHubRepo, name: &str, color_hex: &str) -> Result<()> {
+            self.call_order
+                .lock()
+                .unwrap()
+                .push(format!("create_label:{name}:{color_hex}"));
+            self.created_labels.lock().unwrap().push((
+                repo.clone(),
+                name.to_owned(),
+                color_hex.to_owned(),
+            ));
+            if let Some(err) = &self.create_label_err {
+                bail!("{err}");
+            }
+            Ok(())
         }
 
         fn remove_issue_label(
@@ -1928,6 +1954,7 @@ mod tests {
             ..MockGitHub::default()
         });
         let (same_report, _) = claim_github_issue(
+            &root,
             &same_label_tracker,
             &GitHubRepo::parse("owner/repo").unwrap(),
             42,
@@ -2262,6 +2289,91 @@ mod tests {
         assert_eq!(
             jira_moved.assigned.lock().unwrap().as_slice(),
             &[("NEW-99".to_owned(), "acct-alice".to_owned())]
+        );
+    }
+
+    #[test]
+    fn github_claim_ensures_configured_in_progress_label_color_before_attaching() {
+        let (_temp, root) = temp_utf8_dir();
+        let mut tracker = base_tracker(TrackerProvider::GitHub);
+        tracker.in_progress_label = Some("in-progress".to_owned());
+        save_tracker(&root, "github", tracker);
+        crate::runtime_config::tui_document::update_labels(
+            &root,
+            serde_json::json!([{"name": "in-progress", "color": "blue"}]),
+        )
+        .unwrap();
+
+        let source = TrackerItemSource {
+            connector_id: Some("github".to_owned()),
+            provider: TrackerProvider::GitHub,
+            remote_id: "42".to_owned(),
+            remote_key: "42".to_owned(),
+            url: "https://github.com/owner/repo/issues/42".to_owned(),
+            original_labels: Vec::new(),
+            labels: Vec::new(),
+            label_colors: BTreeMap::new(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
+            locally_created: false,
+        };
+        let issue = GitHubIssue {
+            id: 42,
+            number: 42,
+            title: "Task".to_owned(),
+            body: None,
+            html_url: "https://github.com/owner/repo/issues/42".to_owned(),
+            labels: Vec::new(),
+            pull_request: None,
+            state: Some("open".to_owned()),
+            assignee: None,
+            assignees: Vec::new(),
+        };
+
+        let gh = Arc::new(MockGitHub {
+            issue: Mutex::new(Some(issue.clone())),
+            ..MockGitHub::default()
+        });
+        let clients = TrackerClaimClients::default().with_github(gh.clone());
+        let verified =
+            match verify_tracker_issue_in_backlog(&root, &source, None, &clients).unwrap() {
+                BacklogCheckOutcome::Eligible(v) => *v,
+                other => panic!("expected eligible, got {other:?}"),
+            };
+        let task_id = create_task_for_claim(&root, source.clone());
+        let report = claim_verified_remote_issue(&root, task_id, verified, &clients);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.status_set.as_deref(), Some("in-progress"));
+        assert_eq!(
+            *gh.call_order.lock().unwrap(),
+            vec![
+                "create_label:in-progress:0969da".to_owned(),
+                "add_issue_labels".to_owned(),
+            ]
+        );
+
+        // Non-422 errors (403) during create_label are silently ignored without claim warnings.
+        let gh_err = Arc::new(MockGitHub {
+            issue: Mutex::new(Some(issue)),
+            create_label_err: Some("HTTP 403 Forbidden".to_owned()),
+            ..MockGitHub::default()
+        });
+        let err_clients = TrackerClaimClients::default().with_github(gh_err.clone());
+        let verified =
+            match verify_tracker_issue_in_backlog(&root, &source, None, &err_clients).unwrap() {
+                BacklogCheckOutcome::Eligible(v) => *v,
+                other => panic!("expected eligible, got {other:?}"),
+            };
+        let task_id2 = create_task_for_claim(&root, source);
+        let report2 = claim_verified_remote_issue(&root, task_id2, verified, &err_clients);
+        assert!(report2.warnings.is_empty(), "{:?}", report2.warnings);
+        assert_eq!(report2.status_set.as_deref(), Some("in-progress"));
+        assert_eq!(
+            *gh_err.call_order.lock().unwrap(),
+            vec![
+                "create_label:in-progress:0969da".to_owned(),
+                "add_issue_labels".to_owned(),
+            ]
         );
     }
 }

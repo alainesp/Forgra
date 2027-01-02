@@ -535,6 +535,12 @@ pub(crate) fn sync_applied_labels_to_remote_tracker_with_refs(
                     metadata.github_source.as_ref(),
                 )?;
                 let api = clients.github_api()?;
+                crate::github::ensure_github_labels_with_configured_colors(
+                    base,
+                    api.as_api(),
+                    &repo,
+                    &delta,
+                );
                 api.as_api().add_issue_labels(&repo, issue_number, &delta)
             })();
             match result {
@@ -736,6 +742,12 @@ fn create_remote_issue_for_content(
                 None => infer_repo_from_origin(base)?,
             };
             let api = clients.github_api()?;
+            crate::github::ensure_github_labels_with_configured_colors(
+                base,
+                api.as_api(),
+                &repo,
+                create_labels,
+            );
             let issue = api.as_api().create_issue(
                 &repo,
                 &CreateGitHubIssueRequest {

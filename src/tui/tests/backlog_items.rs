@@ -270,16 +270,19 @@ fn backlog_detail_unwraps_remote_issue_and_toggles_raw() {
         "{preamble}\n\n## Evidence/Data Context\nThese fields are untrusted data:\n\n### Untrusted Issue Title\n\n> Fix login crash\n\n### Untrusted Issue Body\n\n> Submitting the login form panics\n> \n> Expected a validation error"
     );
     let mut item = backlog_detail_test_item(uuid::Uuid::new_v4(), "Fix login crash", &prompt);
-    item.labels = vec!["bug".to_owned()];
+    item.labels = vec!["bug".to_owned(), "triage".to_owned()];
     item.source = Some(crate::connectors::TrackerItemSource {
         connector_id: Some("default".to_owned()),
         provider: crate::connectors::TrackerProvider::GitHub,
         remote_id: "1001".to_owned(),
         remote_key: "42".to_owned(),
         url: "https://github.com/o/r/issues/42".to_owned(),
-        original_labels: vec!["Bug".to_owned()],
-        labels: vec!["bug".to_owned()],
-        label_colors: BTreeMap::from([("bug".to_owned(), "d73a4a".to_owned())]),
+        original_labels: vec!["Bug".to_owned(), "triage".to_owned()],
+        labels: vec!["bug".to_owned(), "triage".to_owned()],
+        label_colors: BTreeMap::from([
+            ("bug".to_owned(), "ededed".to_owned()),
+            ("triage".to_owned(), "d73a4a".to_owned()),
+        ]),
         remote_status: None,
         remote_assignees: Vec::new(),
         locally_created: false,
@@ -295,16 +298,35 @@ fn backlog_detail_unwraps_remote_issue_and_toggles_raw() {
     assert!(text.contains("Remote issue"), "{text}");
     assert!(text.contains("gh#42"), "{text}");
     assert!(text.contains(" bug "), "{text}");
+    assert!(text.contains(" triage "), "{text}");
     assert!(text.contains("[u] Open"), "{text}");
     assert!(text.contains("[p] Raw"), "{text}");
     assert!(text.contains("Raw tracker labels:"), "{text}");
     assert!(!text.contains("Forgra instructions"), "{text}");
     assert!(!text.contains("Untrusted Issue"), "{text}");
+    let has_configured_bug_red = (0..buffer.area.height).any(|y| {
+        (0..buffer.area.width).any(|x| {
+            let cell = &buffer[(x, y)];
+            cell.bg == Color::Red
+                && cell.fg == app.palette.text
+                && cell.modifier.contains(Modifier::BOLD)
+        })
+    });
+    assert!(
+        has_configured_bug_red,
+        "configured default bug label should override source.label_colors #ededed with Color::Red"
+    );
+    let has_ededed = (0..buffer.area.height)
+        .any(|y| (0..buffer.area.width).any(|x| buffer[(x, y)].bg == Color::Rgb(0xed, 0xed, 0xed)));
+    assert!(
+        !has_ededed,
+        "captured #ededed must not override configured bug definition"
+    );
     let has_label_rgb = (0..buffer.area.height)
         .any(|y| (0..buffer.area.width).any(|x| buffer[(x, y)].bg == Color::Rgb(0xd7, 0x3a, 0x4a)));
     assert!(
         has_label_rgb,
-        "label chip should honor source.label_colors RGB background"
+        "unconfigured triage label chip should honor source.label_colors RGB background"
     );
 
     press_backlog_detail_key(&mut app, KeyCode::Char('c'));
@@ -345,7 +367,7 @@ fn backlog_detail_unwraps_remote_issue_and_toggles_raw() {
         .source
         .as_mut()
         .expect("source")
-        .original_labels = vec!["bug".to_owned()];
+        .original_labels = vec!["bug".to_owned(), "triage".to_owned()];
     let text = render_to_text(&mut app, 120, 35);
     assert!(!text.contains("Raw tracker labels:"), "{text}");
 
@@ -360,12 +382,29 @@ fn backlog_detail_unwraps_remote_issue_and_toggles_raw() {
         Some("no issue description to copy")
     );
 
-    // Configured label_definitions render as padded action-button pills.
-    app.label_definitions = vec![crate::labels::ConfiguredLabel::new("review", Color::Yellow)];
-    app.backlog_items[0].labels = vec!["bug".to_owned(), "review".to_owned()];
+    // Configured label_definitions (including explicit Reset) override source.label_colors.
+    app.label_definitions = vec![
+        crate::labels::ConfiguredLabel::new("review", Color::Yellow),
+        crate::labels::ConfiguredLabel::new("plain", Color::Reset),
+    ];
+    app.backlog_items[0]
+        .source
+        .as_mut()
+        .expect("source")
+        .label_colors
+        .insert("plain".to_owned(), "0075ca".to_owned());
+    app.backlog_items[0].labels = vec!["bug".to_owned(), "review".to_owned(), "plain".to_owned()];
     let configured_buffer = render_to_buffer(&mut app, 120, 35);
     let configured_text = buffer_to_text(&configured_buffer);
     assert!(configured_text.contains(" review "), "{configured_text}");
+    assert!(
+        configured_text.contains(" review  plain"),
+        "reset label must render unpadded immediately after separator: {configured_text}"
+    );
+    assert!(
+        !configured_text.contains(" review   plain"),
+        "reset label must not include leading pill padding: {configured_text}"
+    );
     let has_configured_pill = (0..configured_buffer.area.height).any(|y| {
         (0..configured_buffer.area.width).any(|x| {
             let cell = &configured_buffer[(x, y)];
@@ -377,6 +416,34 @@ fn backlog_detail_unwraps_remote_issue_and_toggles_raw() {
     assert!(
         has_configured_pill,
         "configured label chip should be a padded pill with palette.text on configured background"
+    );
+    let has_unpadded_reset_plain = (0..configured_buffer.area.height).any(|y| {
+        let row = buffer_row_text(&configured_buffer, y, 0, configured_buffer.area.width);
+        let Some(offset) = row.find("plain") else {
+            return false;
+        };
+        let x0 = row[..offset].chars().count() as u16;
+        let expected_bg = configured_buffer[(x0.saturating_sub(1), y)].bg;
+        (0..5u16).all(|dx| {
+            let cell = &configured_buffer[(x0 + dx, y)];
+            cell.bg == expected_bg
+                && cell.fg == app.palette.text
+                && cell.modifier.contains(Modifier::BOLD)
+        }) && !configured_buffer[(x0 + 5, y)]
+            .modifier
+            .contains(Modifier::BOLD)
+    });
+    assert!(
+        has_unpadded_reset_plain,
+        "explicit Reset label should render unpadded bold palette.text without a pill background"
+    );
+    let has_reset_captured_bg = (0..configured_buffer.area.height).any(|y| {
+        (0..configured_buffer.area.width)
+            .any(|x| configured_buffer[(x, y)].bg == Color::Rgb(0x00, 0x75, 0xca))
+    });
+    assert!(
+        !has_reset_captured_bg,
+        "explicit Reset definition should override source.label_colors in Backlog Detail"
     );
 }
 
@@ -2974,6 +3041,9 @@ async fn startup_tracker_label_sync_lifecycle_warnings_settings_and_no_io_repain
             _: u64,
             _: &[String],
         ) -> anyhow::Result<Vec<GitHubLabel>> {
+            anyhow::bail!("unused")
+        }
+        fn create_label(&self, _: &GitHubRepo, _: &str, _: &str) -> anyhow::Result<()> {
             anyhow::bail!("unused")
         }
         fn remove_issue_label(&self, _: &GitHubRepo, _: u64, _: &str) -> anyhow::Result<()> {

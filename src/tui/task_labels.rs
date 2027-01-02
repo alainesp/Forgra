@@ -158,6 +158,30 @@ fn task_label_presentation(
     label_colors: &std::collections::BTreeMap<String, String>,
     palette: ThemePalette,
 ) -> (Style, bool) {
+    if let Some(&color) = configured_label_color(definitions, label) {
+        return match color {
+            Color::Reset => (
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD),
+                false,
+            ),
+            Color::Rgb(r, g, b) => (
+                Style::default()
+                    .fg(contrasting_rgb_foreground(r, g, b))
+                    .bg(Color::Rgb(r, g, b))
+                    .add_modifier(Modifier::BOLD),
+                true,
+            ),
+            color => (
+                Style::default()
+                    .fg(palette.text)
+                    .bg(color)
+                    .add_modifier(Modifier::BOLD),
+                true,
+            ),
+        };
+    }
     if let Some((r, g, b)) = crate::connectors::lookup_label_color_rgb(label_colors, label) {
         return (
             Style::default()
@@ -167,29 +191,7 @@ fn task_label_presentation(
             true,
         );
     }
-    match configured_label_color(definitions, label) {
-        Some(Color::Reset) => (
-            Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD),
-            false,
-        ),
-        Some(&Color::Rgb(r, g, b)) => (
-            Style::default()
-                .fg(contrasting_rgb_foreground(r, g, b))
-                .bg(Color::Rgb(r, g, b))
-                .add_modifier(Modifier::BOLD),
-            true,
-        ),
-        Some(&color) => (
-            Style::default()
-                .fg(palette.text)
-                .bg(color)
-                .add_modifier(Modifier::BOLD),
-            true,
-        ),
-        None => (palette.muted_style(), false),
-    }
+    (palette.muted_style(), false)
 }
 
 pub(in crate::tui) fn composed_task_display_name(

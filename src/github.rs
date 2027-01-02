@@ -407,6 +407,7 @@ pub trait GitHubApi: Send + Sync {
         issue_number: u64,
         labels: &[String],
     ) -> Result<Vec<GitHubLabel>>;
+    fn create_label(&self, repo: &GitHubRepo, name: &str, color_hex: &str) -> Result<()>;
     fn remove_issue_label(&self, repo: &GitHubRepo, issue_number: u64, label: &str) -> Result<()>;
     fn list_repository_labels(&self, repo: &GitHubRepo) -> Result<Vec<GitHubLabel>>;
     fn list_open_issues(&self, repo: &GitHubRepo) -> Result<Vec<GitHubIssue>>;
@@ -959,6 +960,35 @@ impl GitHubApi for GhGitHubClient {
             Some(&payload),
         )?;
         parse_gh_json(&output, "add GitHub issue labels")
+    }
+
+    fn create_label(&self, repo: &GitHubRepo, name: &str, color_hex: &str) -> Result<()> {
+        let endpoint = format!("{}/labels", repo_endpoint(repo));
+        let payload = json!({
+            "name": name,
+            "color": color_hex,
+        });
+        match self.run_gh_api(
+            "create GitHub label",
+            "POST",
+            &endpoint,
+            false,
+            Some(&payload),
+        ) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let lowered = format!("{error:#}").to_ascii_lowercase();
+                if lowered.contains("already_exists")
+                    || lowered.contains("http 422")
+                    || lowered.contains("status 422")
+                    || lowered.contains("422 unprocessable")
+                {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     fn remove_issue_label(&self, repo: &GitHubRepo, issue_number: u64, label: &str) -> Result<()> {
@@ -1587,6 +1617,56 @@ pub fn create_issue_from_backlog_item(
     create_issue_from_backlog_item_with_tracker(base, backlog_id, connector_id, tracker, api)
 }
 
+pub(crate) fn ensure_github_labels_with_configured_colors(
+    base: &Utf8Path,
+    api: &dyn GitHubApi,
+    repo: &GitHubRepo,
+    labels: &[String],
+) {
+    if labels.is_empty() {
+        return;
+    }
+    let Ok(doc) = crate::runtime_config::tui_document::read_strict(base) else {
+        return;
+    };
+    let definitions =
+        crate::runtime_config::tui_document::effective_label_definitions(doc.as_ref());
+    let mut seen = BTreeSet::new();
+    for raw in labels {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let Some(color) = definitions
+            .iter()
+            .find(|definition| {
+                definition
+                    .remote_name
+                    .as_deref()
+                    .unwrap_or(definition.name.as_str())
+                    .to_lowercase()
+                    == key
+            })
+            .or_else(|| {
+                definitions
+                    .iter()
+                    .find(|definition| definition.name.to_lowercase() == key)
+            })
+            .map(|definition| definition.color)
+        else {
+            continue;
+        };
+        let Some(hex) = color.to_github_hex() else {
+            continue;
+        };
+        let _ = api.create_label(repo, trimmed, &hex);
+    }
+}
+
 pub fn create_issue_from_backlog_item_with_tracker(
     base: &Utf8Path,
     backlog_id: Uuid,
@@ -1616,6 +1696,7 @@ pub fn create_issue_from_backlog_item_with_tracker(
     let resolved_extra_labels = crate::connectors::resolve_remote_label_names(base, &item.labels);
     let create_labels =
         crate::connectors::compose_create_labels(tracker, &resolved_extra_labels, true);
+    ensure_github_labels_with_configured_colors(base, api, &repo, &create_labels);
     let issue = api.create_issue(
         &repo,
         &CreateGitHubIssueRequest {
@@ -1932,7 +2013,10 @@ mod tests {
         list_repository_labels_error: Option<String>,
         get_issue_error: Option<String>,
         created_issues: Mutex<Vec<CreateGitHubIssueRequest>>,
+        created_labels: Mutex<Vec<(GitHubRepo, String, String)>>,
+        create_label_error: Option<String>,
         created_label_colors: BTreeMap<String, String>,
+        call_order: Mutex<Vec<String>>,
         pull_requests: Mutex<Vec<GitHubPullRequest>>,
         on_create: Option<Box<dyn Fn() + Send + Sync>>,
         pub(super) assigned_issues: Mutex<Vec<(GitHubRepo, u64, Vec<String>)>>,
@@ -2042,6 +2126,10 @@ mod tests {
             issue_number: u64,
             labels: &[String],
         ) -> Result<Vec<GitHubLabel>> {
+            self.call_order
+                .lock()
+                .unwrap()
+                .push("add_issue_labels".to_owned());
             if let Some(error) = &self.add_labels_error {
                 bail!("{error}");
             }
@@ -2058,6 +2146,22 @@ mod tests {
                     description: None,
                 })
                 .collect())
+        }
+
+        fn create_label(&self, repo: &GitHubRepo, name: &str, color_hex: &str) -> Result<()> {
+            self.call_order
+                .lock()
+                .unwrap()
+                .push(format!("create_label:{name}:{color_hex}"));
+            self.created_labels.lock().unwrap().push((
+                repo.clone(),
+                name.to_owned(),
+                color_hex.to_owned(),
+            ));
+            if let Some(error) = &self.create_label_error {
+                bail!("{error}");
+            }
+            Ok(())
         }
 
         fn remove_issue_label(
@@ -2093,6 +2197,10 @@ mod tests {
             _repo: &GitHubRepo,
             request: &CreateGitHubIssueRequest,
         ) -> Result<GitHubIssue> {
+            self.call_order
+                .lock()
+                .unwrap()
+                .push("create_issue".to_owned());
             self.created_issues.lock().unwrap().push(request.clone());
             if let Some(on_create) = &self.on_create {
                 on_create();
@@ -2107,10 +2215,24 @@ mod tests {
                     .labels
                     .iter()
                     .cloned()
-                    .map(|name| GitHubLabel {
-                        color: self.created_label_colors.get(&name).cloned(),
-                        name,
-                        description: None,
+                    .map(|name| {
+                        let color = self.created_label_colors.get(&name).cloned().or_else(|| {
+                            self.create_label_error.is_none().then(|| {
+                                self.created_labels
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|(_, created_name, _)| {
+                                        created_name.eq_ignore_ascii_case(&name)
+                                    })
+                                    .map(|(_, _, color_hex)| color_hex.clone())
+                            })?
+                        });
+                        GitHubLabel {
+                            color,
+                            name,
+                            description: None,
+                        }
                     })
                     .collect(),
                 pull_request: None,
@@ -4829,5 +4951,196 @@ mod tests {
             github_issue_remote_status(&closed, Some(&tracker)).as_deref(),
             Some("closed")
         );
+    }
+
+    #[test]
+    fn gh_create_label_sends_request_tolerates_422_and_surfaces_403() {
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(
+                    0,
+                    json!({"name": "feature", "color": "2da44e"}).to_string(),
+                    "",
+                ),
+                gh_response(
+                    1,
+                    String::new(),
+                    r#"gh: Validation Failed (HTTP 422) {"message":"Validation Failed","errors":[{"resource":"Label","code":"already_exists","field":"name"}]}"#,
+                ),
+                gh_response(
+                    1,
+                    String::new(),
+                    "gh: Resource not accessible by integration (HTTP 403)",
+                ),
+            ]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        client.create_label(&repo, "feature", "2da44e").unwrap();
+        // Existing label (HTTP 422 / already_exists) is a no-op.
+        client.create_label(&repo, "feature", "2da44e").unwrap();
+        // Permission errors (HTTP 403) propagate to the caller.
+        let forbidden = format!(
+            "{:#}",
+            client.create_label(&repo, "feature", "2da44e").unwrap_err()
+        );
+        assert!(forbidden.contains("403"), "{forbidden}");
+
+        let requests = gh_requests(&exe);
+        assert_eq!(requests.len(), 3);
+        let args = gh_args(&requests[0]);
+        assert!(args.contains(&"POST".to_owned()), "{args:?}");
+        assert!(args.contains(&"--input".to_owned()), "{args:?}");
+        assert_eq!(args.last().unwrap(), "repos/owner/repo/labels");
+        assert_eq!(requests[0]["gh_prompt_disabled"], json!(true));
+        let stdin: Value = serde_json::from_str(requests[0]["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(stdin, json!({"name": "feature", "color": "2da44e"}));
+    }
+
+    #[test]
+    fn ensure_github_labels_with_configured_colors_filters_deduplicates_and_ignores_errors() {
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        // 1. Default label definitions (no tui.json): creates configured defaults, skips unconfigured, deduplicates.
+        let (_temp_default, default_root) = temp_utf8_dir();
+        let api = FakeGitHubApi::default();
+        ensure_github_labels_with_configured_colors(
+            &default_root,
+            &api,
+            &repo,
+            &[
+                " feature ".to_owned(),
+                "FEATURE".to_owned(),
+                "refactor".to_owned(),
+                "unconfigured".to_owned(),
+                "   ".to_owned(),
+            ],
+        );
+        assert_eq!(
+            *api.created_labels.lock().unwrap(),
+            vec![
+                (repo.clone(), "feature".to_owned(), "2da44e".to_owned()),
+                (repo.clone(), "refactor".to_owned(), "0969da".to_owned()),
+            ]
+        );
+
+        // 2. Custom label definitions: uses custom #rrggbb and named colors, skips reset and unconfigured.
+        let (_temp_custom, custom_root) = temp_utf8_dir();
+        fs::create_dir_all(forgra_root(&custom_root)).unwrap();
+        fs::write(
+            forgra_root(&custom_root).join(TUI_CONFIG_FILE),
+            serde_json::to_string_pretty(&json!({
+                "labels": [
+                    {"name": "custom", "color": "#1a2B3c"},
+                    {"name": "plain", "color": "reset"},
+                    {"name": "urgent", "color": "light_red"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let custom_api = FakeGitHubApi {
+            create_label_error: Some("HTTP 403 Forbidden".to_owned()),
+            ..FakeGitHubApi::default()
+        };
+        // Non-422 errors (403) are silently ignored without panicking or failing.
+        ensure_github_labels_with_configured_colors(
+            &custom_root,
+            &custom_api,
+            &repo,
+            &[
+                "CUSTOM".to_owned(),
+                "plain".to_owned(),
+                "urgent".to_owned(),
+                "bug".to_owned(),
+            ],
+        );
+        assert_eq!(
+            *custom_api.created_labels.lock().unwrap(),
+            vec![
+                (repo.clone(), "CUSTOM".to_owned(), "1a2b3c".to_owned()),
+                (repo.clone(), "urgent".to_owned(), "ff6b6b".to_owned()),
+            ]
+        );
+
+        // 3. Invalid .forgra/tui.json is silently skipped without calling create_label.
+        let (_temp_invalid, invalid_root) = temp_utf8_dir();
+        fs::create_dir_all(forgra_root(&invalid_root)).unwrap();
+        fs::write(
+            forgra_root(&invalid_root).join(TUI_CONFIG_FILE),
+            "{not json",
+        )
+        .unwrap();
+        let invalid_api = FakeGitHubApi::default();
+        ensure_github_labels_with_configured_colors(
+            &invalid_root,
+            &invalid_api,
+            &repo,
+            &["feature".to_owned()],
+        );
+        assert!(invalid_api.created_labels.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn backlog_issue_creation_ensures_configured_label_colors_before_create_issue() {
+        let (_temp, root) = temp_utf8_dir();
+        fs::create_dir_all(forgra_root(&root)).unwrap();
+        fs::write(
+            forgra_root(&root).join(TUI_CONFIG_FILE),
+            serde_json::to_string_pretty(&json!({
+                "labels": [
+                    {"name": "feature", "color": "green"},
+                    {"name": "custom", "color": "#123456"},
+                    {"name": "plain", "color": "reset"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let id = Uuid::new_v4();
+        let mut item = local_backlog_item(id, "Local", "Body", "ask");
+        item.labels = vec![
+            "feature".to_owned(),
+            "custom".to_owned(),
+            "plain".to_owned(),
+            "unconfigured".to_owned(),
+        ];
+        seed_backlog(&root, vec![item]).unwrap();
+        let tracker = github_tracker_config("owner/repo", None);
+        let api = FakeGitHubApi::default();
+
+        create_issue_from_backlog_item_with_tracker(&root, id, "work", &tracker, &api).unwrap();
+
+        assert_eq!(
+            *api.call_order.lock().unwrap(),
+            vec![
+                "create_label:feature:2da44e".to_owned(),
+                "create_label:custom:123456".to_owned(),
+                "create_issue".to_owned(),
+            ]
+        );
+        let state = load_connector_state(&root, "work").unwrap();
+        assert!(state.warnings.is_empty(), "{:?}", state.warnings);
+
+        // Even if create_label returns 403, Backlog issue creation succeeds with zero warnings.
+        let id2 = Uuid::new_v4();
+        let mut item2 = local_backlog_item(id2, "Local 2", "Body 2", "ask");
+        item2.labels = vec!["feature".to_owned()];
+        seed_backlog(&root, vec![item2]).unwrap();
+        let err_api = FakeGitHubApi {
+            create_label_error: Some("HTTP 403 Forbidden".to_owned()),
+            ..FakeGitHubApi::default()
+        };
+        create_issue_from_backlog_item_with_tracker(&root, id2, "work", &tracker, &err_api)
+            .unwrap();
+        assert_eq!(
+            *err_api.call_order.lock().unwrap(),
+            vec![
+                "create_label:feature:2da44e".to_owned(),
+                "create_issue".to_owned(),
+            ]
+        );
+        let state = load_connector_state(&root, "work").unwrap();
+        assert!(state.warnings.is_empty(), "{:?}", state.warnings);
     }
 }

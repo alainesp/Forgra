@@ -3888,7 +3888,10 @@ async fn plan_labeling_syncs_locally_created_tracker_labels_across_providers_and
 
     #[derive(Default)]
     struct LabelSyncGitHubApi {
+        created_labels: Mutex<Vec<(GitHubRepo, String, String)>>,
         added_labels: Mutex<Vec<(GitHubRepo, u64, Vec<String>)>>,
+        call_order: Mutex<Vec<String>>,
+        create_label_err: Option<String>,
         add_err: Option<String>,
     }
 
@@ -3930,6 +3933,10 @@ async fn plan_labeling_syncs_locally_created_tracker_labels_across_providers_and
             issue_number: u64,
             labels: &[String],
         ) -> Result<Vec<GitHubLabel>> {
+            self.call_order
+                .lock()
+                .unwrap()
+                .push("add_issue_labels".to_owned());
             if let Some(err) = &self.add_err {
                 bail!("{err}");
             }
@@ -3946,6 +3953,21 @@ async fn plan_labeling_syncs_locally_created_tracker_labels_across_providers_and
                     description: None,
                 })
                 .collect())
+        }
+        fn create_label(&self, repo: &GitHubRepo, name: &str, color_hex: &str) -> Result<()> {
+            self.call_order
+                .lock()
+                .unwrap()
+                .push(format!("create_label:{name}:{color_hex}"));
+            self.created_labels.lock().unwrap().push((
+                repo.clone(),
+                name.to_owned(),
+                color_hex.to_owned(),
+            ));
+            if let Some(err) = &self.create_label_err {
+                bail!("{err}");
+            }
+            Ok(())
         }
         fn remove_issue_label(&self, _: &GitHubRepo, _: u64, _: &str) -> Result<()> {
             Ok(())
@@ -4277,6 +4299,13 @@ async fn plan_labeling_syncs_locally_created_tracker_labels_across_providers_and
         assert_eq!(added.len(), 1);
         assert_eq!(added[0].1, 42);
         assert_eq!(added[0].2, vec!["bug"]);
+        assert_eq!(
+            *gh_api.call_order.lock().unwrap(),
+            vec![
+                "create_label:bug:d73a4a".to_owned(),
+                "add_issue_labels".to_owned(),
+            ]
+        );
         assert_eq!(
             meta.tracker_source
                 .as_ref()
@@ -4847,6 +4876,65 @@ async fn plan_labeling_syncs_locally_created_tracker_labels_across_providers_and
         let jira_added = jira_api.added_labels.lock().unwrap();
         assert_eq!(jira_added.len(), 1);
         assert_eq!(jira_added[0].1, vec!["team/core"]);
+    }
+
+    // 8. Plan auto-labeling sync silently ignores create_label errors (e.g. 403) without warnings.
+    {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_classification_enabled(&target, false)?;
+        let mut cfg = ConnectorConfig::default();
+        let mut gh = TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+            enabled: true,
+            repo: Some(GitHubRepo::parse("owner/repo").unwrap()),
+            claim_on_start: false,
+            default_issue_create_labels: vec!["forgra".to_owned()],
+            ..Default::default()
+        });
+        gh.create_for_local_tasks = true;
+        cfg.trackers.insert("github".to_owned(), gh);
+        save_connector_config(&target, &cfg)?;
+
+        let gh_api = Arc::new(LabelSyncGitHubApi {
+            create_label_err: Some("HTTP 403 Forbidden".to_owned()),
+            ..Default::default()
+        });
+        let clients = TrackerClaimClients::default().with_github(gh_api.clone());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("# Plan".into())]),
+            (
+                "plan_labeling".into(),
+                vec![FakeAction::json(json!({"labels": ["bug"]}))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake).with_tracker_clients(clients.clone());
+        let prepared = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "fix silent create_label error"),
+            1,
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )?;
+        create_tracker_issue_for_local_task(&target, prepared.task_id, &clients)?;
+        let outcome = runner
+            .start_prepared(&target, prepared.task_id, TaskControl::default())
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        let meta = ArtifactStore::open(&target, prepared.task_id)?.read_metadata()?;
+        assert_eq!(meta.labels, vec!["forgra", "bug"]);
+        assert!(
+            meta.step("plan").unwrap().warnings.is_empty(),
+            "{:?}",
+            meta.step("plan").unwrap().warnings
+        );
+        let state = load_connector_state(&target, "github")?;
+        assert!(state.warnings.is_empty(), "{:?}", state.warnings);
+        assert_eq!(
+            *gh_api.call_order.lock().unwrap(),
+            vec![
+                "create_label:bug:d73a4a".to_owned(),
+                "add_issue_labels".to_owned(),
+            ]
+        );
     }
 
     Ok(())

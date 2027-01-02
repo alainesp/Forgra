@@ -3309,10 +3309,13 @@ mod tests {
     #[derive(Default)]
     struct LocalCreateMockGitHub {
         created: Mutex<Vec<crate::github::CreateGitHubIssueRequest>>,
+        created_labels: Mutex<Vec<(crate::github::GitHubRepo, String, String)>>,
         assigned: Mutex<Vec<(crate::github::GitHubRepo, u64, Vec<String>)>>,
         added_labels: Mutex<Vec<(crate::github::GitHubRepo, u64, Vec<String>)>>,
         removed_labels: Mutex<Vec<(crate::github::GitHubRepo, u64, String)>>,
+        call_order: Mutex<Vec<String>>,
         create_error: Option<String>,
+        create_label_error: Option<String>,
         add_labels_error: Option<String>,
         on_create: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         next_number: std::sync::atomic::AtomicU64,
@@ -3363,6 +3366,10 @@ mod tests {
             issue_number: u64,
             labels: &[String],
         ) -> Result<Vec<crate::github::GitHubLabel>> {
+            self.call_order
+                .lock()
+                .unwrap()
+                .push("add_issue_labels".to_owned());
             if let Some(err) = &self.add_labels_error {
                 anyhow::bail!("{err}");
             }
@@ -3379,6 +3386,27 @@ mod tests {
                     description: None,
                 })
                 .collect())
+        }
+
+        fn create_label(
+            &self,
+            repo: &crate::github::GitHubRepo,
+            name: &str,
+            color_hex: &str,
+        ) -> Result<()> {
+            self.call_order
+                .lock()
+                .unwrap()
+                .push(format!("create_label:{name}:{color_hex}"));
+            self.created_labels.lock().unwrap().push((
+                repo.clone(),
+                name.to_owned(),
+                color_hex.to_owned(),
+            ));
+            if let Some(err) = &self.create_label_error {
+                anyhow::bail!("{err}");
+            }
+            Ok(())
         }
 
         fn remove_issue_label(
@@ -3414,6 +3442,10 @@ mod tests {
             repo: &crate::github::GitHubRepo,
             request: &crate::github::CreateGitHubIssueRequest,
         ) -> Result<crate::github::GitHubIssue> {
+            self.call_order
+                .lock()
+                .unwrap()
+                .push("create_issue".to_owned());
             if let Some(err) = &self.create_error {
                 anyhow::bail!("{err}");
             }
@@ -3871,6 +3903,96 @@ mod tests {
         assert_eq!(jira_api.created.lock().unwrap().len(), 1);
         assert_eq!(jira_api.transitioned.lock().unwrap().len(), 1);
         assert_eq!(jira_api.assigned.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn local_task_github_create_ensures_configured_label_colors_and_ignores_create_label_errors() {
+        use crate::artifacts::{TaskKind, TaskMetadata};
+        use crate::task_options::TaskOptions;
+        use crate::workflows::types::WorkflowInput;
+
+        let (_temp, root) = temp_utf8_dir();
+        let mut gh_config = ConnectorConfig::default();
+        let mut gh_tracker =
+            TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+                enabled: true,
+                repo: Some(crate::github::GitHubRepo::parse("owner/repo").unwrap()),
+                claim_on_start: true,
+                in_progress_label: Some("in-progress".to_owned()),
+                default_issue_create_labels: vec!["forgra".to_owned()],
+                ..Default::default()
+            });
+        gh_tracker.create_for_local_tasks = true;
+        gh_config.trackers.insert("github".to_owned(), gh_tracker);
+        save_connector_config(&root, &gh_config).unwrap();
+        crate::runtime_config::tui_document::update_labels(
+            &root,
+            json!([
+                {"name": "feature", "color": "green"},
+                {"name": "custom", "color": "#abcdef"},
+                {"name": "plain", "color": "reset"},
+                {"name": "in-progress", "color": "blue"}
+            ]),
+        )
+        .unwrap();
+
+        let make_task = |labels: Vec<String>| {
+            let input = WorkflowInput {
+                user_prompt: "Implement feature\n\nDetails.".to_owned(),
+                target: root.clone(),
+                input: None,
+                image_attachments: Vec::new(),
+            };
+            let mut meta = TaskMetadata::new(
+                "plan_implement_review",
+                root.clone(),
+                Some(input),
+                TaskKind::Workflow,
+                1,
+            );
+            TaskOptions::default()
+                .apply_to_fresh_metadata(&mut meta)
+                .unwrap();
+            meta.labels = labels;
+            meta.status = TaskStatus::Queued;
+            ArtifactStore::create(&root, &meta).unwrap();
+            meta.id
+        };
+
+        let gh_api = Arc::new(LocalCreateMockGitHub::default());
+        let clients = TrackerClaimClients::default().with_github(gh_api.clone());
+        let task_id = make_task(vec![
+            "feature".to_owned(),
+            "custom".to_owned(),
+            "plain".to_owned(),
+            "unconfigured".to_owned(),
+        ]);
+        let outcome = create_tracker_issue_for_local_task(&root, task_id, &clients).unwrap();
+        assert!(outcome.redacted_warnings().is_empty(), "{outcome:?}");
+        assert_eq!(
+            *gh_api.call_order.lock().unwrap(),
+            vec![
+                "create_label:feature:2da44e".to_owned(),
+                "create_label:custom:abcdef".to_owned(),
+                "create_issue".to_owned(),
+                "create_label:in-progress:0969da".to_owned(),
+                "add_issue_labels".to_owned(),
+            ]
+        );
+
+        // Non-422 errors (403) during create_label are silently ignored with zero warnings.
+        let err_api = Arc::new(LocalCreateMockGitHub {
+            create_label_error: Some("HTTP 403 Forbidden".to_owned()),
+            ..Default::default()
+        });
+        let err_clients = TrackerClaimClients::default().with_github(err_api.clone());
+        let task_id2 = make_task(vec!["feature".to_owned()]);
+        let outcome2 = create_tracker_issue_for_local_task(&root, task_id2, &err_clients).unwrap();
+        assert!(outcome2.redacted_warnings().is_empty(), "{outcome2:?}");
+        assert_eq!(err_api.created.lock().unwrap().len(), 1);
+        assert_eq!(err_api.added_labels.lock().unwrap().len(), 1);
+        let state = load_connector_state(&root, "github").unwrap();
+        assert!(state.warnings.is_empty(), "{:?}", state.warnings);
     }
 
     #[test]
@@ -4333,6 +4455,9 @@ mod tests {
                 _: &[String],
             ) -> Result<Vec<crate::github::GitHubLabel>> {
                 anyhow::bail!("unused")
+            }
+            fn create_label(&self, _: &crate::github::GitHubRepo, _: &str, _: &str) -> Result<()> {
+                Ok(())
             }
             fn remove_issue_label(
                 &self,

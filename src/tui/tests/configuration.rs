@@ -53,9 +53,14 @@ fn task_label_spans_use_configured_colors_and_muted_unknowns() {
 
 #[test]
 fn task_label_spans_use_captured_github_colors_with_contrasting_foregrounds() {
-    let definitions = vec![crate::labels::ConfiguredLabel::new("bug", Color::Yellow)];
+    let definitions = vec![
+        crate::labels::ConfiguredLabel::new("bug", Color::Yellow),
+        crate::labels::ConfiguredLabel::new("plain", Color::Reset),
+    ];
     let colors = std::collections::BTreeMap::from([
-        ("bug".to_owned(), "#d73a4a".to_owned()),
+        ("bug".to_owned(), "#ededed".to_owned()),
+        ("plain".to_owned(), "#0075ca".to_owned()),
+        ("crimson".to_owned(), "#d73a4a".to_owned()),
         ("Dark".to_owned(), "#0075ca".to_owned()),
         ("black".to_owned(), "#000000".to_owned()),
         ("pale".to_owned(), "#a2eeef".to_owned()),
@@ -64,6 +69,8 @@ fn task_label_spans_use_captured_github_colors_with_contrasting_foregrounds() {
     ]);
     let labels = vec![
         "bug".to_owned(),
+        "plain".to_owned(),
+        "crimson".to_owned(),
         "dark".to_owned(),
         "BLACK".to_owned(),
         "pale".to_owned(),
@@ -77,57 +84,91 @@ fn task_label_spans_use_captured_github_colors_with_contrasting_foregrounds() {
         ThemePalette::high_contrast(),
     ] {
         let spans = task_label_spans(&labels, &definitions, &colors, palette);
-        // bug, space, dark, space, BLACK, space, pale, space, white, space, unknown
-        assert_eq!(spans.len(), 11);
+        // bug, sp, plain, sp, crimson, sp, dark, sp, BLACK, sp, pale, sp, white, sp, unknown
+        assert_eq!(spans.len(), 15);
+        // Configured label_definitions take precedence over captured tracker colors.
         assert_eq!(spans[0].content.as_ref(), " bug ");
-        assert_eq!(spans[0].style.bg, Some(Color::Rgb(215, 58, 74)));
+        assert_eq!(spans[0].style.bg, Some(Color::Yellow));
+        assert_eq!(spans[0].style.fg, Some(palette.text));
+        assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
+        // Explicit Color::Reset also wins over captured tracker colors.
+        assert_eq!(spans[2].content.as_ref(), "plain");
+        assert_eq!(spans[2].style.bg, None);
+        assert_eq!(spans[2].style.fg, Some(palette.text));
+        assert!(spans[2].style.add_modifier.contains(Modifier::BOLD));
+        // Unconfigured labels fall back to captured GitHub RGB colors.
+        assert_eq!(spans[4].content.as_ref(), " crimson ");
+        assert_eq!(spans[4].style.bg, Some(Color::Rgb(215, 58, 74)));
         // #d73a4a luminance ≈0.17968 sits just above the 0.17912878 crossover.
         assert_eq!(
-            spans[0].style.fg,
+            spans[4].style.fg,
             Some(contrasting_rgb_foreground(215, 58, 74))
         );
-        assert_eq!(spans[0].style.fg, Some(Color::Rgb(0, 0, 0)));
-        assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(spans[2].content.as_ref(), " dark ");
-        assert_eq!(spans[2].style.bg, Some(Color::Rgb(0, 117, 202)));
-        assert_eq!(
-            spans[2].style.fg,
-            Some(contrasting_rgb_foreground(0, 117, 202))
-        );
-        assert_eq!(spans[2].style.fg, Some(Color::Rgb(255, 255, 255)));
-        assert!(spans[2].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(spans[4].content.as_ref(), " BLACK ");
-        assert_eq!(spans[4].style.bg, Some(Color::Rgb(0, 0, 0)));
-        assert_eq!(spans[4].style.fg, Some(contrasting_rgb_foreground(0, 0, 0)));
-        assert_eq!(spans[4].style.fg, Some(Color::Rgb(255, 255, 255)));
+        assert_eq!(spans[4].style.fg, Some(Color::Rgb(0, 0, 0)));
         assert!(spans[4].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(spans[6].content.as_ref(), " pale ");
-        assert_eq!(spans[6].style.bg, Some(Color::Rgb(162, 238, 239)));
+        assert_eq!(spans[6].content.as_ref(), " dark ");
+        assert_eq!(spans[6].style.bg, Some(Color::Rgb(0, 117, 202)));
         assert_eq!(
             spans[6].style.fg,
+            Some(contrasting_rgb_foreground(0, 117, 202))
+        );
+        assert_eq!(spans[6].style.fg, Some(Color::Rgb(255, 255, 255)));
+        assert!(spans[6].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[8].content.as_ref(), " BLACK ");
+        assert_eq!(spans[8].style.bg, Some(Color::Rgb(0, 0, 0)));
+        assert_eq!(spans[8].style.fg, Some(contrasting_rgb_foreground(0, 0, 0)));
+        assert_eq!(spans[8].style.fg, Some(Color::Rgb(255, 255, 255)));
+        assert!(spans[8].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[10].content.as_ref(), " pale ");
+        assert_eq!(spans[10].style.bg, Some(Color::Rgb(162, 238, 239)));
+        assert_eq!(
+            spans[10].style.fg,
             Some(contrasting_rgb_foreground(162, 238, 239))
         );
-        assert_eq!(spans[6].style.fg, Some(Color::Rgb(0, 0, 0)));
-        assert!(spans[6].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(spans[8].content.as_ref(), " white ");
-        assert_eq!(spans[8].style.bg, Some(Color::Rgb(255, 255, 255)));
+        assert_eq!(spans[10].style.fg, Some(Color::Rgb(0, 0, 0)));
+        assert!(spans[10].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[12].content.as_ref(), " white ");
+        assert_eq!(spans[12].style.bg, Some(Color::Rgb(255, 255, 255)));
         assert_eq!(
-            spans[8].style.fg,
+            spans[12].style.fg,
             Some(contrasting_rgb_foreground(255, 255, 255))
         );
-        assert_eq!(spans[8].style.fg, Some(Color::Rgb(0, 0, 0)));
-        assert!(spans[8].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(spans[10].content.as_ref(), "unknown");
-        assert_eq!(spans[10].style.fg, Some(palette.muted));
-        assert_eq!(spans[10].style.bg, None);
-        assert!(!spans[10].style.add_modifier.contains(Modifier::BOLD));
-        for separator in [&spans[1], &spans[3], &spans[5], &spans[7], &spans[9]] {
+        assert_eq!(spans[12].style.fg, Some(Color::Rgb(0, 0, 0)));
+        assert!(spans[12].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[14].content.as_ref(), "unknown");
+        assert_eq!(spans[14].style.fg, Some(palette.muted));
+        assert_eq!(spans[14].style.bg, None);
+        assert!(!spans[14].style.add_modifier.contains(Modifier::BOLD));
+        for separator in [
+            &spans[1], &spans[3], &spans[5], &spans[7], &spans[9], &spans[11], &spans[13],
+        ] {
             assert_eq!(separator.content.as_ref(), " ");
             assert_eq!(separator.style.bg, None);
         }
     }
 
-    // Malformed stored colors fall back to definitions, then muted.
+    // Configured definitions also win over non-default captured colors (e.g. #d73a4a).
+    let override_spans = task_label_spans(
+        &["bug".to_owned()],
+        &definitions,
+        &std::collections::BTreeMap::from([("bug".to_owned(), "#d73a4a".to_owned())]),
+        ThemePalette::default(),
+    );
+    assert_eq!(override_spans[0].content.as_ref(), " bug ");
+    assert_eq!(override_spans[0].style.bg, Some(Color::Yellow));
+    assert_eq!(
+        override_spans[0].style.fg,
+        Some(ThemePalette::default().text)
+    );
+    assert!(
+        override_spans[0]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD)
+    );
+
+    // Malformed captured colors for unconfigured labels fall back to muted,
+    // while configured definitions continue using their configured colors.
     let broken_labels = vec!["broken".to_owned(), "bug".to_owned()];
     let broken_colors = std::collections::BTreeMap::from([
         ("broken".to_owned(), "#fff".to_owned()),

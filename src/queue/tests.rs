@@ -110,6 +110,10 @@ impl GitHubApi for ReusingGitHubApiForQueue {
         bail!("add_issue_labels is not expected in queue tests")
     }
 
+    fn create_label(&self, _repo: &GitHubRepo, _name: &str, _color_hex: &str) -> Result<()> {
+        bail!("create_label is not expected in queue tests")
+    }
+
     fn remove_issue_label(
         &self,
         _repo: &GitHubRepo,

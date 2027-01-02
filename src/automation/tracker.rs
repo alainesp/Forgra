@@ -452,6 +452,10 @@ mod tests {
             bail!("not used")
         }
 
+        fn create_label(&self, _repo: &GitHubRepo, _name: &str, _color_hex: &str) -> Result<()> {
+            bail!("not used")
+        }
+
         fn remove_issue_label(
             &self,
             _repo: &GitHubRepo,

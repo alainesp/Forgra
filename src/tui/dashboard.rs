@@ -12079,15 +12079,20 @@ mod tests {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
-        app.label_definitions = vec![ConfiguredLabel::new("bug", Color::Yellow)];
+        app.label_definitions = vec![
+            ConfiguredLabel::new("bug", Color::Yellow),
+            ConfiguredLabel::new("plain", Color::Reset),
+        ];
         let colors = BTreeMap::from([
-            ("bug".to_owned(), "#0075ca".to_owned()),
+            ("bug".to_owned(), "#ededed".to_owned()),
+            ("plain".to_owned(), "#0075ca".to_owned()),
             ("help-wanted".to_owned(), "#a2eeef".to_owned()),
         ]);
         let steps = ["plan", "implement", "tests", "review", "git"];
         let mut recent = plan_review_test_run(&root, &steps);
         recent.metadata.labels = vec![
             "bug".to_owned(),
+            "plain".to_owned(),
             "help-wanted".to_owned(),
             "unknown".to_owned(),
         ];
@@ -12103,8 +12108,49 @@ mod tests {
         let guard = crate::tui::guarded_fs::forbid_io();
         let cold = render_dashboard_test_buffer(&mut app, 140, 40);
         let warm = render_dashboard_test_buffer(&mut app, 140, 40);
+        app.open_core_tab(MainView::ArchivedTasks);
+        let archived_buf = render_dashboard_test_buffer(&mut app, 140, 40);
         drop(guard);
         assert_eq!(cold, warm);
+
+        for buf in [&cold, &archived_buf] {
+            let has_configured_bug_cell = (0..buf.area.height).any(|y| {
+                (0..buf.area.width).any(|x| {
+                    let cell = &buf[(x, y)];
+                    cell.bg == Color::Yellow
+                        && cell.fg == app.palette.text
+                        && cell.modifier.contains(Modifier::BOLD)
+                })
+            });
+            assert!(
+                has_configured_bug_cell,
+                "configured bug label must render with Yellow bg and palette.text fg"
+            );
+            let has_captured_fallback_cell = (0..buf.area.height).any(|y| {
+                (0..buf.area.width).any(|x| {
+                    let cell = &buf[(x, y)];
+                    cell.bg == Color::Rgb(162, 238, 239)
+                        && cell.fg == contrasting_rgb_foreground(162, 238, 239)
+                        && cell.modifier.contains(Modifier::BOLD)
+                })
+            });
+            assert!(
+                has_captured_fallback_cell,
+                "unconfigured help-wanted label must fall back to captured RGB bg"
+            );
+            let has_overridden_ededed = (0..buf.area.height)
+                .any(|y| (0..buf.area.width).any(|x| buf[(x, y)].bg == Color::Rgb(237, 237, 237)));
+            assert!(
+                !has_overridden_ededed,
+                "captured #ededed must not override configured bug definition"
+            );
+            let has_overridden_reset = (0..buf.area.height)
+                .any(|y| (0..buf.area.width).any(|x| buf[(x, y)].bg == Color::Rgb(0, 117, 202)));
+            assert!(
+                !has_overridden_reset,
+                "captured #0075ca must not override explicit reset definition"
+            );
+        }
 
         for (card, labeled) in [
             (
@@ -12131,10 +12177,16 @@ mod tests {
                 .iter()
                 .find(|span| span.content.as_ref() == " bug ")
                 .expect("bug span");
-            assert_eq!(bug.style.bg, Some(Color::Rgb(0, 117, 202)));
-            assert_eq!(bug.style.fg, Some(contrasting_rgb_foreground(0, 117, 202)));
-            assert_eq!(bug.style.fg, Some(Color::Rgb(255, 255, 255)));
+            assert_eq!(bug.style.bg, Some(Color::Yellow));
+            assert_eq!(bug.style.fg, Some(app.palette.text));
             assert!(bug.style.add_modifier.contains(Modifier::BOLD));
+            let plain = spans
+                .iter()
+                .find(|span| span.content.as_ref() == "plain")
+                .expect("plain span");
+            assert_eq!(plain.style.bg, None);
+            assert_eq!(plain.style.fg, Some(app.palette.text));
+            assert!(plain.style.add_modifier.contains(Modifier::BOLD));
             let help = spans
                 .iter()
                 .find(|span| span.content.as_ref() == " help-wanted ")
@@ -12250,12 +12302,15 @@ mod tests {
     #[test]
     fn subtask_group_and_active_fallbacks_inherit_parent_label_colors() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
-        let colors = BTreeMap::from([("bug".to_owned(), "#0075ca".to_owned())]);
+        let colors = BTreeMap::from([
+            ("bug".to_owned(), "#ededed".to_owned()),
+            ("triage".to_owned(), "#0075ca".to_owned()),
+        ]);
         let (mut parent, mut child, _sibling) =
             group_totals_test_group(&root, TaskStatus::Running, false);
-        parent.metadata.labels = vec!["bug".to_owned()];
+        parent.metadata.labels = vec!["bug".to_owned(), "triage".to_owned()];
         parent.metadata.tracker_source = Some(tracker_source_with_label_colors(colors.clone()));
-        child.metadata.labels = vec!["bug".to_owned()];
+        child.metadata.labels = vec!["bug".to_owned(), "triage".to_owned()];
         // Children inherit labels while tracker/github sources stay cleared.
         assert!(child.metadata.tracker_source.is_none());
         assert_eq!(task_label_colors_for_run(&child, Some(&parent)), colors);
@@ -12269,8 +12324,28 @@ mod tests {
             .into_iter()
             .find(|card| card.selection == TaskCardSelection::Recent(parent_id))
             .expect("subtask group card");
-        assert_eq!(card.labels, vec!["bug".to_owned()]);
+        assert_eq!(card.labels, vec!["bug".to_owned(), "triage".to_owned()]);
         assert_eq!(card.label_colors, colors);
+
+        let segments = dashboard_action_segments(&card.actions, app.icon_mode, 80);
+        let line = app.dashboard_action_line(&card, 80, &segments);
+        let bug = line
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == " bug ")
+            .expect("bug span");
+        assert_eq!(bug.style.bg, Some(Color::Red));
+        assert_eq!(bug.style.fg, Some(app.palette.text));
+        let triage = line
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == " triage ")
+            .expect("triage span");
+        assert_eq!(triage.style.bg, Some(Color::Rgb(0, 117, 202)));
+        assert_eq!(
+            triage.style.fg,
+            Some(contrasting_rgb_foreground(0, 117, 202))
+        );
     }
 
     fn numbered_rework_test_task(

@@ -122,6 +122,10 @@ pub struct TuiApp {
     pub(super) github_sync_pending: bool,
     pub(super) github_sync_warning: Option<String>,
     pub(super) github_sync_feedback: Option<TrackerSyncFeedback>,
+    pub(super) tracker_claim_warning: Option<String>,
+    pub(super) pending_backlog_starts: BTreeSet<Uuid>,
+    #[cfg(test)]
+    pub(super) tracker_claim_clients: Option<crate::connectors::TrackerClaimClients>,
     pub(super) last_tracker_sync_error: Option<String>,
     pub(super) last_tracker_sync_status: Option<String>,
     pub(super) manual_tracker_sync_reset_epoch: u64,
@@ -734,6 +738,10 @@ impl TuiApp {
             github_sync_pending: false,
             github_sync_warning: None,
             github_sync_feedback: None,
+            tracker_claim_warning: None,
+            pending_backlog_starts: BTreeSet::new(),
+            #[cfg(test)]
+            tracker_claim_clients: None,
             last_tracker_sync_error: None,
             last_tracker_sync_status: None,
             manual_tracker_sync_reset_epoch: 0,
@@ -1026,6 +1034,7 @@ impl TuiApp {
             WarningSource::Crash => self.crash_warning.as_deref(),
             WarningSource::Worktree => self.worktree_warning.as_deref(),
             WarningSource::TrackerSync => self.github_sync_warning.as_deref(),
+            WarningSource::TrackerClaim => self.tracker_claim_warning.as_deref(),
         }
     }
 

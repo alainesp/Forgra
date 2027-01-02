@@ -471,6 +471,8 @@ mod tests {
                 .map(|label| (*label).to_owned())
                 .collect(),
             label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         }
     }
 

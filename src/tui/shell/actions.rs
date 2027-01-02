@@ -76,6 +76,12 @@ impl TuiApp {
             ConfirmAction::RemoveBacklogItem { item_id, tab_id } => {
                 self.remove_backlog_item_by_id(item_id, tab_id);
             }
+            ConfirmAction::StartTrackerBacklogAnyway {
+                item_id,
+                open_started_tab,
+            } => {
+                let _ = self.queue_backlog_item_local_only_by_id(item_id, open_started_tab, app_tx);
+            }
             ConfirmAction::CleanupSelected { task_id } => {
                 match cleanup_task(&self.state_dir, task_id) {
                     Ok(()) => {

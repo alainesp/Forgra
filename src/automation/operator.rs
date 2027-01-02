@@ -239,6 +239,7 @@ impl AutomationOperator {
                 let key = candidate.fire_key(rule);
                 (candidate, key)
             });
+            let claim_clients = self.tracker_clients.claim_clients();
             for (candidate, fire_key) in due.into_iter().chain(issues) {
                 if launches.len() >= capacity {
                     break;
@@ -254,11 +255,59 @@ impl AutomationOperator {
                     });
                     break;
                 }
+                let verified_claim = match &candidate {
+                    AutomationCandidate::Schedule { .. } => None,
+                    AutomationCandidate::TrackerIssue { source, github, .. } => {
+                        match crate::connectors::verify_tracker_issue_in_backlog(
+                            &self.base,
+                            source,
+                            github.as_ref(),
+                            &claim_clients,
+                        ) {
+                            Ok(crate::connectors::BacklogCheckOutcome::Eligible(verified)) => {
+                                Some(*verified)
+                            }
+                            Ok(crate::connectors::BacklogCheckOutcome::Skipped { .. }) => None,
+                            Ok(crate::connectors::BacklogCheckOutcome::Ineligible {
+                                reason,
+                                ..
+                            }) => {
+                                report.skipped.push(AutomationSkippedRule {
+                                    rule_id: rule.id.clone(),
+                                    reason,
+                                    fire_key: Some(fire_key),
+                                });
+                                continue;
+                            }
+                            Err(error) => {
+                                report.record_error(
+                                    &mut state,
+                                    &rule.id,
+                                    crate::log_redaction::redact_secrets(&format!(
+                                        "verifying tracker issue: {error:#}"
+                                    )),
+                                    Some(fire_key),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                };
                 match self
                     .launch_request(rule, candidate, &fire_key, now)
                     .and_then(|request| prepare(&self.base, &mut state, request))
                 {
-                    Ok(launch) => launches.push(launch),
+                    Ok(launch) => {
+                        if let Some(verified) = verified_claim {
+                            let _ = crate::connectors::claim_verified_remote_issue(
+                                &self.base,
+                                launch.task_id,
+                                verified,
+                                &claim_clients,
+                            );
+                        }
+                        launches.push(launch);
+                    }
                     Err(error) if error.is::<crate::checkout_gate::Deferred>() => {
                         report.skipped.push(AutomationSkippedRule {
                             rule_id: rule.id.clone(),
@@ -793,6 +842,8 @@ mod tests {
                 original_labels: vec!["Needs Review".to_owned()],
                 labels: vec!["needs-review".to_owned()],
                 label_colors: Default::default(),
+                remote_status: None,
+                remote_assignees: Vec::new(),
             },
             github: None,
             title: "Fix tracker issue".to_owned(),
@@ -906,6 +957,43 @@ mod tests {
         }
 
         impl GitHubApi for RecordingGitHubApi {
+            fn authenticated_user(&self) -> Result<crate::github::GitHubUser> {
+                Ok(crate::github::GitHubUser {
+                    login: "automation-bot".to_owned(),
+                })
+            }
+
+            fn get_issue(&self, _repo: &GitHubRepo, _issue_number: u64) -> Result<GitHubIssue> {
+                anyhow::bail!("not used")
+            }
+
+            fn add_issue_assignees(
+                &self,
+                _repo: &GitHubRepo,
+                _issue_number: u64,
+                _assignees: &[String],
+            ) -> Result<GitHubIssue> {
+                anyhow::bail!("not used")
+            }
+
+            fn add_issue_labels(
+                &self,
+                _repo: &GitHubRepo,
+                _issue_number: u64,
+                _labels: &[String],
+            ) -> Result<Vec<crate::github::GitHubLabel>> {
+                anyhow::bail!("not used")
+            }
+
+            fn remove_issue_label(
+                &self,
+                _repo: &GitHubRepo,
+                _issue_number: u64,
+                _label: &str,
+            ) -> Result<()> {
+                anyhow::bail!("not used")
+            }
+
             fn list_open_issues(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
                 Ok(Vec::new())
             }
@@ -988,6 +1076,9 @@ mod tests {
                     ),
                     labels: Vec::new(),
                     pull_request: None,
+                    state: Some("closed".to_owned()),
+                    assignee: None,
+                    assignees: Vec::new(),
                 })
             }
 
@@ -1036,6 +1127,11 @@ mod tests {
                 sync_interval_minutes: 15,
                 default_workflow_id: "ask".to_owned(),
                 auto_start_label: None,
+                claim_on_start: true,
+                backlog_statuses: Vec::new(),
+                in_progress_status: None,
+                backlog_label: None,
+                in_progress_label: None,
                 repo: Some(repo_slug.clone()),
                 team: None,
                 team_id: None,
@@ -1424,5 +1520,273 @@ mod tests {
             );
             assert_eq!(result.status_rule.fired_key_count, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn automation_tracker_rule_verifies_backlog_skips_ineligible_claims_eligible_and_handles_errors()
+     {
+        use crate::connectors::{
+            ConnectorConfig, CreateLinearIssueRequest, LinearApi, LinearIssue, LinearIssueLabel,
+            LinearTeam, LinearTeamWorkflowState, LinearUser, LinearWorkflowState,
+            TrackerConnectorConfig, UpdateLinearIssueRequest, load_connector_state,
+            save_connector_config,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct MockAutomationLinear {
+            issues: Mutex<Vec<LinearIssue>>,
+            viewer_err: Mutex<Option<String>>,
+            update_err: Mutex<Option<String>>,
+            updates: Mutex<Vec<UpdateLinearIssueRequest>>,
+        }
+
+        impl LinearApi for MockAutomationLinear {
+            fn viewer(&self) -> Result<LinearUser> {
+                if let Some(err) = self.viewer_err.lock().unwrap().clone() {
+                    anyhow::bail!("{err}");
+                }
+                Ok(LinearUser {
+                    id: "u-me".to_owned(),
+                    name: Some("Alice".to_owned()),
+                    email: None,
+                })
+            }
+
+            fn get_issue(&self, issue_id: &str) -> Result<LinearIssue> {
+                self.issues
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|issue| issue.id == issue_id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing issue {issue_id}"))
+            }
+
+            fn list_team_workflow_states(
+                &self,
+                _team_id: &str,
+            ) -> Result<Vec<LinearTeamWorkflowState>> {
+                Ok(vec![LinearTeamWorkflowState {
+                    id: "s-prog".to_owned(),
+                    name: "In Progress".to_owned(),
+                    state_type: "started".to_owned(),
+                    position: Some(1.0),
+                }])
+            }
+
+            fn update_issue(&self, request: &UpdateLinearIssueRequest) -> Result<LinearIssue> {
+                if let Some(err) = self.update_err.lock().unwrap().clone() {
+                    anyhow::bail!("{err}");
+                }
+                self.updates.lock().unwrap().push(request.clone());
+                let mut issue = self.get_issue(&request.issue_id)?;
+                issue.state = Some(LinearWorkflowState {
+                    id: "s-prog".to_owned(),
+                    name: "In Progress".to_owned(),
+                    state_type: "started".to_owned(),
+                });
+                issue.assignee = Some(self.viewer()?);
+                Ok(issue)
+            }
+
+            fn team_by_key_or_id(&self, _key_or_id: &str) -> Result<LinearTeam> {
+                Ok(LinearTeam {
+                    id: "team-1".to_owned(),
+                    key: Some("ENG".to_owned()),
+                })
+            }
+
+            fn list_open_issues(&self, _team_id: &str) -> Result<Vec<LinearIssue>> {
+                Ok(self.issues.lock().unwrap().clone())
+            }
+
+            fn list_issue_labels(&self, _team_id: &str) -> Result<Vec<LinearIssueLabel>> {
+                Ok(Vec::new())
+            }
+
+            fn create_issue(&self, _request: &CreateLinearIssueRequest) -> Result<LinearIssue> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        let make_issue =
+            |id: &str, key: &str, state_type: &str, assignee: Option<&str>| LinearIssue {
+                id: id.to_owned(),
+                identifier: key.to_owned(),
+                title: format!("Issue {key}"),
+                description: Some("Body".to_owned()),
+                url: Some(format!("https://linear.app/acme/issue/{key}")),
+                labels: vec![LinearIssueLabel {
+                    id: "lbl-1".to_owned(),
+                    name: "ready".to_owned(),
+                }],
+                state: Some(LinearWorkflowState {
+                    id: format!("st-{state_type}"),
+                    name: state_type.to_owned(),
+                    state_type: state_type.to_owned(),
+                }),
+                assignee: assignee.map(|name| LinearUser {
+                    id: format!("u-{name}"),
+                    name: Some(name.to_owned()),
+                    email: None,
+                }),
+                team_id: Some("team-1".to_owned()),
+            };
+
+        // 1. First candidate ineligible (taken), second eligible -> first skipped without burning fire_key,
+        //    second prepared and claimed in the same cycle.
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let mut connector_config = ConnectorConfig::default();
+        connector_config.trackers.insert(
+            "linear-main".to_owned(),
+            TrackerConnectorConfig {
+                enabled: true,
+                provider: TrackerProvider::Linear,
+                sync_interval_minutes: 15,
+                default_workflow_id: "ask".to_owned(),
+                auto_start_label: None,
+                claim_on_start: true,
+                backlog_statuses: Vec::new(),
+                in_progress_status: None,
+                backlog_label: None,
+                in_progress_label: None,
+                repo: None,
+                team: Some("ENG".to_owned()),
+                team_id: None,
+                default_issue_create_labels: Vec::new(),
+                default_create_labels: Vec::new(),
+                site_url: None,
+                project_key: None,
+                sync_jql: None,
+                issue_type: None,
+                create_fields: Default::default(),
+            },
+        );
+        save_connector_config(&root, &connector_config).unwrap();
+        let rule = schedule_rule(
+            AutomationTriggerConfig::TrackerIssue {
+                connector_id: "linear-main".to_owned(),
+                labels_any: vec!["ready".to_owned()],
+                labels_all: Vec::new(),
+                labels_none: Vec::new(),
+            },
+            "{{issue.title}}",
+        );
+        configure(&root, 2, &[rule]);
+        let api = Arc::new(MockAutomationLinear {
+            issues: Mutex::new(vec![
+                make_issue("i-1", "ENG-1", "started", Some("Bob")),
+                make_issue("i-2", "ENG-2", "backlog", None),
+            ]),
+            viewer_err: Mutex::new(None),
+            update_err: Mutex::new(None),
+            updates: Mutex::new(Vec::new()),
+        });
+        let (adapters, _fake) = fake_ask(2);
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        let report = AutomationOperator::new(root.clone())
+            .with_linear_api(api.clone())
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 1, "{report:?}");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.skipped[0].reason.contains("ENG-1"));
+        let state = load_automation_state(&root).unwrap();
+        let fired = &state.rules["nightly"].fired_keys;
+        assert!(!fired.contains("tracker_issue:nightly:linear-main:linear:i-1"));
+        assert!(fired.contains("tracker_issue:nightly:linear-main:linear:i-2"));
+        assert_eq!(api.updates.lock().unwrap().len(), 1);
+        assert_eq!(api.updates.lock().unwrap()[0].issue_id, "i-2");
+        let task_id = report.launched_tasks[0].task_id;
+        let meta = ArtifactStore::open(&root, task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert_eq!(
+            meta.tracker_claim
+                .as_ref()
+                .and_then(|c| c.status_set.as_deref()),
+            Some("In Progress")
+        );
+        assert!(
+            load_connector_state(&root, "linear-main")
+                .unwrap()
+                .claimed_item_links
+                .contains_key(&task_id)
+        );
+
+        // 2. API check error records redacted rule error and preserves fire_key without creating a task.
+        *api.issues.lock().unwrap() = vec![make_issue("i-3", "ENG-3", "backlog", None)];
+        *api.viewer_err.lock().unwrap() =
+            Some("linear api timeout lin_api_secret123456789012345678901234567890".to_owned());
+        let (adapters, _fake) = fake_ask(1);
+        let report = AutomationOperator::new(root.clone())
+            .with_linear_api(api.clone())
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].message.contains("verifying tracker issue"));
+        assert!(
+            !report.errors[0]
+                .message
+                .contains("lin_api_secret123456789012345678901234567890"),
+            "secrets in verification errors must be redacted: {}",
+            report.errors[0].message
+        );
+        let persisted_state = load_automation_state(&root).unwrap();
+        assert!(
+            !persisted_state.rules["nightly"]
+                .fired_keys
+                .contains("tracker_issue:nightly:linear-main:linear:i-3")
+        );
+        assert!(
+            persisted_state.rules["nightly"]
+                .last_error
+                .as_deref()
+                .is_some_and(|err| !err.contains("lin_api_secret123456789012345678901234567890"))
+        );
+
+        // 3. Checkout-gate deferral must NOT mutate remote issue.
+        *api.viewer_err.lock().unwrap() = None;
+        api.updates.lock().unwrap().clear();
+        let (adapters, _fake) = fake_ask(1);
+        let report = AutomationOperator::new(root.clone())
+            .with_linear_api(api.clone())
+            .run_cycle_with(now, adapters, |_base, _state, _req| {
+                Err(crate::checkout_gate::Deferred("checkout busy".to_owned()).into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 0);
+        assert_eq!(report.skipped.len(), 1);
+        assert!(api.updates.lock().unwrap().is_empty());
+
+        // 4. Claim failure is non-blocking: task still prepares and executes with recorded claim warning.
+        *api.update_err.lock().unwrap() = Some("linear write forbidden".to_owned());
+        let (adapters, _fake) = fake_ask(1);
+        let report = AutomationOperator::new(root.clone())
+            .with_linear_api(api.clone())
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 1, "{report:?}");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let task_id = report.launched_tasks[0].task_id;
+        let meta = ArtifactStore::open(&root, task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert!(
+            meta.tracker_claim
+                .as_ref()
+                .unwrap()
+                .warnings
+                .iter()
+                .any(|w| w.contains("linear write forbidden"))
+        );
     }
 }

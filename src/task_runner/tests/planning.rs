@@ -1265,6 +1265,8 @@ async fn plan_labeling_skips_tracker_github_prelabeled_disabled_empty_settings_a
                     original_labels: Vec::new(),
                     labels: Vec::new(),
                     label_colors: Default::default(),
+                    remote_status: None,
+                    remote_assignees: Vec::new(),
                 });
             }
             Case::GitHub => {

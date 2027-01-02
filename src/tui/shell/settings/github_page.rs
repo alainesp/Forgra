@@ -2,7 +2,8 @@ use crate::tui::app::TrackerSyncFeedback;
 
 use super::*;
 use SettingsAction::{
-    GitHubAutoStartLabel, GitHubCreateLabels, GitHubDefaultWorkflow, GitHubEnabled, GitHubPrBase,
+    GitHubAutoStartLabel, GitHubBacklogLabel, GitHubClaimOnStart, GitHubCreateLabels,
+    GitHubDefaultWorkflow, GitHubEnabled, GitHubInProgressLabel, GitHubPrBase,
     GitHubPrMode as Destination, GitHubRepo, GitHubSyncNow, GitPrUiPreview,
     GitRemotePushAfterTaskDelivery,
 };
@@ -74,6 +75,24 @@ const CONTROLS: &[Control] = &[
         heading: None,
         label: "Labels for new issues",
         help: "Enter comma-separated labels. Blank entries and duplicates are removed.",
+    },
+    Control {
+        action: GitHubClaimOnStart,
+        heading: None,
+        label: "Claim issues on start",
+        help: "Verify open/unassigned status before starting and assign GitHub issues to you on start.",
+    },
+    Control {
+        action: GitHubBacklogLabel,
+        heading: None,
+        label: "Backlog label",
+        help: "Optional GitHub label required for an issue to be treated as in the backlog and removed on start.",
+    },
+    Control {
+        action: GitHubInProgressLabel,
+        heading: None,
+        label: "In-progress label",
+        help: "Optional GitHub label checked as absent before starting and added when claiming an issue.",
     },
 ];
 
@@ -243,6 +262,15 @@ impl TuiApp {
             }
             GitHubDefaultWorkflow => settings.default_workflow_id.clone(),
             GitHubCreateLabels => github_create_labels_label(settings),
+            GitHubClaimOnStart => toggle(settings.claim_on_start),
+            GitHubBacklogLabel => settings
+                .backlog_label
+                .clone()
+                .unwrap_or_else(|| "Off".into()),
+            GitHubInProgressLabel => settings
+                .in_progress_label
+                .clone()
+                .unwrap_or_else(|| "Off".into()),
             _ => unreachable!("General preference"),
         }
     }
@@ -402,9 +430,10 @@ impl TuiApp {
                     "↑↓ Select   g General   p Prompts"
                 }
                 GitHubSyncNow => "↑↓ Select   Enter Sync   g General   p Prompts",
-                GitHubEnabled | GitRemotePushAfterTaskDelivery | GitPrUiPreview => {
-                    "↑↓ Select   Space Toggle   g General   p Prompts"
-                }
+                GitHubEnabled
+                | GitHubClaimOnStart
+                | GitRemotePushAfterTaskDelivery
+                | GitPrUiPreview => "↑↓ Select   Space Toggle   g General   p Prompts",
                 _ => "↑↓ Select   Enter Edit   g General   p Prompts",
             };
             frame.render_widget(

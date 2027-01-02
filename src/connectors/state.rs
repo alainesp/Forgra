@@ -11,8 +11,8 @@ use crate::artifacts::{forgra_root, read_json, write_json};
 
 use super::config::{TrackerProvider, normalize_connector_id};
 use super::source::{
-    CodeHostClosedIssueLink, CodeHostPullRequestLink, TrackerIssueLink, TrackerItemSource,
-    TrackerStartedTaskLink,
+    CodeHostClosedIssueLink, CodeHostPullRequestLink, TrackerClaimLink, TrackerIssueLink,
+    TrackerItemSource, TrackerStartedTaskLink,
 };
 
 pub(super) const CONNECTORS_DIR: &str = "connectors";
@@ -47,6 +47,8 @@ pub struct ConnectorState {
     pub created_pr_links: BTreeMap<Uuid, CodeHostPullRequestLink>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub closed_issue_links: BTreeMap<Uuid, CodeHostClosedIssueLink>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub claimed_item_links: BTreeMap<Uuid, TrackerClaimLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync: Option<TrackerLastSyncStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -62,6 +64,7 @@ impl Default for ConnectorState {
             created_item_links: BTreeMap::new(),
             created_pr_links: BTreeMap::new(),
             closed_issue_links: BTreeMap::new(),
+            claimed_item_links: BTreeMap::new(),
             last_sync: None,
             warnings: Vec::new(),
         }

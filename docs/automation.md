@@ -77,6 +77,8 @@ Allowed placeholders are `{{issue.key}}`, `{{issue.id}}`, `{{issue.title}}`, `{{
 
 Tracker rules query the provider separately from [Backlog synchronization](connectors.md#synchronization). The rule's fire keys and the connector's auto-start links are separate. Avoid overlapping triggers for the same issue unless both launches are intentional. Each matching remote issue has a stable fire key. A key already present in rule state is skipped until an explicit reset removes it.
 
+Before preparing a local task for an unfired, non-serial-deferred tracker candidate whose connector has `claim_on_start` enabled (the default), Forgra runs the [live backlog and assignee verification](connectors.md#backlog-verification-and-claim-on-start). An ineligible issue (already started or assigned to someone else) is recorded as skipped without consuming its fire key, and evaluation continues to later candidates in the same rule. A provider or network error during verification records a rule error without consuming the fire key and stops that rule for the cycle. If local preparation is deferred by the checkout gate or fails, the remote issue is not mutated. Immediately after local preparation succeeds for an eligible candidate, Forgra claims the remote issue (In Progress + self-assign) and persists any non-blocking claim warnings in task metadata, task history, and connector state.
+
 Define triggers in `automation.rules`. Unsupported fields block the worker. See [configuration parsing](../src/automation/types.rs) and [launch recovery](../src/automation/launch.rs).
 
 ## Cycle and concurrency

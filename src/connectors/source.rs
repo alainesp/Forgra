@@ -27,6 +27,10 @@ pub struct TrackerItemSource {
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub label_colors: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_assignees: Vec<String>,
 }
 
 impl TrackerItemSource {
@@ -43,6 +47,8 @@ impl TrackerItemSource {
             original_labels: source.original_labels.clone(),
             labels: source.labels.clone(),
             label_colors: source.label_colors.clone(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         }
     }
 
@@ -64,6 +70,8 @@ impl TrackerItemSource {
             labels: sanitize_tracker_labels(&source.original_labels, "github-label")
                 .unwrap_or_default(),
             label_colors: BTreeMap::new(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         }
     }
 
@@ -170,6 +178,24 @@ pub struct TrackerIssueLink {
     pub remote_key: String,
     pub url: String,
     pub linked_at: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackerClaimLink {
+    pub provider: TrackerProvider,
+    #[serde(rename = "task_id")]
+    pub task_id: Uuid,
+    pub remote_id: String,
+    pub remote_key: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_set: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_to: Option<String>,
+    pub claimed_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

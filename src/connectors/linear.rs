@@ -19,10 +19,65 @@ use super::{PROVIDER_PAGE_SIZE, ProviderPagination};
 const DEFAULT_LINEAR_API_URL: &str = "https://api.linear.app/graphql";
 
 pub trait LinearApi: Send + Sync {
+    fn viewer(&self) -> Result<LinearUser>;
+    fn get_issue(&self, issue_id: &str) -> Result<LinearIssue>;
+    fn list_team_workflow_states(&self, team_id: &str) -> Result<Vec<LinearTeamWorkflowState>>;
+    fn update_issue(&self, request: &UpdateLinearIssueRequest) -> Result<LinearIssue>;
     fn team_by_key_or_id(&self, key_or_id: &str) -> Result<LinearTeam>;
     fn list_open_issues(&self, team_id: &str) -> Result<Vec<LinearIssue>>;
     fn list_issue_labels(&self, team_id: &str) -> Result<Vec<LinearIssueLabel>>;
     fn create_issue(&self, request: &CreateLinearIssueRequest) -> Result<LinearIssue>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearUser {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+impl LinearUser {
+    pub fn display_label(&self) -> String {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+            .unwrap_or(self.id.trim())
+            .to_owned()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearWorkflowState {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub state_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinearTeamWorkflowState {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub state_type: String,
+    #[serde(default)]
+    pub position: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateLinearIssueRequest {
+    pub issue_id: String,
+    pub state_id: Option<String>,
+    pub assignee_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +104,12 @@ pub struct LinearIssue {
     pub url: Option<String>,
     #[serde(default)]
     pub labels: Vec<LinearIssueLabel>,
+    #[serde(default)]
+    pub state: Option<LinearWorkflowState>,
+    #[serde(default)]
+    pub assignee: Option<LinearUser>,
+    #[serde(default)]
+    pub team_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +196,150 @@ impl RestLinearClient {
 }
 
 impl LinearApi for RestLinearClient {
+    fn viewer(&self) -> Result<LinearUser> {
+        #[derive(Deserialize)]
+        struct ViewerData {
+            viewer: LinearUser,
+        }
+        let data: ViewerData = self.graphql(
+            r#"
+            query Viewer {
+              viewer {
+                id
+                name
+                email
+              }
+            }
+            "#,
+            json!({}),
+            HttpRetryPolicy::Idempotent,
+        )?;
+        Ok(data.viewer)
+    }
+
+    fn get_issue(&self, issue_id: &str) -> Result<LinearIssue> {
+        #[derive(Deserialize)]
+        struct IssueData {
+            issue: Option<RawLinearIssue>,
+        }
+        let data: IssueData = self.graphql(
+            r#"
+            query Issue($id: String!) {
+              issue(id: $id) {
+                id
+                identifier
+                title
+                description
+                url
+                team { id }
+                state { id name type }
+                assignee { id name email }
+                labels { nodes { id name } }
+              }
+            }
+            "#,
+            json!({ "id": issue_id }),
+            HttpRetryPolicy::Idempotent,
+        )?;
+        data.issue
+            .map(LinearIssue::from)
+            .ok_or_else(|| anyhow!("Linear issue '{issue_id}' was not found"))
+    }
+
+    fn list_team_workflow_states(&self, team_id: &str) -> Result<Vec<LinearTeamWorkflowState>> {
+        #[derive(Deserialize)]
+        struct TeamStatesData {
+            team: Option<LinearTeamStates>,
+        }
+        #[derive(Deserialize)]
+        struct LinearTeamStates {
+            states: LinearConnection<LinearTeamWorkflowState>,
+        }
+        let mut states = Vec::new();
+        let mut after: Option<String> = None;
+        let mut pagination = ProviderPagination::new("Linear workflow state listing");
+        loop {
+            let data: TeamStatesData = self.graphql(
+                r#"
+                query TeamWorkflowStates($teamId: String!, $first: Int!, $after: String) {
+                  team(id: $teamId) {
+                    states(first: $first, after: $after) {
+                      nodes { id name type position }
+                      pageInfo { hasNextPage endCursor }
+                    }
+                  }
+                }
+                "#,
+                json!({ "teamId": team_id, "first": PROVIDER_PAGE_SIZE, "after": after }),
+                HttpRetryPolicy::Idempotent,
+            )?;
+            let team = data
+                .team
+                .ok_or_else(|| anyhow!("Linear team '{team_id}' was not found"))?;
+            let page_info = team.states.page_info;
+            let nodes = team.states.nodes;
+            pagination.record_page(nodes.len())?;
+            states.extend(nodes);
+            let Some(cursor) = next_linear_page(&mut pagination, page_info)? else {
+                break;
+            };
+            after = Some(cursor);
+        }
+        Ok(states)
+    }
+
+    fn update_issue(&self, request: &UpdateLinearIssueRequest) -> Result<LinearIssue> {
+        #[derive(Deserialize)]
+        struct UpdateIssueData {
+            #[serde(rename = "issueUpdate")]
+            issue_update: UpdateIssuePayload,
+        }
+        #[derive(Deserialize)]
+        struct UpdateIssuePayload {
+            success: bool,
+            issue: Option<RawLinearIssue>,
+        }
+        let mut input = serde_json::Map::new();
+        if let Some(state_id) = &request.state_id {
+            input.insert("stateId".to_owned(), json!(state_id));
+        }
+        if let Some(assignee_id) = &request.assignee_id {
+            input.insert("assigneeId".to_owned(), json!(assignee_id));
+        }
+        let data: UpdateIssueData = self.graphql(
+            r#"
+            mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {
+              issueUpdate(id: $id, input: $input) {
+                success
+                issue {
+                  id
+                  identifier
+                  title
+                  description
+                  url
+                  team { id }
+                  state { id name type }
+                  assignee { id name email }
+                  labels { nodes { id name } }
+                }
+              }
+            }
+            "#,
+            json!({
+                "id": request.issue_id,
+                "input": Value::Object(input),
+            }),
+            HttpRetryPolicy::Mutation,
+        )?;
+        if !data.issue_update.success {
+            bail!("Linear issueUpdate returned success=false");
+        }
+        data.issue_update
+            .issue
+            .map(LinearIssue::from)
+            .ok_or_else(|| anyhow!("Linear issueUpdate did not return an issue"))
+    }
+
     fn team_by_key_or_id(&self, key_or_id: &str) -> Result<LinearTeam> {
         #[derive(Deserialize)]
         struct TeamsData {
@@ -204,6 +409,9 @@ impl LinearApi for RestLinearClient {
                         title
                         description
                         url
+                        team { id }
+                        state { id name type }
+                        assignee { id name email }
                         labels { nodes { id name } }
                       }
                       pageInfo { hasNextPage endCursor }
@@ -342,6 +550,11 @@ fn next_linear_page(
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct RawLinearTeamRef {
+    id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct RawLinearIssue {
     id: String,
     identifier: String,
@@ -352,6 +565,12 @@ struct RawLinearIssue {
     url: Option<String>,
     #[serde(default)]
     labels: Option<LinearLabelsConnection>,
+    #[serde(default)]
+    state: Option<LinearWorkflowState>,
+    #[serde(default)]
+    assignee: Option<LinearUser>,
+    #[serde(default)]
+    team: Option<RawLinearTeamRef>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -369,6 +588,9 @@ impl From<RawLinearIssue> for LinearIssue {
             description: issue.description,
             url: issue.url,
             labels: issue.labels.map(|labels| labels.nodes).unwrap_or_default(),
+            state: issue.state,
+            assignee: issue.assignee,
+            team_id: issue.team.map(|team| team.id),
         }
     }
 }
@@ -400,6 +622,18 @@ pub(crate) fn linear_issue_source(
         .map(|label| label.name.clone())
         .collect::<Vec<_>>();
     let labels = sanitize_tracker_labels(&original_labels, "linear-label")?;
+    let remote_status = issue
+        .state
+        .as_ref()
+        .map(|state| state.name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    let remote_assignees = issue
+        .assignee
+        .as_ref()
+        .map(LinearUser::display_label)
+        .filter(|label| !label.is_empty())
+        .into_iter()
+        .collect();
     Ok(TrackerItemSource {
         connector_id: Some(connector_id.to_owned()),
         provider: TrackerProvider::Linear,
@@ -409,6 +643,8 @@ pub(crate) fn linear_issue_source(
         original_labels,
         labels,
         label_colors: std::collections::BTreeMap::new(),
+        remote_status,
+        remote_assignees,
     })
 }
 

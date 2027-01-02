@@ -702,6 +702,16 @@ impl TuiApp {
             GitHubSettingsField::CreateLabels => {
                 self.github_settings.default_issue_create_labels.join(", ")
             }
+            GitHubSettingsField::BacklogLabel => self
+                .github_settings
+                .backlog_label
+                .clone()
+                .unwrap_or_default(),
+            GitHubSettingsField::InProgressLabel => self
+                .github_settings
+                .in_progress_label
+                .clone()
+                .unwrap_or_default(),
             GitHubSettingsField::PrBase => self
                 .github_settings
                 .pr_base_branch

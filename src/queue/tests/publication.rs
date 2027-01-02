@@ -142,6 +142,8 @@ fn task_pr_body_only_closes_github_issue_from_same_target_repo() {
         original_labels: Vec::new(),
         labels: Vec::new(),
         label_colors: Default::default(),
+        remote_status: None,
+        remote_assignees: Vec::new(),
     };
     let linear_body = tracker_pr_body_with_github_closing_issue(
         task_id,
@@ -165,6 +167,8 @@ fn task_pr_body_only_closes_github_issue_from_same_target_repo() {
         original_labels: Vec::new(),
         labels: Vec::new(),
         label_colors: Default::default(),
+        remote_status: None,
+        remote_assignees: Vec::new(),
     };
     let jira_body = tracker_pr_body_with_github_closing_issue(
         task_id,
@@ -190,6 +194,11 @@ fn save_github_tracker_config_for_push(root: &Utf8Path, connector_id: &str, enab
             sync_interval_minutes: 15,
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
+            claim_on_start: true,
+            backlog_statuses: Vec::new(),
+            in_progress_status: None,
+            backlog_label: None,
+            in_progress_label: None,
             repo: Some(repo_slug("owner/repo")),
             team: None,
             team_id: None,
@@ -570,6 +579,8 @@ async fn remote_push_for_non_github_and_plain_tasks_makes_no_github_calls() {
             original_labels: Vec::new(),
             labels: Vec::new(),
             label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         }),
         Some(TrackerItemSource {
             connector_id: Some("jira-main".to_owned()),
@@ -580,6 +591,8 @@ async fn remote_push_for_non_github_and_plain_tasks_makes_no_github_calls() {
             original_labels: Vec::new(),
             labels: Vec::new(),
             label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         }),
         None,
     ];
@@ -736,6 +749,8 @@ fn linear_tracker_source() -> TrackerItemSource {
         original_labels: Vec::new(),
         labels: Vec::new(),
         label_colors: Default::default(),
+        remote_status: None,
+        remote_assignees: Vec::new(),
     }
 }
 

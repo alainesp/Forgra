@@ -796,6 +796,13 @@ fn render_backlog_detail_scroll_indicator(
     );
 }
 
+fn remote_status_looks_backlog(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "open" | "backlog" | "todo" | "to do" | "triage" | "unstarted" | "new"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn backlog_detail_chips(
     item: &BacklogItem,
@@ -862,6 +869,37 @@ fn backlog_detail_chips(
             Some(BacklogDetailAction::OpenTracker),
             1,
         );
+        if let Some(status) = source
+            .remote_status
+            .as_deref()
+            .map(sanitize_plain_text)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        {
+            let style = if remote_status_looks_backlog(&status) {
+                palette.muted_style()
+            } else {
+                Style::default()
+                    .fg(palette.tone_color(FooterTone::Warning))
+                    .add_modifier(Modifier::BOLD)
+            };
+            push(vec![Span::styled(status, style)], None, 2);
+        }
+        let assignees = source
+            .remote_assignees
+            .iter()
+            .filter_map(|assignee| backlog_assignee_tag(assignee))
+            .collect::<Vec<_>>();
+        if !assignees.is_empty() {
+            push(
+                vec![Span::styled(
+                    assignees.join(", "),
+                    Style::default().fg(palette.tone_color(FooterTone::Warning)),
+                )],
+                None,
+                2,
+            );
+        }
     }
     if !label_spans.is_empty() {
         push(label_spans, None, 4);
@@ -900,8 +938,15 @@ fn backlog_detail_buttons(
     item: &BacklogItem,
     display: &PromptDisplay,
     show_raw: bool,
+    checking: bool,
+    ascii: bool,
 ) -> Vec<(String, BacklogDetailAction)> {
-    let mut buttons = vec![("[r] Run".to_owned(), BacklogDetailAction::Run)];
+    let run_label = if checking {
+        backlog_checking_label(ascii).to_owned()
+    } else {
+        "[r] Run".to_owned()
+    };
+    let mut buttons = vec![(run_label, BacklogDetailAction::Run)];
     if item.source.is_some() {
         buttons.push(("[u] Open".to_owned(), BacklogDetailAction::OpenTracker));
     } else {
@@ -1363,7 +1408,8 @@ impl TuiApp {
                 height: 1,
                 ..inner
             };
-            let buttons = backlog_detail_buttons(&item, &display, show_raw);
+            let checking = self.pending_backlog_starts.contains(&item.id);
+            let buttons = backlog_detail_buttons(&item, &display, show_raw, checking, ascii);
             render_backlog_detail_row3(frame, row3, &buttons, ascii, palette, &mut header_hits);
         }
         if show_separator {
@@ -2338,6 +2384,8 @@ mod tests {
             original_labels: Vec::new(),
             labels: Vec::new(),
             label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         });
         assert!(
             backlog_technical_footer_lines(&gh, false)[0].contains("github (default) #42 · 1001")
@@ -2356,6 +2404,8 @@ mod tests {
             original_labels: Vec::new(),
             labels: Vec::new(),
             label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         });
         let footer = &backlog_technical_footer_lines(&linear, false)[0];
         assert!(

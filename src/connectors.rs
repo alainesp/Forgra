@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use anyhow::{Result, anyhow, bail};
 
 mod backlog;
+mod claim;
 mod config;
 mod create;
 mod jira;
@@ -13,6 +14,7 @@ mod state;
 mod sync;
 
 pub use backlog::*;
+pub use claim::*;
 pub use config::*;
 pub use create::*;
 pub use jira::*;
@@ -116,14 +118,112 @@ mod tests {
 
     #[derive(Default)]
     struct FakeLinearApi {
+        viewer: Option<LinearUser>,
+        viewer_error: Option<String>,
         issues_pages: Mutex<Vec<Vec<LinearIssue>>>,
+        workflow_states: Vec<LinearTeamWorkflowState>,
+        workflow_states_error: Option<String>,
         labels: Vec<LinearIssueLabel>,
         created: Mutex<Vec<CreateLinearIssueRequest>>,
+        updated: Mutex<Vec<UpdateLinearIssueRequest>>,
+        update_error: Option<String>,
+        get_issue_error: Option<String>,
         list_error: Option<String>,
         on_list: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl LinearApi for FakeLinearApi {
+        fn viewer(&self) -> Result<LinearUser> {
+            if let Some(error) = &self.viewer_error {
+                anyhow::bail!("{error}");
+            }
+            Ok(self.viewer.clone().unwrap_or_else(|| LinearUser {
+                id: "viewer-1".to_owned(),
+                name: Some("Alice".to_owned()),
+                email: Some("alice@example.com".to_owned()),
+            }))
+        }
+
+        fn get_issue(&self, issue_id: &str) -> Result<LinearIssue> {
+            if let Some(error) = &self.get_issue_error {
+                anyhow::bail!("{error}");
+            }
+            self.issues_pages
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .find(|issue| issue.id == issue_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("Linear issue '{issue_id}' was not found"))
+        }
+
+        fn list_team_workflow_states(
+            &self,
+            _team_id: &str,
+        ) -> Result<Vec<LinearTeamWorkflowState>> {
+            if let Some(error) = &self.workflow_states_error {
+                anyhow::bail!("{error}");
+            }
+            if !self.workflow_states.is_empty() {
+                return Ok(self.workflow_states.clone());
+            }
+            Ok(vec![
+                LinearTeamWorkflowState {
+                    id: "state-backlog".to_owned(),
+                    name: "Backlog".to_owned(),
+                    state_type: "backlog".to_owned(),
+                    position: Some(0.0),
+                },
+                LinearTeamWorkflowState {
+                    id: "state-in-progress".to_owned(),
+                    name: "In Progress".to_owned(),
+                    state_type: "started".to_owned(),
+                    position: Some(1.0),
+                },
+            ])
+        }
+
+        fn update_issue(&self, request: &UpdateLinearIssueRequest) -> Result<LinearIssue> {
+            if let Some(error) = &self.update_error {
+                anyhow::bail!("{error}");
+            }
+            self.updated.lock().unwrap().push(request.clone());
+            let mut issue = self.get_issue(&request.issue_id).unwrap_or_else(|_| {
+                linear_issue(&request.issue_id, "ENG-1", "Updated", "Body", &[])
+            });
+            if let Some(state_id) = &request.state_id {
+                let state = self
+                    .list_team_workflow_states("team-id")
+                    .ok()
+                    .and_then(|states| states.into_iter().find(|s| &s.id == state_id));
+                issue.state = Some(LinearWorkflowState {
+                    id: state_id.clone(),
+                    name: state
+                        .as_ref()
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| "In Progress".to_owned()),
+                    state_type: state
+                        .as_ref()
+                        .map(|s| s.state_type.clone())
+                        .unwrap_or_else(|| "started".to_owned()),
+                });
+            }
+            if let Some(assignee_id) = &request.assignee_id {
+                let viewer = self.viewer()?;
+                issue.assignee = Some(if &viewer.id == assignee_id {
+                    viewer
+                } else {
+                    LinearUser {
+                        id: assignee_id.clone(),
+                        name: None,
+                        email: None,
+                    }
+                });
+            }
+            Ok(issue)
+        }
+
         fn team_by_key_or_id(&self, key_or_id: &str) -> Result<LinearTeam> {
             Ok(LinearTeam {
                 id: if key_or_id == "ENG" {
@@ -170,13 +270,88 @@ mod tests {
 
     #[derive(Default)]
     struct FakeJiraApi {
+        myself: Option<JiraUser>,
+        myself_error: Option<String>,
         issues: Mutex<Vec<JiraIssue>>,
+        transitions: Vec<JiraTransition>,
+        transitions_error: Option<String>,
+        transitioned: Mutex<Vec<(String, String)>>,
+        transition_error: Option<String>,
+        assigned: Mutex<Vec<(String, String)>>,
+        assign_error: Option<String>,
+        get_issue_error: Option<String>,
         created: Mutex<Vec<CreateJiraIssueRequest>>,
         search_error: Option<String>,
         on_create: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl JiraApi for FakeJiraApi {
+        fn myself(&self) -> Result<JiraUser> {
+            if let Some(error) = &self.myself_error {
+                anyhow::bail!("{error}");
+            }
+            Ok(self.myself.clone().unwrap_or_else(|| JiraUser {
+                account_id: "acct-me".to_owned(),
+                display_name: Some("Alice".to_owned()),
+                email_address: Some("alice@example.com".to_owned()),
+            }))
+        }
+
+        fn get_issue(&self, issue_id_or_key: &str) -> Result<JiraIssue> {
+            if let Some(error) = &self.get_issue_error {
+                anyhow::bail!("{error}");
+            }
+            self.issues
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|issue| issue.key == issue_id_or_key || issue.id == issue_id_or_key)
+                .cloned()
+                .ok_or_else(|| anyhow!("Jira issue '{issue_id_or_key}' was not found"))
+        }
+
+        fn list_transitions(&self, _issue_id_or_key: &str) -> Result<Vec<JiraTransition>> {
+            if let Some(error) = &self.transitions_error {
+                anyhow::bail!("{error}");
+            }
+            if !self.transitions.is_empty() {
+                return Ok(self.transitions.clone());
+            }
+            Ok(vec![JiraTransition {
+                id: "21".to_owned(),
+                name: "Start Progress".to_owned(),
+                to: JiraStatus {
+                    name: "In Progress".to_owned(),
+                    status_category: Some(JiraStatusCategory {
+                        key: "indeterminate".to_owned(),
+                        name: Some("In Progress".to_owned()),
+                    }),
+                },
+            }])
+        }
+
+        fn transition_issue(&self, issue_id_or_key: &str, transition_id: &str) -> Result<()> {
+            if let Some(error) = &self.transition_error {
+                anyhow::bail!("{error}");
+            }
+            self.transitioned
+                .lock()
+                .unwrap()
+                .push((issue_id_or_key.to_owned(), transition_id.to_owned()));
+            Ok(())
+        }
+
+        fn assign_issue(&self, issue_id_or_key: &str, account_id: &str) -> Result<()> {
+            if let Some(error) = &self.assign_error {
+                anyhow::bail!("{error}");
+            }
+            self.assigned
+                .lock()
+                .unwrap()
+                .push((issue_id_or_key.to_owned(), account_id.to_owned()));
+            Ok(())
+        }
+
         fn search_issues(&self, _jql: &str) -> Result<Vec<JiraIssue>> {
             if let Some(error) = &self.search_error {
                 anyhow::bail!("{error}");
@@ -361,6 +536,13 @@ mod tests {
                     name: (*name).to_owned(),
                 })
                 .collect(),
+            state: Some(LinearWorkflowState {
+                id: "state-backlog".to_owned(),
+                name: "Backlog".to_owned(),
+                state_type: "backlog".to_owned(),
+            }),
+            assignee: None,
+            team_id: Some("team-id".to_owned()),
         }
     }
 
@@ -371,6 +553,11 @@ mod tests {
             sync_interval_minutes: 15,
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
+            claim_on_start: true,
+            backlog_statuses: Vec::new(),
+            in_progress_status: None,
+            backlog_label: None,
+            in_progress_label: None,
             repo: None,
             team: Some("ENG".to_owned()),
             team_id: None,
@@ -398,6 +585,14 @@ mod tests {
                 summary: summary.to_owned(),
                 description,
                 labels,
+                status: Some(JiraStatus {
+                    name: "To Do".to_owned(),
+                    status_category: Some(JiraStatusCategory {
+                        key: "new".to_owned(),
+                        name: Some("To Do".to_owned()),
+                    }),
+                }),
+                assignee: None,
             },
         }
     }
@@ -409,6 +604,11 @@ mod tests {
             sync_interval_minutes: 15,
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
+            claim_on_start: true,
+            backlog_statuses: Vec::new(),
+            in_progress_status: None,
+            backlog_label: None,
+            in_progress_label: None,
             repo: None,
             team: None,
             team_id: None,
@@ -763,7 +963,13 @@ mod tests {
         assert_eq!(issues[1].description, None);
         let requests = requests.lock().unwrap();
         assert_eq!(requests[1]["variables"]["after"], "issues-2");
-        assert!(!requests[0]["query"].as_str().unwrap().contains("state {"));
+        assert!(requests[0]["query"].as_str().unwrap().contains("state {"));
+        assert!(
+            requests[0]["query"]
+                .as_str()
+                .unwrap()
+                .contains("assignee {")
+        );
     }
 
     #[test]
@@ -881,6 +1087,8 @@ mod tests {
             original_labels: Vec::new(),
             labels: Vec::new(),
             label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         });
         seed_backlog(&root, vec![existing]).unwrap();
 
@@ -1528,6 +1736,11 @@ mod tests {
             sync_interval_minutes: 15,
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
+            claim_on_start: true,
+            backlog_statuses: Vec::new(),
+            in_progress_status: None,
+            backlog_label: None,
+            in_progress_label: None,
             repo: None,
             team: Some("ENG".to_owned()),
             team_id: None,
@@ -1572,6 +1785,8 @@ mod tests {
             original_labels: Vec::new(),
             labels: Vec::new(),
             label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         };
         assert_eq!(
             tracker_branch_name_for_task(task_id, Some(&source), "Fix the UI bug!"),
@@ -1650,6 +1865,11 @@ mod tests {
             sync_interval_minutes: 15,
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
+            claim_on_start: true,
+            backlog_statuses: Vec::new(),
+            in_progress_status: None,
+            backlog_label: None,
+            in_progress_label: None,
             repo: None,
             team: Some("ENG".to_owned()),
             team_id: None,
@@ -2341,6 +2561,11 @@ mod tests {
                 sync_interval_minutes: 15,
                 default_workflow_id: "ask".to_owned(),
                 auto_start_label: None,
+                claim_on_start: true,
+                backlog_statuses: Vec::new(),
+                in_progress_status: None,
+                backlog_label: None,
+                in_progress_label: None,
                 repo: None,
                 team: Some("ENG".to_owned()),
                 team_id: None,
@@ -2392,6 +2617,8 @@ mod tests {
             original_labels: vec!["Ready".to_owned()],
             labels: vec!["Ready".to_owned()],
             label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         });
         seed_backlog(&root, vec![item]).unwrap();
         let mut config = linear_tracker_config();
@@ -2562,6 +2789,8 @@ mod tests {
             original_labels: vec!["Ready".to_owned()],
             labels: vec!["Ready".to_owned()],
             label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         });
         seed_backlog(&root, vec![item]).unwrap();
         let tracker = ResolvedTrackerConnector {
@@ -2691,5 +2920,355 @@ mod tests {
             .to_str()
             .unwrap()
             .to_owned()
+    }
+
+    type RecordedRawRequests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    fn spawn_raw_http_responses(
+        responses: Vec<(u16, &'static str, String)>,
+    ) -> (String, RecordedRawRequests) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        thread::spawn(move || {
+            for (status, reason, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).unwrap() == 0 {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                let head_text = String::from_utf8_lossy(&head).into_owned();
+                let request_line = head_text.lines().next().unwrap_or_default().to_owned();
+                let content_length = head_text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut req_body = vec![0_u8; content_length];
+                if content_length > 0 {
+                    stream.read_exact(&mut req_body).unwrap();
+                }
+                recorded.lock().unwrap().push((request_line, req_body));
+                if status == 204 {
+                    write!(stream, "HTTP/1.1 204 {reason}\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    stream.write_all(body.as_bytes()).unwrap();
+                }
+            }
+        });
+        (url, requests)
+    }
+
+    #[test]
+    fn linear_claim_http_apis_paginate_and_do_not_retry_mutations() {
+        let (endpoint, requests) = spawn_json_responses_recording_requests(vec![
+            json!({ "data": { "viewer": { "id": "u-1", "name": "Alice", "email": "alice@example.com" } } }),
+            json!({
+                "data": {
+                    "issue": {
+                        "id": "i-1",
+                        "identifier": "ENG-42",
+                        "title": "Fix bug",
+                        "description": "Body",
+                        "url": "https://linear.app/acme/issue/ENG-42",
+                        "team": { "id": "team-1" },
+                        "state": { "id": "s-1", "name": "Backlog", "type": "backlog" },
+                        "assignee": { "id": "u-1", "name": "Alice", "email": "alice@example.com" },
+                        "labels": { "nodes": [] }
+                    }
+                }
+            }),
+            json!({
+                "data": {
+                    "team": {
+                        "states": {
+                            "nodes": [{ "id": "s-1", "name": "Backlog", "type": "backlog", "position": 0.0 }],
+                            "pageInfo": { "hasNextPage": true, "endCursor": "st-2" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "data": {
+                    "team": {
+                        "states": {
+                            "nodes": [{ "id": "s-2", "name": "In Progress", "type": "started", "position": 1.0 }],
+                            "pageInfo": { "hasNextPage": false, "endCursor": null }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "data": {
+                    "issueUpdate": {
+                        "success": true,
+                        "issue": {
+                            "id": "i-1",
+                            "identifier": "ENG-42",
+                            "title": "Fix bug",
+                            "team": { "id": "team-1" },
+                            "state": { "id": "s-2", "name": "In Progress", "type": "started" },
+                            "assignee": { "id": "u-1", "name": "Alice" }
+                        }
+                    }
+                }
+            }),
+        ]);
+        let client = test_linear_client(endpoint);
+
+        let viewer = client.viewer().unwrap();
+        assert_eq!(viewer.id, "u-1");
+        let issue = client.get_issue("i-1").unwrap();
+        assert_eq!(issue.team_id.as_deref(), Some("team-1"));
+        assert_eq!(issue.state.as_ref().unwrap().name, "Backlog");
+        let states = client.list_team_workflow_states("team-1").unwrap();
+        assert_eq!(states.len(), 2);
+        let updated = client
+            .update_issue(&UpdateLinearIssueRequest {
+                issue_id: "i-1".to_owned(),
+                state_id: Some("s-2".to_owned()),
+                assignee_id: None,
+            })
+            .unwrap();
+        assert_eq!(updated.state.as_ref().unwrap().name, "In Progress");
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded[3]["variables"]["after"], "st-2");
+        // Unset assigneeId must be omitted from input.
+        assert_eq!(
+            recorded[4]["variables"]["input"],
+            json!({ "stateId": "s-2" })
+        );
+
+        // Mutation must NOT be retried on HTTP 500.
+        let (err_endpoint, err_requests) = spawn_raw_http_responses(vec![(
+            500,
+            "Internal Server Error",
+            r#"{"errors":[{"message":"boom"}]}"#.to_owned(),
+        )]);
+        let err_client = test_linear_client(err_endpoint);
+        assert!(
+            err_client
+                .update_issue(&UpdateLinearIssueRequest {
+                    issue_id: "i-1".to_owned(),
+                    state_id: Some("s-2".to_owned()),
+                    assignee_id: Some("u-1".to_owned()),
+                })
+                .is_err()
+        );
+        assert_eq!(err_requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn jira_claim_http_apis_handle_204_and_do_not_retry_mutations() {
+        let (site_url, requests) = spawn_raw_http_responses(vec![
+            (
+                200,
+                "OK",
+                json!({ "accountId": "acct-1", "displayName": "Alice", "emailAddress": "alice@example.com" }).to_string(),
+            ),
+            (
+                200,
+                "OK",
+                json!({
+                    "id": "10042",
+                    "key": "FGR-42",
+                    "fields": {
+                        "summary": "Fix bug",
+                        "description": null,
+                        "labels": ["ready"],
+                        "status": { "name": "To Do", "statusCategory": { "key": "new", "name": "To Do" } },
+                        "assignee": { "accountId": "acct-1", "displayName": "Alice" }
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                "OK",
+                json!({
+                    "transitions": [{
+                        "id": "31",
+                        "name": "Start",
+                        "to": { "name": "In Progress", "statusCategory": { "key": "indeterminate" } }
+                    }]
+                })
+                .to_string(),
+            ),
+            (204, "No Content", String::new()),
+            (204, "No Content", String::new()),
+            (500, "Internal Server Error", "fail".to_owned()),
+            (500, "Internal Server Error", "fail".to_owned()),
+        ]);
+        let client = test_jira_client(site_url);
+
+        let me = client.myself().unwrap();
+        assert_eq!(me.account_id, "acct-1");
+        let issue = client.get_issue("FGR-42").unwrap();
+        assert_eq!(issue.fields.status.as_ref().unwrap().name, "To Do");
+        assert_eq!(issue.fields.assignee.as_ref().unwrap().account_id, "acct-1");
+        let transitions = client.list_transitions("FGR-42").unwrap();
+        assert_eq!(transitions.len(), 1);
+        client.transition_issue("FGR-42", "31").unwrap();
+        client.assign_issue("FGR-42", "acct-1").unwrap();
+        // Mutations are single-attempt (never retried on HTTP 500).
+        assert!(client.transition_issue("FGR-42", "31").is_err());
+        assert!(client.assign_issue("FGR-42", "acct-1").is_err());
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 7);
+        assert!(recorded[0].0.starts_with("GET /rest/api/3/myself"));
+        assert!(recorded[1].0.starts_with(
+            "GET /rest/api/3/issue/FGR-42?fields=summary,description,labels,status,assignee"
+        ));
+        assert!(
+            recorded[2]
+                .0
+                .starts_with("GET /rest/api/3/issue/FGR-42/transitions")
+        );
+        assert!(
+            recorded[3]
+                .0
+                .starts_with("POST /rest/api/3/issue/FGR-42/transitions")
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&recorded[3].1).unwrap(),
+            json!({ "transition": { "id": "31" } })
+        );
+        assert!(
+            recorded[4]
+                .0
+                .starts_with("PUT /rest/api/3/issue/FGR-42/assignee")
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&recorded[4].1).unwrap(),
+            json!({ "accountId": "acct-1" })
+        );
+    }
+
+    #[test]
+    fn linear_and_jira_sync_capture_status_assignees_and_gate_auto_start() {
+        let (_temp, root) = temp_git_repo();
+        let mut taken_linear = linear_issue("lin-taken", "ENG-20", "Taken", "Body", &["Ready"]);
+        taken_linear.state = Some(LinearWorkflowState {
+            id: "s-prog".to_owned(),
+            name: "In Progress".to_owned(),
+            state_type: "started".to_owned(),
+        });
+        taken_linear.assignee = Some(LinearUser {
+            id: "u-bob".to_owned(),
+            name: Some("Bob".to_owned()),
+            email: None,
+        });
+        let linear_api = FakeLinearApi {
+            issues_pages: Mutex::new(vec![vec![taken_linear]]),
+            ..FakeLinearApi::default()
+        };
+        let mut lin_settings = linear_tracker_config();
+        lin_settings.auto_start_label = Some("ready".to_owned());
+
+        let report = sync_linear_tracker(&root, "linear-main", &lin_settings, &linear_api).unwrap();
+        assert_eq!(report.auto_started, 0);
+        assert!(report.warnings.is_empty());
+        assert!(
+            !load_connector_state(&root, "linear-main")
+                .unwrap()
+                .started_item_links
+                .contains_key("lin-taken")
+        );
+        let backlog = load_backlog_for_sync(&root).unwrap();
+        assert_eq!(
+            backlog[0].source.as_ref().unwrap().remote_status.as_deref(),
+            Some("In Progress")
+        );
+        assert_eq!(
+            backlog[0].source.as_ref().unwrap().remote_assignees,
+            vec!["Bob"]
+        );
+
+        // Return Linear issue to backlog & unassigned, with update failure -> task IS created and warning surfaced.
+        let eligible_linear = linear_issue("lin-taken", "ENG-20", "Backlog", "Body", &["Ready"]);
+        let linear_claim_err = FakeLinearApi {
+            issues_pages: Mutex::new(vec![vec![eligible_linear]]),
+            update_error: Some("mutation rejected".to_owned()),
+            ..FakeLinearApi::default()
+        };
+        let report =
+            sync_linear_tracker(&root, "linear-main", &lin_settings, &linear_claim_err).unwrap();
+        assert_eq!(report.auto_started, 1);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("mutation rejected")),
+            "{:?}",
+            report.warnings
+        );
+
+        // Jira check error -> does not create task, records warning, does not burn started_item_links.
+        let jira_err = FakeJiraApi {
+            myself_error: Some("jira 503".to_owned()),
+            issues: Mutex::new(vec![jira_issue(
+                "10020",
+                "FGR-20",
+                "Ready Jira",
+                None,
+                vec!["Ready".to_owned()],
+            )]),
+            ..FakeJiraApi::default()
+        };
+        let mut jira_settings = jira_tracker_config();
+        jira_settings.auto_start_label = Some("ready".to_owned());
+        let report = sync_jira_tracker(&root, "jira-main", &jira_settings, &jira_err).unwrap();
+        assert_eq!(report.auto_started, 0);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("backlog verification failed"))
+        );
+        assert!(
+            !load_connector_state(&root, "jira-main")
+                .unwrap()
+                .started_item_links
+                .contains_key("10020")
+        );
+    }
+
+    #[test]
+    fn legacy_source_metadata_and_connector_state_deserialize_without_claim_fields() {
+        let legacy_source: TrackerItemSource = serde_json::from_value(json!({
+            "provider": "linear",
+            "remote_id": "i-1",
+            "remote_key": "ENG-1",
+            "url": "https://linear.app/acme/issue/ENG-1"
+        }))
+        .unwrap();
+        assert_eq!(legacy_source.remote_status, None);
+        assert!(legacy_source.remote_assignees.is_empty());
+
+        let legacy_state: ConnectorState = serde_json::from_value(json!({
+            "version": 1,
+            "ignored_remote_ids": [],
+            "started_item_links": {}
+        }))
+        .unwrap();
+        assert!(legacy_state.claimed_item_links.is_empty());
     }
 }

@@ -380,6 +380,8 @@ pub(in crate::tui) fn github_settings_field_title(field: GitHubSettingsField) ->
         GitHubSettingsField::Repo => "Repository",
         GitHubSettingsField::AutoStartLabel => "Auto-start label",
         GitHubSettingsField::CreateLabels => "Labels for new issues",
+        GitHubSettingsField::BacklogLabel => "Backlog label",
+        GitHubSettingsField::InProgressLabel => "In-progress label",
         GitHubSettingsField::PrBase => "PR base branch",
     }
 }
@@ -391,6 +393,8 @@ pub(in crate::tui) fn github_settings_field_placeholder(
         GitHubSettingsField::Repo => Some("owner/repo, blank uses origin"),
         GitHubSettingsField::AutoStartLabel => Some("GitHub label, blank disables auto-start"),
         GitHubSettingsField::CreateLabels => Some("triage, forgra"),
+        GitHubSettingsField::BacklogLabel => Some("GitHub label, blank disables check"),
+        GitHubSettingsField::InProgressLabel => Some("GitHub label, blank disables label"),
         GitHubSettingsField::PrBase => Some("blank uses repo default"),
     }
 }

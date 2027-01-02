@@ -510,6 +510,8 @@ fn generated_task_branch_uses_commit_subject_not_user_prompt_or_title() {
         original_labels: Vec::new(),
         labels: Vec::new(),
         label_colors: Default::default(),
+        remote_status: None,
+        remote_assignees: Vec::new(),
     });
     assert_eq!(
         generated_task_branch(&tracker, "Fix the UI bug"),

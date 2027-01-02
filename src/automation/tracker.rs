@@ -5,13 +5,14 @@ use super::candidate::{AutomationCandidate, TrackerLabelFilter};
 use super::types::AutomationRuleConfig;
 use super::validation::tracker_connector_id;
 use crate::connectors::{
-    JiraIssue, LinearIssue, SharedJiraApi, SharedLinearApi, TrackerConnectorConfig,
-    TrackerItemSource, TrackerProvider, jira_description_plain_text, jira_issue_source,
+    JiraIssue, LinearIssue, SharedJiraApi, SharedLinearApi, TrackerClaimClients,
+    TrackerConnectorConfig, TrackerProvider, jira_description_plain_text, jira_issue_source,
     jira_site_url, jira_sync_jql, linear_issue_source, load_connector_config, real_jira_api,
     real_linear_api,
 };
 use crate::github::{
-    GitHubIssue, GitHubRepo, SharedGitHubApi, infer_repo_from_origin, issue_source, real_github_api,
+    GitHubIssue, GitHubRepo, SharedGitHubApi, github_tracker_item_source, infer_repo_from_origin,
+    issue_source, real_github_api,
 };
 use crate::launch_manifest::LaunchStorageError;
 
@@ -40,6 +41,14 @@ impl AutomationTrackerClients {
 
     pub(super) fn github_api(&self) -> Option<SharedGitHubApi> {
         self.github_api.clone()
+    }
+
+    pub(super) fn claim_clients(&self) -> TrackerClaimClients {
+        TrackerClaimClients {
+            github: self.github_api.clone(),
+            linear: self.linear_api.clone(),
+            jira: self.jira_api.clone(),
+        }
     }
 
     pub(super) fn list_candidates(
@@ -97,7 +106,7 @@ impl AutomationTrackerClients {
             .with_context(|| format!("listing GitHub issues for {}", repo.slug()))?
             .into_iter()
             .filter(|issue| issue.pull_request.is_none())
-            .map(|issue| github_issue_candidate(connector_id, &repo, issue))
+            .map(|issue| github_issue_candidate(connector_id, tracker, &repo, issue))
             .collect()
     }
 
@@ -146,11 +155,17 @@ impl AutomationTrackerClients {
 
 fn github_issue_candidate(
     connector_id: &str,
+    tracker: &TrackerConnectorConfig,
     repo: &GitHubRepo,
     issue: GitHubIssue,
 ) -> Result<AutomationCandidate> {
     let github = issue_source(repo, &issue)?;
-    let source = TrackerItemSource::from_github_task_source(Some(connector_id.to_owned()), &github);
+    let source = github_tracker_item_source(
+        Some(connector_id.to_owned()),
+        &github,
+        &issue,
+        Some(tracker),
+    );
     Ok(AutomationCandidate::TrackerIssue {
         source,
         github: Some(github),
@@ -211,6 +226,11 @@ mod tests {
             sync_interval_minutes: 15,
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
+            claim_on_start: true,
+            backlog_statuses: Vec::new(),
+            in_progress_status: None,
+            backlog_label: None,
+            in_progress_label: None,
             repo: None,
             team: None,
             team_id: None,
@@ -342,6 +362,8 @@ mod tests {
                     summary: "Fix Jira issue".to_owned(),
                     description: Some(crate::connectors::jira_adf_from_plain_text("Body")),
                     labels: vec!["Ready".to_owned()],
+                    status: None,
+                    assignee: None,
                 },
             }],
         });
@@ -397,6 +419,47 @@ mod tests {
     }
 
     impl GitHubApi for FakeGitHubApi {
+        fn authenticated_user(&self) -> Result<crate::github::GitHubUser> {
+            Ok(crate::github::GitHubUser {
+                login: "forgra-bot".to_owned(),
+            })
+        }
+
+        fn get_issue(&self, _repo: &GitHubRepo, issue_number: u64) -> Result<GitHubIssue> {
+            self.issues
+                .iter()
+                .find(|issue| issue.number == issue_number)
+                .cloned()
+                .ok_or_else(|| anyhow!("issue #{issue_number} not found"))
+        }
+
+        fn add_issue_assignees(
+            &self,
+            _repo: &GitHubRepo,
+            _issue_number: u64,
+            _assignees: &[String],
+        ) -> Result<GitHubIssue> {
+            bail!("not used")
+        }
+
+        fn add_issue_labels(
+            &self,
+            _repo: &GitHubRepo,
+            _issue_number: u64,
+            _labels: &[String],
+        ) -> Result<Vec<GitHubLabel>> {
+            bail!("not used")
+        }
+
+        fn remove_issue_label(
+            &self,
+            _repo: &GitHubRepo,
+            _issue_number: u64,
+            _label: &str,
+        ) -> Result<()> {
+            bail!("not used")
+        }
+
         fn list_open_issues(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
             Ok(self.issues.clone())
         }
@@ -498,6 +561,9 @@ mod tests {
                 })
                 .collect(),
             pull_request: pull_request.then(|| serde_json::json!({})),
+            state: Some("open".to_owned()),
+            assignee: None,
+            assignees: Vec::new(),
         }
     }
 
@@ -507,6 +573,36 @@ mod tests {
     }
 
     impl LinearApi for FakeLinearApi {
+        fn viewer(&self) -> Result<crate::connectors::LinearUser> {
+            Ok(crate::connectors::LinearUser {
+                id: "viewer-1".to_owned(),
+                name: Some("Alice".to_owned()),
+                email: None,
+            })
+        }
+
+        fn get_issue(&self, issue_id: &str) -> Result<LinearIssue> {
+            self.issues
+                .iter()
+                .find(|issue| issue.id == issue_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("issue '{issue_id}' not found"))
+        }
+
+        fn list_team_workflow_states(
+            &self,
+            _team_id: &str,
+        ) -> Result<Vec<crate::connectors::LinearTeamWorkflowState>> {
+            bail!("not used")
+        }
+
+        fn update_issue(
+            &self,
+            _request: &crate::connectors::UpdateLinearIssueRequest,
+        ) -> Result<LinearIssue> {
+            bail!("not used")
+        }
+
         fn team_by_key_or_id(&self, key_or_id: &str) -> Result<LinearTeam> {
             self.requested_teams
                 .lock()
@@ -546,6 +642,9 @@ mod tests {
                     name: (*label).to_owned(),
                 })
                 .collect(),
+            state: None,
+            assignee: None,
+            team_id: Some("team-id".to_owned()),
         }
     }
 
@@ -555,6 +654,37 @@ mod tests {
     }
 
     impl JiraApi for FakeJiraApi {
+        fn myself(&self) -> Result<crate::connectors::JiraUser> {
+            Ok(crate::connectors::JiraUser {
+                account_id: "acct-me".to_owned(),
+                display_name: Some("Alice".to_owned()),
+                email_address: None,
+            })
+        }
+
+        fn get_issue(&self, issue_id_or_key: &str) -> Result<JiraIssue> {
+            self.issues
+                .iter()
+                .find(|issue| issue.key == issue_id_or_key || issue.id == issue_id_or_key)
+                .cloned()
+                .ok_or_else(|| anyhow!("issue '{issue_id_or_key}' not found"))
+        }
+
+        fn list_transitions(
+            &self,
+            _issue_id_or_key: &str,
+        ) -> Result<Vec<crate::connectors::JiraTransition>> {
+            bail!("not used")
+        }
+
+        fn transition_issue(&self, _issue_id_or_key: &str, _transition_id: &str) -> Result<()> {
+            bail!("not used")
+        }
+
+        fn assign_issue(&self, _issue_id_or_key: &str, _account_id: &str) -> Result<()> {
+            bail!("not used")
+        }
+
         fn search_issues(&self, jql: &str) -> Result<Vec<JiraIssue>> {
             self.queries.lock().unwrap().push(jql.to_owned());
             Ok(self.issues.clone())

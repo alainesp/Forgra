@@ -161,6 +161,12 @@ pub struct GitHubSettings {
     pub sync_interval_minutes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_start_label: Option<String>,
+    #[serde(default = "default_claim_on_start")]
+    pub claim_on_start: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_progress_label: Option<String>,
     #[serde(default = "default_workflow_id")]
     pub default_workflow_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -178,6 +184,9 @@ impl Default for GitHubSettings {
             repo: None,
             sync_interval_minutes: DEFAULT_SYNC_INTERVAL_MINUTES,
             auto_start_label: None,
+            claim_on_start: true,
+            backlog_label: None,
+            in_progress_label: None,
             default_workflow_id: DEFAULT_WORKFLOW_ID.to_owned(),
             default_issue_create_labels: Vec::new(),
             pr_mode: GitHubPrMode::default(),
@@ -201,6 +210,10 @@ fn default_sync_interval_minutes() -> u64 {
 
 fn default_workflow_id() -> String {
     DEFAULT_WORKFLOW_ID.to_owned()
+}
+
+fn default_claim_on_start() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +271,11 @@ pub struct GitHubLabel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubUser {
+    pub login: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHubIssue {
     pub id: u64,
     pub number: u64,
@@ -269,6 +287,26 @@ pub struct GitHubIssue {
     pub labels: Vec<GitHubLabel>,
     #[serde(default)]
     pub pull_request: Option<Value>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub assignee: Option<GitHubUser>,
+    #[serde(default)]
+    pub assignees: Vec<GitHubUser>,
+}
+
+impl GitHubIssue {
+    pub fn effective_assignees(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut logins = Vec::new();
+        for user in self.assignees.iter().chain(self.assignee.iter()) {
+            let login = user.login.trim();
+            if !login.is_empty() && seen.insert(login.to_ascii_lowercase()) {
+                logins.push(login.to_owned());
+            }
+        }
+        logins
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +377,21 @@ pub struct UpsertGitHubPullRequestResult {
 }
 
 pub trait GitHubApi: Send + Sync {
+    fn authenticated_user(&self) -> Result<GitHubUser>;
+    fn get_issue(&self, repo: &GitHubRepo, issue_number: u64) -> Result<GitHubIssue>;
+    fn add_issue_assignees(
+        &self,
+        repo: &GitHubRepo,
+        issue_number: u64,
+        assignees: &[String],
+    ) -> Result<GitHubIssue>;
+    fn add_issue_labels(
+        &self,
+        repo: &GitHubRepo,
+        issue_number: u64,
+        labels: &[String],
+    ) -> Result<Vec<GitHubLabel>>;
+    fn remove_issue_label(&self, repo: &GitHubRepo, issue_number: u64, label: &str) -> Result<()>;
     fn list_open_issues(&self, repo: &GitHubRepo) -> Result<Vec<GitHubIssue>>;
     fn create_issue(
         &self,
@@ -406,7 +459,7 @@ const PATH_SEGMENT_SET: &AsciiSet = &CONTROLS
     .add(b'}')
     .add(b'/');
 
-fn encode_path_segment(segment: &str) -> String {
+pub(crate) fn encode_path_segment(segment: &str) -> String {
     utf8_percent_encode(segment, PATH_SEGMENT_SET).to_string()
 }
 
@@ -816,6 +869,83 @@ fn link_header_has_next_page(headers: &str) -> bool {
 }
 
 impl GitHubApi for GhGitHubClient {
+    fn authenticated_user(&self) -> Result<GitHubUser> {
+        let output =
+            self.run_gh_api("get authenticated GitHub user", "GET", "user", false, None)?;
+        parse_gh_json(&output, "get authenticated GitHub user")
+    }
+
+    fn get_issue(&self, repo: &GitHubRepo, issue_number: u64) -> Result<GitHubIssue> {
+        let endpoint = format!("{}/issues/{issue_number}", repo_endpoint(repo));
+        let output = self.run_gh_api("get GitHub issue", "GET", &endpoint, false, None)?;
+        parse_gh_json(&output, "get GitHub issue")
+    }
+
+    fn add_issue_assignees(
+        &self,
+        repo: &GitHubRepo,
+        issue_number: u64,
+        assignees: &[String],
+    ) -> Result<GitHubIssue> {
+        let endpoint = format!("{}/issues/{issue_number}/assignees", repo_endpoint(repo));
+        let payload = json!({ "assignees": assignees });
+        let output = self.run_gh_api(
+            "assign GitHub issue",
+            "POST",
+            &endpoint,
+            false,
+            Some(&payload),
+        )?;
+        parse_gh_json(&output, "assign GitHub issue")
+    }
+
+    fn add_issue_labels(
+        &self,
+        repo: &GitHubRepo,
+        issue_number: u64,
+        labels: &[String],
+    ) -> Result<Vec<GitHubLabel>> {
+        let endpoint = format!("{}/issues/{issue_number}/labels", repo_endpoint(repo));
+        let payload = json!({ "labels": labels });
+        let output = self.run_gh_api(
+            "add GitHub issue labels",
+            "POST",
+            &endpoint,
+            false,
+            Some(&payload),
+        )?;
+        parse_gh_json(&output, "add GitHub issue labels")
+    }
+
+    fn remove_issue_label(&self, repo: &GitHubRepo, issue_number: u64, label: &str) -> Result<()> {
+        let endpoint = format!(
+            "{}/issues/{issue_number}/labels/{}",
+            repo_endpoint(repo),
+            encode_path_segment(label)
+        );
+        match self.run_gh_api(
+            "remove GitHub issue label",
+            "DELETE",
+            &endpoint,
+            false,
+            None,
+        ) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let lowered = format!("{error:#}").to_ascii_lowercase();
+                if lowered.contains("label does not exist")
+                    || lowered.contains("http 404")
+                    || lowered.contains("status 404")
+                    || lowered.contains("404 not found")
+                {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
     fn list_open_issues(&self, repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
         let mut issues = Vec::new();
         let mut raw_items = 0_usize;
@@ -1132,10 +1262,22 @@ pub fn save_github_settings(base: &Utf8Path, settings: &GitHubSettings) -> Resul
         .map(|(id, _)| id.clone())
         .unwrap_or_else(|| tracker_id.clone());
 
-    config.trackers.insert(
-        tracker_id.clone(),
-        TrackerConnectorConfig::from_github_settings(&settings),
-    );
+    let mut tracker = existing
+        .tracker
+        .as_ref()
+        .map(|(_, tracker)| tracker.clone())
+        .unwrap_or_else(|| TrackerConnectorConfig::from_github_settings(&settings));
+    tracker.enabled = settings.enabled;
+    tracker.provider = TrackerProvider::GitHub;
+    tracker.sync_interval_minutes = settings.sync_interval_minutes;
+    tracker.default_workflow_id = settings.default_workflow_id.clone();
+    tracker.auto_start_label = settings.auto_start_label.clone();
+    tracker.claim_on_start = settings.claim_on_start;
+    tracker.backlog_label = settings.backlog_label.clone();
+    tracker.in_progress_label = settings.in_progress_label.clone();
+    tracker.repo = settings.repo.clone();
+    tracker.default_issue_create_labels = settings.default_issue_create_labels.clone();
+    config.trackers.insert(tracker_id.clone(), tracker);
     if config.default_tracker.is_none() {
         config.default_tracker = Some(tracker_id.clone());
     }
@@ -1163,6 +1305,18 @@ fn normalize_settings(mut settings: GitHubSettings) -> Result<GitHubSettings> {
         .map(str::trim)
         .filter(|label| !label.is_empty())
         .map(str::to_owned);
+    settings.backlog_label = settings
+        .backlog_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_owned);
+    settings.in_progress_label = settings
+        .in_progress_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_owned);
     settings.pr_base_branch = settings
         .pr_base_branch
         .as_deref()
@@ -1180,6 +1334,9 @@ fn github_settings_from_tracker(tracker: &TrackerConnectorConfig) -> GitHubSetti
         repo: tracker.repo.clone(),
         sync_interval_minutes: tracker.sync_interval_minutes,
         auto_start_label: tracker.auto_start_label.clone(),
+        claim_on_start: tracker.claim_on_start,
+        backlog_label: tracker.backlog_label.clone(),
+        in_progress_label: tracker.in_progress_label.clone(),
         default_workflow_id: tracker.default_workflow_id.clone(),
         default_issue_create_labels: tracker.default_issue_create_labels.clone(),
         pr_mode: GitHubPrMode::default(),
@@ -1307,17 +1464,65 @@ pub fn issue_prompt(owner_root: &Utf8Path, issue: &GitHubIssue) -> Result<String
     )
 }
 
+pub(crate) fn github_issue_remote_status(
+    issue: &GitHubIssue,
+    tracker: Option<&TrackerConnectorConfig>,
+) -> Option<String> {
+    let state = issue
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|state| !state.is_empty());
+    if let Some(state) = state
+        && !state.eq_ignore_ascii_case("open")
+    {
+        return Some(state.to_owned());
+    }
+    if let Some(in_progress) = tracker.and_then(|t| t.in_progress_label.as_deref())
+        && let Some(label) = issue
+            .labels
+            .iter()
+            .find(|l| l.name.trim().eq_ignore_ascii_case(in_progress))
+    {
+        return Some(label.name.clone());
+    }
+    if let Some(backlog) = tracker.and_then(|t| t.backlog_label.as_deref())
+        && let Some(label) = issue
+            .labels
+            .iter()
+            .find(|l| l.name.trim().eq_ignore_ascii_case(backlog))
+    {
+        return Some(label.name.clone());
+    }
+    state.map(str::to_owned)
+}
+
+pub(crate) fn github_tracker_item_source(
+    connector_id: Option<String>,
+    github: &GitHubTaskSource,
+    issue: &GitHubIssue,
+    tracker: Option<&TrackerConnectorConfig>,
+) -> TrackerItemSource {
+    let mut source = TrackerItemSource::from_github_task_source(connector_id, github);
+    source.remote_status = github_issue_remote_status(issue, tracker);
+    source.remote_assignees = issue.effective_assignees();
+    source
+}
+
 fn github_remote_issue(
     base: &Utf8Path,
     connector_id: &str,
+    tracker: &TrackerConnectorConfig,
     repo: &GitHubRepo,
     issue: &GitHubIssue,
 ) -> Result<RemoteTrackerIssue> {
     let github = issue_source(repo, issue)?;
+    let source =
+        github_tracker_item_source(Some(connector_id.to_owned()), &github, issue, Some(tracker));
     Ok(RemoteTrackerIssue {
         title: issue.title.clone(),
         prompt: issue_prompt(base, issue)?,
-        source: TrackerItemSource::from_github_task_source(Some(connector_id.to_owned()), &github),
+        source,
         github: Some(github),
     })
 }
@@ -1381,7 +1586,12 @@ pub fn create_issue_from_backlog_item_with_tracker(
         },
     )?;
     let github = issue_source(&repo, &issue)?;
-    let source = TrackerItemSource::from_github_task_source(Some(connector_id.to_owned()), &github);
+    let source = github_tracker_item_source(
+        Some(connector_id.to_owned()),
+        &github,
+        &issue,
+        Some(tracker),
+    );
     link_created_issue(base, &item, &source, Some(github))?;
 
     let link = GitHubIssueLink {
@@ -1430,13 +1640,23 @@ pub fn sync_github_tracker(
     }
     let settings = github_settings_from_tracker(tracker);
     let repo = settings.repo_or_infer(base)?;
-    sync_tracker_issues(base, connector_id, tracker, Some(&repo), || {
-        api.list_open_issues(&repo)?
-            .iter()
-            .filter(|issue| issue.pull_request.is_none())
-            .map(|issue| github_remote_issue(base, connector_id, &repo, issue))
-            .collect()
-    })
+    sync_tracker_issues(
+        base,
+        connector_id,
+        tracker,
+        Some(&repo),
+        crate::connectors::TrackerClaimApiRefs {
+            github: Some(api),
+            ..Default::default()
+        },
+        || {
+            api.list_open_issues(&repo)?
+                .iter()
+                .filter(|issue| issue.pull_request.is_none())
+                .map(|issue| github_remote_issue(base, connector_id, tracker, &repo, issue))
+                .collect()
+        },
+    )
 }
 
 fn github_disabled_sync_report(connector_id: impl Into<String>) -> ConnectorSyncReport {
@@ -1665,11 +1885,20 @@ mod tests {
 
     #[derive(Default)]
     pub(super) struct FakeGitHubApi {
+        authenticated_user: Option<GitHubUser>,
+        authenticated_user_error: Option<String>,
         issues: Vec<GitHubIssue>,
+        get_issue_error: Option<String>,
         created_issues: Mutex<Vec<CreateGitHubIssueRequest>>,
         created_label_colors: BTreeMap<String, String>,
         pull_requests: Mutex<Vec<GitHubPullRequest>>,
         on_create: Option<Box<dyn Fn() + Send + Sync>>,
+        pub(super) assigned_issues: Mutex<Vec<(GitHubRepo, u64, Vec<String>)>>,
+        pub(super) assign_error: Option<String>,
+        pub(super) added_labels: Mutex<Vec<(GitHubRepo, u64, Vec<String>)>>,
+        pub(super) add_labels_error: Option<String>,
+        pub(super) removed_labels: Mutex<Vec<(GitHubRepo, u64, String)>>,
+        pub(super) remove_label_error: Option<String>,
         pub(super) closed_issues: Mutex<Vec<(GitHubRepo, u64)>>,
         pub(super) issue_comments: Mutex<Vec<(GitHubRepo, u64, String)>>,
         pub(super) close_issue_error: Option<String>,
@@ -1704,6 +1933,104 @@ mod tests {
     }
 
     impl GitHubApi for FakeGitHubApi {
+        fn authenticated_user(&self) -> Result<GitHubUser> {
+            if let Some(error) = &self.authenticated_user_error {
+                bail!("{error}");
+            }
+            Ok(self
+                .authenticated_user
+                .clone()
+                .unwrap_or_else(|| GitHubUser {
+                    login: "forgra-bot".to_owned(),
+                }))
+        }
+
+        fn get_issue(&self, _repo: &GitHubRepo, issue_number: u64) -> Result<GitHubIssue> {
+            if let Some(error) = &self.get_issue_error {
+                bail!("{error}");
+            }
+            self.issues
+                .iter()
+                .find(|issue| issue.number == issue_number)
+                .cloned()
+                .ok_or_else(|| anyhow!("GitHub issue #{issue_number} not found"))
+        }
+
+        fn add_issue_assignees(
+            &self,
+            repo: &GitHubRepo,
+            issue_number: u64,
+            assignees: &[String],
+        ) -> Result<GitHubIssue> {
+            if let Some(error) = &self.assign_error {
+                bail!("{error}");
+            }
+            self.assigned_issues.lock().unwrap().push((
+                repo.clone(),
+                issue_number,
+                assignees.to_vec(),
+            ));
+            let mut issue = self.get_issue(repo, issue_number).unwrap_or(GitHubIssue {
+                id: issue_number,
+                number: issue_number,
+                title: "Assigned issue".to_owned(),
+                body: None,
+                html_url: format!(
+                    "https://github.com/{}/{}/issues/{issue_number}",
+                    repo.owner, repo.name
+                ),
+                labels: Vec::new(),
+                pull_request: None,
+                state: Some("open".to_owned()),
+                assignee: None,
+                assignees: Vec::new(),
+            });
+            issue.assignees = assignees
+                .iter()
+                .cloned()
+                .map(|login| GitHubUser { login })
+                .collect();
+            issue.assignee = issue.assignees.first().cloned();
+            Ok(issue)
+        }
+
+        fn add_issue_labels(
+            &self,
+            repo: &GitHubRepo,
+            issue_number: u64,
+            labels: &[String],
+        ) -> Result<Vec<GitHubLabel>> {
+            if let Some(error) = &self.add_labels_error {
+                bail!("{error}");
+            }
+            self.added_labels
+                .lock()
+                .unwrap()
+                .push((repo.clone(), issue_number, labels.to_vec()));
+            Ok(labels
+                .iter()
+                .cloned()
+                .map(|name| GitHubLabel { name, color: None })
+                .collect())
+        }
+
+        fn remove_issue_label(
+            &self,
+            repo: &GitHubRepo,
+            issue_number: u64,
+            label: &str,
+        ) -> Result<()> {
+            if let Some(error) = &self.remove_label_error {
+                bail!("{error}");
+            }
+            self.removed_labels.lock().unwrap().push((
+                repo.clone(),
+                issue_number,
+                label.to_owned(),
+            ));
+            Ok(())
+        }
+
         fn list_open_issues(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
             Ok(self.issues.clone())
         }
@@ -1733,6 +2060,9 @@ mod tests {
                     })
                     .collect(),
                 pull_request: None,
+                state: Some("open".to_owned()),
+                assignee: None,
+                assignees: Vec::new(),
             })
         }
 
@@ -1870,6 +2200,9 @@ mod tests {
                 ),
                 labels: Vec::new(),
                 pull_request: None,
+                state: Some("closed".to_owned()),
+                assignee: None,
+                assignees: Vec::new(),
             })
         }
 
@@ -2943,6 +3276,11 @@ mod tests {
             sync_interval_minutes: 15,
             default_workflow_id: "ask".to_owned(),
             auto_start_label: auto_start_label.map(str::to_owned),
+            claim_on_start: true,
+            backlog_statuses: Vec::new(),
+            in_progress_status: None,
+            backlog_label: None,
+            in_progress_label: None,
             repo: Some(GitHubRepo::parse(repo).unwrap()),
             team: None,
             team_id: None,
@@ -3059,6 +3397,9 @@ mod tests {
                 color: None,
             }],
             pull_request: None,
+            state: Some("open".to_owned()),
+            assignee: None,
+            assignees: Vec::new(),
         };
 
         let temp = tempfile::tempdir().unwrap();
@@ -3114,6 +3455,9 @@ mod tests {
                 color: None,
             }],
             pull_request: None,
+            state: Some("open".to_owned()),
+            assignee: None,
+            assignees: Vec::new(),
         };
 
         let temp = tempfile::tempdir().unwrap();
@@ -3270,6 +3614,9 @@ mod tests {
                 repo: Some(GitHubRepo::parse("new/repo").unwrap()),
                 sync_interval_minutes: 30,
                 auto_start_label: Some("forgra".to_owned()),
+                claim_on_start: true,
+                backlog_label: None,
+                in_progress_label: None,
                 default_workflow_id: "ask".to_owned(),
                 default_issue_create_labels: vec!["triage".to_owned()],
                 pr_mode: GitHubPrMode::DirectApply,
@@ -3345,6 +3692,9 @@ mod tests {
                 repo: Some(GitHubRepo::parse("new/repo").unwrap()),
                 sync_interval_minutes: 30,
                 auto_start_label: Some("forgra".to_owned()),
+                claim_on_start: true,
+                backlog_label: None,
+                in_progress_label: None,
                 default_workflow_id: "ask".to_owned(),
                 default_issue_create_labels: vec!["triage".to_owned()],
                 pr_mode: GitHubPrMode::DirectApply,
@@ -3433,6 +3783,9 @@ mod tests {
                 repo: Some(GitHubRepo::parse("new/code").unwrap()),
                 sync_interval_minutes: 30,
                 auto_start_label: None,
+                claim_on_start: true,
+                backlog_label: None,
+                in_progress_label: None,
                 default_workflow_id: "plan_implement_review".to_owned(),
                 default_issue_create_labels: Vec::new(),
                 pr_mode: GitHubPrMode::DirectApply,
@@ -3522,6 +3875,9 @@ mod tests {
                         },
                     ],
                     pull_request: None,
+                    state: Some("open".to_owned()),
+                    assignee: None,
+                    assignees: Vec::new(),
                 },
                 GitHubIssue {
                     id: 2,
@@ -3531,6 +3887,9 @@ mod tests {
                     html_url: "https://github.com/owner/repo/pull/2".to_owned(),
                     labels: Vec::new(),
                     pull_request: Some(json!({})),
+                    state: Some("open".to_owned()),
+                    assignee: None,
+                    assignees: Vec::new(),
                 },
             ],
             ..FakeGitHubApi::default()
@@ -3629,6 +3988,9 @@ mod tests {
                 colored_label("malformed", Some("not-hex")),
             ],
             pull_request: None,
+            state: Some("open".to_owned()),
+            assignee: None,
+            assignees: Vec::new(),
         };
         let api = FakeGitHubApi {
             issues: vec![issue_with_colors("0075ca")],
@@ -3756,6 +4118,9 @@ mod tests {
                 html_url: "https://github.com/owner/repo/issues/42".to_owned(),
                 labels: Vec::new(),
                 pull_request: None,
+                state: Some("open".to_owned()),
+                assignee: None,
+                assignees: Vec::new(),
             }],
             ..FakeGitHubApi::default()
         };
@@ -4013,6 +4378,269 @@ mod tests {
                 .unwrap()
                 .created_item_links
                 .contains_key(&backlog_id)
+        );
+    }
+
+    #[test]
+    fn gh_claim_apis_send_expected_requests_encode_labels_and_tolerate_404() {
+        let issue_json = json!({
+            "id": 500,
+            "number": 42,
+            "title": "Fix bug",
+            "body": "Body",
+            "html_url": "https://github.com/owner/repo/issues/42",
+            "state": "open",
+            "assignee": { "login": "alice" },
+            "assignees": [{ "login": "alice" }, { "login": "ALICE" }],
+            "labels": [{ "name": "status/in progress", "color": "0075ca" }],
+            "pull_request": null,
+        });
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(0, json!({"login": "alice"}).to_string(), ""),
+                gh_response(0, issue_json.to_string(), ""),
+                gh_response(0, issue_json.to_string(), ""),
+                gh_response(0, json!([{"name": "in progress", "color": null}]).to_string(), ""),
+                gh_response(0, String::new(), ""),
+                gh_response(1, String::new(), "gh: Label does not exist (HTTP 404)"),
+            ]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let user = client.authenticated_user().unwrap();
+        assert_eq!(user.login, "alice");
+
+        let issue = client.get_issue(&repo, 42).unwrap();
+        assert_eq!(issue.state.as_deref(), Some("open"));
+        assert_eq!(issue.effective_assignees(), vec!["alice"]);
+
+        let assigned = client
+            .add_issue_assignees(&repo, 42, &["alice".to_owned()])
+            .unwrap();
+        assert_eq!(assigned.number, 42);
+
+        let labels = client
+            .add_issue_labels(&repo, 42, &["in progress".to_owned()])
+            .unwrap();
+        assert_eq!(labels[0].name, "in progress");
+
+        client
+            .remove_issue_label(&repo, 42, "status/in progress")
+            .unwrap();
+        // Missing label (HTTP 404) is treated as already removed.
+        client
+            .remove_issue_label(&repo, 42, "already-gone")
+            .unwrap();
+
+        let requests = gh_requests(&exe);
+        assert_eq!(requests.len(), 6);
+        assert_eq!(gh_args(&requests[0]).last().unwrap(), "user");
+        assert!(gh_args(&requests[0]).contains(&"GET".to_owned()));
+        assert_eq!(
+            gh_args(&requests[1]).last().unwrap(),
+            "repos/owner/repo/issues/42"
+        );
+        assert_eq!(
+            gh_args(&requests[2]).last().unwrap(),
+            "repos/owner/repo/issues/42/assignees"
+        );
+        assert!(gh_args(&requests[2]).contains(&"POST".to_owned()));
+        assert_eq!(
+            serde_json::from_str::<Value>(requests[2]["stdin"].as_str().unwrap()).unwrap(),
+            json!({ "assignees": ["alice"] })
+        );
+        assert_eq!(
+            gh_args(&requests[3]).last().unwrap(),
+            "repos/owner/repo/issues/42/labels"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(requests[3]["stdin"].as_str().unwrap()).unwrap(),
+            json!({ "labels": ["in progress"] })
+        );
+        assert_eq!(
+            gh_args(&requests[4]).last().unwrap(),
+            "repos/owner/repo/issues/42/labels/status%2Fin%20progress"
+        );
+        assert!(gh_args(&requests[4]).contains(&"DELETE".to_owned()));
+    }
+
+    #[test]
+    fn save_github_settings_preserves_non_github_tracker_fields() {
+        let (_temp, root) = temp_utf8_dir();
+        fs::create_dir_all(forgra_root(&root)).unwrap();
+        fs::write(
+            forgra_root(&root).join(TUI_CONFIG_FILE),
+            serde_json::to_string_pretty(&json!({
+                "connectors": {
+                    "default_tracker": "github",
+                    "trackers": {
+                        "github": {
+                            "enabled": true,
+                            "provider": "github",
+                            "repo": "owner/repo",
+                            "backlog_statuses": ["custom-status"],
+                            "in_progress_status": "custom-in-progress",
+                            "default_create_labels": ["custom-create"]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut settings = load_github_settings(&root).unwrap();
+        assert!(settings.claim_on_start);
+        settings.claim_on_start = false;
+        settings.backlog_label = Some("  backlog  ".to_owned());
+        settings.in_progress_label = Some("  in-progress  ".to_owned());
+        save_github_settings(&root, &settings).unwrap();
+
+        let config = load_connector_config(&root).unwrap();
+        let tracker = &config.trackers["github"];
+        assert!(!tracker.claim_on_start);
+        assert_eq!(tracker.backlog_label.as_deref(), Some("backlog"));
+        assert_eq!(tracker.in_progress_label.as_deref(), Some("in-progress"));
+        assert_eq!(tracker.backlog_statuses, vec!["custom-status"]);
+        assert_eq!(
+            tracker.in_progress_status.as_deref(),
+            Some("custom-in-progress")
+        );
+        assert_eq!(tracker.default_create_labels, vec!["custom-create"]);
+    }
+
+    #[test]
+    fn github_sync_auto_start_gates_eligibility_claims_and_handles_failures() {
+        let (_temp, root) = temp_git_repo();
+        let mut tracker = github_tracker_config("owner/repo", Some("ready"));
+        tracker.backlog_label = Some("backlog".to_owned());
+        tracker.in_progress_label = Some("in-progress".to_owned());
+        let mut config = ConnectorConfig::default();
+        config
+            .trackers
+            .insert(DEFAULT_GITHUB_CONNECTOR_ID.to_owned(), tracker.clone());
+        save_connector_config(&root, &config).unwrap();
+
+        let make_issue = |num: u64, labels: &[&str], assignees: &[&str]| GitHubIssue {
+            id: num,
+            number: num,
+            title: format!("Issue {num}"),
+            body: Some("Body".to_owned()),
+            html_url: format!("https://github.com/owner/repo/issues/{num}"),
+            labels: labels
+                .iter()
+                .map(|name| GitHubLabel {
+                    name: (*name).to_owned(),
+                    color: None,
+                })
+                .collect(),
+            pull_request: None,
+            state: Some("open".to_owned()),
+            assignee: assignees.first().map(|login| GitHubUser {
+                login: (*login).to_owned(),
+            }),
+            assignees: assignees
+                .iter()
+                .map(|login| GitHubUser {
+                    login: (*login).to_owned(),
+                })
+                .collect(),
+        };
+
+        // 1. Ineligible (assigned to teammate) -> creates no task and does NOT burn started_item_links.
+        let taken_api = FakeGitHubApi {
+            authenticated_user: Some(GitHubUser {
+                login: "alice".to_owned(),
+            }),
+            issues: vec![make_issue(10, &["ready", "backlog"], &["bob"])],
+            ..FakeGitHubApi::default()
+        };
+        let report =
+            sync_github_tracker(&root, DEFAULT_GITHUB_CONNECTOR_ID, &tracker, &taken_api).unwrap();
+        assert_eq!(report.auto_started, 0);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let state = load_connector_state(&root, DEFAULT_GITHUB_CONNECTOR_ID).unwrap();
+        assert!(!state.started_item_links.contains_key("10"));
+        assert!(taken_api.assigned_issues.lock().unwrap().is_empty());
+        // Backlog item captures remote_status and remote_assignees from sync payload.
+        let backlog = load_backlog_for_sync(&root).unwrap();
+        assert_eq!(
+            backlog[0].source.as_ref().unwrap().remote_status.as_deref(),
+            Some("backlog")
+        );
+        assert_eq!(
+            backlog[0].source.as_ref().unwrap().remote_assignees,
+            vec!["bob"]
+        );
+
+        // 2. API check failure -> creates no task, records warning, does NOT burn started_item_links.
+        let err_api = FakeGitHubApi {
+            authenticated_user_error: Some("network down".to_owned()),
+            issues: vec![make_issue(10, &["ready", "backlog"], &[])],
+            ..FakeGitHubApi::default()
+        };
+        let report =
+            sync_github_tracker(&root, DEFAULT_GITHUB_CONNECTOR_ID, &tracker, &err_api).unwrap();
+        assert_eq!(report.auto_started, 0);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("backlog verification failed")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            !load_connector_state(&root, DEFAULT_GITHUB_CONNECTOR_ID)
+                .unwrap()
+                .started_item_links
+                .contains_key("10")
+        );
+
+        // 3. Once unassigned, future sync starts AND claims (even with partial claim warning!).
+        let eligible_api = FakeGitHubApi {
+            authenticated_user: Some(GitHubUser {
+                login: "alice".to_owned(),
+            }),
+            issues: vec![make_issue(10, &["ready", "backlog"], &[])],
+            remove_label_error: Some("label delete denied".to_owned()),
+            ..FakeGitHubApi::default()
+        };
+        let report =
+            sync_github_tracker(&root, DEFAULT_GITHUB_CONNECTOR_ID, &tracker, &eligible_api)
+                .unwrap();
+        assert_eq!(report.auto_started, 1);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("label delete denied")),
+            "{:?}",
+            report.warnings
+        );
+        assert_eq!(eligible_api.assigned_issues.lock().unwrap().len(), 1);
+        assert_eq!(
+            eligible_api.added_labels.lock().unwrap()[0].2,
+            vec!["in-progress".to_owned()]
+        );
+        let task_id = report.auto_started_tasks[0].task_id;
+        let state = load_connector_state(&root, DEFAULT_GITHUB_CONNECTOR_ID).unwrap();
+        assert_eq!(state.started_item_links["10"].task_id, Some(task_id));
+        assert_eq!(
+            state.claimed_item_links[&task_id].assigned_to.as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            state.claimed_item_links[&task_id].status_set.as_deref(),
+            Some("in-progress")
+        );
+
+        // Closed issue with stale backlog/in-progress labels must report "closed", not the label.
+        let mut closed = make_issue(11, &["backlog", "in-progress"], &[]);
+        closed.state = Some("closed".to_owned());
+        assert_eq!(
+            github_issue_remote_status(&closed, Some(&tracker)).as_deref(),
+            Some("closed")
         );
     }
 }

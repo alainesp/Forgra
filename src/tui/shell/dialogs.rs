@@ -828,7 +828,7 @@ pub(in crate::tui) fn render_confirmation(
     options: ConfirmationRenderOptions<'_>,
 ) -> Vec<ConfirmationButtonHit> {
     let ConfirmationRenderOptions {
-        replace,
+        confirm_label,
         focused_button,
         palette,
         icon_mode,
@@ -836,22 +836,15 @@ pub(in crate::tui) fn render_confirmation(
         message_scroll,
         positions,
     } = options;
-    let (popup, (lines, starts)) = confirmation_layout(area, message, anchor.as_ref());
+    let (popup, (lines, starts)) =
+        confirmation_layout(area, message, anchor.as_ref(), confirm_label);
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     clear_surface(frame, popup, palette);
     let inner = inner_panel_rect(popup);
-    let (confirm, gap, cancel) = if inner.width >= confirmation_button_row_width() {
-        (
-            if replace {
-                "[ Replace ]"
-            } else {
-                CONFIRM_LABEL
-            },
-            CONFIRM_BUTTON_GAP,
-            CANCEL_LABEL,
-        )
+    let (confirm, gap, cancel) = if inner.width >= confirm_label.button_row_width() {
+        (confirm_label.wide(), CONFIRM_BUTTON_GAP, CANCEL_LABEL)
     } else {
-        (if replace { "Replace" } else { "Confirm" }, " ", "Cancel")
+        (confirm_label.compact(), " ", "Cancel")
     };
     let button_width = (confirm.len() + gap.len() + cancel.len()) as u16;
     let show_buttons = inner.height >= 2 && inner.width >= button_width;
@@ -909,8 +902,38 @@ pub(in crate::tui) fn render_confirmation(
     hits
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) enum ConfirmationConfirmLabel {
+    #[default]
+    Confirm,
+    Replace,
+    StartAnyway,
+}
+
+impl ConfirmationConfirmLabel {
+    fn wide(self) -> &'static str {
+        match self {
+            Self::Confirm => CONFIRM_LABEL,
+            Self::Replace => "[ Replace ]",
+            Self::StartAnyway => "[ Start anyway ]",
+        }
+    }
+
+    fn compact(self) -> &'static str {
+        match self {
+            Self::Confirm => "Confirm",
+            Self::Replace => "Replace",
+            Self::StartAnyway => "Start anyway",
+        }
+    }
+
+    fn button_row_width(self) -> u16 {
+        (self.wide().len() + CONFIRM_BUTTON_GAP.len() + CANCEL_LABEL.len()) as u16
+    }
+}
+
 pub(in crate::tui) struct ConfirmationRenderOptions<'a> {
-    pub(in crate::tui) replace: bool,
+    pub(in crate::tui) confirm_label: ConfirmationConfirmLabel,
     pub(in crate::tui) positions: Option<&'a mut ReadingRows>,
     pub(in crate::tui) message_scroll: Option<&'a mut usize>,
     pub(in crate::tui) focused_button: ConfirmationButton,
@@ -1743,7 +1766,7 @@ pub(in crate::tui) fn render_audit_findings_dialog(
 
 #[cfg(test)]
 pub(in crate::tui) fn confirmation_popup_rect(area: Rect, message: &str) -> Rect {
-    confirmation_layout(area, message, None).0
+    confirmation_layout(area, message, None, ConfirmationConfirmLabel::Confirm).0
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -1803,6 +1826,7 @@ fn confirmation_layout(
     area: Rect,
     message: &str,
     card: Option<&DialogAnchor>,
+    confirm_label: ConfirmationConfirmLabel,
 ) -> (Rect, ConfirmationLines) {
     let available_width = area.width.saturating_sub(2).max(1);
     let max_width = available_width.min(CONFIRM_DIALOG_MAX_WIDTH);
@@ -1813,7 +1837,7 @@ fn confirmation_layout(
         .max()
         .unwrap_or(0)
         .min(u16::MAX as usize) as u16;
-    let content_width = message_width.max(confirmation_button_row_width());
+    let content_width = message_width.max(confirm_label.button_row_width());
     let width = content_width.saturating_add(4).clamp(min_width, max_width);
     fit_reading(area, width, CONFIRM_DIALOG_MIN_WIDTH, card, |w| {
         let mut lines = Vec::new();
@@ -2651,10 +2675,6 @@ fn step_failure_button_row_width() -> u16 {
 
 fn centered_paragraph_x(x: u16, width: u16, content_width: u16) -> u16 {
     x.saturating_add((width / 2).saturating_sub(content_width / 2))
-}
-
-fn confirmation_button_row_width() -> u16 {
-    (CONFIRM_LABEL.len() + CONFIRM_BUTTON_GAP.len() + CANCEL_LABEL.len()) as u16
 }
 
 fn step_failure_dialog_for_run(run: &RecentTask) -> Option<StepFailureDialog> {
@@ -3516,8 +3536,15 @@ mod tests {
             });
             assert_eq!(popup, centered_rect(expected, 8, area));
         }
-        let confirmation =
-            |height| confirmation_layout(Rect::new(0, 0, 160, height), "OK?", None).0;
+        let confirmation = |height| {
+            confirmation_layout(
+                Rect::new(0, 0, 160, height),
+                "OK?",
+                None,
+                ConfirmationConfirmLabel::Confirm,
+            )
+            .0
+        };
         assert_eq!(confirmation(100).width, confirmation(40).width);
         assert!(confirmation(100).width < 144);
     }
@@ -11502,9 +11529,12 @@ impl TuiApp {
 
     fn immediate_confirmation(&self) -> bool {
         match &self.confirmation {
-            Some((_, ConfirmAction::DiscardChat { .. } | ConfirmAction::ReplaceGlobalDefaults)) => {
-                true
-            }
+            Some((
+                _,
+                ConfirmAction::DiscardChat { .. }
+                | ConfirmAction::ReplaceGlobalDefaults
+                | ConfirmAction::StartTrackerBacklogAnyway { .. },
+            )) => true,
             Some((
                 _,
                 ConfirmAction::KillCodexSession { .. }

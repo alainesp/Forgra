@@ -95,6 +95,7 @@ impl TuiApp {
         let content_width = usize::from(inner.width);
         let queue_icon = backlog_queue_icon(self.icon_mode);
         let queue_label = backlog_queue_label(queue_icon);
+        let checking_label = backlog_checking_label(self.icon_mode == IconMode::Ascii);
         if inner.width == 0 || inner.height == 0 {
             return;
         }
@@ -113,7 +114,6 @@ impl TuiApp {
             return;
         }
 
-        let action_width = backlog_visible_action_width(&queue_label, content_width);
         let bottom = inner.y.saturating_add(inner.height);
         let mut y = inner.y;
         let item_count = self.backlog_items.len();
@@ -129,11 +129,23 @@ impl TuiApp {
             } else {
                 self.palette.text_style()
             };
-            let (title_row, metadata_row) = {
+            let (title_row, metadata_row, action_width) = {
                 let item = &self.backlog_items[index];
+                let checking = self.pending_backlog_starts.contains(&item.id);
+                let action_label = if checking {
+                    checking_label
+                } else {
+                    queue_label.as_str()
+                };
+                let action_width = if checking {
+                    0
+                } else {
+                    backlog_visible_action_width(action_label, content_width)
+                };
                 (
                     backlog_title_row_display(item, content_width),
-                    backlog_metadata_row_display(item, &queue_label, content_width),
+                    backlog_metadata_row_display(item, action_label, content_width),
+                    action_width,
                 )
             };
             self.render_backlog_content_row(frame, inner, y, index, title_row, row_style);
@@ -306,19 +318,21 @@ impl TuiApp {
         }
         match remove_backlog_item(&self.state_dir, item_id) {
             Ok(true) => {
+                self.pending_backlog_starts.remove(&item_id);
                 self.backlog_items.retain(|existing| existing.id != item_id);
                 self.status_message = Some("removed backlog item".to_owned());
                 self.backlog_warning = None;
                 self.clamp_backlog_selection();
                 if let Some(tab_id) = close_tab_id {
-                    self.close_backlog_detail_tab(tab_id);
+                    self.close_backlog_detail_tab_for_item(tab_id, item_id);
                 }
             }
             Ok(false) => {
+                self.pending_backlog_starts.remove(&item_id);
                 self.status_message = Some("backlog item was already removed".to_owned());
                 self.refresh_backlog();
                 if let Some(tab_id) = close_tab_id {
-                    self.close_backlog_detail_tab(tab_id);
+                    self.close_backlog_detail_tab_for_item(tab_id, item_id);
                 }
             }
             Err(error) => {
@@ -333,6 +347,19 @@ impl TuiApp {
         {
             self.remove_tab_by_index(index);
         }
+    }
+
+    fn close_backlog_detail_tab_for_item(&mut self, tab_id: u64, item_id: Uuid) -> bool {
+        if let Some(index) = self.tab_index_by_id(tab_id)
+            && matches!(
+                &self.tabs[index].kind,
+                MainTabKind::BacklogDetail(detail) if detail.item_id == item_id
+            )
+        {
+            self.remove_tab_by_index(index);
+            return true;
+        }
+        false
     }
 
     pub(in crate::tui) fn create_tracker_issue_for_selected_backlog_item(&mut self) {
@@ -412,6 +439,22 @@ impl TuiApp {
         if !self.ensure_workspace_owner("queue backlog items") {
             return;
         }
+        let ellipsis = if self.icon_mode == IconMode::Ascii {
+            "..."
+        } else {
+            "…"
+        };
+        if self.pending_backlog_starts.contains(&item_id) {
+            let chip = self
+                .backlog_items
+                .iter()
+                .find(|item| item.id == item_id)
+                .and_then(|item| item.source.as_ref())
+                .map(|source| sanitize_plain_text(&source.source_chip()))
+                .unwrap_or_else(|| "item".to_owned());
+            self.status_message = Some(format!("already checking {chip}{ellipsis}"));
+            return;
+        }
         let item = match self.load_backlog_item_by_id(item_id) {
             Ok(Some(item)) => item,
             Ok(None) => {
@@ -424,7 +467,127 @@ impl TuiApp {
                 return;
             }
         };
-        self.queue_backlog_item_with_open(item, open_started_tab, app_tx);
+        if !self
+            .workflows
+            .iter()
+            .any(|workflow| workflow.id == item.workflow_id)
+        {
+            self.error_message = Some(format!("unknown workflow '{}'", item.workflow_id));
+            return;
+        }
+        let Some(source) = item.tracker_source() else {
+            let _ = self.queue_backlog_item_local_only(item, open_started_tab, app_tx);
+            return;
+        };
+        self.pending_backlog_starts.insert(item.id);
+        self.status_message = Some(format!(
+            "checking {}{ellipsis}",
+            sanitize_plain_text(&source.source_chip())
+        ));
+        let base = self.state_dir.clone();
+        let fallback_github = item.github_task_source();
+        let clients = self.tracker_claim_clients();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let tx = app_tx.clone();
+            tokio::spawn(async move {
+                let (result, still_in_backlog) = match tokio::task::spawn_blocking(move || {
+                    run_backlog_start_check(&base, item_id, &source, fallback_github, &clients)
+                })
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => (Err(format!("{error:#}")), true),
+                };
+                let _ = tx.send(TuiMessage::Backlog(TuiBacklogMessage::StartCheckFinished {
+                    item_id,
+                    open_started_tab,
+                    still_in_backlog,
+                    result,
+                }));
+            });
+        } else {
+            let (result, still_in_backlog) =
+                run_backlog_start_check(&base, item_id, &source, fallback_github, &clients);
+            self.handle_backlog_message(
+                TuiBacklogMessage::StartCheckFinished {
+                    item_id,
+                    open_started_tab,
+                    still_in_backlog,
+                    result,
+                },
+                Some(app_tx),
+            );
+        }
+    }
+
+    pub(in crate::tui) fn queue_backlog_item_local_only_by_id(
+        &mut self,
+        item_id: Uuid,
+        open_started_tab: Option<u64>,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Option<Uuid> {
+        if !self.ensure_workspace_owner("queue backlog items") {
+            return None;
+        }
+        let item = match self.load_backlog_item_by_id(item_id) {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                self.status_message = Some("backlog item was already removed".to_owned());
+                self.refresh_backlog();
+                return None;
+            }
+            Err(error) => {
+                self.backlog_warning = Some(format!("Backlog reload failed: {error:#}"));
+                return None;
+            }
+        };
+        self.queue_backlog_item_local_only(item, open_started_tab, app_tx)
+    }
+
+    pub(in crate::tui) fn spawn_tracker_claim(
+        &mut self,
+        task_id: Uuid,
+        source_chip: String,
+        verified: crate::connectors::VerifiedTrackerClaim,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        let base = self.state_dir.clone();
+        let clients = self.tracker_claim_clients();
+        if tokio::runtime::Handle::try_current().is_ok()
+            && let Some(tx) = app_tx.cloned().or_else(|| self.runtime_tx.clone())
+        {
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::connectors::claim_verified_remote_issue(
+                        &base, task_id, verified, &clients,
+                    )
+                })
+                .await
+                .map_err(|error| format!("{error:#}"));
+                let _ = tx.send(TuiMessage::Backlog(TuiBacklogMessage::ClaimFinished {
+                    source_chip,
+                    result,
+                }));
+            });
+        } else {
+            let report =
+                crate::connectors::claim_verified_remote_issue(&base, task_id, verified, &clients);
+            self.handle_backlog_message(
+                TuiBacklogMessage::ClaimFinished {
+                    source_chip,
+                    result: Ok(report),
+                },
+                app_tx,
+            );
+        }
+    }
+
+    fn tracker_claim_clients(&self) -> crate::connectors::TrackerClaimClients {
+        #[cfg(test)]
+        if let Some(clients) = &self.tracker_claim_clients {
+            return clients.clone();
+        }
+        crate::connectors::TrackerClaimClients::default()
     }
 
     pub(in crate::tui::backlog) fn load_backlog_item_by_id(
@@ -436,14 +599,14 @@ impl TuiApp {
             .find(|item| item.id == item_id))
     }
 
-    fn queue_backlog_item_with_open(
+    fn queue_backlog_item_local_only(
         &mut self,
         item: BacklogItem,
         open_started_tab: Option<u64>,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
-    ) {
+    ) -> Option<Uuid> {
         if !self.ensure_workspace_owner("queue backlog items") {
-            return;
+            return None;
         }
         let workflow_id = item.workflow_id.clone();
         if !self
@@ -452,8 +615,16 @@ impl TuiApp {
             .any(|workflow| workflow.id == workflow_id)
         {
             self.error_message = Some(format!("unknown workflow '{workflow_id}'"));
-            return;
+            return None;
         }
+        let open_started_tab = open_started_tab.filter(|&tab_id| {
+            self.tab_by_id(tab_id).is_some_and(|tab| {
+                matches!(
+                    &tab.kind,
+                    MainTabKind::BacklogDetail(detail) if detail.item_id == item.id
+                )
+            })
+        });
         let target = Utf8PathBuf::from(self.target_input.trim());
         let input = WorkflowInput {
             user_prompt: item.prompt.clone(),
@@ -469,20 +640,8 @@ impl TuiApp {
         if let Some(source) = item.tracker_source() {
             options = options.with_tracker_source(source);
         }
-        if let Some(github) = &item.github {
-            options = options.with_github_source(crate::github::GitHubTaskSource {
-                repo: github.repo.clone(),
-                issue_id: github.issue_id,
-                issue_number: github.issue_number,
-                issue_url: github.issue_url.clone(),
-                original_labels: github.original_labels.clone(),
-                labels: item.labels.clone(),
-                label_colors: item
-                    .source
-                    .as_ref()
-                    .map(|source| source.label_colors.clone())
-                    .unwrap_or_default(),
-            });
+        if let Some(github) = item.github_task_source() {
+            options = options.with_github_source(github);
         }
         let (outcome, manifest_input, manifest_options, manifest_jobs) = match (|| -> Result<_> {
             let runner = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real());
@@ -506,19 +665,21 @@ impl TuiApp {
             Ok(result) => result,
             Err(error) => {
                 self.error_message = Some(format!("{error:#}"));
-                return;
+                return None;
             }
         };
         if outcome.status == TaskStatus::Blocked {
+            self.pending_backlog_starts.remove(&item.id);
             self.refresh_tasks();
             self.backlog_items.retain(|existing| existing.id != item.id);
             self.clamp_backlog_selection();
             self.status_message = Some(format!("task {} blocked", outcome.task_id));
-            if let Some(tab_id) = open_started_tab {
-                self.close_backlog_detail_tab(tab_id);
+            if let Some(tab_id) = open_started_tab
+                && self.close_backlog_detail_tab_for_item(tab_id, item.id)
+            {
                 self.open_backlog_target_task_tab(outcome.task_id);
             }
-            return;
+            return None;
         }
         let manifest = TuiLaunchManifest::start_workflow(
             workflow_id.clone(),
@@ -545,18 +706,21 @@ impl TuiApp {
             }
             self.refresh_backlog();
             self.error_message = Some(format!("{error:#}"));
-            return;
+            return None;
         }
+        self.pending_backlog_starts.remove(&item.id);
         self.backlog_items.retain(|existing| existing.id != item.id);
         self.backlog_warning = remove_backlog_attachment_dir(&self.state_dir, item.id)
             .err()
             .map(|error| format!("Backlog attachment cleanup failed: {error:#}"));
         self.clamp_backlog_selection();
         self.status_message = Some(format!("queued backlog task {task_id}"));
-        if let Some(tab_id) = open_started_tab {
-            self.close_backlog_detail_tab(tab_id);
+        if let Some(tab_id) = open_started_tab
+            && self.close_backlog_detail_tab_for_item(tab_id, item.id)
+        {
             self.open_backlog_target_task_tab(task_id);
         }
+        Some(task_id)
     }
 
     pub(in crate::tui) fn clamp_backlog_selection(&mut self) {
@@ -597,9 +761,66 @@ fn backlog_metadata_row_display(item: &BacklogItem, queue_label: &str, width: us
     )
 }
 
+fn run_backlog_start_check(
+    base: &Utf8Path,
+    item_id: Uuid,
+    source: &crate::connectors::TrackerItemSource,
+    fallback_github: Option<crate::github::GitHubTaskSource>,
+    clients: &crate::connectors::TrackerClaimClients,
+) -> (
+    std::result::Result<crate::connectors::BacklogCheckOutcome, String>,
+    bool,
+) {
+    let github_source = if source.provider == crate::connectors::TrackerProvider::GitHub {
+        ArtifactStore::open(base, item_id)
+            .ok()
+            .and_then(|store| store.read_metadata().ok())
+            .and_then(|metadata| metadata.github_source)
+            .or(fallback_github)
+    } else {
+        None
+    };
+    let result = crate::connectors::verify_tracker_issue_in_backlog(
+        base,
+        source,
+        github_source.as_ref(),
+        clients,
+    )
+    .map_err(|error| format!("{error:#}"));
+    if let Ok(crate::connectors::BacklogCheckOutcome::Ineligible { ref snapshot, .. }) = result {
+        let _ = crate::connectors::update_backlog_item_remote_snapshot(base, item_id, snapshot);
+    }
+    let still_in_backlog = ArtifactStore::open(base, item_id)
+        .and_then(|store| store.read_metadata())
+        .is_ok_and(|metadata| metadata.status == TaskStatus::Backlog);
+    (result, still_in_backlog)
+}
+
 fn backlog_metadata_display(item: &BacklogItem) -> String {
     let source = if let Some(source) = item.tracker_source() {
-        format!(" {}", source.source_chip())
+        let mut parts = vec![sanitize_plain_text(&source.source_chip())];
+        if let Some(status) = source
+            .remote_status
+            .as_deref()
+            .map(sanitize_plain_text)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        {
+            parts.push(format!("[{status}]"));
+        }
+        let assignees = source
+            .remote_assignees
+            .iter()
+            .filter_map(|assignee| backlog_assignee_tag(assignee))
+            .collect::<Vec<_>>();
+        if let Some(first) = assignees.first() {
+            if assignees.len() > 1 {
+                parts.push(format!("{first} +{}", assignees.len() - 1));
+            } else {
+                parts.push(first.clone());
+            }
+        }
+        format!(" {}", parts.join(" "))
     } else {
         String::new()
     };

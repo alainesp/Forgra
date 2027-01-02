@@ -82,6 +82,43 @@ fn queue_rewritten_attach_body(
 }
 
 impl GitHubApi for ReusingGitHubApiForQueue {
+    fn authenticated_user(&self) -> Result<crate::github::GitHubUser> {
+        Ok(crate::github::GitHubUser {
+            login: "queue-bot".to_owned(),
+        })
+    }
+
+    fn get_issue(&self, _repo: &GitHubRepo, _issue_number: u64) -> Result<GitHubIssue> {
+        bail!("get_issue is not expected in queue tests")
+    }
+
+    fn add_issue_assignees(
+        &self,
+        _repo: &GitHubRepo,
+        _issue_number: u64,
+        _assignees: &[String],
+    ) -> Result<GitHubIssue> {
+        bail!("add_issue_assignees is not expected in queue tests")
+    }
+
+    fn add_issue_labels(
+        &self,
+        _repo: &GitHubRepo,
+        _issue_number: u64,
+        _labels: &[String],
+    ) -> Result<Vec<crate::github::GitHubLabel>> {
+        bail!("add_issue_labels is not expected in queue tests")
+    }
+
+    fn remove_issue_label(
+        &self,
+        _repo: &GitHubRepo,
+        _issue_number: u64,
+        _label: &str,
+    ) -> Result<()> {
+        bail!("remove_issue_label is not expected in queue tests")
+    }
+
     fn list_open_issues(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
         Ok(Vec::new())
     }
@@ -294,6 +331,9 @@ impl GitHubApi for ReusingGitHubApiForQueue {
             ),
             labels: Vec::new(),
             pull_request: None,
+            state: Some("closed".to_owned()),
+            assignee: None,
+            assignees: Vec::new(),
         })
     }
 

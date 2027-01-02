@@ -27,6 +27,14 @@ fn default_workflow_id() -> String {
     DEFAULT_WORKFLOW_ID.to_owned()
 }
 
+pub(crate) fn default_claim_on_start() -> bool {
+    true
+}
+
+fn is_default_claim_on_start(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackerProvider {
@@ -74,6 +82,19 @@ pub struct TrackerConnectorConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_start_label: Option<String>,
     #[serde(
+        default = "default_claim_on_start",
+        skip_serializing_if = "is_default_claim_on_start"
+    )]
+    pub claim_on_start: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backlog_statuses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_progress_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_progress_label: Option<String>,
+    #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_strict_optional_github_repo"
@@ -107,6 +128,11 @@ impl TrackerConnectorConfig {
             sync_interval_minutes: settings.sync_interval_minutes,
             default_workflow_id: settings.default_workflow_id.clone(),
             auto_start_label: settings.auto_start_label.clone(),
+            claim_on_start: settings.claim_on_start,
+            backlog_statuses: Vec::new(),
+            in_progress_status: None,
+            backlog_label: settings.backlog_label.clone(),
+            in_progress_label: settings.in_progress_label.clone(),
             repo: settings.repo.clone(),
             team: None,
             team_id: None,
@@ -129,6 +155,10 @@ impl TrackerConnectorConfig {
             self.default_workflow_id = DEFAULT_WORKFLOW_ID.to_owned();
         }
         self.auto_start_label = normalized_optional_value(self.auto_start_label.as_deref());
+        self.backlog_statuses = normalize_case_insensitive_values(self.backlog_statuses);
+        self.in_progress_status = normalized_optional_value(self.in_progress_status.as_deref());
+        self.backlog_label = normalized_optional_value(self.backlog_label.as_deref());
+        self.in_progress_label = normalized_optional_value(self.in_progress_label.as_deref());
         self.team = normalized_optional_value(self.team.as_deref());
         self.team_id = normalized_optional_value(self.team_id.as_deref());
         self.site_url = match normalized_optional_value(self.site_url.as_deref()) {
@@ -367,6 +397,11 @@ impl From<TrackerConnectorConfigWire> for TrackerConnectorConfig {
             sync_interval_minutes: config.sync_interval_minutes,
             default_workflow_id: config.default_workflow_id,
             auto_start_label: config.auto_start_label,
+            claim_on_start: config.claim_on_start,
+            backlog_statuses: config.backlog_statuses,
+            in_progress_status: config.in_progress_status,
+            backlog_label: config.backlog_label,
+            in_progress_label: config.in_progress_label,
             repo: config.repo.map(Into::into),
             team: config.team,
             team_id: config.team_id,
@@ -389,6 +424,11 @@ impl From<TrackerConnectorConfig> for TrackerConnectorConfigWire {
             sync_interval_minutes: config.sync_interval_minutes,
             default_workflow_id: config.default_workflow_id,
             auto_start_label: config.auto_start_label,
+            claim_on_start: config.claim_on_start,
+            backlog_statuses: config.backlog_statuses,
+            in_progress_status: config.in_progress_status,
+            backlog_label: config.backlog_label,
+            in_progress_label: config.in_progress_label,
             repo: config.repo.map(Into::into),
             team: config.team,
             team_id: config.team_id,

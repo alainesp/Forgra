@@ -507,6 +507,13 @@ impl TuiApp {
             SettingsAction::GitHubCreateLabels => {
                 self.open_github_settings_popover(GitHubSettingsField::CreateLabels);
             }
+            SettingsAction::GitHubClaimOnStart => self.toggle_github_claim_on_start(),
+            SettingsAction::GitHubBacklogLabel => {
+                self.open_github_settings_popover(GitHubSettingsField::BacklogLabel);
+            }
+            SettingsAction::GitHubInProgressLabel => {
+                self.open_github_settings_popover(GitHubSettingsField::InProgressLabel);
+            }
             SettingsAction::GitHubPrMode => self.open_github_picker(action),
             SettingsAction::GitHubPrBase => {
                 self.open_github_settings_popover(GitHubSettingsField::PrBase);
@@ -1332,9 +1339,9 @@ fn settings_owner_action(
         {
             Some("update TUI settings")
         }
-        SettingsAction::GitHubEnabled | SettingsAction::GitHubPrMode => {
-            Some("update GitHub settings")
-        }
+        SettingsAction::GitHubEnabled
+        | SettingsAction::GitHubClaimOnStart
+        | SettingsAction::GitHubPrMode => Some("update GitHub settings"),
         SettingsAction::GitHubSyncNow => Some("sync trackers"),
         _ => None,
     }

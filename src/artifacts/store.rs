@@ -2561,6 +2561,22 @@ fn preserve_user_owned_metadata_fields(metadata: &mut TaskMetadata, current: Tas
     if metadata.github_issue_closure.is_none() {
         metadata.github_issue_closure = current.github_issue_closure;
     }
+    if metadata.tracker_claim.is_none() && current.tracker_claim.is_some() {
+        metadata.tracker_claim = current.tracker_claim;
+        if let (Some(target_source), Some(current_source)) = (
+            metadata.tracker_source.as_mut(),
+            current.tracker_source.as_ref(),
+        ) && target_source.provider == current_source.provider
+            && target_source.remote_id == current_source.remote_id
+        {
+            target_source
+                .remote_status
+                .clone_from(&current_source.remote_status);
+            target_source
+                .remote_assignees
+                .clone_from(&current_source.remote_assignees);
+        }
+    }
 }
 
 fn read_text_or_empty(path: &Utf8Path, description: &str) -> Result<String> {

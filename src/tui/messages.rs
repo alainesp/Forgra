@@ -253,6 +253,16 @@ pub(super) enum TuiBacklogMessage {
         manual: bool,
         result: Result<crate::connectors::ConnectorsSyncReport, String>,
     },
+    StartCheckFinished {
+        item_id: Uuid,
+        open_started_tab: Option<u64>,
+        still_in_backlog: bool,
+        result: Result<crate::connectors::BacklogCheckOutcome, String>,
+    },
+    ClaimFinished {
+        source_chip: String,
+        result: Result<crate::connectors::TrackerClaimReport, String>,
+    },
 }
 
 fn normalize_sync_message(text: &str) -> String {
@@ -505,7 +515,10 @@ impl TuiSessionMessage {
 impl TuiBacklogMessage {
     fn effects(&self) -> TuiMessageEffects {
         match self {
-            Self::GitHubSync { .. } => TuiMessageEffects::redraw_and_check_work_queues(),
+            Self::GitHubSync { .. } | Self::StartCheckFinished { .. } => {
+                TuiMessageEffects::redraw_and_check_work_queues()
+            }
+            Self::ClaimFinished { .. } => TuiMessageEffects::redraw(),
         }
     }
 }
@@ -824,7 +837,7 @@ impl TuiApp {
             TuiMessage::Projection(message) => {
                 self.handle_projection_message(message, app_tx);
             }
-            TuiMessage::Backlog(message) => self.handle_backlog_message(message),
+            TuiMessage::Backlog(message) => self.handle_backlog_message(message, app_tx),
             TuiMessage::Project(message) => self.handle_project_message(message, app_tx),
             TuiMessage::FolderOpened(result) => self.finish_folder_launch(result),
             TuiMessage::GeneratedCommitMessage { id, result } => {
@@ -1577,8 +1590,132 @@ impl TuiApp {
         }
     }
 
-    fn handle_backlog_message(&mut self, message: TuiBacklogMessage) {
+    pub(super) fn handle_backlog_message(
+        &mut self,
+        message: TuiBacklogMessage,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
         match message {
+            TuiBacklogMessage::StartCheckFinished {
+                item_id,
+                open_started_tab,
+                still_in_backlog,
+                result,
+            } => {
+                let was_pending = self.pending_backlog_starts.remove(&item_id);
+                match result {
+                    Ok(crate::connectors::BacklogCheckOutcome::Skipped { .. }) => {
+                        if let Some(tx) = app_tx.cloned().or_else(|| self.runtime_tx.clone()) {
+                            let _ = self.queue_backlog_item_local_only_by_id(
+                                item_id,
+                                open_started_tab,
+                                &tx,
+                            );
+                        }
+                    }
+                    Ok(crate::connectors::BacklogCheckOutcome::Eligible(verified)) => {
+                        let source_chip = sanitize_plain_text(&verified.source.source_chip());
+                        if let Some(tx) = app_tx.cloned().or_else(|| self.runtime_tx.clone())
+                            && let Some(task_id) = self.queue_backlog_item_local_only_by_id(
+                                item_id,
+                                open_started_tab,
+                                &tx,
+                            )
+                        {
+                            self.spawn_tracker_claim(task_id, source_chip, *verified, Some(&tx));
+                        }
+                    }
+                    Ok(crate::connectors::BacklogCheckOutcome::Ineligible { reason, snapshot }) => {
+                        if let Some(item) = self
+                            .backlog_items
+                            .iter_mut()
+                            .find(|item| item.id == item_id)
+                            && let Some(source) = item.source.as_mut()
+                        {
+                            source.remote_status = snapshot.remote_status;
+                            source.remote_assignees = snapshot.remote_assignees;
+                        }
+                        if !still_in_backlog
+                            || (!was_pending
+                                && self.backlog_items.iter().all(|item| item.id != item_id))
+                        {
+                            return;
+                        }
+                        let detail = sanitize_plain_text(&reason);
+                        self.open_or_surface_backlog_start_confirmation(
+                            item_id,
+                            open_started_tab,
+                            format!(
+                                "{detail}\n\nStart this task locally anyway? The remote tracker will not be updated."
+                            ),
+                            detail,
+                        );
+                    }
+                    Err(error) => {
+                        if !still_in_backlog
+                            || (!was_pending
+                                && self.backlog_items.iter().all(|item| item.id != item_id))
+                        {
+                            return;
+                        }
+                        let detail =
+                            sanitize_plain_text(&crate::log_redaction::redact_secrets(&error));
+                        self.open_or_surface_backlog_start_confirmation(
+                            item_id,
+                            open_started_tab,
+                            format!(
+                                "Could not verify remote backlog status: {detail}\n\nStart this task locally anyway? The remote tracker will not be updated."
+                            ),
+                            format!("Could not verify remote backlog status: {detail}"),
+                        );
+                    }
+                }
+            }
+            TuiBacklogMessage::ClaimFinished {
+                source_chip,
+                result,
+            } => match result {
+                Ok(report) => {
+                    self.request_workflow_refresh(true);
+                    if report.warnings.is_empty() {
+                        let detail = match (&report.status_set, &report.assigned_to) {
+                            (Some(status), Some(assignee)) => format!(
+                                "{}, {}",
+                                sanitize_plain_text(status),
+                                sanitize_plain_text(assignee)
+                            ),
+                            (Some(status), None) => sanitize_plain_text(status),
+                            (None, Some(assignee)) => sanitize_plain_text(assignee),
+                            (None, None) => String::new(),
+                        };
+                        self.status_message = Some(if detail.is_empty() {
+                            format!("claimed {source_chip}")
+                        } else {
+                            format!("claimed {source_chip} ({detail})")
+                        });
+                    } else {
+                        let joined = report
+                            .warnings
+                            .iter()
+                            .map(|warning| {
+                                sanitize_plain_text(&crate::log_redaction::redact_secrets(warning))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        self.dismissed_warnings.remove(&WarningSource::TrackerClaim);
+                        self.status_message = None;
+                        self.tracker_claim_warning =
+                            Some(format!("Tracker claim warning ({source_chip}): {joined}"));
+                    }
+                }
+                Err(error) => {
+                    let detail = sanitize_plain_text(&crate::log_redaction::redact_secrets(&error));
+                    self.dismissed_warnings.remove(&WarningSource::TrackerClaim);
+                    self.status_message = None;
+                    self.tracker_claim_warning =
+                        Some(format!("Tracker claim failed ({source_chip}): {detail}"));
+                }
+            },
             TuiBacklogMessage::GitHubSync { manual, result } => {
                 self.github_sync_pending = false;
                 if manual {
@@ -1654,6 +1791,29 @@ impl TuiApp {
                 }
             }
         }
+    }
+
+    fn open_or_surface_backlog_start_confirmation(
+        &mut self,
+        item_id: Uuid,
+        open_started_tab: Option<u64>,
+        prompt: String,
+        fallback_error: String,
+    ) {
+        if self.confirmation.is_some() {
+            self.error_message = Some(fallback_error);
+            self.error_message_deadline = None;
+            return;
+        }
+        self.confirmation_scroll = 0;
+        self.confirmation_rows = ReadingRows::default();
+        self.confirmation = Some((
+            prompt,
+            ConfirmAction::StartTrackerBacklogAnyway {
+                item_id,
+                open_started_tab,
+            },
+        ));
     }
 
     fn set_tracker_sync_failure(&mut self, manual: bool, message: String) {

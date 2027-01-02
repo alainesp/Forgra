@@ -487,6 +487,14 @@ impl<'de> Deserialize<'de> for GitHubRepoWire {
     }
 }
 
+fn default_claim_on_start() -> bool {
+    true
+}
+
+fn is_default_claim_on_start(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TrackerConnectorConfigWire {
@@ -499,6 +507,19 @@ pub(crate) struct TrackerConnectorConfigWire {
     pub(crate) default_workflow_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auto_start_label: Option<String>,
+    #[serde(
+        default = "default_claim_on_start",
+        skip_serializing_if = "is_default_claim_on_start"
+    )]
+    pub(crate) claim_on_start: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) backlog_statuses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) in_progress_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) backlog_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) in_progress_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) repo: Option<GitHubRepoWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2167,5 +2188,84 @@ mod tests {
         fs::write(&path, invalid).unwrap();
         assert!(update_theme(&root, ThemeId::Dark).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
+
+    #[test]
+    fn tracker_claim_fields_default_omit_round_trip_and_reject_unknown_fields() {
+        // Default claim_on_start is true and omitted when serialized.
+        let parsed = parse_and_validate_strict(
+            &json!({
+                "connectors": {
+                    "trackers": {
+                        "github": { "enabled": true, "provider": "github", "repo": "owner/repo" },
+                        "linear": {
+                            "enabled": true,
+                            "provider": "linear",
+                            "team": "ENG",
+                            "claim_on_start": false,
+                            "backlog_statuses": ["Triage", "Backlog"],
+                            "in_progress_status": "Started"
+                        },
+                        "jira": {
+                            "enabled": true,
+                            "provider": "jira",
+                            "site_url": "https://example.atlassian.net",
+                            "project_key": "FGR",
+                            "backlog_statuses": ["Open", "Selected for Development"],
+                            "in_progress_status": "Working"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let gh = &parsed.connectors.trackers["github"];
+        assert!(gh.claim_on_start);
+        assert!(gh.backlog_statuses.is_empty());
+        assert_eq!(gh.in_progress_status, None);
+        assert_eq!(gh.backlog_label, None);
+        assert_eq!(gh.in_progress_label, None);
+        let gh_wire = serde_json::to_value(gh).unwrap();
+        assert!(gh_wire.get("claim_on_start").is_none(), "{gh_wire}");
+        assert!(gh_wire.get("backlog_statuses").is_none(), "{gh_wire}");
+        assert!(gh_wire.get("in_progress_status").is_none(), "{gh_wire}");
+        assert!(gh_wire.get("backlog_label").is_none(), "{gh_wire}");
+        assert!(gh_wire.get("in_progress_label").is_none(), "{gh_wire}");
+
+        let lin = &parsed.connectors.trackers["linear"];
+        assert!(!lin.claim_on_start);
+        assert_eq!(lin.backlog_statuses, vec!["Triage", "Backlog"]);
+        assert_eq!(lin.in_progress_status.as_deref(), Some("Started"));
+        let lin_wire = serde_json::to_value(lin).unwrap();
+        assert_eq!(lin_wire["claim_on_start"], json!(false));
+
+        let jira = &parsed.connectors.trackers["jira"];
+        assert!(jira.claim_on_start);
+        assert_eq!(
+            jira.backlog_statuses,
+            vec!["Open", "Selected for Development"]
+        );
+        assert_eq!(jira.in_progress_status.as_deref(), Some("Working"));
+
+        // Unknown fields on tracker config remain strictly rejected.
+        assert!(
+            parse_and_validate_strict(
+                &json!({
+                    "connectors": {
+                        "trackers": {
+                            "github": {
+                                "enabled": true,
+                                "provider": "github",
+                                "unknown_claim_field": true
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .is_err()
+        );
     }
 }

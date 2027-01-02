@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::bounded_http::{self, HttpRetryPolicy};
+use crate::github::encode_path_segment;
 use crate::remote_tracker_prompt::{RemoteIssuePrompt, remote_issue_prompt};
 
 use super::backlog::{ConnectorBacklogItem, RemoteTrackerIssue};
@@ -18,8 +19,61 @@ use super::source::{TrackerItemSource, sanitize_tracker_labels};
 use super::{PROVIDER_PAGE_SIZE, ProviderPagination};
 
 pub trait JiraApi: Send + Sync {
+    fn myself(&self) -> Result<JiraUser>;
+    fn get_issue(&self, issue_id_or_key: &str) -> Result<JiraIssue>;
+    fn list_transitions(&self, issue_id_or_key: &str) -> Result<Vec<JiraTransition>>;
+    fn transition_issue(&self, issue_id_or_key: &str, transition_id: &str) -> Result<()>;
+    fn assign_issue(&self, issue_id_or_key: &str, account_id: &str) -> Result<()>;
     fn search_issues(&self, jql: &str) -> Result<Vec<JiraIssue>>;
     fn create_issue(&self, request: &CreateJiraIssueRequest) -> Result<JiraIssue>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JiraStatusCategory {
+    pub key: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JiraStatus {
+    pub name: String,
+    #[serde(default, rename = "statusCategory")]
+    pub status_category: Option<JiraStatusCategory>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JiraUser {
+    #[serde(rename = "accountId")]
+    pub account_id: String,
+    #[serde(default, rename = "displayName")]
+    pub display_name: Option<String>,
+    #[serde(default, rename = "emailAddress")]
+    pub email_address: Option<String>,
+}
+
+impl JiraUser {
+    pub fn display_label(&self) -> String {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.email_address
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+            .unwrap_or(self.account_id.trim())
+            .to_owned()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JiraTransition {
+    pub id: String,
+    pub name: String,
+    pub to: JiraStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +102,10 @@ pub struct JiraIssueFields {
     pub description: Option<Value>,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default)]
+    pub status: Option<JiraStatus>,
+    #[serde(default)]
+    pub assignee: Option<JiraUser>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,12 +164,84 @@ impl RestJiraClient {
         request.basic_auth(&self.email, Some(&self.api_token))
     }
 
+    pub(super) fn get(&self, path: &str) -> RequestBuilder {
+        self.authed(self.client.get(self.endpoint(path)))
+    }
+
     pub(super) fn post(&self, path: &str) -> RequestBuilder {
         self.authed(self.client.post(self.endpoint(path)))
+    }
+
+    pub(super) fn put(&self, path: &str) -> RequestBuilder {
+        self.authed(self.client.put(self.endpoint(path)))
     }
 }
 
 impl JiraApi for RestJiraClient {
+    fn myself(&self) -> Result<JiraUser> {
+        let text = bounded_http::send_text(
+            || self.get("/rest/api/3/myself"),
+            "Jira myself API",
+            HttpRetryPolicy::Idempotent,
+        )?;
+        serde_json::from_str(&text).context("parsing Jira myself response")
+    }
+
+    fn get_issue(&self, issue_id_or_key: &str) -> Result<JiraIssue> {
+        let encoded = encode_path_segment(issue_id_or_key);
+        let path = format!(
+            "/rest/api/3/issue/{encoded}?fields=summary,description,labels,status,assignee"
+        );
+        let text = bounded_http::send_text(
+            || self.get(&path),
+            "Jira get issue API",
+            HttpRetryPolicy::Idempotent,
+        )?;
+        serde_json::from_str(&text).context("parsing Jira get issue response")
+    }
+
+    fn list_transitions(&self, issue_id_or_key: &str) -> Result<Vec<JiraTransition>> {
+        #[derive(Deserialize)]
+        struct TransitionsResponse {
+            #[serde(default)]
+            transitions: Vec<JiraTransition>,
+        }
+        let encoded = encode_path_segment(issue_id_or_key);
+        let path = format!("/rest/api/3/issue/{encoded}/transitions");
+        let text = bounded_http::send_text(
+            || self.get(&path),
+            "Jira list transitions API",
+            HttpRetryPolicy::Idempotent,
+        )?;
+        let parsed: TransitionsResponse =
+            serde_json::from_str(&text).context("parsing Jira transitions response")?;
+        Ok(parsed.transitions)
+    }
+
+    fn transition_issue(&self, issue_id_or_key: &str, transition_id: &str) -> Result<()> {
+        let encoded = encode_path_segment(issue_id_or_key);
+        let path = format!("/rest/api/3/issue/{encoded}/transitions");
+        let body = json!({ "transition": { "id": transition_id } });
+        let _ = bounded_http::send_text(
+            || self.post(&path).json(&body),
+            "Jira transition issue API",
+            HttpRetryPolicy::Mutation,
+        )?;
+        Ok(())
+    }
+
+    fn assign_issue(&self, issue_id_or_key: &str, account_id: &str) -> Result<()> {
+        let encoded = encode_path_segment(issue_id_or_key);
+        let path = format!("/rest/api/3/issue/{encoded}/assignee");
+        let body = json!({ "accountId": account_id });
+        let _ = bounded_http::send_text(
+            || self.put(&path).json(&body),
+            "Jira assign issue API",
+            HttpRetryPolicy::Mutation,
+        )?;
+        Ok(())
+    }
+
     fn search_issues(&self, jql: &str) -> Result<Vec<JiraIssue>> {
         #[derive(Deserialize)]
         struct SearchResponse {
@@ -130,7 +260,7 @@ impl JiraApi for RestJiraClient {
             let mut body = json!({
                 "jql": jql,
                 "maxResults": PROVIDER_PAGE_SIZE,
-                "fields": ["summary", "description", "labels"],
+                "fields": ["summary", "description", "labels", "status", "assignee"],
             });
             if let Some(token) = next_page_token.as_deref() {
                 body["nextPageToken"] = json!(token);
@@ -193,6 +323,8 @@ impl JiraApi for RestJiraClient {
                             .collect()
                     })
                     .unwrap_or_default(),
+                status: None,
+                assignee: None,
             },
         })
     }
@@ -229,6 +361,20 @@ pub(crate) fn jira_issue_source(
 ) -> Result<TrackerItemSource> {
     let original_labels = issue.fields.labels.clone();
     let labels = sanitize_tracker_labels(&original_labels, "jira-label")?;
+    let remote_status = issue
+        .fields
+        .status
+        .as_ref()
+        .map(|status| status.name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    let remote_assignees = issue
+        .fields
+        .assignee
+        .as_ref()
+        .map(JiraUser::display_label)
+        .filter(|label| !label.is_empty())
+        .into_iter()
+        .collect();
     Ok(TrackerItemSource {
         connector_id: Some(connector_id.to_owned()),
         provider: TrackerProvider::Jira,
@@ -238,6 +384,8 @@ pub(crate) fn jira_issue_source(
         original_labels,
         labels,
         label_colors: std::collections::BTreeMap::new(),
+        remote_status,
+        remote_assignees,
     })
 }
 

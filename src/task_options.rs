@@ -810,6 +810,8 @@ mod tests {
             original_labels: Vec::new(),
             labels: Vec::new(),
             label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         };
         let github_source = GitHubTaskSource {
             repo: GitHubRepo::parse("owner/repo").unwrap(),

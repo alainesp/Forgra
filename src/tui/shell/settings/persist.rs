@@ -259,6 +259,12 @@ impl TuiApp {
             GitHubSettingsField::CreateLabels => {
                 settings.default_issue_create_labels = parse_github_create_label_text(&value);
             }
+            GitHubSettingsField::BacklogLabel => {
+                settings.backlog_label = normalized_optional_value(Some(&value));
+            }
+            GitHubSettingsField::InProgressLabel => {
+                settings.in_progress_label = normalized_optional_value(Some(&value));
+            }
             GitHubSettingsField::PrBase => {
                 settings.pr_base_branch = normalized_optional_value(Some(&value));
             }
@@ -425,6 +431,15 @@ impl TuiApp {
         let mut settings = self.github_settings.clone();
         settings.enabled = !settings.enabled;
         self.persist_github_settings("GitHub integration", &settings);
+    }
+
+    pub(in crate::tui) fn toggle_github_claim_on_start(&mut self) {
+        if !self.ensure_workspace_owner("update GitHub settings") {
+            return;
+        }
+        let mut settings = self.github_settings.clone();
+        settings.claim_on_start = !settings.claim_on_start;
+        self.persist_github_settings("Claim issues on start", &settings);
     }
 
     pub(super) fn persist_github_settings(

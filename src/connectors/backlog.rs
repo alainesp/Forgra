@@ -548,6 +548,8 @@ mod tests {
                 original_labels: Vec::new(),
                 labels: Vec::new(),
                 label_colors: Default::default(),
+                remote_status: None,
+                remote_assignees: Vec::new(),
             });
             item.github = Some(GitHubBacklogSource {
                 repo: repo.clone(),
@@ -655,6 +657,8 @@ mod tests {
             original_labels: vec!["Bug".to_owned()],
             labels: vec!["Bug".to_owned()],
             label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         });
         item.github = Some(GitHubBacklogSource {
             repo: crate::github::GitHubRepo::parse("acme/project").unwrap(),
@@ -764,6 +768,8 @@ mod tests {
                 original_labels: Vec::new(),
                 labels: Vec::new(),
                 label_colors: Default::default(),
+                remote_status: None,
+                remote_assignees: Vec::new(),
             });
             ArtifactStore::create(&root, &metadata).unwrap()
         };
@@ -811,6 +817,8 @@ mod tests {
             original_labels: Vec::new(),
             labels: Vec::new(),
             label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
         };
         let mut other = source.clone();
         other.remote_id = "2".to_owned();

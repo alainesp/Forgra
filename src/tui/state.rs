@@ -375,6 +375,10 @@ pub(super) enum ConfirmAction {
         item_id: Uuid,
         tab_id: Option<u64>,
     },
+    StartTrackerBacklogAnyway {
+        item_id: Uuid,
+        open_started_tab: Option<u64>,
+    },
 }
 
 impl ConfirmAction {
@@ -416,6 +420,7 @@ impl ConfirmAction {
             | Self::SwitchWorktreeWithBackground { .. }
             | Self::StopOpenCodeBackground { .. }
             | Self::RemoveBacklogItem { .. }
+            | Self::StartTrackerBacklogAnyway { .. }
             | Self::QuitWithOpenCodeBackground => None,
         }
     }
@@ -457,6 +462,7 @@ impl ConfirmAction {
             | Self::SwitchWorktreeWithBackground { .. }
             | Self::StopOpenCodeBackground { .. }
             | Self::RemoveBacklogItem { .. }
+            | Self::StartTrackerBacklogAnyway { .. }
             | Self::QuitWithOpenCodeBackground => None,
         }
     }
@@ -498,6 +504,7 @@ impl ConfirmAction {
             | Self::SwitchWorktreeWithBackground { .. }
             | Self::StopOpenCodeBackground { .. }
             | Self::RemoveBacklogItem { .. }
+            | Self::StartTrackerBacklogAnyway { .. }
             | Self::QuitWithOpenCodeBackground => None,
         }
     }
@@ -512,6 +519,7 @@ impl ConfirmAction {
                 | Self::SwitchWorktreeWithBackground { .. }
                 | Self::StopOpenCodeBackground { .. }
                 | Self::QuitWithOpenCodeBackground
+                | Self::StartTrackerBacklogAnyway { .. }
         )
     }
 
@@ -543,6 +551,7 @@ impl ConfirmAction {
                 AuditFindingAction::Enqueue => "queue audit finding fix tasks",
             }),
             Self::RemoveBacklogItem { .. } => Some("remove backlog items"),
+            Self::StartTrackerBacklogAnyway { .. } => Some("queue backlog items"),
             Self::DeleteUntrackedPaths { .. } => Some("delete untracked paths"),
             Self::ReplaceGlobalDefaults => Some("save global defaults"),
             Self::PruneIdleWorktrees => Some("prune worktrees"),

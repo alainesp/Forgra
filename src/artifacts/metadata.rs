@@ -1292,6 +1292,23 @@ pub struct TaskGitHubIssueClosure {
     pub closed_at: OffsetDateTime,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskTrackerClaim {
+    pub connector_id: String,
+    pub provider: crate::connectors::TrackerProvider,
+    pub remote_id: String,
+    pub remote_key: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_set: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_to: Option<String>,
+    pub claimed_at: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockedWorktreeRecovery {
@@ -1342,6 +1359,8 @@ pub struct TaskMetadata {
     pub favorite: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracker_source: Option<crate::connectors::TrackerItemSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker_claim: Option<TaskTrackerClaim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_source: Option<GitHubTaskSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1441,6 +1460,7 @@ impl TaskMetadata {
             labels: Vec::new(),
             favorite: false,
             tracker_source: None,
+            tracker_claim: None,
             github_source: None,
             github_issue_closure: None,
             automation_source: None,

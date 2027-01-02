@@ -280,6 +280,8 @@ fn backlog_detail_unwraps_remote_issue_and_toggles_raw() {
         original_labels: vec!["Bug".to_owned()],
         labels: vec!["bug".to_owned()],
         label_colors: BTreeMap::from([("bug".to_owned(), "d73a4a".to_owned())]),
+        remote_status: None,
+        remote_assignees: Vec::new(),
     });
     app.backlog_items = vec![item.clone()];
     let tab_id = open_backlog_detail_tab_for_test(&mut app, &item);
@@ -1042,6 +1044,8 @@ fn backlog_detail_renders_at_narrow_tiny_and_ascii_sizes() {
         original_labels: Vec::new(),
         labels: Vec::new(),
         label_colors: Default::default(),
+        remote_status: None,
+        remote_assignees: Vec::new(),
     });
     app.backlog_items = vec![item.clone()];
     open_backlog_detail_tab_for_test(&mut app, &item);
@@ -1099,6 +1103,8 @@ fn backlog_detail_repaint_and_typing_are_disk_free() {
         original_labels: vec!["Bug".to_owned()],
         labels: vec!["bug".to_owned()],
         label_colors: BTreeMap::from([("bug".to_owned(), "d73a4a".to_owned())]),
+        remote_status: None,
+        remote_assignees: Vec::new(),
     });
     item.image_attachments = vec![HarnessImageAttachment {
         name: "shot.png".to_owned(),
@@ -1150,6 +1156,11 @@ fn tracker_connector_for_test(
         sync_interval_minutes,
         default_workflow_id: "plan_implement_review".to_owned(),
         auto_start_label: None,
+        claim_on_start: true,
+        backlog_statuses: Vec::new(),
+        in_progress_status: None,
+        backlog_label: None,
+        in_progress_label: None,
         repo: (provider == crate::connectors::TrackerProvider::GitHub).then(|| GitHubRepo {
             owner: "acme".to_owned(),
             name: "app".to_owned(),
@@ -1844,4 +1855,614 @@ fn backlog_sync_repaint_and_palette_filtering_are_disk_free() {
             let _ = render_to_buffer(&mut app, 120, 30);
         }
     }
+}
+
+struct MockTuiLinearClaimApi {
+    viewer_err: std::sync::Mutex<Option<String>>,
+    issue: std::sync::Mutex<crate::connectors::LinearIssue>,
+    update_err: std::sync::Mutex<Option<String>>,
+    viewer_calls: std::sync::atomic::AtomicUsize,
+    updates: std::sync::Mutex<Vec<crate::connectors::UpdateLinearIssueRequest>>,
+}
+
+impl crate::connectors::LinearApi for MockTuiLinearClaimApi {
+    fn viewer(&self) -> anyhow::Result<crate::connectors::LinearUser> {
+        self.viewer_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(err) = self.viewer_err.lock().unwrap().clone() {
+            anyhow::bail!("{err}");
+        }
+        Ok(crate::connectors::LinearUser {
+            id: "u-alice".to_owned(),
+            name: Some("Alice".to_owned()),
+            email: None,
+        })
+    }
+
+    fn get_issue(&self, _issue_id: &str) -> anyhow::Result<crate::connectors::LinearIssue> {
+        Ok(self.issue.lock().unwrap().clone())
+    }
+
+    fn list_team_workflow_states(
+        &self,
+        _team_id: &str,
+    ) -> anyhow::Result<Vec<crate::connectors::LinearTeamWorkflowState>> {
+        Ok(vec![crate::connectors::LinearTeamWorkflowState {
+            id: "st-prog".to_owned(),
+            name: "In Progress".to_owned(),
+            state_type: "started".to_owned(),
+            position: Some(1.0),
+        }])
+    }
+
+    fn update_issue(
+        &self,
+        request: &crate::connectors::UpdateLinearIssueRequest,
+    ) -> anyhow::Result<crate::connectors::LinearIssue> {
+        if let Some(err) = self.update_err.lock().unwrap().clone() {
+            anyhow::bail!("{err}");
+        }
+        self.updates.lock().unwrap().push(request.clone());
+        let mut issue = self.issue.lock().unwrap().clone();
+        issue.state = Some(crate::connectors::LinearWorkflowState {
+            id: "st-prog".to_owned(),
+            name: "In Progress".to_owned(),
+            state_type: "started".to_owned(),
+        });
+        issue.assignee = Some(crate::connectors::LinearUser {
+            id: "u-alice".to_owned(),
+            name: Some("Alice".to_owned()),
+            email: None,
+        });
+        Ok(issue)
+    }
+
+    fn team_by_key_or_id(&self, _key_or_id: &str) -> anyhow::Result<crate::connectors::LinearTeam> {
+        Ok(crate::connectors::LinearTeam {
+            id: "team-1".to_owned(),
+            key: Some("ENG".to_owned()),
+        })
+    }
+
+    fn list_open_issues(
+        &self,
+        _team_id: &str,
+    ) -> anyhow::Result<Vec<crate::connectors::LinearIssue>> {
+        Ok(Vec::new())
+    }
+
+    fn list_issue_labels(
+        &self,
+        _team_id: &str,
+    ) -> anyhow::Result<Vec<crate::connectors::LinearIssueLabel>> {
+        Ok(Vec::new())
+    }
+
+    fn create_issue(
+        &self,
+        _request: &crate::connectors::CreateLinearIssueRequest,
+    ) -> anyhow::Result<crate::connectors::LinearIssue> {
+        anyhow::bail!("unused")
+    }
+}
+
+fn seed_tracker_backlog_task(
+    root: &Utf8Path,
+    connector_id: &str,
+    remote_id: &str,
+    remote_key: &str,
+) -> BacklogItem {
+    let item = crate::tui::add_backlog_item(
+        root,
+        format!("Work on {remote_key}"),
+        "ask".to_owned(),
+        Vec::new(),
+        &[],
+    )
+    .unwrap();
+    let store = ArtifactStore::open(root, item.id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.tracker_source = Some(crate::connectors::TrackerItemSource {
+        connector_id: Some(connector_id.to_owned()),
+        provider: crate::connectors::TrackerProvider::Linear,
+        remote_id: remote_id.to_owned(),
+        remote_key: remote_key.to_owned(),
+        url: format!("https://linear.app/acme/issue/{remote_key}"),
+        original_labels: Vec::new(),
+        labels: Vec::new(),
+        label_colors: BTreeMap::new(),
+        remote_status: Some("Backlog".to_owned()),
+        remote_assignees: Vec::new(),
+    });
+    store.replace_metadata(&metadata).unwrap();
+    crate::tui::load_backlog_items(root)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.id == item.id)
+        .unwrap()
+}
+
+fn save_linear_connector_for_tui(root: &Utf8Path, id: &str, enabled: bool, claim_on_start: bool) {
+    let mut config = crate::connectors::ConnectorConfig::default();
+    let mut tracker =
+        tracker_connector_for_test(crate::connectors::TrackerProvider::Linear, enabled, 15);
+    tracker.claim_on_start = claim_on_start;
+    config.trackers.insert(id.to_owned(), tracker);
+    crate::connectors::save_connector_config(root, &config).unwrap();
+}
+
+#[test]
+fn local_backlog_item_starts_immediately_without_remote_check() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root.clone());
+    app.max_active_tasks = 0;
+    app.scheduler_adapters = Some(HarnessAdapterMap::new());
+    let (app_tx, _app_rx) = mpsc::unbounded_channel();
+    let item = crate::tui::add_backlog_item(
+        &root,
+        "Pure local task".to_owned(),
+        "ask".to_owned(),
+        Vec::new(),
+        &[],
+    )
+    .unwrap();
+    app.refresh_backlog();
+
+    app.queue_backlog_item_by_id(item.id, &app_tx);
+
+    assert!(app.pending_backlog_starts.is_empty());
+    assert!(app.confirmation.is_none());
+    assert!(app.backlog_items.is_empty());
+    assert!(app.active_task_key_for_task_id(item.id).is_some());
+}
+
+async fn next_backlog_message(rx: &mut mpsc::UnboundedReceiver<TuiMessage>) -> TuiMessage {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let msg = rx.recv().await.expect("tui message channel open");
+            if matches!(msg, TuiMessage::Backlog(_)) {
+                return msg;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for backlog message")
+}
+
+#[tokio::test]
+async fn tracker_backlog_start_verifies_claims_surfaces_warning_and_never_rechecks_on_resume_or_stop()
+ {
+    let (_temp, root) = temp_git_root();
+    save_linear_connector_for_tui(&root, "linear", true, true);
+    let item = seed_tracker_backlog_task(&root, "linear", "lin-1", "ENG-1");
+    let api = std::sync::Arc::new(MockTuiLinearClaimApi {
+        viewer_err: std::sync::Mutex::new(None),
+        issue: std::sync::Mutex::new(crate::connectors::LinearIssue {
+            id: "lin-1".to_owned(),
+            identifier: "ENG-1".to_owned(),
+            title: "Task".to_owned(),
+            description: None,
+            url: None,
+            labels: Vec::new(),
+            state: Some(crate::connectors::LinearWorkflowState {
+                id: "st-backlog".to_owned(),
+                name: "Backlog".to_owned(),
+                state_type: "backlog".to_owned(),
+            }),
+            assignee: None,
+            team_id: Some("team-1".to_owned()),
+        }),
+        update_err: std::sync::Mutex::new(None),
+        viewer_calls: std::sync::atomic::AtomicUsize::new(0),
+        updates: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let mut app = test_app(root.clone());
+    app.max_active_tasks = 0;
+    app.scheduler_adapters = Some(HarnessAdapterMap::new());
+    app.tracker_claim_clients =
+        Some(crate::connectors::TrackerClaimClients::default().with_linear(api.clone()));
+    app.refresh_backlog();
+    app.reveal_side_panel(SidePanel::Backlog);
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+
+    // Start tracker Backlog item -> async pre-check starts and guards duplicate trigger.
+    app.queue_backlog_item_by_id(item.id, &app_tx);
+    assert!(app.pending_backlog_starts.contains(&item.id));
+    let sidebar = buffer_to_text(&render_backlog_panel_only(&mut app, 44, 8));
+    assert!(sidebar.contains("Checking…"), "{sidebar}");
+    app.queue_backlog_item_by_id(item.id, &app_tx);
+    assert!(
+        app.status_message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("already checking"))
+    );
+
+    // Wait for StartCheckFinished, deliver it -> queues task & spawns claim.
+    let check_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(check_msg, &app_tx);
+    assert!(!app.pending_backlog_starts.contains(&item.id));
+    assert!(app.confirmation.is_none());
+    assert!(app.active_task_key_for_task_id(item.id).is_some());
+
+    // Wait for ClaimFinished, deliver it -> claims remote issue and records metadata/state.
+    let claim_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(claim_msg, &app_tx);
+    assert!(app.tracker_claim_warning.is_none());
+    assert_eq!(api.updates.lock().unwrap().len(), 1);
+    let meta = ArtifactStore::open(&root, item.id)
+        .unwrap()
+        .read_metadata()
+        .unwrap();
+    assert_eq!(
+        meta.tracker_claim
+            .as_ref()
+            .and_then(|claim| claim.status_set.as_deref()),
+        Some("In Progress")
+    );
+    let viewer_calls_after_start = api.viewer_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let updates_after_start = api.updates.lock().unwrap().len();
+
+    // Stopping / marking Stopped and resuming an already-started task must NOT re-check, re-claim, or revert.
+    let store = ArtifactStore::open(&root, item.id).unwrap();
+    let mut meta = store.read_metadata().unwrap();
+    meta.set_status(TaskStatus::Stopped);
+    store.replace_metadata(&meta).unwrap();
+    app.active_tasks.clear();
+    app.refresh_tasks();
+    app.launch_resume_task(item.id, &app_tx).unwrap();
+    assert_eq!(
+        api.viewer_calls.load(std::sync::atomic::Ordering::SeqCst),
+        viewer_calls_after_start
+    );
+    assert_eq!(api.updates.lock().unwrap().len(), updates_after_start);
+
+    // Non-blocking claim failure surfaces WarningSource::TrackerClaim without failing task start.
+    let item2 = seed_tracker_backlog_task(&root, "linear", "lin-2", "ENG-2");
+    *api.issue.lock().unwrap() = crate::connectors::LinearIssue {
+        id: "lin-2".to_owned(),
+        identifier: "ENG-2".to_owned(),
+        title: "Task 2".to_owned(),
+        description: None,
+        url: None,
+        labels: Vec::new(),
+        state: Some(crate::connectors::LinearWorkflowState {
+            id: "st-backlog".to_owned(),
+            name: "Backlog".to_owned(),
+            state_type: "backlog".to_owned(),
+        }),
+        assignee: None,
+        team_id: Some("team-1".to_owned()),
+    };
+    *api.update_err.lock().unwrap() = Some("linear permission denied".to_owned());
+    app.refresh_backlog();
+    app.queue_backlog_item_by_id(item2.id, &app_tx);
+    let check_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(check_msg, &app_tx);
+    assert!(
+        app.active_task_key_for_task_id(item2.id).is_some(),
+        "item2 not active: error={:?}, status={:?}, backlog_warn={:?}, confirmation={:?}",
+        app.error_message,
+        app.status_message,
+        app.backlog_warning,
+        app.confirmation.as_ref().map(|(text, _)| text.as_str())
+    );
+    let claim_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(claim_msg, &app_tx);
+    assert!(
+        app.tracker_claim_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("linear permission denied")),
+        "{:?}",
+        app.tracker_claim_warning
+    );
+    // Claim warning must surface in the footer too (not masked by green "queued backlog task ...").
+    assert!(
+        matches!(
+            app.footer_message(),
+            Some((ref msg, FooterTone::Warning)) if msg.contains("linear permission denied")
+        ),
+        "footer={:?}",
+        app.footer_message()
+    );
+    let text = render_to_text(&mut app, 160, 30);
+    assert!(text.contains("linear permission denied"), "{text}");
+}
+
+#[tokio::test]
+async fn tracker_backlog_ineligible_and_error_dialogs_and_disabled_connector_skip() {
+    let (_temp, root) = temp_git_root();
+    save_linear_connector_for_tui(&root, "linear", true, true);
+    let item = seed_tracker_backlog_task(&root, "linear", "lin-taken", "ENG-77");
+    let api = std::sync::Arc::new(MockTuiLinearClaimApi {
+        viewer_err: std::sync::Mutex::new(None),
+        issue: std::sync::Mutex::new(crate::connectors::LinearIssue {
+            id: "lin-taken".to_owned(),
+            identifier: "ENG-77".to_owned(),
+            title: "Taken task".to_owned(),
+            description: None,
+            url: None,
+            labels: Vec::new(),
+            state: Some(crate::connectors::LinearWorkflowState {
+                id: "st-prog".to_owned(),
+                name: "In Progress".to_owned(),
+                state_type: "started".to_owned(),
+            }),
+            assignee: Some(crate::connectors::LinearUser {
+                id: "u-bob".to_owned(),
+                name: Some("Bob".to_owned()),
+                email: None,
+            }),
+            team_id: Some("team-1".to_owned()),
+        }),
+        update_err: std::sync::Mutex::new(None),
+        viewer_calls: std::sync::atomic::AtomicUsize::new(0),
+        updates: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let mut app = test_app(root.clone());
+    app.max_active_tasks = 0;
+    app.scheduler_adapters = Some(HarnessAdapterMap::new());
+    app.tracker_claim_clients =
+        Some(crate::connectors::TrackerClaimClients::default().with_linear(api.clone()));
+    app.refresh_backlog();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+
+    // 1. Ineligible -> updates cached Backlog metadata + opens [ Start anyway ] / [ Cancel ] dialog.
+    app.queue_backlog_item_by_id(item.id, &app_tx);
+    let msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(msg, &app_tx);
+    assert!(matches!(
+        app.confirmation,
+        Some((ref text, ConfirmAction::StartTrackerBacklogAnyway { item_id, .. }))
+            if item_id == item.id && text.contains("In Progress") && text.contains("Bob")
+    ));
+    // Cached Backlog item on disk & in memory updated with fresh status and assignee.
+    let cached = app
+        .backlog_items
+        .iter()
+        .find(|entry| entry.id == item.id)
+        .unwrap();
+    assert_eq!(
+        cached
+            .source
+            .as_ref()
+            .and_then(|s| s.remote_status.as_deref()),
+        Some("In Progress")
+    );
+    assert_eq!(
+        cached.source.as_ref().unwrap().remote_assignees,
+        vec!["Bob"]
+    );
+    let persisted = ArtifactStore::open(&root, item.id)
+        .unwrap()
+        .read_metadata()
+        .unwrap();
+    assert_eq!(
+        persisted
+            .tracker_source
+            .as_ref()
+            .and_then(|s| s.remote_status.as_deref()),
+        Some("In Progress")
+    );
+
+    // Default focus on dialog is Cancel -> Enter cancels without starting task.
+    let rendered = render_to_text(&mut app, 120, 30);
+    assert!(rendered.contains("[ Start anyway ]"), "{rendered}");
+    assert!(rendered.contains("[ Cancel ]"), "{rendered}");
+    app.handle_confirmation_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.confirmation.is_none());
+    assert!(app.active_task_key_for_task_id(item.id).is_none());
+    assert!(app.backlog_items.iter().any(|entry| entry.id == item.id));
+    assert!(api.updates.lock().unwrap().is_empty());
+
+    // 2. API check error -> opens confirmation; selecting [ Start anyway ] starts locally ONLY (no remote mutation).
+    *api.viewer_err.lock().unwrap() = Some("network unreachable".to_owned());
+    app.queue_backlog_item_by_id(item.id, &app_tx);
+    let msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(msg, &app_tx);
+    assert!(matches!(
+        app.confirmation,
+        Some((ref text, ConfirmAction::StartTrackerBacklogAnyway { .. }))
+            if text.contains("network unreachable")
+    ));
+    // Move focus Left to [ Start anyway ] and press Enter.
+    app.handle_confirmation_key(
+        KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_confirmation_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.active_task_key_for_task_id(item.id).is_some());
+    assert!(api.updates.lock().unwrap().is_empty());
+
+    // 3. Disabled connector skips check & claim and starts locally.
+    save_linear_connector_for_tui(&root, "linear", false, true);
+    let item_disabled = seed_tracker_backlog_task(&root, "linear", "lin-dis", "ENG-78");
+    let calls_before = api.viewer_calls.load(std::sync::atomic::Ordering::SeqCst);
+    app.refresh_backlog();
+    app.queue_backlog_item_by_id(item_disabled.id, &app_tx);
+    let msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(msg, &app_tx);
+    assert!(app.confirmation.is_none());
+    assert!(app.active_task_key_for_task_id(item_disabled.id).is_some());
+    assert_eq!(
+        api.viewer_calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before
+    );
+    assert!(api.updates.lock().unwrap().is_empty());
+}
+
+#[test]
+fn backlog_sidebar_and_detail_render_sanitized_remote_status_assignees_and_checking_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let mut item = backlog_detail_test_item(
+        uuid::Uuid::new_v4(),
+        "Investigate claim UI",
+        "Check remote status and assignees.",
+    );
+    item.source = Some(crate::connectors::TrackerItemSource {
+        connector_id: Some("linear".to_owned()),
+        provider: crate::connectors::TrackerProvider::Linear,
+        remote_id: "lin-9".to_owned(),
+        remote_key: "ENG-9".to_owned(),
+        url: "https://linear.app/acme/issue/ENG-9".to_owned(),
+        original_labels: Vec::new(),
+        labels: Vec::new(),
+        label_colors: BTreeMap::new(),
+        remote_status: Some("\u{1b}[31mIn Progress\u{1b}[0m".to_owned()),
+        remote_assignees: vec!["alice\n\t".to_owned(), "bob".to_owned()],
+    });
+    app.backlog_items = vec![item.clone()];
+    app.reveal_side_panel(SidePanel::Backlog);
+    open_backlog_detail_tab_for_test(&mut app, &item);
+
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+
+        let sidebar = buffer_to_text(&render_backlog_panel_only(&mut app, 64, 8));
+        assert!(sidebar.contains("[In Progress]"), "{sidebar}");
+        assert!(sidebar.contains("@alice +1"), "{sidebar}");
+        assert!(!sidebar.contains('\u{1b}'), "{sidebar:?}");
+
+        let detail_text = render_to_text(&mut app, 130, 30);
+        assert!(detail_text.contains("In Progress"), "{detail_text}");
+        assert!(detail_text.contains("@alice, @bob"), "{detail_text}");
+        assert!(!detail_text.contains('\u{1b}'), "{detail_text:?}");
+
+        app.pending_backlog_starts.insert(item.id);
+        let checking_sidebar = buffer_to_text(&render_backlog_panel_only(&mut app, 64, 8));
+        assert!(checking_sidebar.contains("Checking…"), "{checking_sidebar}");
+        let checking_detail = render_to_text(&mut app, 130, 30);
+        assert!(checking_detail.contains("Checking…"), "{checking_detail}");
+
+        app.icon_mode = IconMode::Ascii;
+        let checking_ascii = buffer_to_text(&render_backlog_panel_only(&mut app, 64, 8));
+        assert!(checking_ascii.contains("Checking..."), "{checking_ascii}");
+    }
+}
+
+#[tokio::test]
+async fn tracker_backlog_async_start_races_guard_deleted_items_active_dialogs_and_stepped_tabs() {
+    let (_temp, root) = temp_git_root();
+    save_linear_connector_for_tui(&root, "linear", true, true);
+    let item_a = seed_tracker_backlog_task(&root, "linear", "lin-a", "ENG-101");
+    let item_b = seed_tracker_backlog_task(&root, "linear", "lin-b", "ENG-102");
+    let api = std::sync::Arc::new(MockTuiLinearClaimApi {
+        viewer_err: std::sync::Mutex::new(None),
+        issue: std::sync::Mutex::new(crate::connectors::LinearIssue {
+            id: "lin-a".to_owned(),
+            identifier: "ENG-101".to_owned(),
+            title: "Taken".to_owned(),
+            description: None,
+            url: None,
+            labels: Vec::new(),
+            state: Some(crate::connectors::LinearWorkflowState {
+                id: "st-prog".to_owned(),
+                name: "In Progress".to_owned(),
+                state_type: "started".to_owned(),
+            }),
+            assignee: Some(crate::connectors::LinearUser {
+                id: "u-bob".to_owned(),
+                name: Some("Bob".to_owned()),
+                email: None,
+            }),
+            team_id: Some("team-1".to_owned()),
+        }),
+        update_err: std::sync::Mutex::new(None),
+        viewer_calls: std::sync::atomic::AtomicUsize::new(0),
+        updates: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let mut app = test_app(root.clone());
+    app.max_active_tasks = 0;
+    app.scheduler_adapters = Some(HarnessAdapterMap::new());
+    app.tracker_claim_clients =
+        Some(crate::connectors::TrackerClaimClients::default().with_linear(api.clone()));
+    app.refresh_backlog();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+
+    // 1. Async Ineligible result must NOT clobber an already-open confirmation dialog.
+    app.queue_backlog_item_by_id(item_a.id, &app_tx);
+    let msg = next_backlog_message(&mut app_rx).await;
+    app.confirmation = Some((
+        "Quit Forgra?".to_owned(),
+        ConfirmAction::QuitWithLiveTerminals,
+    ));
+    app.handle_tui_message_with_sender(msg, &app_tx);
+    assert!(matches!(
+        app.confirmation,
+        Some((_, ConfirmAction::QuitWithLiveTerminals))
+    ));
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|err| err.contains("In Progress"))
+    );
+    app.confirmation = None;
+    app.error_message = None;
+
+    // 2. Deleting a Backlog item while its async check is in flight suppresses the stale confirmation dialog.
+    app.queue_backlog_item_by_id(item_a.id, &app_tx);
+    let msg = next_backlog_message(&mut app_rx).await;
+    app.remove_backlog_item_by_id(item_a.id, None);
+    assert!(!app.pending_backlog_starts.contains(&item_a.id));
+    app.handle_tui_message_with_sender(msg, &app_tx);
+    assert!(app.confirmation.is_none());
+
+    // 3. Stepping a Backlog Detail tab to another item during an async check must NOT close the stepped tab.
+    let item_c = seed_tracker_backlog_task(&root, "linear", "lin-c", "ENG-103");
+    *api.issue.lock().unwrap() = crate::connectors::LinearIssue {
+        id: "lin-c".to_owned(),
+        identifier: "ENG-103".to_owned(),
+        title: "Eligible".to_owned(),
+        description: None,
+        url: None,
+        labels: Vec::new(),
+        state: Some(crate::connectors::LinearWorkflowState {
+            id: "st-backlog".to_owned(),
+            name: "Backlog".to_owned(),
+            state_type: "backlog".to_owned(),
+        }),
+        assignee: None,
+        team_id: Some("team-1".to_owned()),
+    };
+    app.refresh_backlog();
+    let detail_tab = open_backlog_detail_tab_for_test(&mut app, &item_c);
+    app.queue_backlog_item_from_detail_tab(detail_tab, item_c.id, &app_tx);
+    // Simulate stepping the same detail tab over to item_b while item_c is checking.
+    if let Some(MainTab {
+        kind: MainTabKind::BacklogDetail(detail),
+        ..
+    }) = app.tab_mut_by_id(detail_tab)
+    {
+        detail.item_id = item_b.id;
+        detail.title = item_b.title.clone();
+    }
+    let check_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(check_msg, &app_tx);
+    assert!(app.active_task_key_for_task_id(item_c.id).is_some());
+    assert!(
+        matches!(
+            app.tab_by_id(detail_tab).map(|tab| &tab.kind),
+            Some(MainTabKind::BacklogDetail(detail)) if detail.item_id == item_b.id
+        ),
+        "stepped detail tab for item_b must stay open"
+    );
+    let claim_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(claim_msg, &app_tx);
+    assert!(app.tracker_claim_warning.is_none());
 }

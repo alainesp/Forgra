@@ -9,6 +9,10 @@ use crate::task_runner::TaskOptions;
 use crate::workflows::types::WorkflowInput;
 
 use super::backlog::{BacklogReconcileStats, RemoteTrackerIssue, TrackerBacklog};
+use super::claim::{
+    BacklogCheckOutcome, TrackerClaimApiRefs, claim_verified_remote_issue_with_refs,
+    verify_tracker_issue_with_config,
+};
 use super::config::{TrackerConnectorConfig, TrackerProvider, load_connector_config};
 use super::jira::{
     JiraApi, SharedJiraApi, jira_remote_issue, jira_site_url, jira_sync_jql, real_jira_api,
@@ -262,13 +266,23 @@ pub fn sync_linear_tracker(
         .ok_or_else(|| {
             anyhow!("Linear tracker connector '{connector_id}' requires team or team_id")
         })?;
-    sync_tracker_issues(base, connector_id, settings, None, || {
-        let team = api.team_by_key_or_id(team_key)?;
-        api.list_open_issues(&team.id)?
-            .iter()
-            .map(|issue| linear_remote_issue(base, connector_id, issue))
-            .collect()
-    })
+    sync_tracker_issues(
+        base,
+        connector_id,
+        settings,
+        None,
+        TrackerClaimApiRefs {
+            linear: Some(api),
+            ..TrackerClaimApiRefs::default()
+        },
+        || {
+            let team = api.team_by_key_or_id(team_key)?;
+            api.list_open_issues(&team.id)?
+                .iter()
+                .map(|issue| linear_remote_issue(base, connector_id, issue))
+                .collect()
+        },
+    )
 }
 
 pub fn sync_jira_tracker(
@@ -283,13 +297,23 @@ pub fn sync_jira_tracker(
             TrackerProvider::Jira,
         ));
     }
-    sync_tracker_issues(base, connector_id, settings, None, || {
-        let site_url = jira_site_url(settings, connector_id)?;
-        api.search_issues(jira_sync_jql(settings, connector_id)?)?
-            .iter()
-            .map(|issue| jira_remote_issue(base, connector_id, site_url, issue))
-            .collect()
-    })
+    sync_tracker_issues(
+        base,
+        connector_id,
+        settings,
+        None,
+        TrackerClaimApiRefs {
+            jira: Some(api),
+            ..TrackerClaimApiRefs::default()
+        },
+        || {
+            let site_url = jira_site_url(settings, connector_id)?;
+            api.search_issues(jira_sync_jql(settings, connector_id)?)?
+                .iter()
+                .map(|issue| jira_remote_issue(base, connector_id, site_url, issue))
+                .collect()
+        },
+    )
 }
 
 pub(crate) fn sync_tracker_issues(
@@ -297,6 +321,7 @@ pub(crate) fn sync_tracker_issues(
     connector_id: &str,
     settings: &TrackerConnectorConfig,
     repo: Option<&crate::github::GitHubRepo>,
+    claim_apis: TrackerClaimApiRefs<'_>,
     fetch: impl FnOnce() -> Result<Vec<RemoteTrackerIssue>>,
 ) -> Result<ConnectorSyncReport> {
     let result = (|| {
@@ -312,8 +337,14 @@ pub(crate) fn sync_tracker_issues(
             ));
             issues.retain(|issue| backlog.contains(issue));
         }
-        let (auto_started_tasks, auto_start_failed) =
-            auto_start_tracker_issues(base, connector_id, settings, &issues)?;
+        let (auto_started_tasks, auto_start_failed) = auto_start_tracker_issues(
+            base,
+            connector_id,
+            settings,
+            &issues,
+            claim_apis,
+            &mut warnings,
+        )?;
         Ok(ok_report(
             connector_id,
             settings.provider,
@@ -353,6 +384,8 @@ fn auto_start_tracker_issues(
     connector_id: &str,
     settings: &TrackerConnectorConfig,
     issues: &[RemoteTrackerIssue],
+    claim_apis: TrackerClaimApiRefs<'_>,
+    warnings: &mut Vec<String>,
 ) -> Result<(Vec<ConnectorAutoStartedTask>, usize)> {
     let Some(auto_start_label) = settings.auto_start_label.as_deref() else {
         return Ok((Vec::new(), 0));
@@ -376,12 +409,32 @@ fn auto_start_tracker_issues(
         {
             continue;
         }
+        // Verify remote backlog eligibility outside state.lock so provider I/O never holds it.
+        let verified_claim = match verify_tracker_issue_with_config(
+            base,
+            connector_id,
+            settings,
+            &issue.source,
+            issue.github.as_ref(),
+            claim_apis,
+        ) {
+            Ok(BacklogCheckOutcome::Eligible(verified)) => Some(*verified),
+            Ok(BacklogCheckOutcome::Skipped { .. }) => None,
+            Ok(BacklogCheckOutcome::Ineligible { .. }) => continue,
+            Err(error) => {
+                warnings.push(crate::log_redaction::redact_secrets(&format!(
+                    "Skipped auto-start for {}: backlog verification failed: {error:#}",
+                    issue.source.source_chip()
+                )));
+                continue;
+            }
+        };
         // Recheck and checkpoint each launch against current state, even on failure.
-        update_connector_state(base, connector_id, |state| {
+        let prepared_task_id = update_connector_state(base, connector_id, |state| {
             if state.ignored_remote_ids.contains(remote_id)
                 || state.started_item_links.contains_key(remote_id)
             {
-                return;
+                return None;
             }
             let (task_id, failure) = match prepare_tracker_issue_run(
                 base,
@@ -408,7 +461,13 @@ fn auto_start_tracker_issues(
                     failure,
                 },
             );
+            task_id
         })?;
+        if let (Some(task_id), Some(verified)) = (prepared_task_id, verified_claim) {
+            let claim_report =
+                claim_verified_remote_issue_with_refs(base, task_id, verified, claim_apis);
+            warnings.extend(claim_report.warnings);
+        }
     }
     Ok((started_tasks, failed))
 }

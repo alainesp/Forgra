@@ -40,6 +40,9 @@ pub(in crate::tui) enum SettingsAction {
     GitHubAutoStartLabel,
     GitHubDefaultWorkflow,
     GitHubCreateLabels,
+    GitHubClaimOnStart,
+    GitHubBacklogLabel,
+    GitHubInProgressLabel,
     GitHubPrMode,
     GitHubPrBase,
 }
@@ -425,6 +428,8 @@ pub(in crate::tui) enum GitHubSettingsField {
     Repo,
     AutoStartLabel,
     CreateLabels,
+    BacklogLabel,
+    InProgressLabel,
     PrBase,
 }
 
@@ -434,6 +439,8 @@ impl GitHubSettingsField {
             Self::Repo => SettingsAction::GitHubRepo,
             Self::AutoStartLabel => SettingsAction::GitHubAutoStartLabel,
             Self::CreateLabels => SettingsAction::GitHubCreateLabels,
+            Self::BacklogLabel => SettingsAction::GitHubBacklogLabel,
+            Self::InProgressLabel => SettingsAction::GitHubInProgressLabel,
             Self::PrBase => SettingsAction::GitHubPrBase,
         }
     }

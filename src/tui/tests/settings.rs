@@ -3559,3 +3559,117 @@ fn settings_general_navigation_wheel_and_clicks_skip_dividers() {
         }
     }
 }
+
+#[test]
+fn settings_github_claim_controls_toggle_edit_persist_and_render_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    assert!(app.github_settings.claim_on_start);
+    assert_eq!(app.github_settings.backlog_label, None);
+    assert_eq!(app.github_settings.in_progress_label, None);
+
+    open_github_settings_page(&mut app);
+    let _ = render_to_buffer(&mut app, 180, 44);
+
+    // 1. Toggle Claim issues on start (row 10) Off -> persisted as false, then On -> omitted/true.
+    let claim_hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::GitHubClaimOnStart)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        claim_hit.area.x,
+        claim_hit.area.y,
+    ));
+    assert!(!app.github_settings.claim_on_start);
+    let doc = crate::runtime_config::tui_document::read_strict(&root)
+        .unwrap()
+        .unwrap();
+    assert!(!doc.connectors.trackers["github"].claim_on_start);
+
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.github_settings.claim_on_start);
+    let doc = crate::runtime_config::tui_document::read_strict(&root)
+        .unwrap()
+        .unwrap();
+    assert!(doc.connectors.trackers["github"].claim_on_start);
+
+    // 2. Edit Backlog label and In-progress label via anchored text popovers.
+    for (action, expected_field, typed, saved_value) in [
+        (
+            SettingsAction::GitHubBacklogLabel,
+            GitHubSettingsField::BacklogLabel,
+            "backlog",
+            "backlog",
+        ),
+        (
+            SettingsAction::GitHubInProgressLabel,
+            GitHubSettingsField::InProgressLabel,
+            "in-progress",
+            "in-progress",
+        ),
+    ] {
+        let _ = render_to_buffer(&mut app, 180, 44);
+        let value_hit = main_hit(
+            &app,
+            |kind| matches!(kind, MainContentHitKind::SettingsAction(a) if *a == action),
+        );
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            value_hit.area.x,
+            value_hit.area.y,
+        ));
+        assert!(matches!(
+            app.settings.popover,
+            Some(SettingsPopover::GitHubText { field, .. }) if field == expected_field
+        ));
+        for ch in typed.chars() {
+            app.handle_settings_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.settings.popover.is_none());
+        let config = crate::connectors::load_connector_config(&root).unwrap();
+        let tracker = &config.trackers["github"];
+        match expected_field {
+            GitHubSettingsField::BacklogLabel => {
+                assert_eq!(tracker.backlog_label.as_deref(), Some(saved_value));
+                assert_eq!(
+                    app.github_settings.backlog_label.as_deref(),
+                    Some(saved_value)
+                );
+            }
+            GitHubSettingsField::InProgressLabel => {
+                assert_eq!(tracker.in_progress_label.as_deref(), Some(saved_value));
+                assert_eq!(
+                    app.github_settings.in_progress_label.as_deref(),
+                    Some(saved_value)
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // 3. Repainting and typing inside Backlog label / In-progress label popovers stay disk-free.
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for row_index in [10usize, 11, 12] {
+            app.select_github_index(row_index);
+            let _cold = render_to_buffer(&mut app, 180, 44);
+            let _warm = render_to_buffer(&mut app, 180, 44);
+        }
+        app.select_github_index(11);
+        app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_settings_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let _ = render_to_buffer(&mut app, 180, 44);
+        app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    }
+
+    // 4. Passive TUI refuses toggling Claim issues on start.
+    let _saved_owner = app.workspace_owner.take();
+    app.select_github_index(10);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.github_settings.claim_on_start);
+}

@@ -1035,3 +1035,95 @@ fn footer_task_status_and_current_terminal_title_counts_perform_no_disk_io() {
         assert!(footer.contains("running 3"), "{footer}");
     }
 }
+
+#[test]
+fn tracker_claim_warning_renders_in_banner_and_footer_and_dismisses_cleanly() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root);
+
+    app.handle_tui_message(TuiMessage::Backlog(TuiBacklogMessage::ClaimFinished {
+        source_chip: "lin ENG-42".to_owned(),
+        result: Ok(crate::connectors::TrackerClaimReport {
+            status_set: None,
+            assigned_to: Some("Alice".to_owned()),
+            warnings: vec!["No started state found".to_owned()],
+        }),
+    }));
+
+    let warning = app
+        .tracker_claim_warning
+        .clone()
+        .expect("tracker claim warning");
+    assert!(warning.contains("lin ENG-42"), "{warning}");
+    assert!(warning.contains("No started state found"), "{warning}");
+    assert_eq!(
+        app.footer_message(),
+        Some((warning.clone(), FooterTone::Warning))
+    );
+    let text = render_to_text(&mut app, 120, 30);
+    assert!(text.contains("No started state found"), "{text}");
+
+    app.dismiss_warnings(&[WarningIdentity {
+        source: WarningSource::TrackerClaim,
+        message: warning.clone(),
+        provider_check: None,
+    }]);
+    assert_eq!(
+        app.dismissed_warnings.get(&WarningSource::TrackerClaim),
+        Some(&warning)
+    );
+
+    // A new claim warning clears dismissal and re-surfaces.
+    app.handle_tui_message(TuiMessage::Backlog(TuiBacklogMessage::ClaimFinished {
+        source_chip: "gh#99".to_owned(),
+        result: Err("claim thread failed".to_owned()),
+    }));
+    assert!(
+        !app.dismissed_warnings
+            .contains_key(&WarningSource::TrackerClaim)
+    );
+    let text = render_to_text(&mut app, 120, 30);
+    assert!(text.contains("claim thread failed"), "{text}");
+}
+
+#[test]
+fn start_anyway_confirmation_renders_over_backlog_detail_with_exact_button_hits() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let item_id = uuid::Uuid::new_v4();
+    let detail_tab = app.push_tab(MainTabKind::BacklogDetail(BacklogDetailTab::new(
+        item_id,
+        "Blocked item".to_owned(),
+        0,
+    )));
+    app.activate_tab_by_id(detail_tab);
+    app.confirmation = Some((
+        "Linear issue ENG-5 is 'In Progress' (assigned to Bob).\n\nStart locally anyway?"
+            .to_owned(),
+        ConfirmAction::StartTrackerBacklogAnyway {
+            item_id,
+            open_started_tab: Some(detail_tab),
+        },
+    ));
+
+    let text = render_to_text(&mut app, 120, 30);
+    assert!(text.contains("[ Start anyway ]"), "{text}");
+    assert!(text.contains("[ Cancel ]"), "{text}");
+    assert_eq!(app.layout.confirmation_button_hits.len(), 2);
+    assert_eq!(
+        app.layout.confirmation_button_hits[0].button,
+        ConfirmationButton::Confirm
+    );
+    assert_eq!(
+        app.layout.confirmation_button_hits[0].area.width,
+        "[ Start anyway ]".len() as u16
+    );
+    assert_eq!(
+        app.layout.confirmation_button_hits[1].button,
+        ConfirmationButton::Cancel
+    );
+    assert_eq!(
+        app.layout.confirmation_button_hits[1].area.width,
+        "[ Cancel ]".len() as u16
+    );
+}

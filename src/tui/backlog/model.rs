@@ -25,4 +25,24 @@ impl BacklogItem {
     ) -> Option<crate::connectors::TrackerItemSource> {
         self.source.clone()
     }
+
+    pub(in crate::tui::backlog) fn github_task_source(
+        &self,
+    ) -> Option<crate::github::GitHubTaskSource> {
+        self.github
+            .as_ref()
+            .map(|github| crate::github::GitHubTaskSource {
+                repo: github.repo.clone(),
+                issue_id: github.issue_id,
+                issue_number: github.issue_number,
+                issue_url: github.issue_url.clone(),
+                original_labels: github.original_labels.clone(),
+                labels: self.labels.clone(),
+                label_colors: self
+                    .source
+                    .as_ref()
+                    .map(|source| source.label_colors.clone())
+                    .unwrap_or_default(),
+            })
+    }
 }

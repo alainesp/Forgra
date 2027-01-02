@@ -39,13 +39,13 @@ Configure providers under `connectors`:
 
 Connector IDs are case-sensitive. Forgra trims surrounding whitespace and accepts only nonempty IDs made from ASCII letters, digits, `.`, `_`, and `-`; `..` is not allowed. Configuration is rejected when an ID is unsafe or when two map keys trim to the same ID. Defaults use the same grammar. An absent or whitespace-only default selects the first enabled connector in deterministic ID order, while a valid explicit default remains selected even when that connector is missing or disabled.
 
-Common tracker fields are `enabled`, `provider`, `sync_interval_minutes`, `default_workflow_id`, `auto_start_label`, and provider-specific create labels. A zero sync interval normalizes to 15 minutes; a blank workflow ID normalizes to `plan_implement_review`.
+Common tracker fields are `enabled`, `provider`, `sync_interval_minutes`, `default_workflow_id`, `auto_start_label`, `claim_on_start` (defaults to `true`, omitted when default), and provider-specific create/claim fields. A zero sync interval normalizes to 15 minutes; a blank workflow ID normalizes to `plan_implement_review`.
 
 | Provider | Locator and provider fields | Authentication |
 | --- | --- | --- |
-| GitHub tracker | Optional `repo: "owner/name"`; otherwise infer common SSH/HTTPS GitHub `origin` URLs. Issue creation uses `default_issue_create_labels`. | GitHub CLI (`gh`) authenticated with `gh auth login`; Forgra runs it non-interactively with `GH_PROMPT_DISABLED=1`. |
-| Linear tracker | `team` key or `team_id` (matched case-insensitively against `team.key` or `team.id`; team display names are not queried or matched); creation labels use `default_create_labels`. | `FORGRA_LINEAR_TOKEN`, then `LINEAR_API_KEY`. |
-| Jira tracker | Enabled connectors require `site_url` and `project_key`; optional `sync_jql`, `issue_type`, `default_create_labels`, and `create_fields`. | Both `FORGRA_JIRA_EMAIL` and `FORGRA_JIRA_API_TOKEN`. |
+| GitHub tracker | Optional `repo: "owner/name"`; otherwise infer common SSH/HTTPS GitHub `origin` URLs. Issue creation uses `default_issue_create_labels`. Optional claim label fields `backlog_label` and `in_progress_label` default to unset. | GitHub CLI (`gh`) authenticated with `gh auth login`; Forgra runs it non-interactively with `GH_PROMPT_DISABLED=1`. |
+| Linear tracker | `team` key or `team_id` (matched case-insensitively against `team.key` or `team.id`; team display names are not queried or matched); creation labels use `default_create_labels`. Optional `backlog_statuses` (matching state name or type) and `in_progress_status` customize verification and claiming. | `FORGRA_LINEAR_TOKEN`, then `LINEAR_API_KEY`. |
+| Jira tracker | Enabled connectors require `site_url` and `project_key`; optional `sync_jql`, `issue_type`, `default_create_labels`, `create_fields`, `backlog_statuses` (matching status name), and `in_progress_status`. | Both `FORGRA_JIRA_EMAIL` and `FORGRA_JIRA_API_TOKEN`. |
 | GitHub code host | Optional `repo`, `pr_mode` (defaults to `direct_apply`), and `base_branch`. The example opts into `pull_request` delivery. | GitHub CLI (`gh`) authenticated with `gh auth login`, as for the tracker. |
 
 When Jira `sync_jql` is absent, the default is `project = <KEY> AND statusCategory != Done ORDER BY updated DESC`; `issue_type` defaults to `Task`. `create_fields` is merged first, then Forgra writes core project, type, summary, description, and label fields, so custom values cannot replace those fields.
@@ -56,7 +56,7 @@ Open [Settings → Git & GitHub](tui.md#git--github-settings) with `h` from Gene
 
 - **Delivery defaults** sets Destination, Push current branch and PR base branch. Pull requests always push a separate branch. A blank base uses the repository default. Saved workflow delivery choices override the destination.
 - **GitHub issues** sets Repository (`owner/repo`, blank to infer from origin) and GitHub integration. The switch controls the GitHub issue tracker and code host together. **Sync all trackers now** runs asynchronously across all enabled trackers, even when only Linear or Jira is enabled. While a sync is pending or no trackers are enabled, the action shows its status instead of a button. TUI sync failures and warnings surface in the dismissible Warnings banner, the footer, and inline on this page regardless of the selected row; see [Git & GitHub settings](tui.md#git--github-settings).
-- **Issue automation** sets Auto-start label, Default workflow and Labels for new issues. Choose a label only trusted people can apply, or leave it blank to disable automatic launches. The workflow picker uses the composer’s public list. Opening it preserves unlisted IDs. Enter comma-separated issue labels. Forgra trims them, skips empty entries and removes case-insensitive duplicates.
+- **Issue automation** sets Auto-start label, Default workflow, Labels for new issues, Claim issues on start, Backlog label, and In-progress label. Choose a label only trusted people can apply, or leave it blank to disable automatic launches. The workflow picker uses the composer’s public list. Opening it preserves unlisted IDs. Enter comma-separated issue labels. Forgra trims them, skips empty entries and removes case-insensitive duplicates. **Claim issues on start** defaults to On; **Backlog label** and **In-progress label** default to Off (unset) so GitHub checks open/unassigned status and self-assigns without requiring or creating labels until configured.
 
 GitHub fields remain editable with integration off. Configure Linear and Jira directly in `.forgra/tui.json`.
 
@@ -114,7 +114,7 @@ Provider label names are preserved in `original_labels`. Task-safe copies are st
 4. Fall back to `github-label`, `linear-label`, or `jira-label` if nothing remains.
 5. Normalize and deduplicate case-insensitively.
 
-Started tracker tasks persist provider, connector ID, remote ID/key, URL, original labels, and sanitized labels in generic `tracker_source` metadata.
+Started tracker tasks persist provider, connector ID, remote ID/key, URL, original labels, sanitized labels, and cached `remote_status` / `remote_assignees` captured from sync payloads (with zero extra API calls) in generic `tracker_source` metadata.
 
 GitHub issue sync and issue creation also capture validated 6-digit hex label colors from the existing issue payload (no extra API calls), normalized to lowercase `#rrggbb` and aligned with the sanitized labels under strict first-win deduplication. Missing or malformed values are ignored. Colors persist as `label_colors` on tracker source metadata (`tracker_source` and `github_source`) without changing `.forgra/tui.json` `labels` definitions.
 
@@ -128,7 +128,22 @@ Backlog is a filtered view of pending task records under `.forgra/tasks/`; attac
 - When at least one tracker is enabled, click `[Sync now]` on the [Backlog](tui.md#backlog) top border, run **Sync trackers** from the Command Palette (`Ctrl+P`), or use **Settings → Git & GitHub** to manually sync all enabled trackers and reset the TUI periodic sync countdown.
 - `auto_start_label` is compared to original provider labels case-insensitively. Matching open items may be prepared as detached TUI launches, bounded by the TUI scheduler. Use a label controlled only by trusted maintainers or trusted project automation.
 
-Automatic start never grants remote text authority: prepared prompts retain the untrusted issue framing. Ignored and already-started remote IDs are skipped; preparation failures are recorded in connector state.
+Automatic start never grants remote text authority: prepared prompts retain the untrusted issue framing. Ignored and already-started remote IDs are skipped; preparation failures are recorded in connector state. Before creating a local auto-start task, Forgra verifies live remote backlog eligibility outside `state.lock`; ineligible issues or API failures are skipped without consuming `started_item_links`, and eligible auto-starts claim the remote issue immediately after local preparation succeeds.
+
+## Backlog verification and claim-on-start
+
+When starting a tracker-linked workflow task (from TUI Backlog, tracker sync `auto_start_label`, or `automation` `tracker_issue` rules) whose originating connector is enabled and has `claim_on_start: true` (the default), Forgra performs a live pre-start check and claims eligible issues on start:
+
+1. **Pre-start verification** fetches the authenticated user identity and current remote issue state before creating or queueing a local task:
+   - **GitHub** (`gh api` `GET user`, `GET repos/{owner}/{name}/issues/{n}`): requires `state == "open"`, not a pull request, assignees empty or containing only the authenticated user's login (case-insensitive), `in_progress_label` absent when configured, and `backlog_label` present when configured.
+   - **Linear** (GraphQL `viewer` and `issue` with `HttpRetryPolicy::Idempotent`): requires `state.type` in `["backlog", "unstarted"]` (or `backlog_statuses` matching state name or type, case-insensitive) and `assignee` unset or matching `viewer.id`.
+   - **Jira** (REST `GET /rest/api/3/myself` and `GET /rest/api/3/issue/{key}?fields=summary,description,labels,status,assignee` with `HttpRetryPolicy::Idempotent`): requires `status.statusCategory.key == "new"` (or `backlog_statuses` matching status name, case-insensitive) and `assignee` unset or matching `myself.accountId`.
+2. **Claim on start** runs immediately after pre-check passes and local task preparation succeeds (so failed local preparation or checkout gates never mutate the remote tracker). Claim mutations use single-attempt execution (`HttpRetryPolicy::Mutation` / single-attempt `gh api`, never retried):
+   - **GitHub**: assigns the authenticated user (`POST .../assignees`), adds `in_progress_label` if configured (`POST .../labels`), and removes `backlog_label` if configured, present, and distinct from `in_progress_label` (`DELETE .../labels/{label}`, treating HTTP 404 / missing label as already removed).
+   - **Linear**: lists the issue team's workflow states (`team.states`, paginated, idempotent), picks `in_progress_status` (exact case-insensitive name) or a `started` state preferring `"In Progress"` then lowest `position`, and sends one `issueUpdate` setting `stateId` and `assigneeId`. If state lookup fails, Forgra records a warning and still assigns `viewer.id`.
+   - **Jira**: lists available transitions (`GET .../transitions`, idempotent), picks `in_progress_status` (matching `to.name` then transition `name`) or defaults to `to.name == "In Progress"` then first `indeterminate` category then transition `name == "In Progress"`, runs `POST .../transitions` (`204 No Content`), and independently runs `PUT .../assignee` (`204 No Content`) if not already assigned to `myself.accountId`.
+3. **Non-blocking warnings and persistence**: claim failures (missing transition, permissions, partial failure, or network errors) never fail the prepared local task. Forgra persists `TaskTrackerClaim` in `task.json` (`tracker_claim`), updates `tracker_source` status/assignees, appends a `tracker_claim` history event, records `claimed_item_links` (and redacted warnings) in connector state, and surfaces warnings in the TUI Warnings banner, footer, and sync reports.
+4. **Lifecycle rules**: disabled originating connectors and connectors with `claim_on_start: false` skip verification and claiming. Resuming or retrying an already-started task never re-runs verification or claiming. Stopping, canceling, blocking, or failing a claimed task leaves the remote issue In Progress and assigned to the user without reverting it.
 
 ## Connector state
 
@@ -141,6 +156,7 @@ Automatic start never grants remote text authority: prepared prompts retain the 
 | `created_item_links` | Local Backlog IDs mapped to created issues. |
 | `created_pr_links` | Task IDs mapped to created or updated GitHub PRs. |
 | `closed_issue_links` | Task IDs mapped to GitHub issues closed by a direct push, with commit SHA, branch, and closing comment URL when recorded. |
+| `claimed_item_links` | Task IDs mapped to remote issues claimed on start, including status set, assignee, timestamp, and any redacted warnings. |
 | `last_sync` | Last provider status, counts, timestamp, and error (`synced_at`, `provider`, `ok`, `error`, `imported`, `updated`, `removed`, `auto_started`); the state file also persists `version` (`1`). |
 | `warnings` | Durable connector warnings. |
 

@@ -429,15 +429,21 @@ impl TuiApp {
             } else {
                 run_dialog_anchor
             };
+            let confirm_label = match &self.confirmation {
+                Some((_, ConfirmAction::ReplaceGlobalDefaults)) => {
+                    ConfirmationConfirmLabel::Replace
+                }
+                Some((_, ConfirmAction::StartTrackerBacklogAnyway { .. })) => {
+                    ConfirmationConfirmLabel::StartAnyway
+                }
+                _ => ConfirmationConfirmLabel::Confirm,
+            };
             self.layout.confirmation_button_hits = render_confirmation(
                 frame,
                 root,
                 &message,
                 ConfirmationRenderOptions {
-                    replace: matches!(
-                        self.confirmation,
-                        Some((_, ConfirmAction::ReplaceGlobalDefaults))
-                    ),
+                    confirm_label,
                     focused_button,
                     palette: self.palette,
                     icon_mode: self.icon_mode,
@@ -2479,6 +2485,14 @@ impl TuiApp {
         push_panel_warning(
             &mut warnings,
             panel_warning(
+                Source::TrackerClaim,
+                self.tracker_claim_warning.as_deref(),
+                Plain,
+            ),
+        );
+        push_panel_warning(
+            &mut warnings,
+            panel_warning(
                 Source::QueueNotice,
                 self.queue_notice_warning.as_deref(),
                 Plain,
@@ -2723,7 +2737,7 @@ impl TuiApp {
                 area,
                 &confirmation.message,
                 ConfirmationRenderOptions {
-                    replace: false,
+                    confirm_label: ConfirmationConfirmLabel::Confirm,
                     focused_button: confirmation.focus,
                     positions: None,
                     message_scroll: Some(&mut confirmation.message_scroll),
@@ -3092,6 +3106,9 @@ impl TuiApp {
                 .as_ref()
                 .map(|text| (text, FooterTone::Warning)),
             self.github_sync_warning
+                .as_ref()
+                .map(|text| (text, FooterTone::Warning)),
+            self.tracker_claim_warning
                 .as_ref()
                 .map(|text| (text, FooterTone::Warning)),
         ]

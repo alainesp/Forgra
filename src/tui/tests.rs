@@ -355,6 +355,7 @@ fn clear_panel_warnings(app: &mut TuiApp) {
     app.worktree_warning = None;
     app.github_sync_warning = None;
     app.github_sync_feedback = None;
+    app.tracker_claim_warning = None;
     app.last_tracker_sync_error = None;
     app.last_tracker_sync_status = None;
 }

@@ -1,4 +1,22 @@
-use super::*;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::artifacts::{StepTaskMetadata, StepUsageMetrics, TaskKind, TaskMetadata, TaskStatus};
+use crate::tui::state::RecentTask;
+use crate::tui::task_cost::{
+    PricingPeriod, UsageCostResult, estimate_step_cost_result_at, step_token_usage,
+};
+
+use super::calendar::Calendar;
+use super::model::{ChartsFilterState, ChartsTimeFilter};
+use super::{
+    AskContribution, ChartFilterOptions, ChartLocStats, ChartsAggregation, ChartsCostBucket,
+    ChartsCostHistogram, ChartsStepCostTime, ChartsTaskRow, ChartsTotals,
+    RUN_COST_HISTOGRAM_BUCKETS, StepContribution, UNKNOWN_HARNESS, UNKNOWN_MODEL,
+};
 
 pub(super) fn build_task_cost_histogram(tasks: &[ChartsTaskRow]) -> ChartsCostHistogram {
     let mut known_costs = Vec::new();
@@ -136,17 +154,14 @@ fn is_defect_label(label: &str) -> bool {
 }
 
 fn step_matches_harness_model_filters(
-    step: &crate::artifacts::StepTaskMetadata,
+    step: &StepTaskMetadata,
     filters: &ChartsFilterState,
 ) -> bool {
     set_matches(&filters.harnesses, &step_harness_filter_value(step))
         && set_matches(&filters.models, &step_model_filter_value(step))
 }
 
-fn step_contribution(
-    step: &crate::artifacts::StepTaskMetadata,
-    now: OffsetDateTime,
-) -> StepContribution {
+fn step_contribution(step: &StepTaskMetadata, now: OffsetDateTime) -> StepContribution {
     let usage = step_token_usage(step);
     let elapsed_ms = step_elapsed_ms(step, now);
     // Local tools such as Tests contribute time without a missing harness charge.
@@ -191,10 +206,7 @@ pub(super) fn usage_contribution(
     }
 }
 
-pub(in crate::tui) fn step_elapsed_ms(
-    step: &crate::artifacts::StepTaskMetadata,
-    now: OffsetDateTime,
-) -> u64 {
+pub(in crate::tui) fn step_elapsed_ms(step: &StepTaskMetadata, now: OffsetDateTime) -> u64 {
     let elapsed_ms = step.total_elapsed_ms(now);
     if elapsed_ms > 0 {
         return elapsed_ms;
@@ -209,10 +221,7 @@ pub(in crate::tui) fn step_elapsed_ms(
     u64::try_from((completed_at - invocation.started_at).whole_milliseconds()).unwrap_or(u64::MAX)
 }
 
-fn compare_step_cost_time_rows(
-    left: &ChartsStepCostTime,
-    right: &ChartsStepCostTime,
-) -> std::cmp::Ordering {
+fn compare_step_cost_time_rows(left: &ChartsStepCostTime, right: &ChartsStepCostTime) -> Ordering {
     right
         .metrics
         .known_cost_usd
@@ -221,7 +230,7 @@ fn compare_step_cost_time_rows(
         .then_with(|| left.step_id.cmp(&right.step_id))
 }
 
-fn step_harness_filter_value(step: &crate::artifacts::StepTaskMetadata) -> String {
+fn step_harness_filter_value(step: &StepTaskMetadata) -> String {
     step.latest_harness_invocation
         .as_ref()
         .map(|invocation| invocation.harness)
@@ -230,7 +239,7 @@ fn step_harness_filter_value(step: &crate::artifacts::StepTaskMetadata) -> Strin
         .unwrap_or_else(|| UNKNOWN_HARNESS.to_owned())
 }
 
-pub(super) fn step_model_filter_value(step: &crate::artifacts::StepTaskMetadata) -> String {
+pub(super) fn step_model_filter_value(step: &StepTaskMetadata) -> String {
     step.latest_harness_invocation
         .as_ref()
         .and_then(|invocation| invocation.actual_model.as_deref())
@@ -260,10 +269,7 @@ pub(in crate::tui) fn task_status_id(status: TaskStatus) -> &'static str {
     }
 }
 
-pub(super) fn step_time(
-    step: &crate::artifacts::StepTaskMetadata,
-    task: &TaskMetadata,
-) -> OffsetDateTime {
+pub(super) fn step_time(step: &StepTaskMetadata, task: &TaskMetadata) -> OffsetDateTime {
     step.completed_at
         .or(step.started_at)
         .unwrap_or(task.created_at)
@@ -365,9 +371,7 @@ pub(super) fn aggregate_charts(
         let mut by_period = BTreeMap::<usize, ChartsTotals>::new();
         let mut metrics = ChartsTotals::default();
         for (id, at, c) in original.chain(followups) {
-            if at > now
-                || (filters.time == ChartsTimeFilter::Last24h && at < now - time::Duration::DAY)
-            {
+            if at > now || (filters.time == ChartsTimeFilter::Last24h && at < now - Duration::DAY) {
                 continue;
             }
             let Some(i) = result
@@ -378,7 +382,7 @@ pub(super) fn aggregate_charts(
                 continue;
             };
             if filters.time == ChartsTimeFilter::Last24h {
-                let expires = at + time::Duration::DAY;
+                let expires = at + Duration::DAY;
                 result.expires = Some(result.expires.map_or(expires, |prev| prev.min(expires)));
             }
             by_period.entry(i).or_default().add(c);

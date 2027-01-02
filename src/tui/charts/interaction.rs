@@ -1,350 +1,534 @@
-use super::*;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use time::OffsetDateTime;
+use tokio::sync::mpsc;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(in crate::tui) enum ChartView {
-    #[default]
-    Trends,
-    Breakdown,
-    Tasks,
-    Code,
-}
+use crate::tui::app::TuiApp;
+use crate::tui::messages::{TuiMessage, TuiProjectionMessage};
+use crate::tui::state::MainView;
 
-impl ChartView {
-    pub(super) const ALL: [Self; 4] = [Self::Trends, Self::Breakdown, Self::Tasks, Self::Code];
-}
+use super::ChartsState;
+use super::aggregation::chart_filter_options;
+use super::model::{
+    ChartPickerAction, ChartView, ChartsCommandOutcome, ChartsFilterCommand, ChartsFilterKind,
+    ChartsFilterState, ChartsNavDirection, ChartsPickerState, ChartsSetFilterKind,
+    ChartsTimeFilter, Navigation,
+};
 
-#[derive(Debug, Clone, Default)]
-pub(in crate::tui) struct Navigation {
-    pub(in crate::tui) view: ChartView,
-    pub(super) period: Option<OffsetDateTime>,
-    pub(super) drilled: bool,
-    pub(super) row: usize,
-    pub(super) page: usize,
-    pub(super) rows: usize,
-    pub(super) detail: usize,
-    pub(super) max_detail: usize,
-    task: Option<Uuid>,
-    step: Option<String>,
-}
-
-impl Navigation {
-    pub(super) fn period_index(&self, data: &ChartsAggregation) -> usize {
-        self.period
-            .map_or(data.periods.len().saturating_sub(1), |start| {
-                data.periods
-                    .partition_point(|p| p.start <= start)
-                    .saturating_sub(1)
-            })
-    }
-    pub(super) fn tasks<'a>(&self, data: &'a ChartsAggregation) -> &'a [ChartsTaskRow] {
-        if self.drilled
-            && let Some(p) = data.periods.get(self.period_index(data))
-        {
-            &p.tasks
-        } else {
-            &data.tasks
-        }
-    }
-    pub(super) fn selected(&self, data: &ChartsAggregation) -> usize {
-        match self.view {
-            ChartView::Trends => self.period_index(data),
-            ChartView::Tasks => self
-                .task
-                .and_then(|id| self.tasks(data).iter().position(|t| t.task_id == id))
-                .unwrap_or(self.row)
-                .min(self.tasks(data).len().saturating_sub(1)),
-            ChartView::Breakdown => self
-                .step
-                .as_ref()
-                .and_then(|id| data.step_cost_time.iter().position(|s| &s.step_id == id))
-                .unwrap_or(self.row),
-            ChartView::Code => self.row,
-        }
-    }
-}
-
-impl ChartsFilterKind {
-    pub(super) fn as_set_filter(self) -> Option<ChartsSetFilterKind> {
-        ChartsSetFilterKind::ALL
-            .into_iter()
-            .find(|f| f.filter_kind() == self)
-    }
-}
-impl ChartsSetFilterKind {
-    pub(super) const ALL: [Self; 4] = [Self::Workflow, Self::Status, Self::Harness, Self::Model];
-}
-
-#[derive(Debug, Clone)]
-pub(in crate::tui) struct ChartsPickerState {
-    pub(in crate::tui) filter: ChartsSetFilterKind,
-    pub(super) range: bool,
-    pub(super) selected: usize,
-    pub(super) draft: ChartsFilterState,
-    pub(super) page: usize,
-    // Keep click targets stable if a scan finishes during editing.
-    pub(super) options: ChartFilterOptions,
-}
-
-impl ChartsPickerState {
-    fn change_group(&mut self, filter: ChartsSetFilterKind) {
-        self.filter = filter;
-        self.selected = filter
-            .options(&self.options)
-            .iter()
-            .position(|v| filter.selection(&self.draft).contains(v))
-            .unwrap_or(0);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::tui) enum ChartPickerAction {
-    Group(ChartsSetFilterKind),
-    All,
-    Reset,
-    Apply,
-    Cancel,
-}
-
-fn navigate(key: KeyCode, index: usize, count: usize, page: usize) -> usize {
+fn navigate_index(dir: ChartsNavDirection, index: usize, count: usize, page: usize) -> usize {
     let last = count.saturating_sub(1);
-    match key {
-        KeyCode::Home => 0,
-        KeyCode::End => last,
-        KeyCode::PageUp => index.saturating_sub(page.max(1)),
-        KeyCode::PageDown => index.saturating_add(page.max(1)),
-        KeyCode::Up | KeyCode::Left => index.saturating_sub(1),
-        KeyCode::Down | KeyCode::Right => index.saturating_add(1),
-        _ => index,
+    match dir {
+        ChartsNavDirection::Home => 0,
+        ChartsNavDirection::End => last,
+        ChartsNavDirection::PageUp => index.saturating_sub(page.max(1)),
+        ChartsNavDirection::PageDown => index.saturating_add(page.max(1)),
+        ChartsNavDirection::Up | ChartsNavDirection::Left => index.saturating_sub(1),
+        ChartsNavDirection::Down | ChartsNavDirection::Right => index.saturating_add(1),
     }
     .min(last)
 }
 
-impl TuiApp {
-    pub(in crate::tui) fn switch_chart_view(&mut self, view: ChartView) {
-        self.charts.nav = Navigation {
-            view,
-            period: self.charts.nav.period,
-            ..Default::default()
-        };
+impl ChartsState {
+    fn apply_filter_mutation(&mut self, next: ChartsFilterState) -> ChartsCommandOutcome {
+        let mut outcome = ChartsCommandOutcome::default();
+        if next != self.filters {
+            if next.time != self.filters.time {
+                self.nav.period = None;
+                self.nav.drilled = false;
+            }
+            self.filters = next;
+            self.nav.detail = 0;
+            self.nav.row = 0;
+            self.nav.task = None;
+            self.nav.step = None;
+            outcome.filters_changed = true;
+        }
+        outcome
     }
 
-    pub(in crate::tui) fn select_chart_row(&mut self, index: usize) {
-        let Some(data) = self.charts.cached_aggregation() else {
-            return;
-        };
-        let mut nav = self.charts.nav.clone();
-        nav.row = index;
-        nav.detail = 0;
-        match nav.view {
-            ChartView::Trends => nav.period = data.periods.get(index).map(|p| p.start),
-            ChartView::Tasks => nav.task = nav.tasks(data).get(index).map(|t| t.task_id),
-            ChartView::Breakdown => {
-                nav.step = data.step_cost_time.get(index).map(|s| s.step_id.clone())
-            }
-            ChartView::Code => {}
+    fn toggle_set_filter(
+        &mut self,
+        group: ChartsSetFilterKind,
+        value: String,
+    ) -> ChartsCommandOutcome {
+        let mut next = self.filters.clone();
+        let set = group.selection_mut(&mut next);
+        if !set.remove(&value) {
+            set.insert(value);
         }
-        self.charts.nav = nav;
+        self.picker = None;
+        self.apply_filter_mutation(next)
     }
 
-    pub(in crate::tui) fn handle_charts_key(&mut self, key: KeyEvent) {
-        if key.kind != KeyEventKind::Press {
-            return;
-        }
-        let back = key.code == KeyCode::BackTab
-            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT));
-        if self.charts.picker.is_some() {
-            self.handle_charts_picker_key(if back { KeyCode::BackTab } else { key.code });
-            return;
-        }
-        let nav = &self.charts.nav;
-        match key.code {
-            KeyCode::Char(c @ '1'..='4') => {
-                self.switch_chart_view(ChartView::ALL[c as usize - '1' as usize])
+    pub(in crate::tui) fn apply_command(
+        &mut self,
+        command: ChartsFilterCommand,
+    ) -> ChartsCommandOutcome {
+        match command {
+            ChartsFilterCommand::SetTimeRange(time) => {
+                let mut next = self.filters.clone();
+                next.time = time;
+                self.picker = None;
+                self.apply_filter_mutation(next)
             }
-            KeyCode::Tab | KeyCode::BackTab => self.switch_chart_view(
-                ChartView::ALL[(nav.view as usize + if back { 3 } else { 1 }) % 4],
-            ),
-            KeyCode::Char('t' | 'T') => self.activate_charts_filter(ChartsFilterKind::Time),
-            KeyCode::Char('f' | 'F') => self.activate_charts_filter(ChartsFilterKind::Workflow),
-            KeyCode::Char('r' | 'R') => self.chart_generation = None,
-            KeyCode::Esc if nav.drilled => self.switch_chart_view(ChartView::Trends),
-            KeyCode::Enter => {
-                let Some(data) = self.charts.cached_aggregation() else {
-                    return;
+            ChartsFilterCommand::ToggleWorkflow(value) => {
+                self.toggle_set_filter(ChartsSetFilterKind::Workflow, value)
+            }
+            ChartsFilterCommand::ToggleStatus(value) => {
+                self.toggle_set_filter(ChartsSetFilterKind::Status, value)
+            }
+            ChartsFilterCommand::ToggleHarness(value) => {
+                self.toggle_set_filter(ChartsSetFilterKind::Harness, value)
+            }
+            ChartsFilterCommand::ToggleModel(value) => {
+                self.toggle_set_filter(ChartsSetFilterKind::Model, value)
+            }
+            ChartsFilterCommand::ClearFilterGroup(group) => {
+                let mut next = self.filters.clone();
+                group.selection_mut(&mut next).clear();
+                self.picker = None;
+                self.apply_filter_mutation(next)
+            }
+            ChartsFilterCommand::ClearFilters => {
+                let next = ChartsFilterState {
+                    time: self.filters.time,
+                    ..Default::default()
                 };
-                let index = nav.selected(data);
+                self.picker = None;
+                self.apply_filter_mutation(next)
+            }
+            ChartsFilterCommand::SwitchView(view) => {
+                self.nav = Navigation {
+                    view,
+                    period: self.nav.period,
+                    ..Default::default()
+                };
+                ChartsCommandOutcome::default()
+            }
+            ChartsFilterCommand::CycleView { forward } => {
+                let next =
+                    ChartView::ALL[(self.nav.view as usize + if forward { 1 } else { 3 }) % 4];
+                self.apply_command(ChartsFilterCommand::SwitchView(next))
+            }
+            ChartsFilterCommand::SelectRow(index) => {
+                let Some(data) = self.cached_aggregation() else {
+                    return ChartsCommandOutcome::default();
+                };
+                let mut nav = self.nav.clone();
+                nav.row = index;
+                nav.detail = 0;
                 match nav.view {
+                    ChartView::Trends => {
+                        nav.period = data.periods.get(index).map(|period| period.start);
+                    }
+                    ChartView::Tasks => {
+                        nav.task = nav.tasks(data).get(index).map(|task| task.task_id);
+                    }
+                    ChartView::Breakdown => {
+                        nav.step = data
+                            .step_cost_time
+                            .get(index)
+                            .map(|step| step.step_id.clone());
+                    }
+                    ChartView::Code => {}
+                }
+                self.nav = nav;
+                ChartsCommandOutcome::default()
+            }
+            ChartsFilterCommand::Navigate(dir) => match dir {
+                ChartsNavDirection::Up | ChartsNavDirection::Down
+                    if self.nav.view == ChartView::Trends && self.nav.max_detail > 0 =>
+                {
+                    self.nav.detail =
+                        navigate_index(dir, self.nav.detail, self.nav.max_detail + 1, 1);
+                    ChartsCommandOutcome::default()
+                }
+                ChartsNavDirection::Left | ChartsNavDirection::Right
+                    if matches!(self.nav.view, ChartView::Tasks | ChartView::Breakdown)
+                        && self.nav.max_detail > 0 =>
+                {
+                    self.nav.detail =
+                        navigate_index(dir, self.nav.detail, self.nav.max_detail + 1, 1);
+                    ChartsCommandOutcome::default()
+                }
+                _ => {
+                    let Some(data) = self.cached_aggregation() else {
+                        return ChartsCommandOutcome::default();
+                    };
+                    let len = match self.nav.view {
+                        ChartView::Trends => data.periods.len(),
+                        ChartView::Tasks => self.nav.tasks(data).len(),
+                        ChartView::Breakdown => self.nav.rows.max(data.step_cost_time.len()),
+                        ChartView::Code => self.nav.rows,
+                    };
+                    let next = navigate_index(dir, self.nav.selected(data), len, self.nav.page);
+                    self.apply_command(ChartsFilterCommand::SelectRow(next))
+                }
+            },
+            ChartsFilterCommand::Scroll(delta) => {
+                if self.picker.is_some() {
+                    let dir = if delta > 0 {
+                        ChartsNavDirection::Down
+                    } else {
+                        ChartsNavDirection::Up
+                    };
+                    return self.apply_command(ChartsFilterCommand::PickerNavigate(dir));
+                }
+                let dir = if self.nav.view == ChartView::Trends {
+                    if delta > 0 {
+                        ChartsNavDirection::Right
+                    } else {
+                        ChartsNavDirection::Left
+                    }
+                } else if delta > 0 {
+                    ChartsNavDirection::Down
+                } else {
+                    ChartsNavDirection::Up
+                };
+                self.apply_command(ChartsFilterCommand::Navigate(dir))
+            }
+            ChartsFilterCommand::ActivateSelected => {
+                let Some(data) = self.cached_aggregation() else {
+                    return ChartsCommandOutcome::default();
+                };
+                let index = self.nav.selected(data);
+                match self.nav.view {
                     ChartView::Trends if !data.tasks.is_empty() => {
-                        self.charts.nav = Navigation {
-                            view: ChartView::Tasks,
-                            drilled: true,
-                            period: Some(data.periods[index].start),
+                        if let Some(period) = data.periods.get(index) {
+                            self.nav = Navigation {
+                                view: ChartView::Tasks,
+                                drilled: true,
+                                period: Some(period.start),
+                                ..Default::default()
+                            };
+                        }
+                        ChartsCommandOutcome::default()
+                    }
+                    ChartView::Tasks => ChartsCommandOutcome {
+                        open_task: self.nav.tasks(data).get(index).map(|row| row.task_id),
+                        ..Default::default()
+                    },
+                    ChartView::Trends | ChartView::Breakdown | ChartView::Code => {
+                        ChartsCommandOutcome::default()
+                    }
+                }
+            }
+            ChartsFilterCommand::ExitDrill => {
+                if self.nav.drilled {
+                    self.apply_command(ChartsFilterCommand::SwitchView(ChartView::Trends))
+                } else {
+                    ChartsCommandOutcome::default()
+                }
+            }
+            ChartsFilterCommand::RequestRefresh => ChartsCommandOutcome {
+                request_refresh: true,
+                ..Default::default()
+            },
+            ChartsFilterCommand::OpenPicker(kind) => {
+                let mut picker = ChartsPickerState {
+                    range: kind == ChartsFilterKind::Time,
+                    filter: ChartsSetFilterKind::Workflow,
+                    selected: ChartsTimeFilter::ALL
+                        .iter()
+                        .position(|value| *value == self.filters.time)
+                        .unwrap_or_default(),
+                    draft: self.filters.clone(),
+                    options: self.filter_options().clone(),
+                    page: 1,
+                };
+                if let Some(filter) = kind.as_set_filter() {
+                    picker.change_group(filter);
+                }
+                self.picker = Some(picker);
+                ChartsCommandOutcome::default()
+            }
+            ChartsFilterCommand::PickerAction(action) => match action {
+                ChartPickerAction::Group(filter) => {
+                    if let Some(picker) = self.picker.as_mut() {
+                        picker.change_group(filter);
+                    }
+                    ChartsCommandOutcome::default()
+                }
+                ChartPickerAction::All => {
+                    if let Some(picker) = self.picker.as_mut() {
+                        picker.filter.selection_mut(&mut picker.draft).clear();
+                    }
+                    ChartsCommandOutcome::default()
+                }
+                ChartPickerAction::Reset => {
+                    if let Some(picker) = self.picker.as_mut() {
+                        picker.draft = ChartsFilterState {
+                            time: picker.draft.time,
                             ..Default::default()
                         };
                     }
-                    ChartView::Tasks => {
-                        if let Some(row) = nav.tasks(data).get(index) {
-                            self.open_dashboard_task_output_tab(row.task_id);
-                        }
-                    }
-                    _ => {}
+                    ChartsCommandOutcome::default()
                 }
-            }
-            KeyCode::Up | KeyCode::Down if nav.view == ChartView::Trends && nav.max_detail > 0 => {
-                self.charts.nav.detail = navigate(key.code, nav.detail, nav.max_detail + 1, 1)
-            }
-            KeyCode::Left | KeyCode::Right
-                if matches!(nav.view, ChartView::Tasks | ChartView::Breakdown)
-                    && nav.max_detail > 0 =>
-            {
-                self.charts.nav.detail = navigate(key.code, nav.detail, nav.max_detail + 1, 1)
-            }
-            KeyCode::Left
-            | KeyCode::Right
-            | KeyCode::Up
-            | KeyCode::Down
-            | KeyCode::Home
-            | KeyCode::End
-            | KeyCode::PageDown
-            | KeyCode::PageUp => {
-                let Some(data) = self.charts.cached_aggregation() else {
-                    return;
+                ChartPickerAction::Apply => {
+                    let Some(mut picker) = self.picker.take() else {
+                        return ChartsCommandOutcome::default();
+                    };
+                    if picker.range {
+                        let index = picker.selected.min(ChartsTimeFilter::ALL.len() - 1);
+                        picker.draft.time = ChartsTimeFilter::ALL[index];
+                    }
+                    self.apply_filter_mutation(picker.draft)
+                }
+                ChartPickerAction::Cancel => {
+                    self.picker = None;
+                    ChartsCommandOutcome::default()
+                }
+            },
+            ChartsFilterCommand::TogglePickerRow(index) => {
+                let Some(picker) = self.picker.as_mut() else {
+                    return ChartsCommandOutcome::default();
                 };
-                let len = match nav.view {
-                    ChartView::Trends => data.periods.len(),
-                    ChartView::Tasks => nav.tasks(data).len(),
-                    ChartView::Breakdown => nav.rows.max(data.step_cost_time.len()),
-                    ChartView::Code => nav.rows,
-                };
-                self.select_chart_row(navigate(key.code, nav.selected(data), len, nav.page));
+                if picker.range {
+                    if index < ChartsTimeFilter::ALL.len() {
+                        picker.selected = index;
+                        return self.apply_command(ChartsFilterCommand::PickerAction(
+                            ChartPickerAction::Apply,
+                        ));
+                    }
+                } else if let Some(value) =
+                    picker.filter.options(&picker.options).get(index).cloned()
+                {
+                    picker.selected = index;
+                    let set = picker.filter.selection_mut(&mut picker.draft);
+                    if !set.remove(&value) {
+                        set.insert(value);
+                    }
+                }
+                ChartsCommandOutcome::default()
             }
-            _ => {}
+            ChartsFilterCommand::PickerNavigate(dir) => {
+                let Some(picker) = self.picker.as_mut() else {
+                    return ChartsCommandOutcome::default();
+                };
+                let len = if picker.range {
+                    ChartsTimeFilter::ALL.len()
+                } else {
+                    picker.filter.options(&picker.options).len()
+                };
+                picker.selected = navigate_index(dir, picker.selected, len, picker.page);
+                ChartsCommandOutcome::default()
+            }
+            ChartsFilterCommand::PickerCycleGroup { forward } => {
+                let Some(picker) = self.picker.as_mut() else {
+                    return ChartsCommandOutcome::default();
+                };
+                if picker.range {
+                    let len = ChartsTimeFilter::ALL.len();
+                    picker.selected = (picker.selected + if forward { 1 } else { len - 1 }) % len;
+                } else {
+                    picker.change_group(
+                        ChartsSetFilterKind::ALL
+                            [(picker.filter as usize + if forward { 1 } else { 3 }) % 4],
+                    );
+                }
+                ChartsCommandOutcome::default()
+            }
+        }
+    }
+}
+
+pub(super) fn key_event_to_charts_command(
+    state: &ChartsState,
+    key: KeyEvent,
+) -> Option<ChartsFilterCommand> {
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    let back = key.code == KeyCode::BackTab
+        || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT));
+    if let Some(picker) = state.picker.as_ref() {
+        let code = if back { KeyCode::BackTab } else { key.code };
+        return match code {
+            KeyCode::Esc => Some(ChartsFilterCommand::PickerAction(ChartPickerAction::Cancel)),
+            KeyCode::Enter => Some(ChartsFilterCommand::PickerAction(ChartPickerAction::Apply)),
+            KeyCode::Char('a' | 'A') if !picker.range => {
+                Some(ChartsFilterCommand::PickerAction(ChartPickerAction::All))
+            }
+            KeyCode::Char('r' | 'R') if !picker.range => {
+                Some(ChartsFilterCommand::PickerAction(ChartPickerAction::Reset))
+            }
+            KeyCode::Char(' ') => Some(ChartsFilterCommand::TogglePickerRow(picker.selected)),
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                let forward = matches!(code, KeyCode::Tab | KeyCode::Right);
+                Some(ChartsFilterCommand::PickerCycleGroup { forward })
+            }
+            KeyCode::Home => Some(ChartsFilterCommand::PickerNavigate(
+                ChartsNavDirection::Home,
+            )),
+            KeyCode::End => Some(ChartsFilterCommand::PickerNavigate(ChartsNavDirection::End)),
+            KeyCode::PageUp => Some(ChartsFilterCommand::PickerNavigate(
+                ChartsNavDirection::PageUp,
+            )),
+            KeyCode::PageDown => Some(ChartsFilterCommand::PickerNavigate(
+                ChartsNavDirection::PageDown,
+            )),
+            KeyCode::Up => Some(ChartsFilterCommand::PickerNavigate(ChartsNavDirection::Up)),
+            KeyCode::Down => Some(ChartsFilterCommand::PickerNavigate(
+                ChartsNavDirection::Down,
+            )),
+            _ => None,
+        };
+    }
+    match key.code {
+        KeyCode::Char(c @ '1'..='4') => Some(ChartsFilterCommand::SwitchView(
+            ChartView::ALL[c as usize - '1' as usize],
+        )),
+        KeyCode::Tab | KeyCode::BackTab => Some(ChartsFilterCommand::CycleView { forward: !back }),
+        KeyCode::Char('t' | 'T') => Some(ChartsFilterCommand::OpenPicker(ChartsFilterKind::Time)),
+        KeyCode::Char('f' | 'F') => {
+            Some(ChartsFilterCommand::OpenPicker(ChartsFilterKind::Workflow))
+        }
+        KeyCode::Char('r' | 'R') => Some(ChartsFilterCommand::RequestRefresh),
+        KeyCode::Esc if state.nav.drilled => Some(ChartsFilterCommand::ExitDrill),
+        KeyCode::Enter => Some(ChartsFilterCommand::ActivateSelected),
+        KeyCode::Home => Some(ChartsFilterCommand::Navigate(ChartsNavDirection::Home)),
+        KeyCode::End => Some(ChartsFilterCommand::Navigate(ChartsNavDirection::End)),
+        KeyCode::PageUp => Some(ChartsFilterCommand::Navigate(ChartsNavDirection::PageUp)),
+        KeyCode::PageDown => Some(ChartsFilterCommand::Navigate(ChartsNavDirection::PageDown)),
+        KeyCode::Up => Some(ChartsFilterCommand::Navigate(ChartsNavDirection::Up)),
+        KeyCode::Down => Some(ChartsFilterCommand::Navigate(ChartsNavDirection::Down)),
+        KeyCode::Left => Some(ChartsFilterCommand::Navigate(ChartsNavDirection::Left)),
+        KeyCode::Right => Some(ChartsFilterCommand::Navigate(ChartsNavDirection::Right)),
+        _ => None,
+    }
+}
+
+impl TuiApp {
+    fn apply_charts_command(&mut self, command: ChartsFilterCommand) {
+        let outcome = self.charts.apply_command(command);
+        if outcome.filters_changed {
+            self.refresh_chart_filter_cache();
+            self.persist_tui_state();
+        }
+        if outcome.request_refresh {
+            self.chart_generation = None;
+        }
+        if let Some(task_id) = outcome.open_task {
+            self.open_dashboard_task_output_tab(task_id);
+        }
+    }
+
+    pub(in crate::tui) fn switch_chart_view(&mut self, view: ChartView) {
+        self.apply_charts_command(ChartsFilterCommand::SwitchView(view));
+    }
+
+    pub(in crate::tui) fn select_chart_row(&mut self, index: usize) {
+        self.apply_charts_command(ChartsFilterCommand::SelectRow(index));
+    }
+
+    pub(in crate::tui) fn handle_charts_key(&mut self, key: KeyEvent) {
+        if let Some(command) = key_event_to_charts_command(&self.charts, key) {
+            self.apply_charts_command(command);
         }
     }
 
     pub(in crate::tui) fn scroll_charts(&mut self, delta: isize) {
-        let key = if self.charts.picker.is_none() && self.charts.nav.view == ChartView::Trends {
-            if delta > 0 {
-                KeyCode::Right
-            } else {
-                KeyCode::Left
-            }
-        } else if delta > 0 {
-            KeyCode::Down
-        } else {
-            KeyCode::Up
-        };
-        self.handle_charts_key(KeyEvent::new(key, KeyModifiers::NONE));
+        self.apply_charts_command(ChartsFilterCommand::Scroll(delta));
     }
 
     pub(in crate::tui) fn activate_charts_filter(&mut self, kind: ChartsFilterKind) {
-        let mut picker = ChartsPickerState {
-            range: kind == ChartsFilterKind::Time,
-            filter: ChartsSetFilterKind::Workflow,
-            selected: ChartsTimeFilter::ALL
-                .iter()
-                .position(|v| *v == self.charts.filters.time)
-                .unwrap_or_default(),
-            draft: self.charts.filters.clone(),
-            options: self.charts.filter_options.clone(),
-            page: 1,
-        };
-        if let Some(filter) = kind.as_set_filter() {
-            picker.change_group(filter)
-        }
-        self.charts.picker = Some(picker);
+        self.apply_charts_command(ChartsFilterCommand::OpenPicker(kind));
     }
 
     pub(in crate::tui) fn chart_picker_action(&mut self, action: ChartPickerAction) {
-        let Some(p) = self.charts.picker.as_mut() else {
-            return;
-        };
-        match action {
-            ChartPickerAction::Group(filter) => p.change_group(filter),
-            ChartPickerAction::All => p.filter.selection_mut(&mut p.draft).clear(),
-            ChartPickerAction::Reset => {
-                p.draft = ChartsFilterState {
-                    time: p.draft.time,
-                    ..Default::default()
-                }
-            }
-            ChartPickerAction::Apply => {
-                if p.range {
-                    p.draft.time = ChartsTimeFilter::ALL[p.selected];
-                }
-                if p.draft != self.charts.filters {
-                    if p.draft.time != self.charts.filters.time {
-                        self.charts.nav.period = None;
-                        self.charts.nav.drilled = false;
-                    }
-                    self.charts.filters = p.draft.clone();
-                    self.charts.nav.detail = 0;
-                    self.charts.nav.row = 0;
-                    self.charts.nav.task = None;
-                    self.charts.nav.step = None;
-                    self.refresh_chart_filter_cache();
-                    self.persist_tui_state();
-                }
-                self.charts.picker = None;
-            }
-            ChartPickerAction::Cancel => self.charts.picker = None,
-        }
+        self.apply_charts_command(ChartsFilterCommand::PickerAction(action));
     }
 
     pub(in crate::tui) fn toggle_chart_picker_row(&mut self, index: usize) {
-        let Some(p) = self.charts.picker.as_mut() else {
-            return;
-        };
-        if p.range {
-            if index < ChartsTimeFilter::ALL.len() {
-                p.selected = index;
-                self.chart_picker_action(ChartPickerAction::Apply)
-            }
-        } else if let Some(v) = p.filter.options(&p.options).get(index) {
-            p.selected = index;
-            let set = p.filter.selection_mut(&mut p.draft);
-            if !set.remove(v) {
-                set.insert(v.clone());
-            }
+        self.apply_charts_command(ChartsFilterCommand::TogglePickerRow(index));
+    }
+
+    pub(super) fn update_ask_contributions(&mut self, now: OffsetDateTime) -> bool {
+        self.charts
+            .sync_ask_contributions(&self.interactive_sessions, &self.live_acp_usage, now)
+    }
+
+    pub(in crate::tui) fn refresh_ask_chart_cache(&mut self) {
+        let now = OffsetDateTime::now_utc();
+        if self.update_ask_contributions(now) {
+            let options = chart_filter_options(&self.recent_tasks, self.charts.ask_replies());
+            self.charts.set_filter_options(options);
+            self.charts.refresh_filters(&self.recent_tasks, now);
         }
     }
 
-    fn handle_charts_picker_key(&mut self, key: KeyCode) {
-        let Some(p) = self.charts.picker.as_mut() else {
+    pub(in crate::tui) fn service_charts(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>) {
+        if !self.core_view_visible_in_any_pane(MainView::Charts) {
+            if self.chart_loading {
+                self.charts.cancel_background_refresh();
+            }
+            self.chart_generation = None;
             return;
-        };
-        match key {
-            KeyCode::Esc => self.chart_picker_action(ChartPickerAction::Cancel),
-            KeyCode::Enter => self.chart_picker_action(ChartPickerAction::Apply),
-            KeyCode::Char('a' | 'A') if !p.range => {
-                self.chart_picker_action(ChartPickerAction::All)
-            }
-            KeyCode::Char('r' | 'R') if !p.range => {
-                self.chart_picker_action(ChartPickerAction::Reset)
-            }
-            KeyCode::Char(' ') => {
-                let i = p.selected;
-                self.toggle_chart_picker_row(i)
-            }
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
-                let forward = matches!(key, KeyCode::Tab | KeyCode::Right);
-                if p.range {
-                    p.selected = (p.selected + if forward { 1 } else { 4 }) % 5
-                } else {
-                    p.change_group(
-                        ChartsSetFilterKind::ALL
-                            [(p.filter as usize + if forward { 1 } else { 3 }) % 4],
-                    )
-                }
-            }
-            _ => {
-                let len = if p.range {
-                    ChartsTimeFilter::ALL.len()
-                } else {
-                    p.filter.options(&p.options).len()
-                };
-                p.selected = navigate(key, p.selected, len, p.page);
-            }
         }
+        // Generation zero is shared by the placeholder and the first publication.
+        if !self.task_dashboard_projection.is_loaded() {
+            return;
+        }
+        let generation = self.task_dashboard_projection.published_generation();
+        let now = OffsetDateTime::now_utc();
+        if self.charts.running_ask_due(now) {
+            self.refresh_ask_chart_cache();
+        }
+        let scan = self.chart_generation != Some(generation);
+        if self.chart_loading || (!scan && (self.charts.has_error() || !self.charts.clock_due(now)))
+        {
+            return;
+        }
+        self.chart_loading = true;
+        let _token = self.charts.begin_background_refresh();
+        self.update_ask_contributions(OffsetDateTime::now_utc());
+        let mut charts = self.charts.clone();
+        let snapshot = self.task_dashboard_projection.snapshot();
+        let base = self.base_dir.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let refresh_now = if scan { OffsetDateTime::now_utc() } else { now };
+                charts.run_background_refresh(scan, &base, &snapshot.tasks, refresh_now);
+                Box::new(charts)
+            })
+            .await
+            .map_err(|error| error.to_string());
+            let _ = tx.send(TuiMessage::Projection(TuiProjectionMessage::Charts {
+                generation,
+                result,
+            }));
+        });
+    }
+
+    pub(in crate::tui) fn publish_charts(
+        &mut self,
+        generation: u64,
+        result: Result<Box<ChartsState>, String>,
+    ) {
+        self.chart_loading = false;
+        if self.charts.is_cancelled() || !self.core_view_visible_in_any_pane(MainView::Charts) {
+            return;
+        }
+        // Only one worker runs at a time. Publish its cache even if a newer
+        // dashboard is ready, then catch up incrementally on the next pass.
+        self.chart_generation = Some(generation);
+        let loaded = match result {
+            Ok(charts) => charts,
+            Err(error) => {
+                self.charts.set_error(Some(error));
+                return;
+            }
+        };
+        self.charts.merge_loaded_state(*loaded);
+        let now = OffsetDateTime::now_utc();
+        self.update_ask_contributions(now);
+        let options = chart_filter_options(&self.recent_tasks, self.charts.ask_replies());
+        self.charts.set_filter_options(options);
+        self.charts.refresh_filters(&self.recent_tasks, now);
+    }
+
+    pub(in crate::tui) fn refresh_chart_filter_cache(&mut self) {
+        let now = OffsetDateTime::now_utc();
+        self.charts.refresh_filters(&self.recent_tasks, now);
     }
 }

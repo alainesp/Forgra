@@ -1,4 +1,26 @@
-use super::*;
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::tui::app::TuiApp;
+use crate::tui::config::{IconMode, ThemePalette};
+use crate::tui::shared::{display_width, soft_wrap_line, truncate_display_width_ascii};
+use crate::tui::shell::{
+    MainContentHit, MainContentHitKind, PopoverHit, PopoverHitKind, TaskDetailHitScope,
+    centered_rect, clear_surface, panel_block,
+};
+use crate::ui_model::SemanticTone;
+
+use super::model::{
+    ChartPickerAction, ChartView, ChartsBreakdownModel, ChartsCodeModel, ChartsFilterKind,
+    ChartsKpiCard, ChartsPageBody, ChartsPageModel, ChartsPresentationInput, ChartsTasksModel,
+    ChartsTrendsModel, Navigation, build_charts_page_model, build_charts_picker_model,
+    charts_footer_hint, window_start,
+};
 
 type Row = Line<'static>;
 
@@ -15,31 +37,48 @@ impl Page {
     fn accent(&self) -> Style {
         Style::default().fg(self.palette.accent)
     }
+
     fn muted(&self) -> Style {
         self.palette.muted_style()
     }
-    fn push(&mut self, text: impl Into<String>, style: Style) {
-        self.lines.push(Line::styled(text.into(), style))
+
+    fn tone_style(&self, tone: SemanticTone) -> Style {
+        match tone {
+            SemanticTone::Accent | SemanticTone::Error => self.accent(),
+            SemanticTone::Muted => self.muted(),
+            SemanticTone::Default
+            | SemanticTone::Success
+            | SemanticTone::Warning
+            | SemanticTone::Renamed
+            | SemanticTone::Skipped => Style::default(),
+        }
     }
+
+    fn push(&mut self, text: impl Into<String>, style: Style) {
+        self.lines.push(Line::styled(text.into(), style));
+    }
+
     fn wrap(&mut self, text: impl Into<String>, style: Style) {
         self.lines.extend(soft_wrap_line(
             &Line::styled(text.into(), style),
             self.width as u16,
-        ))
+        ));
     }
+
     fn hit(&mut self, x: usize, width: usize, kind: MainContentHitKind) {
         let w = width.min(self.width.saturating_sub(x));
         if w > 0 {
             self.hits.push((
                 Rect::new(x as u16, self.lines.len() as u16, w as u16, 1),
                 kind,
-            ))
+            ));
         }
     }
-    fn controls(&mut self, items: Vec<(String, MainContentHitKind, bool)>) {
+
+    fn controls(&mut self, items: Vec<(String, MainContentHitKind, bool, SemanticTone)>) {
         let mut spans = Vec::new();
         let mut x = 0;
-        for (label, kind, active) in items {
+        for (label, kind, active, tone) in items {
             let width = display_width(&label);
             self.hit(x, width, kind);
             spans.push(Span::styled(
@@ -47,51 +86,56 @@ impl Page {
                 if active {
                     self.palette.selection_style()
                 } else {
-                    self.accent()
+                    self.tone_style(tone)
                 },
             ));
             spans.push(Span::raw(" "));
             x += width + 1;
         }
-        self.lines.push(Line::from(spans))
+        self.lines.push(Line::from(spans));
     }
-    fn header(&mut self, state: &ChartsState) {
-        let names = if self.width >= 43 {
-            ["Trends", "Breakdown", "Tasks", "Code"]
-        } else if self.width >= 29 {
-            ["Trend", "Mix", "List", "LOC"]
-        } else {
-            ["Tr", "Br", "Ta", "Co"]
-        };
+
+    fn header(&mut self, model: &ChartsPageModel) {
         self.controls(
-            ChartView::ALL
-                .into_iter()
-                .enumerate()
-                .map(|(i, view)| {
-                    let selected = state.nav.view == view;
+            model
+                .views
+                .iter()
+                .map(|tab| {
+                    let label = if self.width >= 43 {
+                        tab.full_label
+                    } else if self.width >= 29 {
+                        tab.medium_label
+                    } else {
+                        tab.short_label
+                    };
                     let name = if self.width < 21 {
-                        if selected && self.width >= 14 {
-                            format!("{} {}", i + 1, names[i])
+                        if tab.selected && self.width >= 14 {
+                            format!("{} {label}", tab.index)
                         } else {
-                            format!("{}", i + 1)
+                            format!("{}", tab.index)
                         }
                     } else {
-                        format!("{} {}", i + 1, names[i])
+                        format!("{} {label}", tab.index)
                     };
                     (
-                        if selected { format!("[{name}]") } else { name },
-                        MainContentHitKind::ChartView(view),
-                        selected,
+                        if tab.selected {
+                            format!("[{name}]")
+                        } else {
+                            name
+                        },
+                        MainContentHitKind::ChartView(tab.view),
+                        tab.selected,
+                        tab.tone,
                     )
                 })
                 .collect(),
         );
-        let filters = &state.filters;
         let mut items = vec![
             (
-                format!("[T {}]", filters.time.label()),
+                format!("[T {}]", model.time_label),
                 MainContentHitKind::ChartsFilter(ChartsFilterKind::Time),
                 false,
+                SemanticTone::Accent,
             ),
             (
                 (if self.width < 26 {
@@ -102,29 +146,25 @@ impl Page {
                 .into(),
                 MainContentHitKind::ChartsFilter(ChartsFilterKind::Workflow),
                 false,
+                SemanticTone::Accent,
             ),
         ];
-        let mut active = Vec::new();
-        for group in ChartsSetFilterKind::ALL {
-            let set = group.selection(filters);
-            if set.is_empty() {
-                continue;
-            }
-            let label = if group == ChartsSetFilterKind::Model {
-                state.model_summary.clone()
-            } else {
-                selection_summary(set)
-            };
-            active.push((
-                format!("{} {label}", group.title()),
-                MainContentHitKind::ChartsFilter(group.filter_kind()),
-                false,
-            ));
-        }
+        let mut active: Vec<_> = model
+            .active_filters
+            .iter()
+            .map(|chip| {
+                (
+                    chip.label.clone(),
+                    MainContentHitKind::ChartsFilter(chip.filter_kind),
+                    false,
+                    chip.tone,
+                )
+            })
+            .collect();
         let used: usize = items
             .iter()
             .chain(&active)
-            .map(|i| display_width(&i.0) + 1)
+            .map(|item| display_width(&item.0) + 1)
             .sum();
         if used > self.width && !active.is_empty() {
             items[1].0 = format!("[F {} active]", active.len());
@@ -132,41 +172,39 @@ impl Page {
                 self.controls(items);
                 let width = self.width / active.len();
                 for item in &mut active {
-                    item.0 = truncate_display_width_ascii(&item.0, width.saturating_sub(1))
+                    item.0 = truncate_display_width_ascii(&item.0, width.saturating_sub(1));
                 }
                 self.controls(active);
                 return;
             }
         } else {
-            items.extend(active)
+            items.extend(active);
         }
         self.controls(items);
     }
 
-    fn summary(&mut self, m: &ChartsTotals, count: usize) {
-        let cost = m.cost(self.ascii);
-        let tokens = format_tokens(display_token_total(m.usage));
-        let time = format_duration_ms(m.elapsed_ms);
-        let fields = [
-            ("Cost", cost),
-            ("Tokens", tokens),
-            ("Tasks", count.to_string()),
-            ("Step time", time),
-        ];
+    fn summary(&mut self, cards: &[ChartsKpiCard]) {
         let mut spans = Vec::new();
-        for (label, value) in &fields {
-            spans.push(Span::styled(format!("{label} "), self.muted()));
+        for card in cards {
             spans.push(Span::styled(
-                value.clone(),
-                self.accent().add_modifier(Modifier::BOLD),
+                format!("{} ", card.label),
+                self.tone_style(card.label_tone),
             ));
+            let mut value_style = self.tone_style(card.value_tone);
+            if card.emphasized {
+                value_style = value_style.add_modifier(Modifier::BOLD);
+            }
+            spans.push(Span::styled(card.value.clone(), value_style));
             spans.push(Span::raw("   "));
         }
         let line = Line::from(spans);
         if line.width() <= self.width + 3 {
-            self.lines.push(line)
+            self.lines.push(line);
         } else {
-            let fields = fields.map(|(label, value)| format!("{label} {value}"));
+            let fields: Vec<String> = cards
+                .iter()
+                .map(|card| format!("{} {}", card.label, card.value))
+                .collect();
             for pair in fields.chunks(2) {
                 let line = pair.join("  ");
                 if display_width(&line) <= self.width {
@@ -180,53 +218,33 @@ impl Page {
         }
     }
 
-    fn trends(&mut self, data: &ChartsAggregation, nav: &mut Navigation, range: ChartsTimeFilter) {
-        let selected = nav.period_index(data);
-        let Some(period) = data.periods.get(selected) else {
+    fn trends(&mut self, trends: &ChartsTrendsModel, nav: &mut Navigation) {
+        if trends.points.is_empty() {
             return;
-        };
-        let m = &period.metrics;
-        let mut readout = format!(
-            "{}   {}   {} tokens   {} {}   {}",
-            period_label(period, range, selected + 1 == data.periods.len()),
-            m.cost(self.ascii),
-            display_token_total(m.usage),
-            period.tasks.len(),
-            if period.tasks.len() == 1 {
-                "task"
-            } else {
-                "tasks"
-            },
-            exact_duration(m.elapsed_ms)
-        );
-        let unknown = display_token_total(m.unknown_price_usage);
-        if unknown > 0 {
-            readout.push_str(&format!("   {unknown} unpriced tokens"))
         }
-        let details = soft_wrap_line(&Line::styled(readout, self.accent()), self.width as u16);
-        let cost_max = data
-            .periods
-            .iter()
-            .map(|p| p.metrics.known_cost_usd)
-            .fold(0., f64::max);
-        let token_max = data
-            .periods
-            .iter()
-            .map(|p| display_token_total(p.metrics.usage))
-            .max()
-            .unwrap_or_default();
-        let scales = [format_usd_estimate(cost_max), format_tokens(token_max)];
+        let selected = trends.selected_index;
+        let details = soft_wrap_line(
+            &Line::styled(
+                trends.selected_readout.clone(),
+                self.tone_style(trends.selected_readout_tone),
+            ),
+            self.width as u16,
+        );
+        let scales = [
+            trends.cost_scale_label.as_str(),
+            trends.token_scale_label.as_str(),
+        ];
         let label_width = if self.width < 34 { 2 } else { 7 };
         let axis = (label_width + scales[0].len().max(scales[1].len()) + 2)
             .min(self.width.saturating_sub(4));
         let room = self.width.saturating_sub(axis);
-        let slot = (room / data.periods.len()).clamp(3, 10);
-        let visible = (room / slot).max(1).min(data.periods.len());
+        let slot = (room / trends.points.len()).clamp(3, 10);
+        let visible = (room / slot).max(1).min(trends.points.len());
         nav.page = visible;
-        let from = window(selected, visible, data.periods.len());
-        let slice = &data.periods[from..from + visible];
+        let from = window_start(selected, visible, trends.points.len());
+        let slice = &trends.points[from..from + visible];
         if self.height >= details.len() + 10 {
-            self.lines.push(Line::default())
+            self.lines.push(Line::default());
         }
         let height = ((self
             .height
@@ -244,7 +262,7 @@ impl Page {
             for level in (0..height).rev() {
                 let top = level == height - 1;
                 let tick = if top {
-                    scale.as_str()
+                    *scale
                 } else if level == 0 {
                     "0"
                 } else {
@@ -259,26 +277,26 @@ impl Page {
                     ),
                     self.muted(),
                 )];
-                for (i, p) in slice.iter().enumerate() {
-                    let value = if cost {
-                        p.metrics.known_cost_usd
+                for (i, point) in slice.iter().enumerate() {
+                    let amount = if cost {
+                        if trends.cost_max_usd > 0.0 {
+                            point.cost_usd / trends.cost_max_usd * height as f64 - level as f64
+                        } else {
+                            0.0
+                        }
+                    } else if trends.token_max > 0 {
+                        point.tokens as f64 / trends.token_max as f64 * height as f64 - level as f64
                     } else {
-                        display_token_total(p.metrics.usage) as f64
+                        0.0
                     };
-                    let max = if cost { cost_max } else { token_max as f64 };
-                    let amount = if max > 0. {
-                        value / max * height as f64 - level as f64
-                    } else {
-                        0.
-                    };
-                    let bar = if amount > 0. {
+                    let bar = if amount > 0.0 {
                         if self.ascii {
                             "#"
                         } else {
                             ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
-                                [((amount * 8.).ceil() as usize).clamp(1, 8) - 1]
+                                [((amount * 8.0).ceil() as usize).clamp(1, 8) - 1]
                         }
-                    } else if level == 0 && cost && p.metrics.unknown_cost() {
+                    } else if level == 0 && cost && point.cost_unknown {
                         "?"
                     } else if level == 0 {
                         "."
@@ -286,10 +304,14 @@ impl Page {
                         " "
                     };
                     let bar = bar.repeat((slot / 2).max(1));
-                    let style = if i + from == selected {
+                    let style = if point.selected {
                         self.palette.selection_style()
-                    } else if amount > 0. {
-                        self.accent()
+                    } else if amount > 0.0 {
+                        self.tone_style(if cost {
+                            point.cost_tone
+                        } else {
+                            point.token_tone
+                        })
                     } else {
                         self.muted()
                     };
@@ -297,37 +319,31 @@ impl Page {
                     self.hit(
                         axis + i * slot,
                         slot,
-                        MainContentHitKind::ChartRow(from + i),
+                        MainContentHitKind::ChartRow(point.index),
                     );
                 }
                 self.lines.push(Line::from(spans));
             }
             if cost && self.height > details.len() + 3 {
-                self.lines.push(Line::default())
+                self.lines.push(Line::default());
             }
         }
         let mut dates = vec![Span::styled(
             format!("{:>axis$}", if from > 0 { "<" } else { "" }),
             self.muted(),
         )];
-        for (i, p) in slice.iter().enumerate() {
-            let date = p.start;
-            let number = match range {
-                ChartsTimeFilter::Last24h => date.hour(),
-                ChartsTimeFilter::All => u8::from(date.month()),
-                _ => date.day(),
-            };
-            let marker = if from + i == selected {
+        for (i, point) in slice.iter().enumerate() {
+            let marker = if point.selected {
                 ">"
-            } else if p.partial {
+            } else if point.partial {
                 "*"
             } else {
                 " "
             };
-            let tick = format!("{marker}{number:02}");
+            let tick = format!("{marker}{:02}", point.tick_number);
             dates.push(Span::styled(
                 format!("{tick:^slot$}"),
-                if from + i == selected {
+                if point.selected {
                     self.palette.selection_style()
                 } else {
                     self.muted()
@@ -336,129 +352,36 @@ impl Page {
             self.hit(
                 axis + i * slot,
                 slot,
-                MainContentHitKind::ChartRow(from + i),
+                MainContentHitKind::ChartRow(point.index),
             );
         }
-        if from + visible < data.periods.len() && axis + visible * slot < self.width {
+        if from + visible < trends.points.len() && axis + visible * slot < self.width {
             dates.push(Span::styled(">", self.muted()));
         }
         self.lines.push(Line::from(dates));
         self.lines.extend(details);
     }
-}
 
-fn exact_duration(ms: u64) -> String {
-    let mut text = format_duration_ms(ms);
-    if ms >= 3_600_000 {
-        text.push_str(&format!("{:02}s", ms / 1000 % 60))
-    }
-    if !ms.is_multiple_of(1000) {
-        text.pop();
-        text.push_str(&format!(".{:03}s", ms % 1000));
-    }
-    text
-}
-
-fn period_label(period: &Period, range: ChartsTimeFilter, newest: bool) -> String {
-    let at = period.start;
-    let label = match range {
-        ChartsTimeFilter::Last24h => format!(
-            "{} {:02}:00 {:+03}:{:02}",
-            at.date(),
-            at.hour(),
-            at.offset().whole_hours(),
-            at.offset().minutes_past_hour().abs()
-        ),
-        ChartsTimeFilter::Last90d => format!("Week from {}", at.date()),
-        ChartsTimeFilter::All => format!("{} {}", at.month(), at.year()),
-        _ => at.date().to_string(),
-    };
-    format!(
-        "{label}{}",
-        if newest {
-            " so far"
-        } else if period.partial {
-            " (partial)"
-        } else {
-            ""
-        }
-    )
-}
-
-fn window(selected: usize, page: usize, len: usize) -> usize {
-    selected
-        .saturating_sub(page / 2)
-        .min(len.saturating_sub(page))
-}
-
-impl ChartsTotals {
-    fn unknown_cost(&self) -> bool {
-        !self.priced && self.cost_partial
-    }
-
-    pub(super) fn cost(&self, ascii: bool) -> String {
-        if self.unknown_cost() {
-            return "?".into();
-        }
-        let cost = format_chart_cost_flags(
-            self.known_cost_usd,
-            self.text_estimated,
-            self.cost_incomplete,
-            self.cost_partial,
-        );
-        if ascii {
-            cost.replace('≈', "~")
-        } else {
-            cost
-        }
-    }
-}
-
-pub(super) fn token_mix(m: &ChartsTotals) -> String {
-    let u = m.usage;
-    format!(
-        "Uncached input {}   Cached input {}   Cache writes {}   Output {}",
-        uncached_read_tokens(u),
-        u.tokens_cached,
-        u.tokens_cache_written,
-        u.tokens_written
-    )
-}
-
-fn column(text: &str, width: usize) -> String {
-    let s = truncate_display_width_ascii(text, width);
-    format!("{s}{}", " ".repeat(width.saturating_sub(display_width(&s))))
-}
-
-impl Page {
     fn table_line(
         &self,
         title: &str,
         task: Option<(&str, &str)>,
-        metrics: Option<&ChartsTotals>,
+        metrics: Option<(&str, &str, &str)>,
     ) -> String {
-        let (cost, tokens, elapsed) = if let Some(m) = metrics {
-            (
-                m.cost(self.ascii),
-                format_tokens(display_token_total(m.usage)),
-                format_duration_ms(m.elapsed_ms),
-            )
-        } else {
-            ("Cost".into(), "Tokens".into(), "Time".into())
-        };
+        let (cost, tokens, elapsed) = metrics.unwrap_or(("Cost", "Tokens", "Time"));
         let mut tail = format!(" {cost:>10}");
         if self.width >= 31 {
-            tail.push_str(&format!(" {tokens:>8}"))
+            tail.push_str(&format!(" {tokens:>8}"));
         }
         if self.width >= 42 {
-            tail.push_str(&format!(" {elapsed:>8}"))
+            tail.push_str(&format!(" {elapsed:>8}"));
         }
         if let Some((workflow, status)) = task {
             if self.width >= 61 {
-                tail = format!(" {}{tail}", column(status, 11))
+                tail = format!(" {}{tail}", column(status, 11));
             }
             if self.width >= 80 {
-                tail = format!(" {}{tail}", column(workflow, 15))
+                tail = format!(" {}{tail}", column(workflow, 15));
             }
         }
         format!(
@@ -467,90 +390,107 @@ impl Page {
         )
     }
 
-    fn table(
-        &mut self,
-        app: &TuiApp,
-        data: &ChartsAggregation,
-        nav: &mut Navigation,
-        mut overflow: Vec<Row>,
-    ) {
-        let tasks = nav.view == ChartView::Tasks;
-        let rows = nav.tasks(data);
-        let n = if tasks {
-            rows.len()
-        } else {
-            data.step_cost_time.len()
-        };
-        let mut extras = Vec::new();
-        if !tasks {
-            if n == 0 {
-                extras.append(&mut overflow);
-            }
-            extras.extend(self.breakdown_tail(app, data));
-        }
-        nav.rows = n + extras.len();
-        let selected = nav.selected(data).min(nav.rows.saturating_sub(1));
-        let task_title = |task: &ChartsTaskRow| {
-            app.recent_task(task.task_id)
-                .map(|run| app.projected_task_display_name(run))
-                .unwrap_or_else(|| short_task_id(task.task_id))
-        };
-        if n == 0 && tasks {
+    fn tasks_table(&mut self, tasks: &ChartsTasksModel, nav: &mut Navigation, overflow: Vec<Row>) {
+        let n = tasks.rows.len();
+        nav.rows = n;
+        if n == 0 {
             self.wrap(
-                "No tasks in this period. Esc returns to Trends.",
+                tasks
+                    .empty_period_message
+                    .unwrap_or("No tasks in this period. Esc returns to Trends."),
                 self.muted(),
             );
             return;
         }
+        let selected = tasks.selected_index.min(nav.rows.saturating_sub(1));
+        let mut details = soft_wrap_line(
+            &Line::styled(tasks.rows[selected].detail_text.clone(), self.accent()),
+            self.width as u16,
+        );
+        details.extend(overflow);
+        let header_line = self.table_line("Task", Some(("Workflow", "Status")), None);
+        self.render_table_rows(
+            n,
+            selected,
+            &header_line,
+            details,
+            Vec::new(),
+            nav,
+            |page, i| {
+                let row = &tasks.rows[i];
+                (
+                    page.table_line(
+                        &row.title,
+                        Some((&row.workflow_id, row.status_id)),
+                        Some((&row.cost_text, &row.tokens_text, &row.elapsed_text)),
+                    ),
+                    row.row_tone,
+                )
+            },
+        );
+    }
+
+    fn breakdown_table(
+        &mut self,
+        breakdown: &ChartsBreakdownModel,
+        nav: &mut Navigation,
+        mut overflow: Vec<Row>,
+    ) {
+        let n = breakdown.step_rows.len();
+        let mut extras = Vec::new();
+        if n == 0 {
+            extras.append(&mut overflow);
+        }
+        extras.extend(self.breakdown_tail(breakdown));
+        nav.rows = n + extras.len();
+        let selected = breakdown.selected_row.min(nav.rows.saturating_sub(1));
         let mut details = Vec::new();
         if selected < n {
-            let (m, info) = if tasks {
-                let row = &rows[selected];
-                (
-                    &row.metrics,
-                    format!(
-                        "{}   {}   {}   {}   {}   Whole-task LOC {}",
-                        task_title(row),
-                        row.workflow_id,
-                        task_status_id(row.status),
-                        short_task_id(row.task_id),
-                        format_date(row.created_at),
-                        row.loc
-                            .map(format_loc_stats)
-                            .unwrap_or_else(|| "n/a".into())
-                    ),
-                )
-            } else {
-                let step = &data.step_cost_time[selected];
-                (
-                    &step.metrics,
-                    format!(
-                        "{}   {}",
-                        step_display_name(&step.step_id),
-                        token_mix(&step.metrics)
-                    ),
-                )
-            };
-            let text = format!(
-                "{info}   {}   {} tokens   {} unpriced   {}",
-                m.cost(self.ascii),
-                display_token_total(m.usage),
-                display_token_total(m.unknown_price_usage),
-                exact_duration(m.elapsed_ms)
+            details = soft_wrap_line(
+                &Line::styled(
+                    breakdown.step_rows[selected].detail_text.clone(),
+                    self.accent(),
+                ),
+                self.width as u16,
             );
-            details = soft_wrap_line(&Line::styled(text, self.accent()), self.width as u16);
             details.extend(overflow);
         }
+        let header_line = self.table_line("Step", None, None);
+        self.render_table_rows(
+            n,
+            selected,
+            &header_line,
+            details,
+            extras,
+            nav,
+            |page, i| {
+                let row = &breakdown.step_rows[i];
+                (
+                    page.table_line(
+                        &row.display_name,
+                        None,
+                        Some((&row.cost_text, &row.tokens_text, &row.elapsed_text)),
+                    ),
+                    row.tone,
+                )
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_table_rows(
+        &mut self,
+        n: usize,
+        selected: usize,
+        header_line: &str,
+        details: Vec<Row>,
+        extras: Vec<Row>,
+        nav: &mut Navigation,
+        format_row: impl Fn(&Self, usize) -> (String, SemanticTone),
+    ) {
         let header = selected < n && self.height >= 4;
         if header {
-            let title = if tasks { "Task" } else { "Step" };
-            self.push(
-                format!(
-                    "  {}",
-                    self.table_line(title, tasks.then_some(("Workflow", "Status")), None)
-                ),
-                self.muted(),
-            );
+            self.push(format!("  {header_line}"), self.muted());
         }
         let space = self.height.saturating_sub(usize::from(header)).max(1);
         let detail_rows = details.len().min(space.saturating_sub(1));
@@ -561,34 +501,24 @@ impl Page {
                 .push(details[nav.detail.min(details.len()) - 1].clone());
             return;
         }
-        let start = window(selected, nav.page, nav.rows);
+        let start = window_start(selected, nav.page, nav.rows);
         for i in start..(start + nav.page).min(nav.rows) {
             let active = i == selected;
             self.hit(0, self.width, MainContentHitKind::ChartRow(i));
             if i < n {
-                let line = if tasks {
-                    let t = &rows[i];
-                    self.table_line(
-                        &task_title(t),
-                        Some((&t.workflow_id, task_status_id(t.status))),
-                        Some(&t.metrics),
-                    )
-                } else {
-                    let s = &data.step_cost_time[i];
-                    self.table_line(step_display_name(&s.step_id), None, Some(&s.metrics))
-                };
+                let (line, tone) = format_row(self, i);
                 self.push(
                     format!("{} {line}", if active { ">" } else { " " }),
                     if active {
                         self.palette.selection_style()
                     } else {
-                        Style::default()
+                        self.tone_style(tone)
                     },
                 );
             } else {
                 let mut line = extras[i - n].clone();
                 if active {
-                    line = line.style(self.palette.selection_style())
+                    line = line.style(self.palette.selection_style());
                 }
                 self.lines.push(line);
             }
@@ -612,150 +542,63 @@ impl Page {
         }
     }
 
-    fn breakdown_tail(&self, app: &TuiApp, data: &ChartsAggregation) -> Vec<Row> {
+    fn breakdown_tail(&self, breakdown: &ChartsBreakdownModel) -> Vec<Row> {
         let mut lines = Vec::new();
         let mut add = |text: String, style| {
             lines.extend(soft_wrap_line(
                 &Line::styled(text, style),
                 self.width as u16,
-            ))
+            ));
         };
-        let histogram = &data.cost_histogram;
+        let histogram = &breakdown.histogram;
         add(
-            format!(
-                "Task Cost Histogram   No known cost: {}",
-                histogram.no_known_cost_count
-            ),
-            self.accent(),
+            histogram.title.clone(),
+            self.tone_style(histogram.title_tone),
         );
         for bucket in &histogram.buckets {
             let width = self.width.saturating_sub(46).min(36);
             let filled = (bucket.count * width).div_ceil(histogram.max_count.max(1));
             let bar = if self.ascii { "#" } else { "█" }.repeat(filled);
-            let price = format_chart_cost_flags(
-                bucket.total_cost_usd,
-                bucket.text_estimated,
-                bucket.cost_incomplete,
-                bucket.partial,
-            );
-            let price = if self.ascii {
-                price.replace('≈', "~")
-            } else {
-                price
-            };
             add(
                 format!(
-                    "{:<17} {bar:<width$} {:>3} tasks  {price:>10}",
-                    format_cost_bucket_range(bucket),
-                    bucket.count
+                    "{:<17} {bar:<width$} {:>3} tasks  {:>10}",
+                    bucket.range_label, bucket.count, bucket.cost_text
                 ),
-                Style::default(),
+                self.tone_style(bucket.tone),
             );
         }
-        add("All matching steps".into(), self.accent());
-        add(token_mix(&data.totals), Style::default());
-        if let Some(charges) = data.totals.copilot.text() {
-            add(format!("Copilot · {charges}"), Style::default());
+        add(breakdown.token_mix_heading.into(), self.accent());
+        add(breakdown.token_mix.summary.clone(), Style::default());
+        if let Some(charges) = &breakdown.copilot_charges {
+            add(charges.clone(), Style::default());
         }
         add(
-            format!(
-                "Unpriced tokens {}",
-                display_token_total(data.totals.unknown_price_usage)
-            ),
-            self.muted(),
+            breakdown.token_mix.unpriced_label.clone(),
+            self.tone_style(breakdown.token_mix.unpriced_tone),
         );
-        if app.limit_relevance.codex {
+        if let Some(allowances) = &breakdown.codex_allowances {
+            add(allowances.heading.into(), self.accent());
             add(
-                "Account-wide allowance estimates (unfiltered)".into(),
-                self.accent(),
-            );
-            let [five, week] = app
-                .chart_limit_allowances(OffsetDateTime::now_utc())
-                .unwrap_or_default()
-                .map(|v| {
-                    v.map(format_tilde_usd)
-                        .unwrap_or_else(|| "collecting data".into())
-                });
-            add(
-                format!("Limits  Codex 5h {five} wk {week}"),
-                Style::default(),
+                allowances.summary_line.clone(),
+                self.tone_style(allowances.tone),
             );
         }
         lines
     }
 
-    fn code(&mut self, data: &ChartsAggregation, source: SourceLocStatus, nav: &mut Navigation) {
-        let loc = data.totals.loc;
-        let missing = data.tasks.iter().filter(|t| t.loc.is_none()).count();
-        let unavailable = missing == data.tasks.len();
-        self.wrap("Whole-task changes", self.accent());
-        for (name, value) in [
-            ("Added", loc.added),
-            ("Modified", loc.modified),
-            ("Deleted", loc.deleted),
-            ("Changed", loc.total()),
-        ] {
-            let count = if unavailable {
-                "n/a".into()
-            } else {
-                format!("{value}{}", if missing > 0 { "+" } else { "" })
-            };
-            self.wrap(format!("{name:<12} {count:>10}"), Style::default());
+    fn code(&mut self, code: &ChartsCodeModel, nav: &mut Navigation) {
+        for section in &code.sections {
+            self.wrap(section.title, self.tone_style(section.title_tone));
+            for row in &section.rows {
+                self.wrap(row.display_line.clone(), self.tone_style(row.tone));
+            }
         }
-        self.wrap(
-            format!("Missing line counts   {missing} tasks"),
-            self.muted(),
-        );
-        let mut rate = data.attributed.clone();
-        rate.known_cost_usd = data.totals.cost_per_1k_loc_usd;
-        self.wrap("Filtered costs", self.accent());
-        self.wrap(
-            format!(
-                "Per 1K changed lines   {}",
-                if loc.total() > 0 {
-                    rate.cost(self.ascii)
-                } else {
-                    "n/a".into()
-                }
-            ),
-            Style::default(),
-        );
-        self.wrap(
-            format!(
-                "Unattributed cost      {}",
-                data.unattributed.cost(self.ascii)
-            ),
-            Style::default(),
-        );
-        self.wrap("Project-wide denominator", self.accent());
-        self.wrap(
-            format!("Project source lines   {}", format_source_loc(source)),
-            Style::default(),
-        );
-        self.wrap(
-            format!(
-                "Defect density   {}",
-                format_defect_density(data.defect_count, source)
-            ),
-            Style::default(),
-        );
-        self.wrap(
-            format!(
-                "Code churn       {}",
-                if unavailable {
-                    "n/a".into()
-                } else {
-                    format_code_churn_rate(loc, source)
-                }
-            ),
-            Style::default(),
-        );
         nav.rows = self.lines.len();
         nav.page = self.height;
-        let index = nav.row.min(nav.rows.saturating_sub(1));
+        let index = code.selected_row.min(nav.rows.saturating_sub(1));
         for (i, line) in self.lines.iter_mut().enumerate() {
             if i == index {
-                *line = line.clone().style(self.palette.selection_style())
+                *line = line.clone().style(self.palette.selection_style());
             }
             self.hits.push((
                 Rect::new(0, i as u16, self.width as u16, 1),
@@ -763,6 +606,11 @@ impl Page {
             ));
         }
     }
+}
+
+fn column(text: &str, width: usize) -> String {
+    let s = truncate_display_width_ascii(text, width);
+    format!("{s}{}", " ".repeat(width.saturating_sub(display_width(&s))))
 }
 
 impl TuiApp {
@@ -777,67 +625,70 @@ impl TuiApp {
         if area.is_empty() {
             return;
         }
+        let ascii = self.icon_mode == IconMode::Ascii;
+        let codex_allowances = (self.limit_relevance.codex
+            && self.charts.nav.view == ChartView::Breakdown)
+            .then(|| {
+                self.chart_limit_allowances(OffsetDateTime::now_utc())
+                    .unwrap_or_default()
+            });
+        let task_title = |task_id: Uuid| {
+            self.recent_task(task_id)
+                .map(|run| self.projected_task_display_name(run))
+        };
+        let input = ChartsPresentationInput {
+            ascii,
+            task_title: &task_title,
+            codex_allowances,
+        };
+        let model = build_charts_page_model(&self.charts, &input);
         let mut nav = self.charts.nav.clone();
         nav.max_detail = 0;
         let mut page = Page {
             width: area.width.into(),
             height: area.height.into(),
-            ascii: self.icon_mode == IconMode::Ascii,
+            ascii,
             palette: self.palette,
             lines: Vec::new(),
             hits: Vec::new(),
         };
         if page.height >= 4 {
-            page.header(&self.charts)
+            page.header(&model);
         }
-        if let Some(error) = &self.charts.error {
-            page.push(format!("Refresh failed. R retry   {error}"), page.accent());
+        if let Some(error) = &model.error {
+            page.push(error.display_text.clone(), page.tone_style(error.tone));
         }
-        let data = self.charts.cached_aggregation();
         let mut overflow = Vec::new();
-        if let Some(data) = data {
+        let has_data = model.has_tasks || model.empty_state.is_some();
+        if has_data {
             let fixed = page.lines.len();
-            if nav.drilled
-                && let Some(p) = data.periods.get(nav.period_index(data))
+            if model.drilled
+                && let Some(label) = &model.drilled_period_label
             {
-                page.push(
-                    period_label(
-                        p,
-                        self.charts.filters.time,
-                        nav.period_index(data) + 1 == data.periods.len(),
-                    ),
-                    page.accent(),
-                );
-                if page.height >= 10 && page.width >= 24 {
-                    page.summary(&p.metrics, p.tasks.len())
+                page.push(label.clone(), page.accent());
+                if page.height >= 10 && page.width >= 24 && !model.kpi_cards.is_empty() {
+                    page.summary(&model.kpi_cards);
                 }
-            } else if !data.tasks.is_empty() {
-                page.summary(&data.totals, data.tasks.len())
+            } else if !model.kpi_cards.is_empty() {
+                page.summary(&model.kpi_cards);
             }
-            if data.tasks.is_empty() {
-                page.wrap(
-                    if data.history {
-                        "No matching activity. T change range or F reset filters."
-                    } else {
-                        "No workflow history. Run a workflow to see usage."
-                    },
-                    page.muted(),
-                );
+            if let Some(empty) = &model.empty_state {
+                page.wrap(empty.message, page.tone_style(empty.tone));
             }
             // Reserve three body rows for the two plots and their shared axis.
             // Short panes scroll the summary or empty message with the content.
-            if !nav.drilled
+            if !model.drilled
                 && page.lines.len() + 3 > page.height
-                && (!data.tasks.is_empty()
-                    || matches!(nav.view, ChartView::Breakdown | ChartView::Code))
+                && (model.has_tasks
+                    || matches!(model.active_view, ChartView::Breakdown | ChartView::Code))
             {
                 overflow = page.lines.split_off(fixed);
-                if !data.tasks.is_empty() {
+                if model.has_tasks {
                     overflow.insert(0, Line::styled("Range totals", page.accent()));
                 }
             }
-        } else if self.charts.error.is_none() {
-            page.push("Loading charts...", page.muted())
+        } else if model.loading {
+            page.push("Loading charts...", page.muted());
         }
         let header = std::mem::take(&mut page.lines);
         let header_hits = std::mem::take(&mut page.hits);
@@ -846,30 +697,30 @@ impl TuiApp {
             .height
             .saturating_sub(header.len() + usize::from(footer))
             .max(1);
-        if let Some(data) = data {
-            match nav.view {
-                ChartView::Trends if !data.tasks.is_empty() => {
-                    page.trends(data, &mut nav, self.charts.filters.time);
-                    page.lines.extend(overflow);
-                }
-                ChartView::Breakdown => page.table(self, data, &mut nav, overflow),
-                ChartView::Tasks if !data.tasks.is_empty() => {
-                    page.table(self, data, &mut nav, overflow)
-                }
-                ChartView::Code => {
-                    page.lines = overflow;
-                    page.code(data, self.charts.source_loc_status(), &mut nav);
-                }
-                _ => {}
+        match &model.body {
+            ChartsPageBody::Trends(trends) => {
+                page.trends(trends, &mut nav);
+                page.lines.extend(overflow);
             }
+            ChartsPageBody::Breakdown(breakdown) => {
+                page.breakdown_table(breakdown, &mut nav, overflow);
+            }
+            ChartsPageBody::Tasks(tasks) => {
+                page.tasks_table(tasks, &mut nav, overflow);
+            }
+            ChartsPageBody::Code(code) => {
+                page.lines = overflow;
+                page.code(code, &mut nav);
+            }
+            ChartsPageBody::Loading | ChartsPageBody::Empty => {}
         }
         let offset = match nav.view {
             ChartView::Trends => {
                 nav.max_detail = page.lines.len().saturating_sub(page.height);
                 nav.detail.min(nav.max_detail)
             }
-            ChartView::Code => window(nav.row, page.height, page.lines.len()),
-            _ => 0,
+            ChartView::Code => window_start(nav.row, page.height, page.lines.len()),
+            ChartView::Breakdown | ChartView::Tasks => 0,
         };
         let y = area
             .y
@@ -905,21 +756,7 @@ impl TuiApp {
             Rect::new(area.x, y, area.width, area.bottom() - y),
         );
         if footer {
-            let hint = match nav.view {
-                ChartView::Trends if nav.max_detail > 0 => {
-                    "L/R inspect  Up/Down scroll  Enter tasks"
-                }
-                ChartView::Trends => "Left/Right inspect   Enter view tasks   Home/End   * partial",
-                ChartView::Tasks if nav.drilled => "Enter output   Esc trends   Up/Down select",
-                ChartView::Tasks => "Enter output   Up/Down select   PgUp/PgDn",
-                ChartView::Breakdown => "Up/Down inspect   End allowances   Home steps",
-                ChartView::Code => "Up/Down scroll   Home/End",
-            };
-            let hint = if nav.max_detail > 0 && nav.view != ChartView::Trends {
-                format!("L/R details   {hint}")
-            } else {
-                hint.into()
-            };
+            let hint = charts_footer_hint(nav.view, nav.drilled, nav.max_detail > 0);
             frame.render_widget(
                 Line::styled(hint, self.palette.muted_style()),
                 Rect::new(area.x, area.bottom() - 1, area.width, 1),
@@ -929,36 +766,17 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn render_charts_picker(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let Some(p) = self.charts.picker.as_mut() else {
+        let Some(model) = self.charts.picker.as_ref().map(build_charts_picker_model) else {
             return;
         };
-        let options = p.filter.options(&p.options);
-        let set = p.filter.selection(&p.draft);
-        let labels = if p.range {
-            [
-                "24h   Hourly",
-                "7d    Daily",
-                "30d   Daily",
-                "90d   Weekly",
-                "All time   Monthly",
-            ]
-            .map(String::from)
-            .to_vec()
-        } else if p.filter == ChartsSetFilterKind::Model {
-            model_labels(options.iter().chain(set).map(String::as_str))
-                .into_iter()
-                .take(options.len())
-                .collect()
-        } else {
-            options.to_vec()
-        };
         let popup = centered_rect(
-            area.width.min(if p.range { 32 } else { 78 }),
-            area.height.min((labels.len().clamp(1, 15) + 5) as u16),
+            area.width.min(if model.range { 32 } else { 78 }),
+            area.height
+                .min((model.entries.len().clamp(1, 15) + 5) as u16),
             area,
         );
         clear_surface(frame, popup, self.palette);
-        let title = if p.range {
+        let title = if model.range {
             "Time range"
         } else if popup.width >= 48 {
             "Filters   Tab group   Space toggle"
@@ -996,24 +814,25 @@ impl TuiApp {
                 x += width + 1;
             }
         };
-        let groups = !p.range && inner.height >= 3;
+        let groups = !model.range && inner.height >= 3;
         if groups {
             controls(
                 inner.y,
-                ChartsSetFilterKind::ALL
-                    .into_iter()
-                    .map(|f| {
+                model
+                    .groups
+                    .iter()
+                    .map(|group| {
                         let name = if mini {
-                            &f.title()[..1]
+                            &group.title[..1]
                         } else if compact {
-                            &f.title()[..3]
+                            &group.title[..3]
                         } else {
-                            f.title()
+                            group.title
                         };
                         (
                             format!("[{name}]"),
-                            ChartPickerAction::Group(f),
-                            f == p.filter,
+                            ChartPickerAction::Group(group.kind),
+                            group.selected,
                         )
                     })
                     .collect(),
@@ -1022,11 +841,11 @@ impl TuiApp {
         let actions = inner.height >= 2;
         if actions {
             let mut buttons = Vec::new();
-            if !p.range {
+            if !model.range {
                 buttons.push((
                     (if mini { "All" } else { "A All" }).into(),
                     ChartPickerAction::All,
-                    set.is_empty(),
+                    model.all_selected,
                 ));
                 buttons.push((
                     (if mini { "Reset" } else { "R Reset" }).into(),
@@ -1059,31 +878,30 @@ impl TuiApp {
             inner.width,
             inner.height - u16::from(groups) - u16::from(actions),
         );
-        p.page = rows.height.into();
-        let start = window(p.selected, p.page, labels.len());
-        if labels.is_empty() {
-            frame.render_widget(Line::styled("No values", self.palette.muted_style()), rows)
+        let page = usize::from(rows.height);
+        if let Some(picker) = self.charts.picker.as_mut() {
+            picker.page = page;
         }
-        for (i, label) in labels.iter().enumerate().skip(start).take(p.page) {
-            let checked = if p.range {
-                p.selected == i
-            } else {
-                set.contains(&options[i])
-            };
-            let active = i == p.selected;
-            let label =
-                truncate_display_width_ascii(label, usize::from(rows.width.saturating_sub(6)));
+        let start = window_start(model.selected, page, model.entries.len());
+        if model.entries.is_empty() {
+            frame.render_widget(Line::styled("No values", self.palette.muted_style()), rows);
+        }
+        for (offset, entry) in model.entries.iter().skip(start).take(page).enumerate() {
+            let label = truncate_display_width_ascii(
+                &entry.label,
+                usize::from(rows.width.saturating_sub(6)),
+            );
             let line = format!(
                 "{} [{}] {}",
-                if active { ">" } else { " " },
-                if checked { "x" } else { " " },
+                if entry.selected { ">" } else { " " },
+                if entry.checked { "x" } else { " " },
                 label
             );
-            let area = Rect::new(rows.x, rows.y + (i - start) as u16, rows.width, 1);
+            let area = Rect::new(rows.x, rows.y + offset as u16, rows.width, 1);
             frame.render_widget(
                 Line::styled(
                     line,
-                    if active {
+                    if entry.selected {
                         self.palette.selection_style()
                     } else {
                         Style::default()
@@ -1093,7 +911,7 @@ impl TuiApp {
             );
             self.layout.popover_hits.push(PopoverHit {
                 area,
-                kind: PopoverHitKind::ChartsPickerEntry(i),
+                kind: PopoverHitKind::ChartsPickerEntry(entry.index),
             });
         }
     }

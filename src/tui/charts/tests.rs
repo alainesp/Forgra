@@ -1,8 +1,56 @@
-use super::*;
-use crate::artifacts::{HarnessInvocationStatus, StepHarnessInvocationSummary, StepStatus};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use camino::{Utf8Path, Utf8PathBuf};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::layout::Rect;
+use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::acp::live_usage::LiveUsage;
+use crate::artifacts::{
+    HarnessInvocationStatus, RequestUsageRecord, StepHarnessInvocationSummary, StepStatus,
+    StepUsageMetrics, TaskKind, TaskMetadata, TaskStatus, task_metadata_path, task_root,
+    write_json,
+};
 use crate::github::{GitHubRepo, GitHubTaskSource};
+use crate::harness_adapters::HarnessOptions;
 use crate::test_support::{commit_all, init_git_repo, temp_utf8_dir};
-use crate::workflows::types::{HarnessRole, StepMode};
+use crate::tui::app::TuiApp;
+use crate::tui::ask_chat::{AskKey, AskSession};
+use crate::tui::config::IconMode;
+use crate::tui::interactive::InteractiveHarness;
+use crate::tui::interactive_sessions::InteractiveSessionRecord;
+use crate::tui::projections::{TaskDashboardSnapshot, load_task_dashboard_snapshot};
+use crate::tui::shell::{MainContentHitKind, PopoverHitKind};
+use crate::tui::state::RecentTask;
+use crate::tui::task_cost::{PricingPeriod, estimate_live_acp_cost, estimate_step_cost_result_at};
+use crate::ui_model::SemanticTone;
+use crate::workflows::types::{HarnessKind, HarnessRole, ImplementationResult, StepMode};
+
+use super::aggregation::{
+    aggregate_charts, build_task_cost_histogram, step_model_filter_value, usage_contribution,
+};
+use super::calendar::Calendar;
+use super::fs;
+use super::interaction::key_event_to_charts_command;
+use super::model::{
+    ChartPickerAction, ChartView, ChartsEmptyKind, ChartsFilterCommand, ChartsFilterKind,
+    ChartsFilterState, ChartsNavDirection, ChartsPageBody, ChartsPresentationInput,
+    ChartsSetFilterKind, ChartsTimeFilter, build_charts_page_model, build_charts_picker_model,
+    charts_footer_hint, task_status_semantic_tone, token_mix,
+};
+use super::{
+    AskContribution, ChartFilterOptions, ChartLocStats, ChartsCostBucket, ChartsCostHistogram,
+    ChartsState, ChartsTaskRow, ChartsTotals, RUN_COST_HISTOGRAM_BUCKETS, SourceLocStatus,
+    aggregate_charts_for_test, chart_loc_load_count, count_source_loc, display_token_total,
+    fallback_implementation_loc_stats, format_chart_cost, format_chart_cost_flags,
+    format_code_churn_rate, format_defect_density, live_chart_usage, parse_unified_diff_loc,
+    reset_chart_loc_load_count, task_loc_stats, uncached_read_tokens,
+};
 
 fn recent_task(
     root: &Utf8Path,
@@ -138,7 +186,7 @@ fn token_mix_values_use_uncached_read_written_and_cached() {
     };
 
     assert_eq!(
-        presentation::token_mix(&ChartsTotals {
+        token_mix(&ChartsTotals {
             usage,
             ..Default::default()
         }),
@@ -2051,4 +2099,1039 @@ fn opencode_ask_background_turns_reconcile_in_charts() {
     assert_eq!(replies[0].contribution.known_cost_usd, Some(2.0));
     assert_eq!(replies[1].contribution.known_cost_usd, Some(0.2));
     assert_eq!(replies[2].contribution.known_cost_usd, Some(0.0));
+}
+
+fn strip_rust_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if let Some((prefix_len, hashes)) = raw_string_start(bytes, i) {
+            let start = i;
+            i += prefix_len;
+            while i < bytes.len() {
+                if bytes[i] == b'"'
+                    && bytes.len().saturating_sub(i + 1) >= hashes
+                    && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                {
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+
+        if bytes[i] == b'"' || (matches!(bytes[i], b'b' | b'c') && bytes.get(i + 1) == Some(&b'"'))
+        {
+            let start = i;
+            if matches!(bytes[i], b'b' | b'c') {
+                i += 1;
+            }
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+
+        if bytes[i] == b'\''
+            && let Some(end) = char_literal_end(source, i)
+        {
+            out.push_str(&source[i..end]);
+            i = end;
+            continue;
+        }
+
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            out.push(' ');
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        let ch = source[i..].chars().next().expect("valid UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn raw_string_start(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
+    if idx > 0 {
+        let prev = bytes[idx - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return None;
+        }
+    }
+    let mut cursor = idx;
+    if matches!(bytes.get(cursor), Some(b'b' | b'c')) {
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b'r') {
+        return None;
+    }
+    cursor += 1;
+    let mut hashes = 0usize;
+    while bytes.get(cursor) == Some(&b'#') {
+        hashes += 1;
+        cursor += 1;
+    }
+    if bytes.get(cursor) == Some(&b'"') {
+        Some((cursor - idx + 1, hashes))
+    } else {
+        None
+    }
+}
+
+fn char_literal_end(source: &str, idx: usize) -> Option<usize> {
+    let rest = &source[idx + 1..];
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if first == '\\' {
+        let (_, escaped) = chars.next()?;
+        if escaped == '\n' {
+            return None;
+        }
+        for (offset, ch) in chars {
+            if ch == '\'' {
+                return Some(idx + 1 + offset + 1);
+            }
+            if ch == '\n' {
+                return None;
+            }
+        }
+        None
+    } else if first != '\'' && first != '\n' {
+        let (next_offset, next_ch) = chars.next()?;
+        (next_ch == '\'').then_some(idx + 1 + next_offset + 1)
+    } else {
+        None
+    }
+}
+
+fn find_forbidden_tokens(source: &str, forbidden: &[String]) -> Vec<(usize, String)> {
+    let stripped = strip_rust_comments(source);
+    let mut violations = Vec::new();
+    for (line_idx, line) in stripped.lines().enumerate() {
+        for token in line.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+            if forbidden.iter().any(|name| name == token) {
+                violations.push((line_idx + 1, line.trim().to_owned()));
+                break;
+            }
+        }
+    }
+    violations
+}
+
+fn find_glob_super_imports(source: &str) -> Vec<(usize, String)> {
+    let needle = ["use ", "super::*;"].concat();
+    let stripped = strip_rust_comments(source);
+    stripped
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(&needle))
+        .map(|(line_idx, line)| (line_idx + 1, line.trim().to_owned()))
+        .collect()
+}
+
+#[test]
+fn charts_core_modules_have_zero_tui_crate_or_app_imports_and_no_glob_super_imports() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let forbidden = [
+        ["rata", "tui"].concat(),
+        ["cross", "term"].concat(),
+        ["tui_", "term"].concat(),
+        ["Tui", "App"].concat(),
+    ];
+
+    let frontend_agnostic_files = [
+        "src/tui/charts.rs",
+        "src/tui/charts/model.rs",
+        "src/tui/charts/aggregation.rs",
+        "src/tui/charts/calendar.rs",
+    ];
+    let mut token_violations = Vec::new();
+    for rel in frontend_agnostic_files {
+        let path = manifest_dir.join(rel);
+        let contents = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+        for (line_no, snippet) in find_forbidden_tokens(&contents, &forbidden) {
+            token_violations.push(format!("{rel}:{line_no}: {snippet}"));
+        }
+    }
+    assert!(
+        token_violations.is_empty(),
+        "forbidden TUI crate/app references found in frontend-agnostic charts modules:\n{}",
+        token_violations.join("\n")
+    );
+
+    let all_charts_files = [
+        "src/tui/charts.rs",
+        "src/tui/charts/model.rs",
+        "src/tui/charts/aggregation.rs",
+        "src/tui/charts/calendar.rs",
+        "src/tui/charts/interaction.rs",
+        "src/tui/charts/presentation.rs",
+        "src/tui/charts/tests.rs",
+    ];
+    let mut glob_violations = Vec::new();
+    for rel in all_charts_files {
+        let path = manifest_dir.join(rel);
+        let contents = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+        for (line_no, snippet) in find_glob_super_imports(&contents) {
+            glob_violations.push(format!("{rel}:{line_no}: {snippet}"));
+        }
+    }
+    assert!(
+        glob_violations.is_empty(),
+        "glob super imports found in charts subsystem:\n{}",
+        glob_violations.join("\n")
+    );
+
+    // Confirm scanner ignores comments while flagging real code references.
+    let clean_sample = format!(
+        "// {} {} {} {}\n/* nested /* {} */ */\nconst OK: &str = \"clean\";\n",
+        forbidden[0], forbidden[1], forbidden[2], forbidden[3], forbidden[0]
+    );
+    assert!(find_forbidden_tokens(&clean_sample, &forbidden).is_empty());
+    let bad_sample = format!("impl {} {{}}\n", forbidden[3]);
+    assert_eq!(find_forbidden_tokens(&bad_sample, &forbidden).len(), 1);
+}
+
+#[test]
+fn charts_filter_serde_schema_is_preserved_verbatim() {
+    let cases = [
+        (ChartsTimeFilter::Last24h, "\"last24h\""),
+        (ChartsTimeFilter::Last7d, "\"last7d\""),
+        (ChartsTimeFilter::Last30d, "\"last30d\""),
+        (ChartsTimeFilter::Last90d, "\"last90d\""),
+        (ChartsTimeFilter::All, "\"all\""),
+    ];
+    for (variant, expected_json) in cases {
+        assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+        let parsed: ChartsTimeFilter = serde_json::from_str(expected_json).unwrap();
+        assert_eq!(parsed, variant);
+    }
+
+    let defaulted: ChartsFilterState = serde_json::from_str("{}").unwrap();
+    assert_eq!(defaulted, ChartsFilterState::default());
+    assert_eq!(defaulted.time, ChartsTimeFilter::Last7d);
+    assert!(defaulted.workflows.is_empty());
+    assert!(defaulted.statuses.is_empty());
+    assert!(defaulted.harnesses.is_empty());
+    assert!(defaulted.models.is_empty());
+
+    let populated = ChartsFilterState {
+        time: ChartsTimeFilter::Last30d,
+        workflows: BTreeSet::from(["plan_implement_review".to_owned()]),
+        statuses: BTreeSet::from(["completed".to_owned(), "failed".to_owned()]),
+        harnesses: BTreeSet::from(["codex".to_owned()]),
+        models: BTreeSet::from(["gpt-5.5".to_owned()]),
+    };
+    let encoded = serde_json::to_string(&populated).unwrap();
+    let decoded: ChartsFilterState = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, populated);
+
+    let unknown = serde_json::from_str::<ChartsFilterState>(r#"{"time":"last7d","unexpected":1}"#);
+    assert!(
+        unknown.is_err(),
+        "ChartsFilterState must reject unknown fields"
+    );
+}
+
+fn render_charts_text(app: &mut TuiApp, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    app.layout.main_content_hits.clear();
+    app.layout.popover_hits.clear();
+    terminal
+        .draw(|frame| {
+            let area = Rect::new(0, 0, width, height);
+            app.render_charts(frame, area, 1, 1, true);
+            if app.charts.picker.is_some() {
+                app.render_charts_picker(frame, area);
+            }
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn sample_charts_tasks(root: &Utf8Path, now: OffsetDateTime) -> Vec<RecentTask> {
+    let mut first_plan = step(
+        "plan",
+        HarnessKind::Codex,
+        "gpt-5.5",
+        StepUsageMetrics {
+            tokens_read: 200_000,
+            tokens_cached: 50_000,
+            tokens_written: 10_000,
+            ..Default::default()
+        },
+        1_500,
+    );
+    first_plan.completed_at = Some(now);
+    let mut first_rework = step(
+        "rework-1",
+        HarnessKind::Codex,
+        "gpt-5.5",
+        StepUsageMetrics {
+            tokens_read: 100_000,
+            tokens_written: 5_000,
+            ..Default::default()
+        },
+        2_000,
+    );
+    first_rework.completed_at = Some(now);
+    first_rework.retry_state.rework = Some(crate::artifacts::ReworkOrigin {
+        trigger: crate::artifacts::ReworkTrigger::Review,
+        execution: 1,
+    });
+    let mut first = recent_task(
+        root,
+        "plan_implement_review",
+        TaskStatus::Completed,
+        now,
+        vec![first_plan, first_rework],
+    );
+    first.metadata.title = "Fix charts boundary".to_owned();
+    first.metadata.input = Some(crate::workflows::types::WorkflowInput {
+        user_prompt: "Fix charts boundary".to_owned(),
+        target: root.to_path_buf(),
+        input: None,
+        image_attachments: Vec::new(),
+    });
+    first.metadata.labels = vec!["bug".to_owned()];
+    write_chart_patch(&first, &added_lines_patch(20));
+
+    let mut second_step = step(
+        "review",
+        HarnessKind::Antigravity,
+        "future-unpriced-model",
+        StepUsageMetrics {
+            tokens_read: 40_000,
+            tokens_written: 2_000,
+            ..Default::default()
+        },
+        3_500,
+    );
+    second_step.completed_at = Some(now - time::Duration::days(2));
+    let second = recent_task(
+        root,
+        "ask",
+        TaskStatus::Failed,
+        now - time::Duration::days(2),
+        vec![second_step],
+    );
+
+    vec![first, second]
+}
+
+#[test]
+fn charts_page_model_covers_loading_error_empty_and_all_four_views() {
+    let (_temp, root) = temp_utf8_dir();
+    let now = time::macros::datetime!(2026-12-20 12:00 UTC);
+    let no_title = |_: Uuid| None;
+    let base_input = ChartsPresentationInput {
+        ascii: false,
+        task_title: &no_title,
+        codex_allowances: None,
+    };
+
+    // Loading state before first aggregation.
+    let mut state = ChartsState::default();
+    let loading = build_charts_page_model(&state, &base_input);
+    assert!(loading.loading);
+    assert_eq!(loading.body, ChartsPageBody::Loading);
+    assert!(loading.kpi_cards.is_empty());
+    assert!(loading.empty_state.is_none());
+    assert!(loading.error.is_none());
+
+    // Refresh error without aggregation produces Error tone banner and Empty body.
+    state.set_error(Some("disk read failed".to_owned()));
+    let errored = build_charts_page_model(&state, &base_input);
+    assert!(!errored.loading);
+    assert_eq!(errored.body, ChartsPageBody::Empty);
+    let banner = errored.error.as_ref().unwrap();
+    assert_eq!(banner.raw_error, "disk read failed");
+    assert_eq!(
+        banner.display_text,
+        "Refresh failed. R retry   disk read failed"
+    );
+    assert_eq!(banner.tone, SemanticTone::Error);
+
+    // Empty workflow history: Trends/Tasks emit Empty body, Breakdown/Code still emit bodies.
+    state.set_error(None);
+    state.refresh_task_data(&[], now);
+    let empty_history = build_charts_page_model(&state, &base_input);
+    assert!(!empty_history.loading);
+    assert!(!empty_history.has_tasks);
+    assert_eq!(empty_history.body, ChartsPageBody::Empty);
+    let empty = empty_history.empty_state.as_ref().unwrap();
+    assert_eq!(empty.kind, ChartsEmptyKind::NoWorkflowHistory);
+    assert_eq!(empty.tone, SemanticTone::Muted);
+
+    state.apply_command(ChartsFilterCommand::SwitchView(ChartView::Breakdown));
+    let empty_breakdown = build_charts_page_model(&state, &base_input);
+    assert!(empty_breakdown.empty_state.is_some());
+    assert!(matches!(empty_breakdown.body, ChartsPageBody::Breakdown(_)));
+
+    state.apply_command(ChartsFilterCommand::SwitchView(ChartView::Code));
+    let empty_code = build_charts_page_model(&state, &base_input);
+    assert!(empty_code.empty_state.is_some());
+    assert!(matches!(empty_code.body, ChartsPageBody::Code(_)));
+
+    // Populated history with non-matching filter gives NoMatchingActivity.
+    let tasks = sample_charts_tasks(&root, now);
+    let first_id = tasks[0].metadata.id;
+    let second_id = tasks[1].metadata.id;
+    state.apply_command(ChartsFilterCommand::SwitchView(ChartView::Trends));
+    state.refresh_task_data(&tasks, now);
+    state.apply_command(ChartsFilterCommand::ToggleWorkflow("missing-wf".to_owned()));
+    state.refresh_filters(&tasks, now);
+    let no_match = build_charts_page_model(&state, &base_input);
+    assert_eq!(
+        no_match.empty_state.as_ref().unwrap().kind,
+        ChartsEmptyKind::NoMatchingActivity
+    );
+    assert_eq!(no_match.active_filters.len(), 1);
+    assert_eq!(no_match.active_filters[0].label, "Workflow missing-wf");
+    assert_eq!(no_match.body, ChartsPageBody::Empty);
+
+    // Clear filters and inspect Trends model.
+    state.apply_command(ChartsFilterCommand::ClearFilters);
+    state.refresh_filters(&tasks, now);
+    let trends_page = build_charts_page_model(&state, &base_input);
+    assert!(trends_page.has_tasks);
+    assert!(trends_page.empty_state.is_none());
+    assert_eq!(trends_page.kpi_cards.len(), 4);
+    assert_eq!(trends_page.kpi_cards[0].label, "Cost");
+    assert_eq!(trends_page.kpi_cards[0].label_tone, SemanticTone::Muted);
+    assert_eq!(trends_page.kpi_cards[0].value_tone, SemanticTone::Accent);
+    assert!(trends_page.kpi_cards[0].emphasized);
+    assert_eq!(trends_page.kpi_cards[2].value, "2");
+    let ChartsPageBody::Trends(trends) = &trends_page.body else {
+        panic!("expected Trends body");
+    };
+    assert_eq!(trends.points.len(), 7);
+    assert_eq!(trends.selected_index, 6);
+    assert!(trends.points[6].newest);
+    assert!(trends.points[6].selected);
+    assert!(trends.points[6].partial);
+    assert_eq!(trends.points[6].task_count, 1);
+    assert_cost_close(trends.points[6].cost_ratio, 1.0);
+    assert_cost_close(trends.points[6].token_ratio, 1.0);
+    assert_eq!(trends.points[6].cost_tone, SemanticTone::Accent);
+    assert_eq!(trends.points[6].token_tone, SemanticTone::Accent);
+    assert_eq!(trends.points[0].cost_tone, SemanticTone::Muted);
+    assert!(trends.points[4].cost_unknown);
+    assert!(trends.selected_readout.contains("1 task"));
+    assert_eq!(trends.selected_readout_tone, SemanticTone::Accent);
+
+    // Breakdown view with Codex allowances and Copilot charges.
+    state.apply_command(ChartsFilterCommand::SwitchView(ChartView::Breakdown));
+    let mut copilot_step = step(
+        "review",
+        HarnessKind::Copilot,
+        "gpt-5.5",
+        StepUsageMetrics {
+            tokens_read: 1_000,
+            ..Default::default()
+        },
+        500,
+    );
+    copilot_step.completed_at = Some(now);
+    copilot_step.request_usage = vec![RequestUsageRecord {
+        provider: Some("copilot".into()),
+        thread_id: Some("t".into()),
+        turn_id: Some("1".into()),
+        model: Some("gpt-5.5".into()),
+        input_tokens: 1_000,
+        copilot_premium_requests: Some(3.into()),
+        ..Default::default()
+    }];
+    let copilot_task = recent_task(
+        &root,
+        "wf-copilot",
+        TaskStatus::Completed,
+        now,
+        vec![copilot_step],
+    );
+    let mut copilot_tasks = tasks.clone();
+    copilot_tasks.push(copilot_task);
+    let mut state_with_copilot = ChartsState::default();
+    state_with_copilot.refresh_task_data(&copilot_tasks, now);
+    state_with_copilot.apply_command(ChartsFilterCommand::SwitchView(ChartView::Breakdown));
+    let breakdown_input = ChartsPresentationInput {
+        ascii: false,
+        task_title: &no_title,
+        codex_allowances: Some([Some(25.0), None]),
+    };
+    let breakdown_page = build_charts_page_model(&state_with_copilot, &breakdown_input);
+    let ChartsPageBody::Breakdown(breakdown) = &breakdown_page.body else {
+        panic!("expected Breakdown body");
+    };
+    assert_eq!(breakdown.step_rows.len(), 3);
+    assert!(
+        breakdown
+            .step_rows
+            .iter()
+            .any(|row| row.step_id == "rework" && row.display_name == "Rework")
+    );
+    assert!(
+        breakdown
+            .copilot_charges
+            .as_deref()
+            .is_some_and(|text| text.contains("3 premium requests")),
+        "expected Copilot charges in breakdown, got {:?}",
+        breakdown.copilot_charges
+    );
+
+    let base_breakdown_page = build_charts_page_model(&state, &breakdown_input);
+    let ChartsPageBody::Breakdown(base_breakdown) = &base_breakdown_page.body else {
+        panic!("expected Breakdown body");
+    };
+    assert_eq!(base_breakdown.histogram.no_known_cost_count, 1);
+    assert_eq!(base_breakdown.histogram.title_tone, SemanticTone::Accent);
+    assert_eq!(base_breakdown.token_mix.uncached_input, 290_000);
+    assert_eq!(base_breakdown.token_mix.cached_input, 50_000);
+    assert_eq!(base_breakdown.token_mix.output, 17_000);
+    assert_eq!(base_breakdown.token_mix.unpriced_tokens, 42_000);
+    assert_eq!(base_breakdown.token_mix.unpriced_tone, SemanticTone::Muted);
+    let allowances = base_breakdown.codex_allowances.as_ref().unwrap();
+    assert_eq!(allowances.five_hour_text, "~$25.00");
+    assert_eq!(allowances.weekly_text, "collecting data");
+    assert_eq!(
+        allowances.summary_line,
+        "Limits  Codex 5h ~$25.00 wk collecting data"
+    );
+
+    // Tasks view with custom title lookup + short_task_id fallback.
+    state.apply_command(ChartsFilterCommand::SwitchView(ChartView::Tasks));
+    let custom_title = |id: Uuid| (id == first_id).then(|| "Custom Task Name".to_owned());
+    let tasks_input = ChartsPresentationInput {
+        ascii: false,
+        task_title: &custom_title,
+        codex_allowances: None,
+    };
+    let tasks_page = build_charts_page_model(&state, &tasks_input);
+    let ChartsPageBody::Tasks(tasks_model) = &tasks_page.body else {
+        panic!("expected Tasks body");
+    };
+    assert_eq!(tasks_model.rows.len(), 2);
+    assert_eq!(tasks_model.rows[0].task_id, first_id);
+    assert_eq!(tasks_model.rows[0].title, "Custom Task Name");
+    assert_eq!(tasks_model.rows[0].status_tone, SemanticTone::Success);
+    assert_eq!(tasks_model.rows[1].task_id, second_id);
+    assert_eq!(tasks_model.rows[1].title, tasks_model.rows[1].short_id);
+    assert_eq!(tasks_model.rows[1].status_tone, SemanticTone::Error);
+    assert!(tasks_model.empty_period_message.is_none());
+
+    // Drilled empty period emits drilled_period_label, period KPIs, and empty_period_message.
+    state.apply_command(ChartsFilterCommand::SwitchView(ChartView::Trends));
+    state.apply_command(ChartsFilterCommand::SelectRow(0));
+    state.apply_command(ChartsFilterCommand::ActivateSelected);
+    let drilled_empty = build_charts_page_model(&state, &tasks_input);
+    assert!(drilled_empty.drilled);
+    assert!(drilled_empty.drilled_period_label.is_some());
+    assert_eq!(drilled_empty.kpi_cards[2].value, "0");
+    let ChartsPageBody::Tasks(drilled_tasks) = &drilled_empty.body else {
+        panic!("expected drilled Tasks body");
+    };
+    assert!(drilled_tasks.rows.is_empty());
+    assert_eq!(
+        drilled_tasks.empty_period_message,
+        Some("No tasks in this period. Esc returns to Trends.")
+    );
+
+    // Code view sections and denominator metrics.
+    state.apply_command(ChartsFilterCommand::SwitchView(ChartView::Code));
+    state.source_loc = Some(SourceLocStatus::Available(1_000));
+    let code_page = build_charts_page_model(&state, &base_input);
+    let ChartsPageBody::Code(code) = &code_page.body else {
+        panic!("expected Code body");
+    };
+    assert_eq!(code.loc.total(), 20);
+    assert_eq!(code.missing_loc_tasks, 1);
+    assert!(!code.loc_unavailable);
+    assert_eq!(code.source_loc, Some(1_000));
+    assert_eq!(code.defect_count, 1);
+    assert_eq!(code.sections.len(), 3);
+    assert_eq!(code.sections[0].title, "Whole-task changes");
+    assert_eq!(code.sections[0].rows[0].value, "20+");
+    assert_eq!(code.sections[0].rows[4].tone, SemanticTone::Muted);
+    assert_eq!(code.sections[1].title, "Filtered costs");
+    assert_eq!(code.sections[2].title, "Project-wide denominator");
+    assert_eq!(code.sections[2].rows[0].value, "1.0K");
+    assert_eq!(code.sections[2].rows[1].value, "1.00 / 1K LOC  defects 1");
+    assert_eq!(code.sections[2].rows[2].value, "2.00%");
+}
+
+#[test]
+fn task_status_semantic_tone_maps_all_task_statuses() {
+    let cases = [
+        (TaskStatus::Backlog, SemanticTone::Warning),
+        (TaskStatus::Queued, SemanticTone::Success),
+        (TaskStatus::Running, SemanticTone::Accent),
+        (TaskStatus::WaitingForDependencies, SemanticTone::Warning),
+        (TaskStatus::WaitingForUser, SemanticTone::Warning),
+        (TaskStatus::Blocked, SemanticTone::Error),
+        (TaskStatus::Stopped, SemanticTone::Error),
+        (TaskStatus::Failed, SemanticTone::Error),
+        (TaskStatus::CompletedPendingDelivery, SemanticTone::Warning),
+        (TaskStatus::Completed, SemanticTone::Success),
+    ];
+    for (status, expected) in cases {
+        assert_eq!(task_status_semantic_tone(status), expected, "{status:?}");
+    }
+}
+
+#[test]
+fn charts_picker_model_builds_time_range_and_disambiguated_model_entries() {
+    let mut state = ChartsState::default();
+    state.set_filter_options(ChartFilterOptions {
+        workflows: vec!["ask".to_owned(), "plan_implement_review".to_owned()],
+        statuses: vec!["completed".to_owned()],
+        harnesses: vec!["codex".to_owned()],
+        models: vec!["openai/gpt-5.5".to_owned(), "opencode/gpt-5.5".to_owned()],
+    });
+
+    // Range picker.
+    state.apply_command(ChartsFilterCommand::OpenPicker(ChartsFilterKind::Time));
+    let range_model = build_charts_picker_model(state.picker.as_ref().unwrap());
+    assert!(range_model.range);
+    assert!(range_model.groups.is_empty());
+    assert!(!range_model.all_selected);
+    assert_eq!(range_model.entries.len(), 5);
+    assert_eq!(range_model.selected, 1);
+    assert!(range_model.entries[1].checked && range_model.entries[1].selected);
+    assert_eq!(range_model.entries[1].label, "7d    Daily");
+
+    // Set-filter picker on Model group with collision disambiguation.
+    state.apply_command(ChartsFilterCommand::OpenPicker(ChartsFilterKind::Model));
+    state.apply_command(ChartsFilterCommand::TogglePickerRow(0));
+    let set_model = build_charts_picker_model(state.picker.as_ref().unwrap());
+    assert!(!set_model.range);
+    assert_eq!(set_model.active_group, ChartsSetFilterKind::Model);
+    assert!(!set_model.all_selected);
+    assert_eq!(set_model.groups.len(), 4);
+    assert!(set_model.groups[3].selected);
+    assert_eq!(set_model.entries.len(), 2);
+    assert!(set_model.entries[0].checked);
+    assert!(!set_model.entries[1].checked);
+    assert_ne!(
+        set_model.entries[0].label, set_model.entries[1].label,
+        "colliding model labels must be disambiguated"
+    );
+}
+
+#[test]
+fn charts_commands_and_key_event_adapter_cover_filters_navigation_and_picker() {
+    let (_temp, root) = temp_utf8_dir();
+    let now = time::macros::datetime!(2026-12-20 12:00 UTC);
+    let tasks = sample_charts_tasks(&root, now);
+    let first_id = tasks[0].metadata.id;
+
+    let mut state = ChartsState::default();
+    state.refresh_task_data(&tasks, now);
+
+    // Direct filter mutations: unchanged time is no-op; changed time clears drill/period and picker.
+    state.apply_command(ChartsFilterCommand::ActivateSelected);
+    assert!(state.nav.drilled);
+    assert!(state.nav.period.is_some());
+    state.apply_command(ChartsFilterCommand::OpenPicker(ChartsFilterKind::Workflow));
+    assert!(state.picker.is_some());
+
+    let noop_time =
+        state.apply_command(ChartsFilterCommand::SetTimeRange(ChartsTimeFilter::Last7d));
+    assert!(!noop_time.filters_changed);
+    assert!(state.nav.drilled);
+    assert!(state.picker.is_none());
+
+    let changed_time =
+        state.apply_command(ChartsFilterCommand::SetTimeRange(ChartsTimeFilter::Last30d));
+    assert!(changed_time.filters_changed);
+    assert!(!state.nav.drilled);
+    assert!(state.nav.period.is_none());
+    assert_eq!(state.filters.time, ChartsTimeFilter::Last30d);
+
+    // Toggle each set filter group, clear group, clear all while preserving time.
+    assert!(
+        state
+            .apply_command(ChartsFilterCommand::ToggleWorkflow("ask".to_owned()))
+            .filters_changed
+    );
+    assert!(
+        state
+            .apply_command(ChartsFilterCommand::ToggleStatus("failed".to_owned()))
+            .filters_changed
+    );
+    assert!(
+        state
+            .apply_command(ChartsFilterCommand::ToggleHarness("codex".to_owned()))
+            .filters_changed
+    );
+    assert!(
+        state
+            .apply_command(ChartsFilterCommand::ToggleModel("gpt-5.5".to_owned()))
+            .filters_changed
+    );
+    assert!(
+        state
+            .apply_command(ChartsFilterCommand::ClearFilterGroup(
+                ChartsSetFilterKind::Workflow
+            ))
+            .filters_changed
+    );
+    assert!(
+        !state
+            .apply_command(ChartsFilterCommand::ClearFilterGroup(
+                ChartsSetFilterKind::Workflow
+            ))
+            .filters_changed
+    );
+    assert!(
+        state
+            .apply_command(ChartsFilterCommand::ClearFilters)
+            .filters_changed
+    );
+    assert_eq!(state.filters.time, ChartsTimeFilter::Last30d);
+    assert!(
+        !state
+            .apply_command(ChartsFilterCommand::ClearFilters)
+            .filters_changed
+    );
+
+    // View cycling, selection, detail scrolling, drill & exit drill, activate task, refresh.
+    state.apply_command(ChartsFilterCommand::SetTimeRange(ChartsTimeFilter::Last7d));
+    state.refresh_filters(&tasks, now);
+    state.apply_command(ChartsFilterCommand::SwitchView(ChartView::Trends));
+    state.apply_command(ChartsFilterCommand::CycleView { forward: true });
+    assert_eq!(state.nav.view, ChartView::Breakdown);
+    state.apply_command(ChartsFilterCommand::CycleView { forward: false });
+    assert_eq!(state.nav.view, ChartView::Trends);
+
+    // Vertical detail scrolling in Trends when max_detail > 0.
+    state.nav.max_detail = 3;
+    state.apply_command(ChartsFilterCommand::Navigate(ChartsNavDirection::Down));
+    assert_eq!(state.nav.detail, 1);
+    state.apply_command(ChartsFilterCommand::Navigate(ChartsNavDirection::Up));
+    assert_eq!(state.nav.detail, 0);
+
+    // Scroll on Trends moves period left/right.
+    state.apply_command(ChartsFilterCommand::Scroll(-1));
+    assert_eq!(state.nav.row, 5);
+    state.apply_command(ChartsFilterCommand::Scroll(1));
+    assert_eq!(state.nav.row, 6);
+
+    // Drill into period, activate task to emit open_task, then exit drill.
+    state.apply_command(ChartsFilterCommand::ActivateSelected);
+    assert_eq!(state.nav.view, ChartView::Tasks);
+    assert!(state.nav.drilled);
+    let open = state.apply_command(ChartsFilterCommand::ActivateSelected);
+    assert_eq!(open.open_task, Some(first_id));
+
+    // Horizontal detail scrolling in Tasks when max_detail > 0.
+    state.nav.max_detail = 2;
+    state.apply_command(ChartsFilterCommand::Navigate(ChartsNavDirection::Right));
+    assert_eq!(state.nav.detail, 1);
+    state.apply_command(ChartsFilterCommand::Navigate(ChartsNavDirection::Left));
+    assert_eq!(state.nav.detail, 0);
+
+    state.apply_command(ChartsFilterCommand::ExitDrill);
+    assert_eq!(state.nav.view, ChartView::Trends);
+    assert!(!state.nav.drilled);
+    assert!(
+        state
+            .apply_command(ChartsFilterCommand::RequestRefresh)
+            .request_refresh
+    );
+
+    // Modal picker flow: cycle groups, toggle, reset, cancel, apply.
+    state.apply_command(ChartsFilterCommand::OpenPicker(ChartsFilterKind::Workflow));
+    state.apply_command(ChartsFilterCommand::PickerCycleGroup { forward: true });
+    assert_eq!(
+        state.picker.as_ref().unwrap().filter,
+        ChartsSetFilterKind::Status
+    );
+    state.apply_command(ChartsFilterCommand::PickerCycleGroup { forward: false });
+    assert_eq!(
+        state.picker.as_ref().unwrap().filter,
+        ChartsSetFilterKind::Workflow
+    );
+    state.apply_command(ChartsFilterCommand::TogglePickerRow(0));
+    state.apply_command(ChartsFilterCommand::PickerAction(ChartPickerAction::All));
+    assert!(state.picker.as_ref().unwrap().draft.workflows.is_empty());
+    state.apply_command(ChartsFilterCommand::TogglePickerRow(0));
+    state.apply_command(ChartsFilterCommand::PickerAction(ChartPickerAction::Reset));
+    assert!(state.picker.as_ref().unwrap().draft.workflows.is_empty());
+    state.apply_command(ChartsFilterCommand::TogglePickerRow(0));
+    state.apply_command(ChartsFilterCommand::PickerAction(ChartPickerAction::Cancel));
+    assert!(state.picker.is_none());
+    assert!(state.filters.workflows.is_empty());
+
+    // Time range picker immediate apply on row toggle.
+    state.apply_command(ChartsFilterCommand::OpenPicker(ChartsFilterKind::Time));
+    state.apply_command(ChartsFilterCommand::PickerNavigate(ChartsNavDirection::End));
+    assert_eq!(state.picker.as_ref().unwrap().selected, 4);
+    let applied = state.apply_command(ChartsFilterCommand::TogglePickerRow(0));
+    assert!(applied.filters_changed);
+    assert!(state.picker.is_none());
+    assert_eq!(state.filters.time, ChartsTimeFilter::Last24h);
+
+    // KeyEvent -> ChartsFilterCommand adapter checks.
+    let release = KeyEvent {
+        code: KeyCode::Tab,
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Release,
+        state: crossterm::event::KeyEventState::NONE,
+    };
+    assert_eq!(key_event_to_charts_command(&state, release), None);
+
+    assert_eq!(
+        key_event_to_charts_command(&state, KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)),
+        Some(ChartsFilterCommand::CycleView { forward: false })
+    );
+    assert_eq!(
+        key_event_to_charts_command(&state, KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE)),
+        Some(ChartsFilterCommand::CycleView { forward: false })
+    );
+    assert_eq!(
+        key_event_to_charts_command(
+            &state,
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE)
+        ),
+        Some(ChartsFilterCommand::SwitchView(ChartView::Tasks))
+    );
+    assert_eq!(
+        key_event_to_charts_command(
+            &state,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)
+        ),
+        Some(ChartsFilterCommand::RequestRefresh)
+    );
+    assert_eq!(
+        key_event_to_charts_command(&state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        None
+    );
+    state.nav.drilled = true;
+    assert_eq!(
+        key_event_to_charts_command(&state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        Some(ChartsFilterCommand::ExitDrill)
+    );
+
+    // Picker-open key mappings.
+    state.apply_command(ChartsFilterCommand::OpenPicker(ChartsFilterKind::Workflow));
+    assert_eq!(
+        key_event_to_charts_command(
+            &state,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)
+        ),
+        Some(ChartsFilterCommand::TogglePickerRow(0))
+    );
+    assert_eq!(
+        key_event_to_charts_command(
+            &state,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)
+        ),
+        Some(ChartsFilterCommand::PickerAction(ChartPickerAction::All))
+    );
+    assert_eq!(
+        key_event_to_charts_command(
+            &state,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)
+        ),
+        Some(ChartsFilterCommand::PickerAction(ChartPickerAction::Reset))
+    );
+    assert_eq!(
+        key_event_to_charts_command(&state, KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)),
+        Some(ChartsFilterCommand::PickerCycleGroup { forward: false })
+    );
+    state.apply_command(ChartsFilterCommand::OpenPicker(ChartsFilterKind::Time));
+    assert_eq!(
+        key_event_to_charts_command(
+            &state,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)
+        ),
+        None
+    );
+}
+
+#[test]
+fn charts_tui_render_parity_and_guarded_fs_zero_io() {
+    let (_temp, root) = temp_utf8_dir();
+    let now = time::macros::datetime!(2026-12-20 12:00 UTC);
+    let tasks = sample_charts_tasks(&root, now);
+
+    let mut app = TuiApp::new_with_defaults(root.clone(), None).unwrap();
+    app.recent_tasks = tasks.clone();
+    app.charts.refresh_task_data(&tasks, now);
+    app.charts.source_loc = Some(SourceLocStatus::Available(2_000));
+    app.limit_relevance.codex = true;
+
+    let _io_guard = crate::tui::guarded_fs::forbid_io();
+
+    // 1. Trends view (Unicode & ASCII) + hitboxes + footer hint.
+    let trends_text = render_charts_text(&mut app, 100, 24);
+    assert!(trends_text.contains("[1 Trends]"));
+    assert!(trends_text.contains("[T 7d]"));
+    assert!(trends_text.contains("Cost"));
+    assert!(trends_text.contains("Tokens"));
+    assert!(trends_text.contains("Left/Right inspect"));
+    assert!(app.charts.nav.page >= 1);
+    assert!(app.layout.main_content_hits.iter().any(|hit| matches!(
+        hit.kind,
+        MainContentHitKind::ChartView(ChartView::Breakdown)
+    )));
+    assert!(
+        app.layout
+            .main_content_hits
+            .iter()
+            .any(|hit| matches!(hit.kind, MainContentHitKind::ChartRow(_)))
+    );
+
+    app.icon_mode = IconMode::Ascii;
+    let trends_ascii = render_charts_text(&mut app, 100, 24);
+    assert!(trends_ascii.contains('|'));
+    assert!(trends_ascii.contains('#'));
+    app.icon_mode = IconMode::Unicode;
+
+    // 2. Breakdown view with histogram, token mix, and Codex allowances.
+    app.switch_chart_view(ChartView::Breakdown);
+    let breakdown_text = render_charts_text(&mut app, 100, 30);
+    assert!(breakdown_text.contains("[2 Breakdown]"));
+    assert!(breakdown_text.contains("Task Cost Histogram   No known cost: 1"));
+    assert!(breakdown_text.contains("All matching steps"));
+    assert!(breakdown_text.contains("Unpriced tokens 42000"));
+    assert!(breakdown_text.contains("Account-wide allowance estimates (unfiltered)"));
+    assert!(breakdown_text.contains("Limits  Codex 5h collecting data wk collecting data"));
+    assert!(app.charts.nav.rows >= 3);
+
+    // 3. Tasks view (range & drilled into empty period).
+    app.switch_chart_view(ChartView::Tasks);
+    let tasks_text = render_charts_text(&mut app, 100, 24);
+    assert!(tasks_text.contains("[3 Tasks]"));
+    assert!(tasks_text.contains("Fix charts boundary"));
+    assert!(tasks_text.contains("Whole-task LOC"));
+    assert!(tasks_text.contains("Enter output   Up/Down select   PgUp/PgDn"));
+
+    app.switch_chart_view(ChartView::Trends);
+    app.select_chart_row(0);
+    app.handle_charts_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let drilled_empty_text = render_charts_text(&mut app, 100, 24);
+    assert!(drilled_empty_text.contains("No tasks in this period. Esc returns to Trends."));
+    assert!(drilled_empty_text.contains("Enter output   Esc trends   Up/Down select"));
+    app.handle_charts_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    // 4. Code view.
+    app.switch_chart_view(ChartView::Code);
+    let code_text = render_charts_text(&mut app, 90, 24);
+    assert!(code_text.contains("[4 Code]"));
+    assert!(code_text.contains("Whole-task changes"));
+    assert!(code_text.contains("Filtered costs"));
+    assert!(code_text.contains("Project-wide denominator"));
+    assert!(code_text.contains("2.0K"));
+    assert!(code_text.contains("Up/Down scroll   Home/End"));
+
+    // 5. Narrow/short viewport overflow and footer hints.
+    app.switch_chart_view(ChartView::Trends);
+    app.charts
+        .filters
+        .workflows
+        .insert("plan_implement_review".to_owned());
+    app.charts.filters.statuses.insert("completed".to_owned());
+    let narrow_text = render_charts_text(&mut app, 32, 8);
+    assert!(narrow_text.contains("[F 2 active]"));
+    assert!(app.charts.nav.max_detail > 0);
+    assert_eq!(
+        charts_footer_hint(ChartView::Trends, false, true),
+        "L/R inspect  Up/Down scroll  Enter tasks"
+    );
+    assert_eq!(
+        charts_footer_hint(ChartView::Tasks, false, true),
+        "L/R details   Enter output   Up/Down select   PgUp/PgDn"
+    );
+    app.charts.filters.workflows.clear();
+    app.charts.filters.statuses.clear();
+
+    // 6. Time range picker and set-filter picker popovers + hitboxes + page update.
+    app.activate_charts_filter(ChartsFilterKind::Time);
+    let time_picker_text = render_charts_text(&mut app, 80, 24);
+    assert!(time_picker_text.contains("Time range"));
+    assert!(time_picker_text.contains("7d    Daily"));
+    assert!(app.charts.picker.as_ref().unwrap().page >= 5);
+    assert!(
+        app.layout
+            .popover_hits
+            .iter()
+            .any(|hit| matches!(hit.kind, PopoverHitKind::ChartsPickerEntry(1)))
+    );
+    assert!(app.layout.popover_hits.iter().any(|hit| matches!(
+        hit.kind,
+        PopoverHitKind::ChartPickerAction(ChartPickerAction::Apply)
+    )));
+
+    app.activate_charts_filter(ChartsFilterKind::Workflow);
+    let filter_picker_text = render_charts_text(&mut app, 80, 24);
+    assert!(filter_picker_text.contains("Filters   Tab group   Space toggle"));
+    assert!(filter_picker_text.contains("[Workflow]"));
+    assert!(filter_picker_text.contains("plan_implement_review"));
+    assert!(app.layout.popover_hits.iter().any(|hit| matches!(
+        hit.kind,
+        PopoverHitKind::ChartPickerAction(ChartPickerAction::Group(ChartsSetFilterKind::Model))
+    )));
+    app.chart_picker_action(ChartPickerAction::Cancel);
+
+    // 7. Error banner & empty state rendering.
+    app.charts.set_error(Some("worker panicked".to_owned()));
+    let error_text = render_charts_text(&mut app, 80, 20);
+    assert!(error_text.contains("Refresh failed. R retry   worker panicked"));
+    app.charts.set_error(None);
+    app.charts.aggregate_cache = None;
+    let loading_text = render_charts_text(&mut app, 80, 20);
+    assert!(loading_text.contains("Loading charts..."));
 }

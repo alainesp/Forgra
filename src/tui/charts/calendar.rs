@@ -1,5 +1,14 @@
-use super::*;
-use time::{Date, Duration, UtcOffset};
+use std::collections::BTreeMap;
+
+use time::{Date, Duration, OffsetDateTime, UtcOffset, Weekday};
+use uuid::Uuid;
+
+use crate::artifacts::TaskKind;
+use crate::tui::state::RecentTask;
+
+use super::aggregation::step_time;
+use super::model::ChartsTimeFilter;
+use super::{AskContribution, ChartsTaskRow, ChartsTotals};
 
 // All system timezone lookups happen on the Charts worker. The UI can switch
 // ranges or incorporate new replies using only these cached boundaries.
@@ -101,7 +110,7 @@ impl Calendar {
                 .days
                 .iter()
                 .enumerate()
-                .filter(|(i, d)| *i == 0 || d.weekday() == time::Weekday::Monday)
+                .filter(|(i, d)| *i == 0 || d.weekday() == Weekday::Monday)
                 .map(|(_, d)| *d)
                 .collect(),
             ChartsTimeFilter::All => self.months.clone(),
@@ -113,7 +122,7 @@ impl Calendar {
                 let partial = Some(start) == last
                     || match range {
                         ChartsTimeFilter::Last24h => start < now - Duration::DAY,
-                        ChartsTimeFilter::Last90d => start.weekday() != time::Weekday::Monday,
+                        ChartsTimeFilter::Last90d => start.weekday() != Weekday::Monday,
                         _ => false,
                     };
                 Period {

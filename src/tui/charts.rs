@@ -1,17 +1,54 @@
-use super::*;
-use crate::acp::live_usage::LiveUsage;
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(test))]
+use std::fs;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use camino::{Utf8Path, Utf8PathBuf};
+use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::acp::live_usage::{LiveUsage, LiveUsageStore};
+use crate::artifacts::{StepUsageMetrics, TaskMetadata, TaskStatus, read_json, task_metadata_path};
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
+use crate::tui::interactive_sessions::{InteractiveSessionRecord, interactive_turn_live_key};
+use crate::tui::model_labels::model_labels;
+use crate::tui::state::RecentTask;
+use crate::tui::task_cost::{
+    CopilotCharges, PricingPeriod, estimate_background_usage_turns,
+    estimate_interactive_turn_cost_with_live, estimate_live_acp_tokens, format_cost,
+    format_usd_estimate, turn_tokens,
+};
+use crate::workflows::types::{HarnessRole, ImplementationResult};
 
 mod aggregation;
 mod calendar;
 mod interaction;
+mod model;
 mod presentation;
 #[cfg(test)]
 mod tests;
 
-use aggregation::*;
-pub(super) use aggregation::{step_elapsed_ms, task_status_id};
-use calendar::*;
-pub(super) use interaction::*;
+pub(super) use aggregation::step_elapsed_ms;
+#[allow(unused_imports)] // Preserved facade re-export for crate::tui callers.
+pub(super) use aggregation::task_status_id;
+use aggregation::{aggregate_charts, chart_filter_options, usage_contribution};
+use calendar::{Calendar, Period};
+#[allow(unused_imports)] // Exposed for Wave 2 frontends and tests.
+pub(super) use model::{
+    ChartPickerAction, ChartView, ChartsActiveFilterChip, ChartsBreakdownModel, ChartsCodeModel,
+    ChartsCodexAllowances, ChartsCommandOutcome, ChartsEmptyKind, ChartsEmptyState,
+    ChartsErrorBanner, ChartsFilterCommand, ChartsFilterKind, ChartsFilterState,
+    ChartsHistogramBarRow, ChartsHistogramModel, ChartsKpiCard, ChartsMetricRow,
+    ChartsMetricSection, ChartsNavDirection, ChartsPageBody, ChartsPageModel, ChartsPickerEntryRow,
+    ChartsPickerGroupTab, ChartsPickerModel, ChartsPickerState, ChartsPresentationInput,
+    ChartsSetFilterKind, ChartsStepTableRow, ChartsTaskTableRow, ChartsTasksModel,
+    ChartsTimeFilter, ChartsTimeSeriesPoint, ChartsTokenMix, ChartsTrendsModel, ChartsViewTab,
+    Navigation, build_charts_page_model, build_charts_picker_model, charts_footer_hint,
+    task_status_semantic_tone,
+};
 const UNKNOWN_HARNESS: &str = "unknown";
 const UNKNOWN_MODEL: &str = "unknown";
 const SOURCE_LOC_EXCLUDED_PREFIXES: &[&str] = &[
@@ -120,127 +157,6 @@ const SOURCE_LOC_FILENAMES: &[&str] = &[
 ];
 const RUN_COST_HISTOGRAM_BUCKETS: usize = 6;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum ChartsTimeFilter {
-    Last24h,
-    #[default]
-    Last7d,
-    Last30d,
-    Last90d,
-    All,
-}
-
-impl ChartsTimeFilter {
-    const ALL: [Self; 5] = [
-        Self::Last24h,
-        Self::Last7d,
-        Self::Last30d,
-        Self::Last90d,
-        Self::All,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Last24h => "24h",
-            Self::Last7d => "7d",
-            Self::Last30d => "30d",
-            Self::Last90d => "90d",
-            Self::All => "All time",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ChartsFilterState {
-    #[serde(default)]
-    pub(super) time: ChartsTimeFilter,
-    #[serde(default)]
-    pub(super) workflows: BTreeSet<String>,
-    #[serde(default)]
-    pub(super) statuses: BTreeSet<String>,
-    #[serde(default)]
-    pub(super) harnesses: BTreeSet<String>,
-    #[serde(default)]
-    pub(super) models: BTreeSet<String>,
-}
-
-impl Default for ChartsFilterState {
-    fn default() -> Self {
-        Self {
-            time: ChartsTimeFilter::Last7d,
-            workflows: BTreeSet::new(),
-            statuses: BTreeSet::new(),
-            harnesses: BTreeSet::new(),
-            models: BTreeSet::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ChartsFilterKind {
-    Time,
-    Workflow,
-    Status,
-    Harness,
-    Model,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ChartsSetFilterKind {
-    Workflow,
-    Status,
-    Harness,
-    Model,
-}
-
-impl ChartsSetFilterKind {
-    fn filter_kind(self) -> ChartsFilterKind {
-        match self {
-            Self::Workflow => ChartsFilterKind::Workflow,
-            Self::Status => ChartsFilterKind::Status,
-            Self::Harness => ChartsFilterKind::Harness,
-            Self::Model => ChartsFilterKind::Model,
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Workflow => "Workflow",
-            Self::Status => "Status",
-            Self::Harness => "Harness",
-            Self::Model => "Model",
-        }
-    }
-    fn options(self, options: &ChartFilterOptions) -> &[String] {
-        match self {
-            Self::Workflow => &options.workflows,
-            Self::Status => &options.statuses,
-            Self::Harness => &options.harnesses,
-            Self::Model => &options.models,
-        }
-    }
-
-    fn selection(self, filters: &ChartsFilterState) -> &BTreeSet<String> {
-        match self {
-            Self::Workflow => &filters.workflows,
-            Self::Status => &filters.statuses,
-            Self::Harness => &filters.harnesses,
-            Self::Model => &filters.models,
-        }
-    }
-
-    fn selection_mut(self, filters: &mut ChartsFilterState) -> &mut BTreeSet<String> {
-        match self {
-            Self::Workflow => &mut filters.workflows,
-            Self::Status => &mut filters.statuses,
-            Self::Harness => &mut filters.harnesses,
-            Self::Model => &mut filters.models,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct ChartsState {
     cancel: CancellationToken,
@@ -257,7 +173,7 @@ pub(super) struct ChartsState {
     running_ask_second: Option<i64>,
     task_signature: Vec<ChartTaskRevisionKey>,
     task_revision: u64,
-    aggregate_cache: Option<std::sync::Arc<ChartsAggregateCache>>,
+    aggregate_cache: Option<Arc<ChartsAggregateCache>>,
 }
 
 impl ChartsState {
@@ -387,7 +303,7 @@ impl ChartsState {
             &self.ask_replies,
             &self.calendar,
         );
-        self.aggregate_cache = Some(std::sync::Arc::new(ChartsAggregateCache {
+        self.aggregate_cache = Some(Arc::new(ChartsAggregateCache {
             sampled: now,
             pricing_period,
             filters: self.filters.clone(),
@@ -401,6 +317,152 @@ impl ChartsState {
             .iter()
             .map(|(task_id, entry)| (*task_id, entry.stats))
             .collect()
+    }
+
+    pub(super) fn sync_ask_contributions(
+        &mut self,
+        sessions: &[InteractiveSessionRecord],
+        live_acp_usage: &LiveUsageStore,
+        now: OffsetDateTime,
+    ) -> bool {
+        let mut replies = BTreeMap::<Uuid, Vec<AskContribution>>::new();
+        self.running_ask_second = None;
+        for record in sessions {
+            let Some(ask) = &record.ask else { continue };
+            if record.status.is_running() {
+                self.running_ask_second = Some(now.unix_timestamp());
+            }
+            let turns = replies.entry(ask.key.task).or_default();
+            for turn in record.turns.iter().filter(|t| !t.status.is_pending()) {
+                let model = turn
+                    .request_usage
+                    .iter()
+                    .rev()
+                    .find_map(|r| r.model.clone())
+                    .or_else(|| turn.requested_model.clone())
+                    .unwrap_or_else(|| UNKNOWN_MODEL.into());
+                let live_key = interactive_turn_live_key(record.id, turn.index);
+                let live = turn
+                    .status
+                    .is_running()
+                    .then(|| live_acp_usage.snapshot(&live_key))
+                    .flatten();
+                let result = estimate_interactive_turn_cost_with_live(
+                    record,
+                    turn,
+                    live.as_ref(),
+                    PricingPeriod::at(now),
+                );
+                let usage = match (&live, turn.status.is_running()) {
+                    (Some(snapshot), true) => live_chart_usage(snapshot),
+                    _ => turn_tokens(turn, record.harness),
+                };
+                turns.push(AskContribution {
+                    model,
+                    harness: record.harness.id().into(),
+                    at: turn
+                        .completed_at
+                        .or(turn.started_at)
+                        .unwrap_or(record.updated_at),
+                    contribution: usage_contribution(usage, result, turn.elapsed_ms(now)),
+                });
+            }
+            for turn in
+                estimate_background_usage_turns(&record.background_usage, PricingPeriod::at(now))
+            {
+                turns.push(AskContribution {
+                    model: turn.model.unwrap_or_else(|| UNKNOWN_MODEL.into()),
+                    harness: record.harness.id().into(),
+                    at: record.updated_at,
+                    contribution: usage_contribution(turn.usage, Some(turn.cost), 0),
+                });
+            }
+        }
+        if replies != self.ask_replies {
+            self.ask_replies = replies;
+            self.task_revision += 1;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn running_ask_due(&self, now: OffsetDateTime) -> bool {
+        self.running_ask_second
+            .is_some_and(|second| second != now.unix_timestamp())
+    }
+
+    pub(super) fn begin_background_refresh(&mut self) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.cancel = token.clone();
+        token
+    }
+
+    pub(super) fn cancel_background_refresh(&self) {
+        self.cancel.cancel();
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub(super) fn run_background_refresh(
+        &mut self,
+        scan: bool,
+        base_dir: &Utf8Path,
+        tasks: &[RecentTask],
+        now: OffsetDateTime,
+    ) {
+        if scan {
+            self.warm_source_loc(base_dir);
+            self.refresh_task_data(tasks, now);
+        } else {
+            self.calendar = Calendar::load(now, tasks, &self.ask_replies);
+            self.aggregate_cache = None;
+            self.refresh_filters(tasks, now);
+        }
+    }
+
+    pub(super) fn merge_loaded_state(&mut self, loaded: ChartsState) {
+        // Filters and interactive replies may change independently of the task generation.
+        if self.filters == loaded.filters && self.ask_replies == loaded.ask_replies {
+            self.aggregate_cache = loaded.aggregate_cache;
+            self.task_revision = loaded.task_revision;
+        } else {
+            self.aggregate_cache = None;
+        }
+        self.error = None;
+        self.calendar = loaded.calendar;
+        self.source_loc = loaded.source_loc;
+        self.task_loc_cache = loaded.task_loc_cache;
+        self.task_signature = loaded.task_signature;
+    }
+
+    pub(super) fn set_error(&mut self, error: Option<String>) {
+        self.error = error;
+    }
+
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub(super) fn has_error(&self) -> bool {
+        self.error.is_some()
+    }
+
+    pub(super) fn set_filter_options(&mut self, options: ChartFilterOptions) {
+        self.filter_options = options;
+    }
+
+    pub(super) fn model_summary(&self) -> &str {
+        &self.model_summary
+    }
+
+    pub(super) fn filter_options(&self) -> &ChartFilterOptions {
+        &self.filter_options
+    }
+
+    fn ask_replies(&self) -> &BTreeMap<Uuid, Vec<AskContribution>> {
+        &self.ask_replies
     }
 }
 
@@ -492,7 +554,7 @@ impl ChartLocStats {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct ChartsTotals {
-    copilot: super::task_cost::CopilotCharges,
+    copilot: CopilotCharges,
     priced: bool,
     pub(super) known_cost_usd: f64,
     pub(super) cost_incomplete: bool,
@@ -504,6 +566,29 @@ pub(super) struct ChartsTotals {
     pub(super) loc: ChartLocStats,
     pub(super) cost_per_1k_loc_usd: f64,
     pub(super) unattributed_cost_usd: f64,
+}
+
+impl ChartsTotals {
+    pub(super) fn unknown_cost(&self) -> bool {
+        !self.priced && self.cost_partial
+    }
+
+    pub(super) fn cost(&self, ascii: bool) -> String {
+        if self.unknown_cost() {
+            return "?".into();
+        }
+        let cost = format_chart_cost_flags(
+            self.known_cost_usd,
+            self.text_estimated,
+            self.cost_incomplete,
+            self.cost_partial,
+        );
+        if ascii {
+            cost.replace('≈', "~")
+        } else {
+            cost
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -576,7 +661,7 @@ struct AskContribution {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct StepContribution {
-    copilot: super::task_cost::CopilotCharges,
+    copilot: CopilotCharges,
     known_cost_usd: Option<f64>,
     cost_incomplete: bool,
     text_estimated: bool,
@@ -909,180 +994,6 @@ fn count_source_file_loc(path: &Utf8Path) -> Option<u64> {
     Some(text.lines().count() as u64)
 }
 
-impl TuiApp {
-    fn update_ask_contributions(&mut self, now: OffsetDateTime) -> bool {
-        let mut replies = BTreeMap::<Uuid, Vec<AskContribution>>::new();
-        self.charts.running_ask_second = None;
-        for record in &self.interactive_sessions {
-            let Some(ask) = &record.ask else { continue };
-            if record.status.is_running() {
-                self.charts.running_ask_second = Some(now.unix_timestamp());
-            }
-            let turns = replies.entry(ask.key.task).or_default();
-            for turn in record.turns.iter().filter(|t| !t.status.is_pending()) {
-                let model = turn
-                    .request_usage
-                    .iter()
-                    .rev()
-                    .find_map(|r| r.model.clone())
-                    .or_else(|| turn.requested_model.clone())
-                    .unwrap_or_else(|| UNKNOWN_MODEL.into());
-                let live_key = interactive_turn_live_key(record.id, turn.index);
-                let live = turn
-                    .status
-                    .is_running()
-                    .then(|| self.live_acp_usage.snapshot(&live_key))
-                    .flatten();
-                let result = estimate_interactive_turn_cost_with_live(
-                    record,
-                    turn,
-                    live.as_ref(),
-                    PricingPeriod::at(now),
-                );
-                let usage = match (&live, turn.status.is_running()) {
-                    (Some(snapshot), true) => live_chart_usage(snapshot),
-                    _ => turn_tokens(turn, record.harness),
-                };
-                turns.push(AskContribution {
-                    model,
-                    harness: record.harness.id().into(),
-                    at: turn
-                        .completed_at
-                        .or(turn.started_at)
-                        .unwrap_or(record.updated_at),
-                    contribution: usage_contribution(usage, result, turn.elapsed_ms(now)),
-                });
-            }
-            for turn in crate::tui::task_cost::estimate_background_usage_turns(
-                &record.background_usage,
-                PricingPeriod::at(now),
-            ) {
-                turns.push(AskContribution {
-                    model: turn.model.unwrap_or_else(|| UNKNOWN_MODEL.into()),
-                    harness: record.harness.id().into(),
-                    at: record.updated_at,
-                    contribution: usage_contribution(turn.usage, Some(turn.cost), 0),
-                });
-            }
-        }
-        if replies != self.charts.ask_replies {
-            self.charts.ask_replies = replies;
-            self.charts.task_revision += 1;
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn refresh_ask_chart_cache(&mut self) {
-        let now = OffsetDateTime::now_utc();
-        if self.update_ask_contributions(now) {
-            self.charts.filter_options =
-                chart_filter_options(&self.recent_tasks, &self.charts.ask_replies);
-            self.charts.refresh_filters(&self.recent_tasks, now);
-        }
-    }
-
-    pub(super) fn service_charts(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>) {
-        if !self.core_view_visible_in_any_pane(MainView::Charts) {
-            if self.chart_loading {
-                self.charts.cancel.cancel();
-            }
-            self.chart_generation = None;
-            return;
-        }
-        // Generation zero is shared by the placeholder and the first publication.
-        if !self.task_dashboard_projection.is_loaded() {
-            return;
-        }
-        let generation = self.task_dashboard_projection.published_generation();
-        let now = OffsetDateTime::now_utc();
-        if self
-            .charts
-            .running_ask_second
-            .is_some_and(|s| s != now.unix_timestamp())
-        {
-            self.refresh_ask_chart_cache();
-        }
-        let scan = self.chart_generation != Some(generation);
-        if self.chart_loading
-            || (!scan && (self.charts.error.is_some() || !self.charts.clock_due(now)))
-        {
-            return;
-        }
-        self.chart_loading = true;
-        self.charts.cancel = CancellationToken::new();
-        self.update_ask_contributions(OffsetDateTime::now_utc());
-        let mut charts = self.charts.clone();
-        let snapshot = self.task_dashboard_projection.snapshot();
-        let base = self.base_dir.clone();
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                if scan {
-                    charts.warm_source_loc(&base);
-                    charts.refresh_task_data(&snapshot.tasks, OffsetDateTime::now_utc());
-                } else {
-                    charts.calendar = Calendar::load(now, &snapshot.tasks, &charts.ask_replies);
-                    charts.aggregate_cache = None;
-                    charts.refresh_filters(&snapshot.tasks, now);
-                }
-                Box::new(charts)
-            })
-            .await
-            .map_err(|error| error.to_string());
-            let _ = tx.send(TuiMessage::Projection(TuiProjectionMessage::Charts {
-                generation,
-                result,
-            }));
-        });
-    }
-
-    pub(super) fn publish_charts(
-        &mut self,
-        generation: u64,
-        result: Result<Box<ChartsState>, String>,
-    ) {
-        self.chart_loading = false;
-        if self.charts.cancel.is_cancelled()
-            || !self.core_view_visible_in_any_pane(MainView::Charts)
-        {
-            return;
-        }
-        // Only one worker runs at a time. Publish its cache even if a newer
-        // dashboard is ready, then catch up incrementally on the next pass.
-        self.chart_generation = Some(generation);
-        let loaded = match result {
-            Ok(charts) => charts,
-            Err(error) => {
-                self.charts.error = Some(error);
-                return;
-            }
-        };
-        // Filters and interactive replies may change independently of the task generation.
-        if self.charts.filters == loaded.filters && self.charts.ask_replies == loaded.ask_replies {
-            self.charts.aggregate_cache = loaded.aggregate_cache;
-            self.charts.task_revision = loaded.task_revision;
-        } else {
-            self.charts.aggregate_cache = None;
-        }
-        self.charts.error = None;
-        self.charts.calendar = loaded.calendar;
-        self.charts.source_loc = loaded.source_loc;
-        self.charts.task_loc_cache = loaded.task_loc_cache;
-        self.charts.task_signature = loaded.task_signature;
-        let now = OffsetDateTime::now_utc();
-        self.update_ask_contributions(now);
-        self.charts.filter_options =
-            chart_filter_options(&self.recent_tasks, &self.charts.ask_replies);
-        self.charts.refresh_filters(&self.recent_tasks, now);
-    }
-
-    pub(super) fn refresh_chart_filter_cache(&mut self) {
-        let now = OffsetDateTime::now_utc();
-        self.charts.refresh_filters(&self.recent_tasks, now);
-    }
-}
-
 fn selection_summary(selection: &BTreeSet<String>) -> String {
     match selection.len() {
         0 => "All".to_owned(),
@@ -1129,7 +1040,7 @@ fn format_chart_cost_flags(
     incomplete: bool,
     partial: bool,
 ) -> String {
-    super::task_cost::format_cost(usd, text_estimated, incomplete, partial)
+    format_cost(usd, text_estimated, incomplete, partial)
 }
 
 fn uncached_read_tokens(usage: StepUsageMetrics) -> u64 {
@@ -1142,8 +1053,6 @@ fn uncached_read_tokens(usage: StepUsageMetrics) -> u64 {
 fn display_token_total(usage: StepUsageMetrics) -> u64 {
     usage.tokens_read.saturating_add(usage.tokens_written)
 }
-
-pub(super) use super::task_cost::format_tokens;
 
 fn format_duration_ms(ms: u64) -> String {
     let seconds = ms / 1_000;

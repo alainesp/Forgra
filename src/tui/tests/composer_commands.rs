@@ -497,3 +497,279 @@ fn non_git_workspace_discovers_claude_skills_for_default_chat_autocomplete() {
         "{matches:?}"
     );
 }
+
+#[test]
+fn for_each_autocomplete_inserts_two_line_templates_via_tab_enter_and_click_and_submits() {
+    let (_temp, mut app, tx, logs) = workflow_submission_app();
+
+    // 1. Tab completion on /for-each --items inserts 2-line template, renders across 2 rows,
+    //    navigates from line 1 to line 2 with Down, and submits cleanly.
+    for ch in "/for".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    }
+    assert!(app.composer.slash_completion.is_some());
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert_eq!(
+        app.composer.prompt,
+        "/for-each --items []\n--do Do {{item}}"
+    );
+    assert_eq!(app.composer.cursor, "/for-each --items [".len());
+    assert!(app.composer.slash_completion.is_none());
+
+    let screen = render_to_text(&mut app, 120, 32);
+    let line1_row = screen
+        .lines()
+        .position(|line| line.contains("/for-each --items []"))
+        .unwrap_or_else(|| panic!("missing line 1 in:\n{screen}"));
+    let line2_row = screen
+        .lines()
+        .position(|line| line.contains("--do Do {{item}}"))
+        .unwrap_or_else(|| panic!("missing line 2 in:\n{screen}"));
+    assert_eq!(
+        line2_row,
+        line1_row + 1,
+        "expected adjacent rows:\n{screen}"
+    );
+
+    for ch in "auth, billing".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert!(
+        app.composer.cursor > app.composer.prompt.find('\n').unwrap(),
+        "Down should move caret onto line 2, cursor={}",
+        app.composer.cursor
+    );
+    app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    for ch in " docs".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert_eq!(app.error_message, None);
+    assert!(app.composer.prompt.is_empty());
+    assert_eq!(app.active_tasks.len(), 2);
+    assert_eq!(
+        prepared_metadata(&app, "Do auth docs")
+            .input
+            .as_ref()
+            .unwrap()
+            .user_prompt,
+        "Do auth docs"
+    );
+    assert_eq!(
+        prepared_metadata(&app, "Do billing docs")
+            .input
+            .as_ref()
+            .unwrap()
+            .user_prompt,
+        "Do billing docs"
+    );
+
+    // 2. Enter completion on /for-each --from-prompt inserts 2-line template with caret on line 1.
+    for ch in "/for".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert_eq!(
+        app.composer.prompt,
+        "/for-each --from-prompt \n--do Do {{item}}"
+    );
+    assert_eq!(app.composer.cursor, "/for-each --from-prompt ".len());
+    assert!(app.composer.slash_completion.is_none());
+
+    // 3. Clicking either /for-each template in the slash menu inserts the 2-line template.
+    app.composer.clear_prompt();
+    for ch in "/for".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    }
+    let _ = render_to_buffer(&mut app, 120, 32);
+    let items_hit = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ComposerSlashCommand(0))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        items_hit.area.x,
+        items_hit.area.y,
+    ));
+    assert_eq!(
+        app.composer.prompt,
+        "/for-each --items []\n--do Do {{item}}"
+    );
+    assert_eq!(app.composer.cursor, "/for-each --items [".len());
+
+    app.composer.clear_prompt();
+    for ch in "/for".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    }
+    let _ = render_to_buffer(&mut app, 120, 32);
+    let from_prompt_hit = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ComposerSlashCommand(1))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        from_prompt_hit.area.x,
+        from_prompt_hit.area.y,
+    ));
+    assert_eq!(
+        app.composer.prompt,
+        "/for-each --from-prompt \n--do Do {{item}}"
+    );
+    assert_eq!(app.composer.cursor, "/for-each --from-prompt ".len());
+}
+
+#[test]
+fn submitting_unedited_two_line_for_each_from_prompt_keeps_draft_and_reports_error() {
+    let (_temp, mut app, tx, logs) = workflow_submission_app();
+    for ch in "/for".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    let expected = "/for-each --from-prompt \n--do Do {{item}}";
+    assert_eq!(app.composer.prompt, expected);
+
+    let should_quit = app
+        .handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    assert!(!should_quit);
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|err| err.contains("--from-prompt requires a prompt")),
+        "{:?}",
+        app.error_message
+    );
+    assert_eq!(app.composer.prompt, expected);
+    assert!(app.active_tasks.is_empty());
+    assert!(
+        QueueStore::new(app.state_dir.clone())
+            .list_items()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn for_each_autocomplete_vertical_navigation_and_multiline_history_perform_no_ui_thread_io() {
+    let (_temp, mut app, tx, logs) = workflow_submission_app();
+    app.composer.prompt_history = vec![
+        "/for-each --items [one, two]\n--do First {{item}}".to_owned(),
+        "/for-each --from-prompt List crates\n--do Second {{item}}".to_owned(),
+    ];
+    let _ = render_to_buffer(&mut app, 120, 32);
+
+    let guard = super::super::guarded_fs::forbid_io();
+    for ch in "/for".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert_eq!(
+        app.composer.prompt,
+        "/for-each --items []\n--do Do {{item}}"
+    );
+    let _ = render_to_buffer(&mut app, 120, 32);
+
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert!(app.composer.cursor > app.composer.prompt.find('\n').unwrap());
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert_eq!(app.composer.cursor, "/for-each --items [".len());
+
+    // Pressing Up on row 0 recalls multiline history with cursor on row 0.
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert_eq!(
+        app.composer.prompt,
+        "/for-each --from-prompt List crates\n--do Second {{item}}"
+    );
+    assert_eq!(
+        app.composer.cursor,
+        "/for-each --from-prompt List crates".len()
+    );
+
+    // Immediate Up steps to older multiline entry without getting trapped line-by-line.
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert_eq!(
+        app.composer.prompt,
+        "/for-each --items [one, two]\n--do First {{item}}"
+    );
+    assert_eq!(app.composer.cursor, "/for-each --items [one, two]".len());
+
+    // Down enters line 2, then next Down steps forward through history.
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert_eq!(app.composer.cursor, app.composer.prompt.len());
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert_eq!(
+        app.composer.prompt,
+        "/for-each --from-prompt List crates\n--do Second {{item}}"
+    );
+    assert_eq!(app.composer.cursor, app.composer.prompt.len());
+    let _ = render_to_buffer(&mut app, 120, 32);
+    drop(guard);
+}

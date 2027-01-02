@@ -1722,4 +1722,69 @@ mod tests {
             Some(ComposerSyntaxKind::Flag)
         );
     }
+
+    #[test]
+    fn two_line_for_each_templates_highlight_both_lines() {
+        for (prompt, source_flag, source_value, do_prefix) in [
+            (
+                "/for-each --items []\n--do Do {{item}}",
+                "--items",
+                None,
+                "Do ",
+            ),
+            (
+                "/for-each --items [auth, billing]\n--do Update {{item}}",
+                "--items",
+                Some("auth"),
+                "Update ",
+            ),
+            (
+                "/for-each --from-prompt \n--do Do {{item}}",
+                "--from-prompt",
+                None,
+                "Do ",
+            ),
+            (
+                "/for-each --from-prompt List crates\n--do Update {{item}}",
+                "--from-prompt",
+                Some("List crates"),
+                "Update ",
+            ),
+        ] {
+            let ranges = syntax_ranges(prompt);
+            assert_valid_ranges(prompt, &ranges);
+            assert_eq!(
+                kind_of_occurrence(prompt, &ranges, "/for-each", 0),
+                Some(ComposerSyntaxKind::Command),
+                "{prompt:?}"
+            );
+            assert_eq!(
+                kind_of_occurrence(prompt, &ranges, source_flag, 0),
+                Some(ComposerSyntaxKind::Flag),
+                "{prompt:?}"
+            );
+            if let Some(value) = source_value {
+                assert_eq!(
+                    kind_of_occurrence(prompt, &ranges, value, 0),
+                    Some(ComposerSyntaxKind::StringValue),
+                    "{prompt:?}"
+                );
+            }
+            assert_eq!(
+                kind_of_occurrence(prompt, &ranges, "--do", 0),
+                Some(ComposerSyntaxKind::Flag),
+                "{prompt:?}"
+            );
+            assert_eq!(
+                kind_of_occurrence(prompt, &ranges, do_prefix, 0),
+                Some(ComposerSyntaxKind::StringValue),
+                "{prompt:?}"
+            );
+            assert_eq!(
+                kind_of_occurrence(prompt, &ranges, "{{item}}", 0),
+                Some(ComposerSyntaxKind::Placeholder),
+                "{prompt:?}"
+            );
+        }
+    }
 }

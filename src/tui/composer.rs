@@ -1023,7 +1023,8 @@ impl ComposerState {
             return false;
         }
         let index = match self.history_index {
-            Some(index) => index.saturating_sub(1),
+            Some(0) => return false,
+            Some(index) => index - 1,
             None => {
                 self.history_draft = Some(self.prompt.clone());
                 self.prompt_history.len() - 1
@@ -1042,8 +1043,9 @@ impl ComposerState {
         } else {
             self.prompt = self.history_draft.take().unwrap_or_default();
             self.cursor = self.prompt.len();
+            self.clear_selection();
+            self.collapsed_pastes.clear();
             self.history_index = None;
-            self.selection_preferred_column = None;
         }
         true
     }
@@ -4621,13 +4623,72 @@ impl TuiApp {
         entries
     }
 
-    fn extend_composer_selection_vertical(&mut self, direction: isize) {
-        let (anchor, focus) = self.composer.selection_extension_endpoints();
-        let prompt_width = self
-            .layout
+    fn composer_prompt_width(&self) -> usize {
+        self.layout
             .composer_prompt
             .map(|area| usize::from(area.width).saturating_sub(COMPOSER_PROMPT_PREFIX_WIDTH))
-            .unwrap_or(usize::MAX);
+            .unwrap_or(usize::MAX)
+    }
+
+    fn move_composer_cursor_vertical(&mut self, direction: isize) -> bool {
+        self.composer.clamp_cursor();
+        self.composer.snap_cursor_after_collapsed_block();
+        let prompt_width = self.composer_prompt_width();
+        self.composer.observe_composer_prompt_width(prompt_width);
+        let prompt_render = self.composer_prompt_render_data(prompt_width);
+        let display_cursor = prompt_render
+            .display_model
+            .display_cursor_for_raw(&self.composer.prompt, self.composer.cursor);
+        let (row, current_column) =
+            cursor_visual_position(&prompt_render.visual_rows, display_cursor);
+        let target_row = if direction < 0 {
+            if row == 0 {
+                return false;
+            }
+            row - 1
+        } else {
+            if row.saturating_add(1) >= prompt_render.visual_rows.len() {
+                return false;
+            }
+            row + 1
+        };
+        let preferred = self
+            .composer
+            .vertical_selection_preferred_column(prompt_width, current_column);
+        let display_target = composer_cursor_for_visual_row_column(
+            &prompt_render.display_model.text,
+            &prompt_render.visual_rows,
+            target_row,
+            preferred,
+        );
+        self.composer.selection = None;
+        self.composer.cursor = prompt_render
+            .display_model
+            .raw_cursor_for_vertical_display(display_target, direction < 0);
+        true
+    }
+
+    fn recall_previous_composer_prompt(&mut self) -> bool {
+        if !self.composer.recall_previous_prompt() {
+            return false;
+        }
+        let prompt_width = self.composer_prompt_width();
+        let prompt_render = self.composer_prompt_render_data(prompt_width);
+        let display_target = composer_cursor_for_visual_row_column(
+            &prompt_render.display_model.text,
+            &prompt_render.visual_rows,
+            0,
+            usize::MAX,
+        );
+        self.composer.cursor = prompt_render
+            .display_model
+            .raw_cursor_for_vertical_display(display_target, true);
+        true
+    }
+
+    fn extend_composer_selection_vertical(&mut self, direction: isize) {
+        let (anchor, focus) = self.composer.selection_extension_endpoints();
+        let prompt_width = self.composer_prompt_width();
         self.composer.observe_composer_prompt_width(prompt_width);
         let prompt_render = self.composer_prompt_render_data(prompt_width);
         let current_column = {
@@ -4904,14 +4965,20 @@ impl TuiApp {
                 self.composer.reset_caret_blink();
             }
             KeyCode::Up if self.composer.focus == ComposerFocus::Prompt => {
-                if self.composer.recall_previous_prompt() {
+                if self.move_composer_cursor_vertical(-1) {
+                    self.refresh_file_completion_with_async_refresh(true, app_tx);
+                    self.composer.reset_caret_blink();
+                } else if self.recall_previous_composer_prompt() {
                     self.composer.slash_completion = None;
                     self.composer.file_completion = None;
                     self.composer.reset_caret_blink();
                 }
             }
             KeyCode::Down if self.composer.focus == ComposerFocus::Prompt => {
-                if self.composer.recall_next_prompt() {
+                if self.move_composer_cursor_vertical(1) {
+                    self.refresh_file_completion_with_async_refresh(true, app_tx);
+                    self.composer.reset_caret_blink();
+                } else if self.composer.recall_next_prompt() {
                     self.composer.slash_completion = None;
                     self.composer.file_completion = None;
                     self.composer.reset_caret_blink();

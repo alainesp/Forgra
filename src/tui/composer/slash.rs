@@ -630,7 +630,7 @@ pub(in crate::tui) fn completed_slash_prompt(
         | SlashCommandKind::ForEachTemplate {
             template: ForEachTemplateKind::Items,
         } => {
-            let insertion = "/for-each --items [] --do Do {{item}}";
+            let insertion = "/for-each --items []\n--do Do {{item}}";
             let prompt = format!("{}{}", &prompt[..leading_len], insertion);
             return CompletedSlashPrompt {
                 prompt,
@@ -640,7 +640,7 @@ pub(in crate::tui) fn completed_slash_prompt(
         SlashCommandKind::ForEachTemplate {
             template: ForEachTemplateKind::FromPrompt,
         } => {
-            let insertion = "/for-each --from-prompt  --do Do {{item}}";
+            let insertion = "/for-each --from-prompt \n--do Do {{item}}";
             let prompt = format!("{}{}", &prompt[..leading_len], insertion);
             return CompletedSlashPrompt {
                 prompt,
@@ -2594,8 +2594,8 @@ mod tests {
 
     #[test]
     fn completed_slash_prompt_uses_quote_free_for_each_templates() {
-        let expected_items = "/for-each --items [] --do Do {{item}}";
-        let expected_from_prompt = "/for-each --from-prompt  --do Do {{item}}";
+        let expected_items = "/for-each --items []\n--do Do {{item}}";
+        let expected_from_prompt = "/for-each --from-prompt \n--do Do {{item}}";
         for (prefix, leading_len) in [("", 0), ("  ", 2)] {
             let prompt = format!("{prefix}/for");
             for command in [
@@ -2617,6 +2617,50 @@ mod tests {
                 leading_len + "/for-each --from-prompt ".len()
             );
         }
+    }
+
+    #[test]
+    fn for_each_two_line_templates_parse_validate_and_format_single_line_history_hints() {
+        let items_cmd =
+            parse_for_each_command("--items [auth, billing]\n--do Update {{item}} docs").unwrap();
+        assert_eq!(
+            items_cmd.source,
+            ForEachCommandSource::Literal(vec!["auth".to_owned(), "billing".to_owned()])
+        );
+        assert_eq!(items_cmd.prompt_template, "Update {{item}} docs");
+
+        let from_prompt_cmd =
+            parse_for_each_command("--from-prompt List modules needing docs\n--do Update {{item}}")
+                .unwrap();
+        assert_eq!(
+            from_prompt_cmd.source,
+            ForEachCommandSource::Prompt("List modules needing docs".to_owned())
+        );
+        assert_eq!(from_prompt_cmd.prompt_template, "Update {{item}}");
+
+        let blank_err = parse_for_each_command("--from-prompt \n--do Do {{item}}")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            blank_err.contains("--from-prompt requires a prompt"),
+            "{blank_err}"
+        );
+
+        let items = for_each_template_command(ForEachTemplateKind::Items);
+        let from_prompt = for_each_template_command(ForEachTemplateKind::FromPrompt);
+        let history = vec![
+            "/for-each --items [auth, billing]\n--do Update {{item}} docs".to_owned(),
+            "/for-each --from-prompt List modules\n--do Update {{item}}".to_owned(),
+            "/for-each --from-prompt \n--do Do {{item}}".to_owned(),
+        ];
+        assert_eq!(
+            slash_command_row_hint(&items, &history),
+            Some("last: --items [auth, billing] --do Update {{item}} docs".to_owned())
+        );
+        assert_eq!(
+            slash_command_row_hint(&from_prompt, &history),
+            Some("last: --from-prompt List modules --do Update {{item}}".to_owned())
+        );
     }
 
     #[test]

@@ -181,7 +181,7 @@ impl Default for SettingsState {
             github_index: 0,
             github_scroll: 0,
             github_help_scroll: 0,
-            selection: SettingsSelection::Role(0),
+            selection: SettingsSelection::Role(settings_first_general_role_index()),
             selected_column: SettingsColumn::Harness,
             // Preserve the historical Up-from-Preferences target until a
             // difficulty role in a paired row establishes a side.

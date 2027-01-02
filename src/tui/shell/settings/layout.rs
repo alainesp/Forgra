@@ -64,6 +64,7 @@ pub(in crate::tui) enum SettingsTableRow {
     GeneralRole {
         role_index: usize,
     },
+    GeneralDivider,
     DifficultyHeaderTop,
     DifficultyHeaderFields,
     DifficultyPair {
@@ -143,16 +144,44 @@ pub(in crate::tui) fn settings_layout_mode(usable_width: u16) -> SettingsLayoutM
     }
 }
 
-pub(in crate::tui) fn settings_general_role_indices() -> Vec<usize> {
+fn settings_role_index(role: HarnessRole) -> usize {
     settings_roles()
         .iter()
-        .enumerate()
-        .filter_map(|(index, info)| {
-            crate::harness_config::role_difficulty(info.role)
-                .is_none()
-                .then_some(index)
-        })
+        .position(|info| info.role == role)
+        .expect("role is listed in Settings")
+}
+
+pub(in crate::tui) fn settings_general_role_indices() -> Vec<usize> {
+    GENERAL_ROLE_GROUPS
+        .iter()
+        .flat_map(|group| group.iter().copied())
+        .map(settings_role_index)
         .collect()
+}
+
+pub(in crate::tui) fn settings_first_general_role_index() -> usize {
+    settings_general_role_indices()
+        .into_iter()
+        .next()
+        .expect("Settings General has roles")
+}
+
+fn settings_general_visual_rows() -> Vec<SettingsTableRow> {
+    let mut rows = Vec::new();
+    for (group_index, group) in GENERAL_ROLE_GROUPS.iter().enumerate() {
+        if group_index > 0 {
+            rows.push(SettingsTableRow::GeneralDivider);
+        }
+        rows.extend(
+            group
+                .iter()
+                .copied()
+                .map(|role| SettingsTableRow::GeneralRole {
+                    role_index: settings_role_index(role),
+                }),
+        );
+    }
+    rows
 }
 
 pub(in crate::tui) fn settings_difficulty_role_indices(difficulty: Difficulty) -> (usize, usize) {
@@ -440,7 +469,7 @@ fn difficulty_data_rows(mode: SettingsLayoutMode) -> usize {
 }
 
 fn general_panel_want_height() -> u16 {
-    (settings_general_role_indices().len() as u16).saturating_add(3)
+    (settings_general_visual_rows().len() as u16).saturating_add(3)
 }
 
 fn difficulty_panel_want_height(mode: SettingsLayoutMode) -> u16 {
@@ -525,19 +554,27 @@ fn allocate_panel_heights(
 }
 
 fn general_scroll_start(capacity: usize, selection: SettingsSelection) -> usize {
-    let roles = settings_general_role_indices();
-    if capacity >= roles.len() {
+    let visual_rows = settings_general_visual_rows();
+    let total_rows = visual_rows.len();
+    if capacity >= total_rows {
         return 0;
     }
     let selected = match selection {
-        SettingsSelection::Role(role_index) => settings_general_role_index(role_index),
+        SettingsSelection::Role(role_index) => visual_rows.iter().position(|row| {
+            matches!(
+                *row,
+                SettingsTableRow::GeneralRole {
+                    role_index: candidate
+                } if candidate == role_index
+            )
+        }),
         SettingsSelection::Action(_) => None,
     };
     selected
         .map(|position| {
             (position + 1)
                 .saturating_sub(capacity)
-                .min(roles.len().saturating_sub(capacity))
+                .min(total_rows.saturating_sub(capacity))
         })
         .unwrap_or(0)
 }
@@ -577,15 +614,9 @@ fn general_rows(inner: Rect, selection: SettingsSelection) -> Vec<SettingsTableR
     }
     let mut rows = vec![SettingsTableRow::GeneralHeader];
     let capacity = usize::from(inner.height.saturating_sub(1));
-    let roles = settings_general_role_indices();
+    let visual_rows = settings_general_visual_rows();
     let start = general_scroll_start(capacity, selection);
-    rows.extend(
-        roles
-            .into_iter()
-            .skip(start)
-            .take(capacity)
-            .map(|role_index| SettingsTableRow::GeneralRole { role_index }),
-    );
+    rows.extend(visual_rows.into_iter().skip(start).take(capacity));
     rows
 }
 
@@ -798,6 +829,7 @@ impl SettingsTableFrame {
                 }
                 SettingsTableRow::GeneralHeader
                 | SettingsTableRow::GeneralRole { .. }
+                | SettingsTableRow::GeneralDivider
                 | SettingsTableRow::DifficultyHeaderTop
                 | SettingsTableRow::DifficultyHeaderFields => {}
             }
@@ -982,6 +1014,179 @@ mod tests {
                         .x
                         .saturating_add(baseline_paired.review[4].width),
                 "review Approval stays within its original span at usable {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn general_role_groups_exhaustively_partition_non_difficulty_roles_in_order() {
+        assert_eq!(
+            GENERAL_ROLE_GROUPS,
+            [
+                &[
+                    HarnessRole::WorkflowPlan,
+                    HarnessRole::Classification,
+                    HarnessRole::Labeling,
+                    HarnessRole::Replan,
+                    HarnessRole::Refactor,
+                ][..],
+                &[
+                    HarnessRole::WorkflowAsk,
+                    HarnessRole::Explain,
+                    HarnessRole::UiPreview,
+                ][..],
+                &[HarnessRole::Git, HarnessRole::ConflictResolution][..],
+            ]
+        );
+
+        let flattened: Vec<HarnessRole> = GENERAL_ROLE_GROUPS
+            .iter()
+            .flat_map(|group| group.iter().copied())
+            .collect();
+        let expected_set: BTreeSet<HarnessRole> = HARNESS_ROLE_INFOS
+            .iter()
+            .filter(|info| crate::harness_config::role_difficulty(info.role).is_none())
+            .map(|info| info.role)
+            .collect();
+        let actual_set: BTreeSet<HarnessRole> = flattened.iter().copied().collect();
+        assert_eq!(
+            flattened.len(),
+            actual_set.len(),
+            "GENERAL_ROLE_GROUPS must not contain duplicates"
+        );
+        assert_eq!(
+            actual_set, expected_set,
+            "GENERAL_ROLE_GROUPS must cover every non-difficulty role in HARNESS_ROLE_INFOS"
+        );
+        assert_eq!(
+            settings_roles()[settings_first_general_role_index()].role,
+            HarnessRole::WorkflowPlan
+        );
+    }
+
+    #[test]
+    fn general_panel_height_dividers_scrolling_and_hits() {
+        assert_eq!(general_panel_want_height(), 15);
+        assert_eq!(general_panel_min_height(), 4);
+
+        let plan_index = settings_role_index(HarnessRole::WorkflowPlan);
+        let refactor_index = settings_role_index(HarnessRole::Refactor);
+        let ask_index = settings_role_index(HarnessRole::WorkflowAsk);
+        let ui_preview_index = settings_role_index(HarnessRole::UiPreview);
+        let git_index = settings_role_index(HarnessRole::Git);
+        let conflict_index = settings_role_index(HarnessRole::ConflictResolution);
+
+        // Full inner height (header + 12 visual rows = 13) renders exact group/divider sequence.
+        let full = general_rows(
+            Rect::new(0, 0, 100, 13),
+            SettingsSelection::Role(plan_index),
+        );
+        assert_eq!(
+            full,
+            vec![
+                SettingsTableRow::GeneralHeader,
+                SettingsTableRow::GeneralRole {
+                    role_index: plan_index,
+                },
+                SettingsTableRow::GeneralRole {
+                    role_index: settings_role_index(HarnessRole::Classification),
+                },
+                SettingsTableRow::GeneralRole {
+                    role_index: settings_role_index(HarnessRole::Labeling),
+                },
+                SettingsTableRow::GeneralRole {
+                    role_index: settings_role_index(HarnessRole::Replan),
+                },
+                SettingsTableRow::GeneralRole {
+                    role_index: refactor_index,
+                },
+                SettingsTableRow::GeneralDivider,
+                SettingsTableRow::GeneralRole {
+                    role_index: ask_index,
+                },
+                SettingsTableRow::GeneralRole {
+                    role_index: settings_role_index(HarnessRole::Explain),
+                },
+                SettingsTableRow::GeneralRole {
+                    role_index: ui_preview_index,
+                },
+                SettingsTableRow::GeneralDivider,
+                SettingsTableRow::GeneralRole {
+                    role_index: git_index,
+                },
+                SettingsTableRow::GeneralRole {
+                    role_index: conflict_index,
+                },
+            ]
+        );
+
+        // Short-terminal invariant: capacity == 1 (inner height 2) never shows an isolated divider.
+        for role_index in settings_general_role_indices() {
+            let rows = general_rows(Rect::new(0, 0, 100, 2), SettingsSelection::Role(role_index));
+            assert_eq!(
+                rows,
+                vec![
+                    SettingsTableRow::GeneralHeader,
+                    SettingsTableRow::GeneralRole { role_index },
+                ]
+            );
+        }
+        // When another panel is selected at capacity == 1, the first role (`plan`) stays visible.
+        assert_eq!(
+            general_rows(
+                Rect::new(0, 0, 100, 2),
+                SettingsSelection::Action(settings_first_action()),
+            ),
+            vec![
+                SettingsTableRow::GeneralHeader,
+                SettingsTableRow::GeneralRole {
+                    role_index: plan_index,
+                },
+            ]
+        );
+
+        // Scrolling with capacity < 12 keeps the selected role visible across group boundaries.
+        for capacity in 2..12 {
+            let inner = Rect::new(0, 0, 100, (capacity + 1) as u16);
+            for role_index in [
+                plan_index,
+                refactor_index,
+                ask_index,
+                ui_preview_index,
+                git_index,
+                conflict_index,
+            ] {
+                let rows = general_rows(inner, SettingsSelection::Role(role_index));
+                assert_eq!(rows.len(), capacity + 1);
+                assert_eq!(rows[0], SettingsTableRow::GeneralHeader);
+                assert!(
+                    rows.contains(&SettingsTableRow::GeneralRole { role_index }),
+                    "capacity {capacity} dropped selected role {role_index}: {rows:?}"
+                );
+            }
+        }
+
+        // SettingsTableFrame emits zero cell hits on divider rows.
+        let frame = SettingsTableFrame::compute(
+            Rect::new(0, 0, 120, 48),
+            SettingsSelection::Role(plan_index),
+            None,
+        );
+        assert_eq!(frame.general_area.height, 15);
+        let divider_ys: Vec<u16> = frame
+            .general_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, row)| {
+                (*row == SettingsTableRow::GeneralDivider)
+                    .then_some(frame.general_inner.y + offset as u16)
+            })
+            .collect();
+        assert_eq!(divider_ys.len(), 2);
+        for divider_y in divider_ys {
+            assert!(
+                !frame.cells.iter().any(|cell| cell.area.y == divider_y),
+                "divider row y={divider_y} must not emit cell hits"
             );
         }
     }

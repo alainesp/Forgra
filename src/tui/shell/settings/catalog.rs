@@ -79,6 +79,22 @@ pub(in crate::tui) struct PickerEntry {
     pub(in crate::tui) value: String,
 }
 
+pub(in crate::tui) const GENERAL_ROLE_GROUPS: [&[HarnessRole]; 3] = [
+    &[
+        HarnessRole::WorkflowPlan,
+        HarnessRole::Classification,
+        HarnessRole::Labeling,
+        HarnessRole::Replan,
+        HarnessRole::Refactor,
+    ],
+    &[
+        HarnessRole::WorkflowAsk,
+        HarnessRole::Explain,
+        HarnessRole::UiPreview,
+    ],
+    &[HarnessRole::Git, HarnessRole::ConflictResolution],
+];
+
 pub(in crate::tui) fn settings_roles() -> &'static [HarnessRoleInfo] {
     &HARNESS_ROLE_INFOS
 }

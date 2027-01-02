@@ -1038,113 +1038,177 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
         true,
     )));
     let _guard = super::super::guarded_fs::forbid_io();
+    let rule = |width: usize| format!("  {}", "─".repeat(width));
     let cases = [
         (
             HarnessKind::Codex,
             Quality,
-            [
-                "  Role                 Model / Effort",
-                "  Git                  Astra 6.3 / medium",
-                "  Conflict resolution  Astra 6.3 / high",
-                "  Ask                  Astra 6.3 / medium",
-                "  Explain              Astra 6.3 / medium",
-                "  UI Preview           Astra 6.3 / medium",
+            vec![
+                "  Role                 Model / Effort".to_owned(),
+                "  Plan                 Astra 6.3 / high".to_owned(),
+                "  Classification       Astra 6.3 / high".to_owned(),
+                "  Labeling             Astra 6.3 / medium".to_owned(),
+                "  Replan               Astra 6.3 / high".to_owned(),
+                "  Refactor             Astra 6.3 / high".to_owned(),
+                rule(39),
+                "  Ask                  Astra 6.3 / medium".to_owned(),
+                "  Explain              Astra 6.3 / medium".to_owned(),
+                "  UI Preview           Astra 6.3 / medium".to_owned(),
+                rule(39),
+                "  Git                  Astra 6.3 / medium".to_owned(),
+                "  Conflict resolution  Astra 6.3 / high".to_owned(),
             ],
         ),
         (
             HarnessKind::Codex,
             Balance,
-            [
-                "  Role                 Model / Effort",
-                "  Git                  Astra 6.3 / low",
-                "  Conflict resolution  Astra 6.3 / high",
-                "  Ask                  Astra 6.3 / low",
-                "  Explain              Astra 6.3 / low",
-                "  UI Preview           Astra 6.3 / low",
+            vec![
+                "  Role                 Model / Effort".to_owned(),
+                "  Plan                 Astra 6.3 / high".to_owned(),
+                "  Classification       Astra 6.3 / high".to_owned(),
+                "  Labeling             Astra 6.3 / low".to_owned(),
+                "  Replan               Astra 6.3 / high".to_owned(),
+                "  Refactor             Astra 6.3 / high".to_owned(),
+                rule(37),
+                "  Ask                  Astra 6.3 / low".to_owned(),
+                "  Explain              Astra 6.3 / low".to_owned(),
+                "  UI Preview           Astra 6.3 / low".to_owned(),
+                rule(37),
+                "  Git                  Astra 6.3 / low".to_owned(),
+                "  Conflict resolution  Astra 6.3 / high".to_owned(),
             ],
         ),
         (
             HarnessKind::Codex,
             Cheap,
-            [
-                "  Role                 Model / Effort",
-                "  Git                  Luna 6    / high",
-                "  Conflict resolution  Astra 6.3 / low",
-                "  Ask                  Luna 6    / high",
-                "  Explain              Luna 6    / high",
-                "  UI Preview           Luna 6    / high",
+            vec![
+                "  Role                 Model / Effort".to_owned(),
+                "  Plan                 Astra 6.3 / low".to_owned(),
+                "  Classification       Astra 6.3 / low".to_owned(),
+                "  Labeling             Luna 6    / high".to_owned(),
+                "  Replan               Astra 6.3 / low".to_owned(),
+                "  Refactor             Astra 6.3 / low".to_owned(),
+                rule(37),
+                "  Ask                  Luna 6    / high".to_owned(),
+                "  Explain              Luna 6    / high".to_owned(),
+                "  UI Preview           Luna 6    / high".to_owned(),
+                rule(37),
+                "  Git                  Luna 6    / high".to_owned(),
+                "  Conflict resolution  Astra 6.3 / low".to_owned(),
             ],
         ),
         (
             HarnessKind::Antigravity,
             Quality,
-            [
-                "  Role                 Model / Effort",
-                "  Git                  Helium   / High",
-                "  Conflict resolution  Neon     / XHigh",
-                "  Ask                  Hydrogen / High",
-                "  Explain              Hydrogen / High",
-                "  UI Preview           Hydrogen / High",
+            vec![
+                "  Role                 Model / Effort".to_owned(),
+                "  Plan                 Neon     / XHigh".to_owned(),
+                "  Classification       Neon     / XHigh".to_owned(),
+                "  Labeling             Helium   / High".to_owned(),
+                "  Replan               Neon     / XHigh".to_owned(),
+                "  Refactor             Neon     / XHigh".to_owned(),
+                rule(37),
+                "  Ask                  Hydrogen / High".to_owned(),
+                "  Explain              Hydrogen / High".to_owned(),
+                "  UI Preview           Hydrogen / High".to_owned(),
+                rule(37),
+                "  Git                  Helium   / High".to_owned(),
+                "  Conflict resolution  Neon     / XHigh".to_owned(),
             ],
         ),
         (
             HarnessKind::Antigravity,
             Balance,
-            [
-                "  Role                 Model / Effort",
-                "  Git                  Helium / Medium",
-                "  Conflict resolution  Neon   / XHigh",
-                "  Ask                  Helium / High",
-                "  Explain              Helium / High",
-                "  UI Preview           Helium / High",
+            vec![
+                "  Role                 Model / Effort".to_owned(),
+                "  Plan                 Neon   / XHigh".to_owned(),
+                "  Classification       Neon   / XHigh".to_owned(),
+                "  Labeling             Helium / Medium".to_owned(),
+                "  Replan               Neon   / XHigh".to_owned(),
+                "  Refactor             Neon   / XHigh".to_owned(),
+                rule(36),
+                "  Ask                  Helium / High".to_owned(),
+                "  Explain              Helium / High".to_owned(),
+                "  UI Preview           Helium / High".to_owned(),
+                rule(36),
+                "  Git                  Helium / Medium".to_owned(),
+                "  Conflict resolution  Neon   / XHigh".to_owned(),
             ],
         ),
         (
             HarnessKind::Antigravity,
             Cheap,
-            [
-                "  Role                 Model / Effort",
-                "  Git                  Helium   / Low",
-                "  Conflict resolution  Hydrogen / High",
-                "  Ask                  Helium   / Medium",
-                "  Explain              Helium   / Medium",
-                "  UI Preview           Helium   / Medium",
+            vec![
+                "  Role                 Model / Effort".to_owned(),
+                "  Plan                 Hydrogen / High".to_owned(),
+                "  Classification       Hydrogen / High".to_owned(),
+                "  Labeling             Helium   / Low".to_owned(),
+                "  Replan               Hydrogen / High".to_owned(),
+                "  Refactor             Hydrogen / High".to_owned(),
+                rule(38),
+                "  Ask                  Helium   / Medium".to_owned(),
+                "  Explain              Helium   / Medium".to_owned(),
+                "  UI Preview           Helium   / Medium".to_owned(),
+                rule(38),
+                "  Git                  Helium   / Low".to_owned(),
+                "  Conflict resolution  Hydrogen / High".to_owned(),
             ],
         ),
         (
             HarnessKind::OpenCode,
             Quality,
-            [
-                "  Role                 Model / Effort",
-                "  Git                  deepseek-v4.1-flash / max",
-                "  Conflict resolution  deepseek-v4.1-flash / max",
-                "  Ask                  deepseek-v4.1-flash / max",
-                "  Explain              deepseek-v4.1-flash / max",
-                "  UI Preview           deepseek-v4.1-flash / max",
+            vec![
+                "  Role                 Model / Effort".to_owned(),
+                "  Plan                 deepseek-v4.1-flash / max".to_owned(),
+                "  Classification       deepseek-v4.1-flash / max".to_owned(),
+                "  Labeling             deepseek-v4.1-flash / max".to_owned(),
+                "  Replan               deepseek-v4.1-flash / max".to_owned(),
+                "  Refactor             deepseek-v4.1-flash / max".to_owned(),
+                rule(46),
+                "  Ask                  deepseek-v4.1-flash / max".to_owned(),
+                "  Explain              deepseek-v4.1-flash / max".to_owned(),
+                "  UI Preview           deepseek-v4.1-flash / max".to_owned(),
+                rule(46),
+                "  Git                  deepseek-v4.1-flash / max".to_owned(),
+                "  Conflict resolution  deepseek-v4.1-flash / max".to_owned(),
             ],
         ),
         (
             HarnessKind::OpenCode,
             Balance,
-            [
-                "  Role                 Model / Effort",
-                "  Git                  deepseek-v4.1-flash / high",
-                "  Conflict resolution  deepseek-v4.1-flash / max",
-                "  Ask                  deepseek-v4.1-flash / high",
-                "  Explain              deepseek-v4.1-flash / high",
-                "  UI Preview           deepseek-v4.1-flash / high",
+            vec![
+                "  Role                 Model / Effort".to_owned(),
+                "  Plan                 deepseek-v4.1-flash / max".to_owned(),
+                "  Classification       deepseek-v4.1-flash / max".to_owned(),
+                "  Labeling             deepseek-v4.1-flash / high".to_owned(),
+                "  Replan               deepseek-v4.1-flash / max".to_owned(),
+                "  Refactor             deepseek-v4.1-flash / max".to_owned(),
+                rule(47),
+                "  Ask                  deepseek-v4.1-flash / high".to_owned(),
+                "  Explain              deepseek-v4.1-flash / high".to_owned(),
+                "  UI Preview           deepseek-v4.1-flash / high".to_owned(),
+                rule(47),
+                "  Git                  deepseek-v4.1-flash / high".to_owned(),
+                "  Conflict resolution  deepseek-v4.1-flash / max".to_owned(),
             ],
         ),
         (
             HarnessKind::OpenCode,
             Cheap,
-            [
-                "  Role                 Model / Effort",
-                "  Git                  deepseek-v4.1-flash / low",
-                "  Conflict resolution  deepseek-v4.1-flash / high",
-                "  Ask                  deepseek-v4.1-flash / low",
-                "  Explain              deepseek-v4.1-flash / low",
-                "  UI Preview           deepseek-v4.1-flash / low",
+            vec![
+                "  Role                 Model / Effort".to_owned(),
+                "  Plan                 deepseek-v4.1-flash / high".to_owned(),
+                "  Classification       deepseek-v4.1-flash / high".to_owned(),
+                "  Labeling             deepseek-v4.1-flash / low".to_owned(),
+                "  Replan               deepseek-v4.1-flash / high".to_owned(),
+                "  Refactor             deepseek-v4.1-flash / high".to_owned(),
+                rule(47),
+                "  Ask                  deepseek-v4.1-flash / low".to_owned(),
+                "  Explain              deepseek-v4.1-flash / low".to_owned(),
+                "  UI Preview           deepseek-v4.1-flash / low".to_owned(),
+                rule(47),
+                "  Git                  deepseek-v4.1-flash / low".to_owned(),
+                "  Conflict resolution  deepseek-v4.1-flash / high".to_owned(),
             ],
         ),
     ];
@@ -1153,17 +1217,31 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
             let wizard = app.onboarding.as_mut().unwrap();
             wizard.primary_harness = Some(primary);
             wizard.model_preset = preset;
+            wizard.set_step(OnboardingStep::Models);
         }
-        let lines = onboarding_setup_body_lines(&mut app, 140, 160);
+        let buffer = render_to_buffer(&mut app, 140, 160);
+        let body = onboarding_body_hit(&app).body_area;
+        let lines: Vec<String> = buffer_area_text(&buffer, body)
+            .lines()
+            .map(|line| line.trim_end().to_owned())
+            .collect();
         let heading = lines
             .iter()
             .position(|line| line.trim() == "Role profiles")
             .unwrap_or_else(|| panic!("{lines:#?}"));
-        assert_eq!(&lines[heading + 1..heading + 7], &expected, "{lines:#?}");
+        assert_eq!(
+            onboarding_role_profiles_lines(&lines),
+            expected,
+            "{lines:#?}"
+        );
         assert_eq!(onboarding_popup_width(&app), 100, "{primary:?} {preset:?}");
-        let body = onboarding_body_hit(&app).body_area;
         let table_top = body.y + heading as u16 + 1;
         let table_bottom = table_top + expected.len() as u16;
+        for divider_offset in [6u16, 10u16] {
+            let y = table_top + divider_offset;
+            assert_eq!(buffer[(body.x + 2, y)].symbol(), "─");
+            assert_eq!(buffer[(body.x + 2, y)].fg, app.palette.muted);
+        }
         assert!(
             !app.layout
                 .onboarding_actions
@@ -1207,108 +1285,144 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
         true,
     )));
     let _guard = super::super::guarded_fs::forbid_io();
+    let rule = |width: usize| format!("  {}", "─".repeat(width));
+    let assert_dividers_muted_and_read_only =
+        |app: &mut TuiApp, width: u16, height: u16, expected_rule: &str| {
+            app.onboarding
+                .as_mut()
+                .unwrap()
+                .set_step(OnboardingStep::Models);
+            let buffer = render_to_buffer(app, width, height);
+            let body = onboarding_body_hit(app).body_area;
+            let lines: Vec<String> = buffer_area_text(&buffer, body)
+                .lines()
+                .map(|line| line.trim_end().to_owned())
+                .collect();
+            let heading = lines
+                .iter()
+                .position(|line| line.trim() == "Role profiles")
+                .unwrap_or_else(|| panic!("{lines:#?}"));
+            let table = onboarding_role_profiles_lines(&lines);
+            let table_top = body.y + heading as u16 + 1;
+            let table_bottom = table_top + table.len() as u16;
+            assert!(
+                !app.layout
+                    .onboarding_actions
+                    .iter()
+                    .any(|(rect, _)| rect.y >= table_top && rect.y < table_bottom),
+                "width {width}: role table must stay read-only"
+            );
+            let divider_indices: Vec<usize> = table
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, line)| (line == expected_rule).then_some(idx))
+                .collect();
+            assert_eq!(divider_indices.len(), 2, "width {width}: {table:#?}");
+            let rule_chars = expected_rule.trim_start().chars().count();
+            for idx in divider_indices {
+                let y = table_top + idx as u16;
+                for offset in 0..rule_chars {
+                    let cell = &buffer[(body.x + 2 + offset as u16, y)];
+                    assert_eq!(cell.symbol(), "─", "width {width}");
+                    assert_eq!(cell.fg, app.palette.muted, "width {width}");
+                }
+            }
+            table
+        };
 
     // Rule 1: the usual 100-column dialog still fits the role table.
-    let wide = onboarding_setup_body_lines(&mut app, 140, 160);
+    let wide_rule = rule(47);
+    let wide_table = assert_dividers_muted_and_read_only(&mut app, 140, 160, &wide_rule);
     assert_eq!(onboarding_popup_width(&app), 100);
     assert_eq!(
-        onboarding_role_profiles_lines(&wide),
-        [
-            "  Role                 Model / Effort",
-            "  Git                  deepseek-v4.1-flash / high",
-            "  Conflict resolution  deepseek-v4.1-flash / max",
-            "  Ask                  deepseek-v4.1-flash / high",
-            "  Explain              deepseek-v4.1-flash / high",
-            "  UI Preview           deepseek-v4.1-flash / high",
-            "  Plan                 deepseek-v4.1-flash / max",
-            "  Classification       deepseek-v4.1-flash / max",
-            "  Labeling             deepseek-v4.1-flash / high",
-            "  Replan               deepseek-v4.1-flash / max",
-            "  Refactor             deepseek-v4.1-flash / max",
+        wide_table,
+        vec![
+            "  Role                 Model / Effort".to_owned(),
+            "  Plan                 deepseek-v4.1-flash / max".to_owned(),
+            "  Classification       deepseek-v4.1-flash / max".to_owned(),
+            "  Labeling             deepseek-v4.1-flash / high".to_owned(),
+            "  Replan               deepseek-v4.1-flash / max".to_owned(),
+            "  Refactor             deepseek-v4.1-flash / max".to_owned(),
+            wide_rule.clone(),
+            "  Ask                  deepseek-v4.1-flash / high".to_owned(),
+            "  Explain              deepseek-v4.1-flash / high".to_owned(),
+            "  UI Preview           deepseek-v4.1-flash / high".to_owned(),
+            wide_rule.clone(),
+            "  Git                  deepseek-v4.1-flash / high".to_owned(),
+            "  Conflict resolution  deepseek-v4.1-flash / max".to_owned(),
         ]
     );
 
     // Rule 2: effort moves below the model, keeping the full role column.
-    let effort_below = onboarding_setup_body_lines(&mut app, 44, 160);
+    let effort_below_rule = rule(40);
+    let table = assert_dividers_muted_and_read_only(&mut app, 44, 160, &effort_below_rule);
     assert_eq!(onboarding_body_hit(&app).body_area.width, 42);
-    let table = onboarding_role_profiles_lines(&effort_below);
     assert_eq!(
         table,
-        [
-            "  Role                 Model / Effort",
-            "  Git                  deepseek-v4.1-flash",
-            "                       high",
-            "  Conflict resolution  deepseek-v4.1-flash",
-            "                       max",
-            "  Ask                  deepseek-v4.1-flash",
-            "                       high",
-            "  Explain              deepseek-v4.1-flash",
-            "                       high",
-            "  UI Preview           deepseek-v4.1-flash",
-            "                       high",
-            "  Plan                 deepseek-v4.1-flash",
-            "                       max",
-            "  Classification       deepseek-v4.1-flash",
-            "                       max",
-            "  Labeling             deepseek-v4.1-flash",
-            "                       high",
-            "  Replan               deepseek-v4.1-flash",
-            "                       max",
-            "  Refactor             deepseek-v4.1-flash",
-            "                       max",
+        vec![
+            "  Role                 Model / Effort".to_owned(),
+            "  Plan                 deepseek-v4.1-flash".to_owned(),
+            "                       max".to_owned(),
+            "  Classification       deepseek-v4.1-flash".to_owned(),
+            "                       max".to_owned(),
+            "  Labeling             deepseek-v4.1-flash".to_owned(),
+            "                       high".to_owned(),
+            "  Replan               deepseek-v4.1-flash".to_owned(),
+            "                       max".to_owned(),
+            "  Refactor             deepseek-v4.1-flash".to_owned(),
+            "                       max".to_owned(),
+            effort_below_rule.clone(),
+            "  Ask                  deepseek-v4.1-flash".to_owned(),
+            "                       high".to_owned(),
+            "  Explain              deepseek-v4.1-flash".to_owned(),
+            "                       high".to_owned(),
+            "  UI Preview           deepseek-v4.1-flash".to_owned(),
+            "                       high".to_owned(),
+            effort_below_rule,
+            "  Git                  deepseek-v4.1-flash".to_owned(),
+            "                       high".to_owned(),
+            "  Conflict resolution  deepseek-v4.1-flash".to_owned(),
+            "                       max".to_owned(),
         ]
     );
     assert!(!table[1..].iter().any(|line| line.contains(" / ")));
 
     // A one-cell wider body keeps the inline slash alignment.
-    let inline = onboarding_setup_body_lines(&mut app, 52, 160);
+    let inline_table = assert_dividers_muted_and_read_only(&mut app, 52, 160, &wide_rule);
     assert_eq!(onboarding_body_hit(&app).body_area.width, 50);
-    assert_eq!(
-        onboarding_role_profiles_lines(&inline),
-        [
-            "  Role                 Model / Effort",
-            "  Git                  deepseek-v4.1-flash / high",
-            "  Conflict resolution  deepseek-v4.1-flash / max",
-            "  Ask                  deepseek-v4.1-flash / high",
-            "  Explain              deepseek-v4.1-flash / high",
-            "  UI Preview           deepseek-v4.1-flash / high",
-            "  Plan                 deepseek-v4.1-flash / max",
-            "  Classification       deepseek-v4.1-flash / max",
-            "  Labeling             deepseek-v4.1-flash / high",
-            "  Replan               deepseek-v4.1-flash / max",
-            "  Refactor             deepseek-v4.1-flash / max",
-        ]
-    );
+    assert_eq!(inline_table, wide_table);
 
     // Rule 3: at 40 columns, Conflict resolution wraps at its space so every
     // model name remains complete.
-    let forty = onboarding_setup_body_lines(&mut app, 40, 160);
+    let forty_rule = rule(35);
+    let table = assert_dividers_muted_and_read_only(&mut app, 40, 160, &forty_rule);
     assert_eq!(onboarding_body_hit(&app).body_area.width, 38);
-    let table = onboarding_role_profiles_lines(&forty);
     assert_eq!(
         table,
-        [
-            "  Role            Model / Effort",
-            "  Git             deepseek-v4.1-flash",
-            "                  high",
-            "  Conflict        deepseek-v4.1-flash",
-            "  resolution      max",
-            "  Ask             deepseek-v4.1-flash",
-            "                  high",
-            "  Explain         deepseek-v4.1-flash",
-            "                  high",
-            "  UI Preview      deepseek-v4.1-flash",
-            "                  high",
-            "  Plan            deepseek-v4.1-flash",
-            "                  max",
-            "  Classification  deepseek-v4.1-flash",
-            "                  max",
-            "  Labeling        deepseek-v4.1-flash",
-            "                  high",
-            "  Replan          deepseek-v4.1-flash",
-            "                  max",
-            "  Refactor        deepseek-v4.1-flash",
-            "                  max",
+        vec![
+            "  Role            Model / Effort".to_owned(),
+            "  Plan            deepseek-v4.1-flash".to_owned(),
+            "                  max".to_owned(),
+            "  Classification  deepseek-v4.1-flash".to_owned(),
+            "                  max".to_owned(),
+            "  Labeling        deepseek-v4.1-flash".to_owned(),
+            "                  high".to_owned(),
+            "  Replan          deepseek-v4.1-flash".to_owned(),
+            "                  max".to_owned(),
+            "  Refactor        deepseek-v4.1-flash".to_owned(),
+            "                  max".to_owned(),
+            forty_rule.clone(),
+            "  Ask             deepseek-v4.1-flash".to_owned(),
+            "                  high".to_owned(),
+            "  Explain         deepseek-v4.1-flash".to_owned(),
+            "                  high".to_owned(),
+            "  UI Preview      deepseek-v4.1-flash".to_owned(),
+            "                  high".to_owned(),
+            forty_rule,
+            "  Git             deepseek-v4.1-flash".to_owned(),
+            "                  high".to_owned(),
+            "  Conflict        deepseek-v4.1-flash".to_owned(),
+            "  resolution      max".to_owned(),
         ]
     );
     assert!(table.iter().any(|line| line.starts_with("  Conflict    ")));
@@ -1321,43 +1435,45 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
     assert!(!table[1..].iter().any(|line| line.contains(" / ")));
 
     // Rule 4: narrower two-column space wraps model names inside their column.
-    let wrapped = onboarding_setup_body_lines(&mut app, 34, 160);
+    let wrapped_rule = rule(30);
+    let table = assert_dividers_muted_and_read_only(&mut app, 34, 160, &wrapped_rule);
     assert_eq!(onboarding_body_hit(&app).body_area.width, 32);
-    let table = onboarding_role_profiles_lines(&wrapped);
     assert_eq!(
         table,
-        [
-            "  Role            Model / Effort",
-            "  Git             deepseek-v4.1-",
-            "                  flash",
-            "                  high",
-            "  Conflict        deepseek-v4.1-",
-            "  resolution      flash",
-            "                  max",
-            "  Ask             deepseek-v4.1-",
-            "                  flash",
-            "                  high",
-            "  Explain         deepseek-v4.1-",
-            "                  flash",
-            "                  high",
-            "  UI Preview      deepseek-v4.1-",
-            "                  flash",
-            "                  high",
-            "  Plan            deepseek-v4.1-",
-            "                  flash",
-            "                  max",
-            "  Classification  deepseek-v4.1-",
-            "                  flash",
-            "                  max",
-            "  Labeling        deepseek-v4.1-",
-            "                  flash",
-            "                  high",
-            "  Replan          deepseek-v4.1-",
-            "                  flash",
-            "                  max",
-            "  Refactor        deepseek-v4.1-",
-            "                  flash",
-            "                  max",
+        vec![
+            "  Role            Model / Effort".to_owned(),
+            "  Plan            deepseek-v4.1-".to_owned(),
+            "                  flash".to_owned(),
+            "                  max".to_owned(),
+            "  Classification  deepseek-v4.1-".to_owned(),
+            "                  flash".to_owned(),
+            "                  max".to_owned(),
+            "  Labeling        deepseek-v4.1-".to_owned(),
+            "                  flash".to_owned(),
+            "                  high".to_owned(),
+            "  Replan          deepseek-v4.1-".to_owned(),
+            "                  flash".to_owned(),
+            "                  max".to_owned(),
+            "  Refactor        deepseek-v4.1-".to_owned(),
+            "                  flash".to_owned(),
+            "                  max".to_owned(),
+            wrapped_rule.clone(),
+            "  Ask             deepseek-v4.1-".to_owned(),
+            "                  flash".to_owned(),
+            "                  high".to_owned(),
+            "  Explain         deepseek-v4.1-".to_owned(),
+            "                  flash".to_owned(),
+            "                  high".to_owned(),
+            "  UI Preview      deepseek-v4.1-".to_owned(),
+            "                  flash".to_owned(),
+            "                  high".to_owned(),
+            wrapped_rule,
+            "  Git             deepseek-v4.1-".to_owned(),
+            "                  flash".to_owned(),
+            "                  high".to_owned(),
+            "  Conflict        deepseek-v4.1-".to_owned(),
+            "  resolution      flash".to_owned(),
+            "                  max".to_owned(),
         ]
     );
     assert!(table.iter().any(|line| line.contains("deepseek-v4.1-")));
@@ -1370,44 +1486,99 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
     assert!(!table[1..].iter().any(|line| line.contains(" / ")));
 
     // Rule 5: once the longest role word and both headers no longer fit,
-    // each role stacks above its model and effort.
-    let stacked = onboarding_setup_body_lines(&mut app, 29, 160);
+    // each role stacks above its model and effort with full indented-width dividers.
+    let stacked_rule = rule(25);
+    let table = assert_dividers_muted_and_read_only(&mut app, 29, 160, &stacked_rule);
     assert_eq!(onboarding_body_hit(&app).body_area.width, 27);
     assert_eq!(
-        onboarding_role_profiles_lines(&stacked),
-        [
-            "  Git",
-            "    deepseek-v4.1-flash",
-            "    high",
-            "  Conflict resolution",
-            "    deepseek-v4.1-flash",
-            "    max",
-            "  Ask",
-            "    deepseek-v4.1-flash",
-            "    high",
-            "  Explain",
-            "    deepseek-v4.1-flash",
-            "    high",
-            "  UI Preview",
-            "    deepseek-v4.1-flash",
-            "    high",
-            "  Plan",
-            "    deepseek-v4.1-flash",
-            "    max",
-            "  Classification",
-            "    deepseek-v4.1-flash",
-            "    max",
-            "  Labeling",
-            "    deepseek-v4.1-flash",
-            "    high",
-            "  Replan",
-            "    deepseek-v4.1-flash",
-            "    max",
-            "  Refactor",
-            "    deepseek-v4.1-flash",
-            "    max",
+        table,
+        vec![
+            "  Plan".to_owned(),
+            "    deepseek-v4.1-flash".to_owned(),
+            "    max".to_owned(),
+            "  Classification".to_owned(),
+            "    deepseek-v4.1-flash".to_owned(),
+            "    max".to_owned(),
+            "  Labeling".to_owned(),
+            "    deepseek-v4.1-flash".to_owned(),
+            "    high".to_owned(),
+            "  Replan".to_owned(),
+            "    deepseek-v4.1-flash".to_owned(),
+            "    max".to_owned(),
+            "  Refactor".to_owned(),
+            "    deepseek-v4.1-flash".to_owned(),
+            "    max".to_owned(),
+            stacked_rule.clone(),
+            "  Ask".to_owned(),
+            "    deepseek-v4.1-flash".to_owned(),
+            "    high".to_owned(),
+            "  Explain".to_owned(),
+            "    deepseek-v4.1-flash".to_owned(),
+            "    high".to_owned(),
+            "  UI Preview".to_owned(),
+            "    deepseek-v4.1-flash".to_owned(),
+            "    high".to_owned(),
+            stacked_rule,
+            "  Git".to_owned(),
+            "    deepseek-v4.1-flash".to_owned(),
+            "    high".to_owned(),
+            "  Conflict resolution".to_owned(),
+            "    deepseek-v4.1-flash".to_owned(),
+            "    max".to_owned(),
         ]
     );
+}
+
+#[test]
+fn onboarding_role_profiles_ascii_dividers_render_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.icon_mode = IconMode::Ascii;
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::OpenCode,
+        true,
+    )));
+    app.onboarding
+        .as_mut()
+        .unwrap()
+        .set_step(OnboardingStep::Models);
+
+    let _guard = super::super::guarded_fs::forbid_io();
+    for (width, expected_rule_len) in [(140u16, 47usize), (44, 40), (34, 30), (29, 25)] {
+        let expected_rule = format!("  {}", "-".repeat(expected_rule_len));
+        for _pass in 0..2 {
+            let buffer = render_to_buffer(&mut app, width, 160);
+            let body = onboarding_body_hit(&app).body_area;
+            let lines: Vec<String> = buffer_area_text(&buffer, body)
+                .lines()
+                .map(|line| line.trim_end().to_owned())
+                .collect();
+            let heading = lines
+                .iter()
+                .position(|line| line.trim() == "Role profiles")
+                .unwrap_or_else(|| panic!("{lines:#?}"));
+            let table = onboarding_role_profiles_lines(&lines);
+            let table_top = body.y + heading as u16 + 1;
+            let divider_indices: Vec<usize> = table
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, line)| (line == &expected_rule).then_some(idx))
+                .collect();
+            assert_eq!(divider_indices.len(), 2, "width {width}: {table:#?}");
+            assert!(
+                !table.iter().any(|line| line.contains('─')),
+                "ASCII mode must not emit Unicode dividers at width {width}: {table:#?}"
+            );
+            for idx in divider_indices {
+                let y = table_top + idx as u16;
+                for offset in 0..expected_rule_len {
+                    let cell = &buffer[(body.x + 2 + offset as u16, y)];
+                    assert_eq!(cell.symbol(), "-", "width {width}");
+                    assert_eq!(cell.fg, app.palette.muted, "width {width}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

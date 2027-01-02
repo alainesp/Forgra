@@ -388,6 +388,12 @@ impl TuiApp {
     ) -> Vec<Line<'static>> {
         let inner = layout.general_inner;
         let bold = Style::default().add_modifier(Modifier::BOLD);
+        let divider_style = self.palette.muted_style();
+        let divider_glyph = if self.icon_mode == IconMode::Ascii {
+            "-"
+        } else {
+            "─"
+        };
         let selection_style = self.palette.selection_style();
         let mut lines = Vec::with_capacity(usize::from(inner.height));
         for row in &layout.general_rows {
@@ -428,6 +434,10 @@ impl TuiApp {
                             );
                         }
                     }
+                }
+                SettingsTableRow::GeneralDivider => {
+                    let rule = divider_glyph.repeat(usize::from(inner.width));
+                    builder.push_text_at(0, &rule, divider_style);
                 }
                 _ => {}
             }

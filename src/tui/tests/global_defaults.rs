@@ -191,6 +191,7 @@ fn global_defaults_round_trip_ui_preview_role_and_inherit_implement_medium() {
         Some(home2.join(".forgra/defaults.json").into_std_path_buf()),
     )
     .unwrap();
+    app.onboarding = None;
     let inherited = app.effective_role_profile(HarnessRole::UiPreview);
     assert_eq!(inherited.model.as_deref(), Some("gpt-impl"));
     app.open_core_tab(MainView::Settings);

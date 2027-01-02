@@ -279,7 +279,7 @@ fn settings_dashboard_tasks_picker_cycles_persists_and_renders() {
     let mut app = test_app(root.clone());
     app.set_side_panel_visible(false);
     app.open_core_tab(MainView::Settings);
-    let text = render_to_text(&mut app, 180, 40);
+    let text = render_to_text(&mut app, 180, 44);
     assert!(text.contains("Tasks"), "{text}");
     assert!(text.contains("Dashboard tasks"), "{text}");
     assert!(text.contains("[Compact"), "{text}");
@@ -3164,6 +3164,398 @@ fn settings_task_labeling_and_label_definitions_render_and_navigate_without_io()
                     SettingsSelection::Action(SettingsAction::TaskLabeling)
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn settings_general_groups_dividers_alignment_and_disk_free_repaints() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+
+    let role_index = |target| {
+        settings_roles()
+            .iter()
+            .position(|info| info.role == target)
+            .expect("role index")
+    };
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Role(role_index(HarnessRole::WorkflowPlan)),
+        "fresh Settings must select plan"
+    );
+
+    let expected_ids = [
+        "plan",
+        "classification",
+        "labeling",
+        "replan",
+        "refactor",
+        "ask",
+        "explain",
+        "ui_preview",
+        "git",
+        "git_conflict_resolution",
+    ];
+
+    let _guard = super::super::guarded_fs::forbid_io();
+    for icon_mode in [IconMode::Unicode, IconMode::Nerd, IconMode::Ascii] {
+        app.icon_mode = icon_mode;
+        let glyph = if icon_mode == IconMode::Ascii {
+            "-"
+        } else {
+            "─"
+        };
+
+        // Wide (180x50), medium (90x44), and narrow stacked (70x44) show all 10 roles + 2 dividers.
+        for (width, height) in [(180u16, 50u16), (90, 44), (70, 44)] {
+            for pass in 0..2 {
+                let buffer = render_to_buffer(&mut app, width, height);
+                let general_area = app.layout.role_panels[0];
+                assert_eq!(
+                    general_area.height, 15,
+                    "{icon_mode:?} {width}x{height} pass {pass}"
+                );
+                let inner_x = general_area.x + 1;
+                let inner_width = general_area.width.saturating_sub(2);
+                let inner_y = general_area.y + 1;
+
+                let row_texts: Vec<String> = (0..13u16)
+                    .map(|offset| buffer_row_text(&buffer, inner_y + offset, inner_x, inner_width))
+                    .collect();
+                assert!(
+                    row_texts[0].starts_with("Role"),
+                    "{icon_mode:?} {width}x{height}: {row_texts:#?}"
+                );
+                let expected_rule = glyph.repeat(usize::from(inner_width));
+                assert_eq!(
+                    row_texts[6], expected_rule,
+                    "first divider at {icon_mode:?} {width}x{height}"
+                );
+                assert_eq!(
+                    row_texts[10], expected_rule,
+                    "second divider at {icon_mode:?} {width}x{height}"
+                );
+
+                // Every cell of both divider rows uses the muted style.
+                for divider_offset in [6u16, 10u16] {
+                    let y = inner_y + divider_offset;
+                    for x in inner_x..inner_x + inner_width {
+                        let cell = &buffer[(x, y)];
+                        assert_eq!(cell.symbol(), glyph);
+                        assert_eq!(cell.fg, app.palette.muted);
+                    }
+                    assert!(
+                        !app.layout
+                            .main_content_hits
+                            .iter()
+                            .any(|hit| hit.area.y == y),
+                        "divider row y={y} must have no hit targets"
+                    );
+                }
+
+                // Exact role order across all three groups (accounting for narrow Role truncation).
+                let first_harness_x = app
+                    .layout
+                    .main_content_hits
+                    .iter()
+                    .find_map(|hit| match hit.kind {
+                        MainContentHitKind::SettingsCell {
+                            role_index: idx,
+                            column: SettingsColumn::Harness,
+                        } if idx == role_index(HarnessRole::WorkflowPlan) => Some(hit.area.x),
+                        _ => None,
+                    })
+                    .expect("plan Harness cell hit");
+                let role_col_width =
+                    usize::from(first_harness_x.saturating_sub(inner_x).saturating_sub(1));
+                let role_offsets = [1usize, 2, 3, 4, 5, 7, 8, 9, 11, 12];
+                for (&offset, &expected_id) in role_offsets.iter().zip(&expected_ids) {
+                    let expected_cell =
+                        crate::tui::truncate_display_width(expected_id, role_col_width);
+                    if width >= 90 {
+                        assert_eq!(expected_cell, expected_id);
+                    }
+                    let first_token = row_texts[offset].split_whitespace().next().unwrap_or("");
+                    assert_eq!(
+                        first_token, expected_cell,
+                        "{icon_mode:?} {width}x{height} row {offset}: {:?}",
+                        row_texts[offset]
+                    );
+                    let row_y = inner_y + offset as u16;
+                    let expected_role_idx = settings_roles()
+                        .iter()
+                        .position(|info| info.id == expected_id)
+                        .expect("expected role index");
+                    assert!(
+                        app.layout.main_content_hits.iter().any(|hit| {
+                            hit.area.y == row_y
+                                && matches!(
+                                    hit.kind,
+                                    MainContentHitKind::SettingsCell { role_index, .. }
+                                        if role_index == expected_role_idx
+                                )
+                        }),
+                        "missing cell hit for {expected_id} on row y={row_y} at {width}x{height}"
+                    );
+                }
+
+                // Shared column alignment across all three groups under wide compaction.
+                if width >= 180 {
+                    let column_xs = |target_role: HarnessRole| -> Vec<(SettingsColumn, u16, u16)> {
+                        let idx = role_index(target_role);
+                        let mut cols: Vec<_> = app
+                            .layout
+                            .main_content_hits
+                            .iter()
+                            .filter_map(|hit| match hit.kind {
+                                MainContentHitKind::SettingsCell { role_index, column }
+                                    if role_index == idx =>
+                                {
+                                    Some((column, hit.area.x, hit.area.width))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        cols.sort_by_key(|(col, _, _)| col.index());
+                        cols
+                    };
+                    let plan_cols = column_xs(HarnessRole::WorkflowPlan);
+                    assert_eq!(plan_cols.len(), 5);
+                    for role in [
+                        HarnessRole::Refactor,
+                        HarnessRole::WorkflowAsk,
+                        HarnessRole::UiPreview,
+                        HarnessRole::Git,
+                        HarnessRole::ConflictResolution,
+                    ] {
+                        assert_eq!(
+                            column_xs(role),
+                            plan_cols,
+                            "column alignment mismatch for {role:?} at {width}x{height}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Short viewport (80x24) renders cleanly (cold and warm) and keeps selected role visible.
+        for role in [
+            HarnessRole::WorkflowPlan,
+            HarnessRole::Refactor,
+            HarnessRole::WorkflowAsk,
+            HarnessRole::Git,
+            HarnessRole::ConflictResolution,
+        ] {
+            app.settings.selection = SettingsSelection::Role(role_index(role));
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, 80, 24);
+                let general_area = app.layout.role_panels[0];
+                assert!(
+                    general_area.height < 15,
+                    "80x24 viewport should exercise scrolled General panel, got height {}",
+                    general_area.height
+                );
+                let inner_x = general_area.x + 1;
+                let inner_width = general_area.width.saturating_sub(2);
+                let inner_y = general_area.y + 1;
+                let inner_height = general_area.height.saturating_sub(2);
+                let visible: Vec<String> = (0..inner_height)
+                    .map(|offset| buffer_row_text(&buffer, inner_y + offset, inner_x, inner_width))
+                    .collect();
+                let id = crate::harness_config::role_id(role);
+                let selected_idx = role_index(role);
+                let selected_harness = app
+                    .layout
+                    .main_content_hits
+                    .iter()
+                    .find(|hit| {
+                        matches!(
+                            hit.kind,
+                            MainContentHitKind::SettingsCell {
+                                role_index,
+                                column: SettingsColumn::Harness,
+                            } if role_index == selected_idx
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "short 80x24 viewport lost cell hit for {id} ({icon_mode:?}): {visible:#?}"
+                        )
+                    });
+                let role_col_width = usize::from(
+                    selected_harness
+                        .area
+                        .x
+                        .saturating_sub(inner_x)
+                        .saturating_sub(1),
+                );
+                let expected_cell = crate::tui::truncate_display_width(id, role_col_width);
+                assert!(
+                    visible
+                        .iter()
+                        .any(|row| row.split_whitespace().next() == Some(expected_cell.as_str())),
+                    "short 80x24 viewport lost selected role {id} ({icon_mode:?}): {visible:#?}"
+                );
+            }
+        }
+        app.settings.selection = SettingsSelection::Role(role_index(HarnessRole::WorkflowPlan));
+    }
+}
+
+#[test]
+fn settings_general_navigation_wheel_and_clicks_skip_dividers() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+
+    let role_index = |target| {
+        settings_roles()
+            .iter()
+            .position(|info| info.role == target)
+            .expect("role index")
+    };
+
+    let _buffer = render_to_buffer(&mut app, 180, 50);
+    assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Paired);
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Role(role_index(HarnessRole::WorkflowPlan))
+    );
+
+    // Up from `plan` wraps to Plan Difficulty `1–3` (Review by default).
+    app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Role(role_index(HarnessRole::ReviewLow))
+    );
+
+    // Reset to `plan`, then step Down across every General role (skipping both dividers)
+    // and into Plan Difficulty (9–10 Implement) through Preferences.
+    app.settings.selection = SettingsSelection::Role(role_index(HarnessRole::WorkflowPlan));
+    let expected_forward = [
+        HarnessRole::Classification,
+        HarnessRole::Labeling,
+        HarnessRole::Replan,
+        HarnessRole::Refactor,
+        HarnessRole::WorkflowAsk,
+        HarnessRole::Explain,
+        HarnessRole::UiPreview,
+        HarnessRole::Git,
+        HarnessRole::ConflictResolution,
+        HarnessRole::ImplementXHigh,
+        HarnessRole::ImplementHigh,
+        HarnessRole::ImplementMedium,
+        HarnessRole::ImplementLow,
+    ];
+    for expected in expected_forward {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            app.settings.selection,
+            SettingsSelection::Role(role_index(expected)),
+            "Down expected {expected:?}"
+        );
+    }
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(settings_first_action())
+    );
+
+    // Reverse Up from `ImplementXHigh` back to `plan` skips both dividers cleanly.
+    app.settings.selection = SettingsSelection::Role(role_index(HarnessRole::ImplementXHigh));
+    let expected_backward = [
+        HarnessRole::ConflictResolution,
+        HarnessRole::Git,
+        HarnessRole::UiPreview,
+        HarnessRole::Explain,
+        HarnessRole::WorkflowAsk,
+        HarnessRole::Refactor,
+        HarnessRole::Replan,
+        HarnessRole::Labeling,
+        HarnessRole::Classification,
+        HarnessRole::WorkflowPlan,
+    ];
+    for expected in expected_backward {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(
+            app.settings.selection,
+            SettingsSelection::Role(role_index(expected)),
+            "Up expected {expected:?}"
+        );
+    }
+
+    // Mouse wheel over Settings · General skips both dividers, enters Plan Difficulty 9–10 Implement,
+    // and wheel-up stops at `plan` without wrapping.
+    let general_area = app.layout.role_panels[0];
+    let wheel_x = general_area.x + 2;
+    let wheel_y = general_area.y + 2;
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, wheel_x, wheel_y));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Role(role_index(HarnessRole::WorkflowPlan)),
+        "wheel-up must stop at plan"
+    );
+    for expected in [
+        HarnessRole::Classification,
+        HarnessRole::Labeling,
+        HarnessRole::Replan,
+        HarnessRole::Refactor,
+        HarnessRole::WorkflowAsk,
+        HarnessRole::Explain,
+        HarnessRole::UiPreview,
+        HarnessRole::Git,
+        HarnessRole::ConflictResolution,
+        HarnessRole::ImplementXHigh,
+    ] {
+        app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, wheel_x, wheel_y));
+        assert_eq!(
+            app.settings.selection,
+            SettingsSelection::Role(role_index(expected)),
+            "wheel-down expected {expected:?}"
+        );
+    }
+    for expected in expected_backward {
+        app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, wheel_x, wheel_y));
+        assert_eq!(
+            app.settings.selection,
+            SettingsSelection::Role(role_index(expected)),
+            "wheel-up expected {expected:?}"
+        );
+    }
+
+    // Clicking directly on either divider row leaves selection and popover unchanged.
+    app.settings.selection = SettingsSelection::Role(role_index(HarnessRole::Refactor));
+    app.settings.selected_column = SettingsColumn::Model;
+    let _buffer = render_to_buffer(&mut app, 180, 50);
+    let general_area = app.layout.role_panels[0];
+    let inner_y = general_area.y + 1;
+    let first_divider_y = inner_y + 6;
+    let second_divider_y = inner_y + 10;
+    for divider_y in [first_divider_y, second_divider_y] {
+        for click_x in [
+            general_area.x + 2,
+            general_area.x + 30,
+            general_area.right().saturating_sub(3),
+        ] {
+            app.handle_mouse_event(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                click_x,
+                divider_y,
+            ));
+            assert_eq!(
+                app.settings.selection,
+                SettingsSelection::Role(role_index(HarnessRole::Refactor)),
+                "click ({click_x}, {divider_y}) must not change selection"
+            );
+            assert_eq!(app.settings.selected_column, SettingsColumn::Model);
+            assert!(
+                app.settings.popover.is_none(),
+                "click ({click_x}, {divider_y}) must not open a popover"
+            );
         }
     }
 }

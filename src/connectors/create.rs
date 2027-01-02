@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::artifacts::{
-    ArtifactStore, PlanLabeling, TaskKind, TaskMetadata, TaskStatus, task_root,
+    ArtifactStore, PlanLabeling, TaskKind, TaskMetadata, TaskStatus, TaskTrackerPlanSync, task_root,
 };
 use crate::github::{
     CreateGitHubIssueRequest, GitHubLabel, GitHubTaskSource, github_tracker_item_source,
@@ -34,6 +34,10 @@ use super::linear::{
     CreateLinearIssueRequest, LinearApi, RestLinearClient, UpdateLinearIssueRequest,
     linear_issue_source, resolve_linear_create_label_ids, resolve_linear_labels,
 };
+use super::plan_sync::{
+    approved_plan_snapshot, compose_plan_sync_payload, fallback_local_issue_title,
+    sync_approved_plan_to_remote_tracker_with_refs,
+};
 use super::source::{
     TrackerIssueLink, TrackerItemSource, TrackerStartedTaskLink, sanitize_tracker_label,
     sanitize_tracker_labels, sanitize_tracker_labels_with_colors,
@@ -45,6 +49,21 @@ pub struct LocalTrackerIssueContent {
     pub title: String,
     pub body: String,
     pub extra_labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InitialPlanSyncInfo {
+    step_id: String,
+    sequence: u32,
+    content_digest: String,
+    derived_title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedLocalTrackerIssueContent {
+    content: LocalTrackerIssueContent,
+    body_is_markdown: bool,
+    initial_plan_sync: Option<InitialPlanSyncInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +132,60 @@ pub fn local_tracker_issue_content(
     store: &ArtifactStore,
     metadata: &TaskMetadata,
 ) -> LocalTrackerIssueContent {
+    prepare_local_tracker_issue_content(store, metadata, TrackerProvider::GitHub).content
+}
+
+fn prepared_plan_issue_content(
+    metadata: &TaskMetadata,
+    provider: TrackerProvider,
+    step_id: String,
+    sequence: u32,
+    difficulty_markdown: Option<&str>,
+    plan_markdown: &str,
+) -> PreparedLocalTrackerIssueContent {
+    let composed = compose_plan_sync_payload(
+        provider,
+        true,
+        &metadata.prompt,
+        difficulty_markdown,
+        plan_markdown,
+    );
+    let title = composed
+        .derived_title
+        .clone()
+        .unwrap_or_else(|| fallback_local_issue_title(metadata, provider));
+    PreparedLocalTrackerIssueContent {
+        content: LocalTrackerIssueContent {
+            title,
+            body: composed.body,
+            extra_labels: metadata.labels.clone(),
+        },
+        body_is_markdown: true,
+        initial_plan_sync: Some(InitialPlanSyncInfo {
+            step_id,
+            sequence,
+            content_digest: composed.content_digest,
+            derived_title: composed.derived_title,
+        }),
+    }
+}
+
+fn prepare_local_tracker_issue_content(
+    store: &ArtifactStore,
+    metadata: &TaskMetadata,
+    provider: TrackerProvider,
+) -> PreparedLocalTrackerIssueContent {
+    if let Some(snapshot) = approved_plan_snapshot(store, metadata) {
+        return prepared_plan_issue_content(
+            metadata,
+            provider,
+            snapshot.step_id,
+            snapshot.sequence,
+            snapshot.difficulty_markdown.as_deref(),
+            &snapshot.plan_markdown,
+        );
+    }
+
     let imported_plan = metadata
         .latest_step_execution("plan")
         .filter(|execution| execution.interactive_import)
@@ -121,34 +194,27 @@ pub fn local_tracker_issue_content(
             std::fs::read_to_string(&path)
                 .ok()
                 .filter(|plan| !plan.trim().is_empty())
+                .map(|plan| (execution.sequence, plan))
         });
-    if let Some(plan) = imported_plan {
-        let title = redact_secrets(
-            &crate::task_titles::plan_title_from_markdown(&plan)
-                .or_else(|| crate::task_titles::prompt_title_from_markdown(&metadata.prompt))
-                .unwrap_or_else(|| {
-                    if metadata.title.trim().is_empty() {
-                        "Untitled task".to_owned()
-                    } else {
-                        metadata.title.clone()
-                    }
-                }),
+    if let Some((sequence, plan)) = imported_plan {
+        return prepared_plan_issue_content(
+            metadata,
+            provider,
+            "plan".to_owned(),
+            sequence,
+            None,
+            &plan,
         );
-        let body = format!(
-            "{}\n\n## Plan\n\n{}",
-            redact_secrets(&metadata.prompt),
-            redact_secrets(&plan)
-        );
-        return LocalTrackerIssueContent {
-            title,
-            body,
-            extra_labels: metadata.labels.clone(),
-        };
     }
-    LocalTrackerIssueContent {
-        title: metadata.title.clone(),
-        body: metadata.prompt.clone(),
-        extra_labels: metadata.labels.clone(),
+
+    PreparedLocalTrackerIssueContent {
+        content: LocalTrackerIssueContent {
+            title: metadata.title.clone(),
+            body: metadata.prompt.clone(),
+            extra_labels: metadata.labels.clone(),
+        },
+        body_is_markdown: false,
+        initial_plan_sync: None,
     }
 }
 
@@ -236,8 +302,8 @@ pub(crate) fn create_tracker_issue_for_local_task_with_refs(
 
     let include_github_backlog_label =
         matches!(metadata.status, TaskStatus::Backlog | TaskStatus::Blocked);
-    let content = local_tracker_issue_content(&store, &metadata);
-    let resolved_extra_labels = resolve_remote_label_names(base, &content.extra_labels);
+    let prepared = prepare_local_tracker_issue_content(&store, &metadata, tracker.config.provider);
+    let resolved_extra_labels = resolve_remote_label_names(base, &prepared.content.extra_labels);
     let create_labels = compose_create_labels(
         &tracker.config,
         &resolved_extra_labels,
@@ -256,19 +322,25 @@ pub(crate) fn create_tracker_issue_for_local_task_with_refs(
         }
     };
 
-    let created =
-        match create_remote_issue_for_content(base, &tracker, &content, &create_labels, clients) {
-            Ok(created) => created,
-            Err(error) => {
-                drop(creation_lock);
-                return Err(record_local_tracker_creation_failure(
-                    base,
-                    &tracker.id,
-                    &store,
-                    &error,
-                ));
-            }
-        };
+    let created = match create_remote_issue_for_content(
+        base,
+        &tracker,
+        &prepared.content,
+        prepared.body_is_markdown,
+        &create_labels,
+        clients,
+    ) {
+        Ok(created) => created,
+        Err(error) => {
+            drop(creation_lock);
+            return Err(record_local_tracker_creation_failure(
+                base,
+                &tracker.id,
+                &store,
+                &error,
+            ));
+        }
+    };
 
     let CreatedRemoteIssue {
         target: created_target,
@@ -281,6 +353,7 @@ pub(crate) fn create_tracker_issue_for_local_task_with_refs(
     let mut concurrent_existing_source = None;
     let mut linked_status = metadata.status;
     let mut late_plan_labels = Vec::new();
+    let mut has_late_approved_plan = false;
     let link_result = store.mutate_current_metadata(|current| {
         if current.tracker_source.is_some() || current.github_source.is_some() {
             already_linked_concurrently = true;
@@ -294,6 +367,21 @@ pub(crate) fn create_tracker_issue_for_local_task_with_refs(
         }
         current.tracker_source = Some(source.clone());
         current.github_source.clone_from(&github_source);
+        if let Some(info) = &prepared.initial_plan_sync {
+            current.tracker_plan_sync = Some(TaskTrackerPlanSync {
+                connector_id: tracker.id.clone(),
+                provider: source.provider,
+                remote_id: source.remote_id.clone(),
+                remote_key: source.remote_key.clone(),
+                synced_step_id: info.step_id.clone(),
+                synced_sequence: info.sequence,
+                content_digest: info.content_digest.clone(),
+                synced_title: info.derived_title.clone(),
+                comment_id: None,
+                comment_url: None,
+                synced_at: OffsetDateTime::now_utc(),
+            });
+        }
         if let Some(options) = current.runtime_options.as_mut() {
             *options = options.clone().with_tracker_source(source.clone());
             if let Some(github) = github_source.clone() {
@@ -307,6 +395,23 @@ pub(crate) fn create_tracker_issue_for_local_task_with_refs(
             .and_then(|execution| execution.labeling.as_ref())
         {
             late_plan_labels = labels.clone();
+        }
+        if let Some(late_snapshot) = approved_plan_snapshot(&store, current) {
+            let late_payload = compose_plan_sync_payload(
+                source.provider,
+                true,
+                &current.prompt,
+                late_snapshot.difficulty_markdown.as_deref(),
+                &late_snapshot.plan_markdown,
+            );
+            let already_embedded = current.tracker_plan_sync.as_ref().is_some_and(|sync| {
+                sync.synced_step_id == late_snapshot.step_id
+                    && sync.synced_sequence == late_snapshot.sequence
+                    && sync.content_digest == late_payload.content_digest
+            });
+            if !already_embedded {
+                has_late_approved_plan = true;
+            }
         }
         current.touch();
         Ok(true)
@@ -437,6 +542,11 @@ pub(crate) fn create_tracker_issue_for_local_task_with_refs(
             &late_plan_labels,
             clients,
         );
+        warnings.extend(sync_warnings);
+    }
+
+    if has_late_approved_plan {
+        let sync_warnings = sync_approved_plan_to_remote_tracker_with_refs(base, task_id, clients);
         warnings.extend(sync_warnings);
     }
 
@@ -581,6 +691,7 @@ pub(crate) fn sync_applied_labels_to_remote_tracker_with_refs(
                     state_id: None,
                     assignee_id: None,
                     added_label_ids: label_ids,
+                    ..Default::default()
                 })?;
                 let mut synced: Vec<String> =
                     updated.labels.into_iter().map(|label| label.name).collect();
@@ -732,6 +843,7 @@ fn create_remote_issue_for_content(
     base: &Utf8Path,
     tracker: &ResolvedTrackerConnector,
     content: &LocalTrackerIssueContent,
+    body_is_markdown: bool,
     create_labels: &[String],
     clients: TrackerClaimApiRefs<'_>,
 ) -> Result<CreatedRemoteIssue> {
@@ -812,6 +924,7 @@ fn create_remote_issue_for_content(
             let request = jira_create_issue_request_with_content(
                 &content.title,
                 &content.body,
+                body_is_markdown,
                 create_labels,
                 &tracker.config,
                 &tracker.id,
@@ -968,6 +1081,7 @@ pub fn create_jira_issue_from_backlog_item(
         let request = jira_create_issue_request_with_content(
             &item.title,
             &item.prompt,
+            false,
             &create_labels,
             &tracker.config,
             &tracker.id,

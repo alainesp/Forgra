@@ -9,6 +9,7 @@ mod create;
 mod jira;
 mod labels;
 mod linear;
+mod plan_sync;
 mod reports;
 mod source;
 mod state;
@@ -23,6 +24,8 @@ pub(crate) use jira::{jira_issue_source, jira_site_url, jira_sync_jql};
 pub(crate) use labels::*;
 pub(crate) use linear::linear_issue_source;
 pub use linear::*;
+pub(crate) use plan_sync::task_tracker_source_chip;
+pub use plan_sync::{difficulty_explanation_markdown, sync_approved_plan_to_remote_tracker};
 pub use reports::*;
 pub use source::*;
 pub use state::*;
@@ -268,6 +271,14 @@ mod tests {
                 &[],
             ))
         }
+
+        fn create_comment(&self, _issue_id: &str, _body: &str) -> Result<LinearComment> {
+            anyhow::bail!("unused")
+        }
+
+        fn update_comment(&self, _comment_id: &str, _body: &str) -> Result<Option<LinearComment>> {
+            anyhow::bail!("unused")
+        }
     }
 
     #[derive(Default)]
@@ -402,6 +413,27 @@ mod tests {
                 .unwrap()
                 .push((issue_id_or_key.to_owned(), labels.to_vec()));
             Ok(())
+        }
+
+        fn update_issue(
+            &self,
+            _issue_id_or_key: &str,
+            _request: &UpdateJiraIssueRequest,
+        ) -> Result<()> {
+            anyhow::bail!("unused")
+        }
+
+        fn create_comment(&self, _issue_id_or_key: &str, _body: &Value) -> Result<JiraComment> {
+            anyhow::bail!("unused")
+        }
+
+        fn update_comment(
+            &self,
+            _issue_id_or_key: &str,
+            _comment_id: &str,
+            _body: &Value,
+        ) -> Result<Option<JiraComment>> {
+            anyhow::bail!("unused")
         }
     }
 
@@ -3076,6 +3108,7 @@ mod tests {
                 state_id: Some("s-2".to_owned()),
                 assignee_id: None,
                 added_label_ids: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(updated.state.as_ref().unwrap().name, "In Progress");
@@ -3103,6 +3136,7 @@ mod tests {
                     state_id: Some("s-2".to_owned()),
                     assignee_id: Some("u-1".to_owned()),
                     added_label_ids: Vec::new(),
+                    ..Default::default()
                 })
                 .is_err()
         );
@@ -3480,6 +3514,15 @@ mod tests {
             })
         }
 
+        fn update_issue(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+            _issue_number: u64,
+            _request: &crate::github::UpdateGitHubIssueRequest,
+        ) -> Result<crate::github::GitHubIssue> {
+            anyhow::bail!("unused")
+        }
+
         fn repository(
             &self,
             _repo: &crate::github::GitHubRepo,
@@ -3521,6 +3564,14 @@ mod tests {
             _issue_number: u64,
             _body: &str,
         ) -> Result<crate::github::GitHubIssueComment> {
+            anyhow::bail!("unused")
+        }
+        fn update_issue_comment(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+            _comment_id: u64,
+            _body: &str,
+        ) -> Result<Option<crate::github::GitHubIssueComment>> {
             anyhow::bail!("unused")
         }
         fn get_pull_request_body(
@@ -4075,6 +4126,7 @@ mod tests {
                 state_id: None,
                 assignee_id: None,
                 added_label_ids: vec!["lbl-1".to_owned()],
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(updated.labels.len(), 1);
@@ -4513,6 +4565,14 @@ mod tests {
                     assignees: Vec::new(),
                 })
             }
+            fn update_issue(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: u64,
+                _: &crate::github::UpdateGitHubIssueRequest,
+            ) -> Result<crate::github::GitHubIssue> {
+                anyhow::bail!("unused")
+            }
             fn repository(
                 &self,
                 _: &crate::github::GitHubRepo,
@@ -4554,6 +4614,14 @@ mod tests {
                 _: u64,
                 _: &str,
             ) -> Result<crate::github::GitHubIssueComment> {
+                anyhow::bail!("unused")
+            }
+            fn update_issue_comment(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: u64,
+                _: &str,
+            ) -> Result<Option<crate::github::GitHubIssueComment>> {
                 anyhow::bail!("unused")
             }
             fn get_pull_request_body(
@@ -4971,5 +5039,1351 @@ mod tests {
                 json!(["team/core", "Backend"])
             );
         }
+    }
+
+    #[derive(Default)]
+    struct PlanSyncMockGitHub {
+        created: Mutex<Vec<crate::github::CreateGitHubIssueRequest>>,
+        updated_issues: Mutex<
+            Vec<(
+                crate::github::GitHubRepo,
+                u64,
+                crate::github::UpdateGitHubIssueRequest,
+            )>,
+        >,
+        created_comments: Mutex<Vec<(crate::github::GitHubRepo, u64, String)>>,
+        updated_comments: Mutex<Vec<(crate::github::GitHubRepo, u64, String)>>,
+        update_comment_not_found: Mutex<bool>,
+        update_comment_err: Mutex<Option<String>>,
+        update_issue_err: Mutex<Option<String>>,
+        on_create: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        next_comment_id: std::sync::atomic::AtomicU64,
+    }
+
+    impl crate::github::GitHubApi for PlanSyncMockGitHub {
+        fn authenticated_user(&self) -> Result<crate::github::GitHubUser> {
+            Ok(crate::github::GitHubUser {
+                login: "octocat".to_owned(),
+            })
+        }
+        fn get_issue(
+            &self,
+            repo: &crate::github::GitHubRepo,
+            issue_number: u64,
+        ) -> Result<crate::github::GitHubIssue> {
+            Ok(crate::github::GitHubIssue {
+                id: 9000 + issue_number,
+                number: issue_number,
+                title: "Initial Title".to_owned(),
+                body: Some("Initial Body".to_owned()),
+                html_url: format!("https://github.com/{}/issues/{issue_number}", repo.slug()),
+                labels: Vec::new(),
+                pull_request: None,
+                state: Some("open".to_owned()),
+                assignee: None,
+                assignees: Vec::new(),
+            })
+        }
+        fn add_issue_assignees(
+            &self,
+            repo: &crate::github::GitHubRepo,
+            issue_number: u64,
+            _: &[String],
+        ) -> Result<crate::github::GitHubIssue> {
+            self.get_issue(repo, issue_number)
+        }
+        fn add_issue_labels(
+            &self,
+            _: &crate::github::GitHubRepo,
+            _: u64,
+            _: &[String],
+        ) -> Result<Vec<crate::github::GitHubLabel>> {
+            Ok(Vec::new())
+        }
+        fn create_label(&self, _: &crate::github::GitHubRepo, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn remove_issue_label(&self, _: &crate::github::GitHubRepo, _: u64, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn list_repository_labels(
+            &self,
+            _: &crate::github::GitHubRepo,
+        ) -> Result<Vec<crate::github::GitHubLabel>> {
+            Ok(Vec::new())
+        }
+        fn list_open_issues(
+            &self,
+            _: &crate::github::GitHubRepo,
+        ) -> Result<Vec<crate::github::GitHubIssue>> {
+            Ok(Vec::new())
+        }
+        fn create_issue(
+            &self,
+            repo: &crate::github::GitHubRepo,
+            request: &crate::github::CreateGitHubIssueRequest,
+        ) -> Result<crate::github::GitHubIssue> {
+            self.created.lock().unwrap().push(request.clone());
+            if let Some(hook) = self.on_create.lock().unwrap().take() {
+                hook();
+            }
+            Ok(crate::github::GitHubIssue {
+                id: 9042,
+                number: 42,
+                title: request.title.clone(),
+                body: Some(request.body.clone()),
+                html_url: format!("https://github.com/{}/issues/42", repo.slug()),
+                labels: Vec::new(),
+                pull_request: None,
+                state: Some("open".to_owned()),
+                assignee: None,
+                assignees: Vec::new(),
+            })
+        }
+        fn update_issue(
+            &self,
+            repo: &crate::github::GitHubRepo,
+            issue_number: u64,
+            request: &crate::github::UpdateGitHubIssueRequest,
+        ) -> Result<crate::github::GitHubIssue> {
+            if let Some(err) = self.update_issue_err.lock().unwrap().clone() {
+                anyhow::bail!("{err}");
+            }
+            self.updated_issues
+                .lock()
+                .unwrap()
+                .push((repo.clone(), issue_number, request.clone()));
+            Ok(crate::github::GitHubIssue {
+                id: 9000 + issue_number,
+                number: issue_number,
+                title: request
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Unchanged".to_owned()),
+                body: request.body.clone(),
+                html_url: format!("https://github.com/{}/issues/{issue_number}", repo.slug()),
+                labels: Vec::new(),
+                pull_request: None,
+                state: Some("open".to_owned()),
+                assignee: None,
+                assignees: Vec::new(),
+            })
+        }
+        fn repository(
+            &self,
+            _: &crate::github::GitHubRepo,
+        ) -> Result<crate::github::GitHubRepository> {
+            anyhow::bail!("unused")
+        }
+        fn list_open_pull_requests_for_branch(
+            &self,
+            _: &crate::github::GitHubRepo,
+            _: &str,
+        ) -> Result<Vec<crate::github::GitHubPullRequest>> {
+            anyhow::bail!("unused")
+        }
+        fn create_pull_request(
+            &self,
+            _: &crate::github::GitHubRepo,
+            _: &crate::github::CreateGitHubPullRequestRequest,
+        ) -> Result<crate::github::GitHubPullRequest> {
+            anyhow::bail!("unused")
+        }
+        fn update_pull_request(
+            &self,
+            _: &crate::github::GitHubRepo,
+            _: u64,
+            _: &crate::github::CreateGitHubPullRequestRequest,
+        ) -> Result<crate::github::GitHubPullRequest> {
+            anyhow::bail!("unused")
+        }
+        fn close_issue(
+            &self,
+            _: &crate::github::GitHubRepo,
+            _: u64,
+        ) -> Result<crate::github::GitHubIssue> {
+            anyhow::bail!("unused")
+        }
+        fn create_issue_comment(
+            &self,
+            repo: &crate::github::GitHubRepo,
+            issue_number: u64,
+            body: &str,
+        ) -> Result<crate::github::GitHubIssueComment> {
+            self.created_comments.lock().unwrap().push((
+                repo.clone(),
+                issue_number,
+                body.to_owned(),
+            ));
+            let id = self
+                .next_comment_id
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 101;
+            Ok(crate::github::GitHubIssueComment {
+                id,
+                html_url: format!(
+                    "https://github.com/{}/issues/{issue_number}#issuecomment-{id}",
+                    repo.slug()
+                ),
+            })
+        }
+        fn update_issue_comment(
+            &self,
+            repo: &crate::github::GitHubRepo,
+            comment_id: u64,
+            body: &str,
+        ) -> Result<Option<crate::github::GitHubIssueComment>> {
+            if let Some(err) = self.update_comment_err.lock().unwrap().clone() {
+                anyhow::bail!("{err}");
+            }
+            self.updated_comments
+                .lock()
+                .unwrap()
+                .push((repo.clone(), comment_id, body.to_owned()));
+            if *self.update_comment_not_found.lock().unwrap() {
+                return Ok(None);
+            }
+            Ok(Some(crate::github::GitHubIssueComment {
+                id: comment_id,
+                html_url: format!(
+                    "https://github.com/{}/issues/42#issuecomment-{comment_id}",
+                    repo.slug()
+                ),
+            }))
+        }
+        fn get_pull_request_body(
+            &self,
+            _: &crate::github::GitHubRepo,
+            _: u64,
+        ) -> Result<Option<String>> {
+            anyhow::bail!("unused")
+        }
+        fn create_pull_request_with_attachments(
+            &self,
+            _: &crate::github::GitHubRepo,
+            _: &crate::github::GitHubPullRequestWithAttachmentsRequest,
+        ) -> Result<crate::github::GitHubPullRequestAttachmentOutcome> {
+            anyhow::bail!("unused")
+        }
+        fn update_pull_request_with_attachments(
+            &self,
+            _: &crate::github::GitHubRepo,
+            _: u64,
+            _: &crate::github::GitHubPullRequestWithAttachmentsRequest,
+        ) -> Result<crate::github::GitHubPullRequestAttachmentOutcome> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    #[derive(Default)]
+    struct PlanSyncMockLinear {
+        created: Mutex<Vec<CreateLinearIssueRequest>>,
+        updated_issues: Mutex<Vec<UpdateLinearIssueRequest>>,
+        created_comments: Mutex<Vec<(String, String)>>,
+        updated_comments: Mutex<Vec<(String, String)>>,
+        update_comment_not_found: Mutex<bool>,
+        update_comment_err: Mutex<Option<String>>,
+        next_comment_id: std::sync::atomic::AtomicU64,
+    }
+
+    impl LinearApi for PlanSyncMockLinear {
+        fn viewer(&self) -> Result<LinearUser> {
+            Ok(LinearUser {
+                id: "viewer-1".to_owned(),
+                name: Some("Alice".to_owned()),
+                email: None,
+            })
+        }
+        fn get_issue(&self, issue_id: &str) -> Result<LinearIssue> {
+            Ok(linear_issue(issue_id, "ENG-42", "Initial", "Body", &[]))
+        }
+        fn list_team_workflow_states(&self, _: &str) -> Result<Vec<LinearTeamWorkflowState>> {
+            Ok(Vec::new())
+        }
+        fn update_issue(&self, request: &UpdateLinearIssueRequest) -> Result<LinearIssue> {
+            self.updated_issues.lock().unwrap().push(request.clone());
+            Ok(linear_issue(
+                &request.issue_id,
+                "ENG-42",
+                request.title.as_deref().unwrap_or("Initial"),
+                request.description.as_deref().unwrap_or("Body"),
+                &[],
+            ))
+        }
+        fn team_by_key_or_id(&self, _: &str) -> Result<LinearTeam> {
+            Ok(LinearTeam {
+                id: "team-id".to_owned(),
+                key: Some("ENG".to_owned()),
+            })
+        }
+        fn list_open_issues(&self, _: &str) -> Result<Vec<LinearIssue>> {
+            Ok(Vec::new())
+        }
+        fn list_issue_labels(&self, _: &str) -> Result<Vec<LinearIssueLabel>> {
+            Ok(Vec::new())
+        }
+        fn create_issue(&self, request: &CreateLinearIssueRequest) -> Result<LinearIssue> {
+            self.created.lock().unwrap().push(request.clone());
+            Ok(linear_issue(
+                "lin-42",
+                "ENG-42",
+                &request.title,
+                &request.description,
+                &[],
+            ))
+        }
+        fn create_comment(&self, issue_id: &str, body: &str) -> Result<LinearComment> {
+            self.created_comments
+                .lock()
+                .unwrap()
+                .push((issue_id.to_owned(), body.to_owned()));
+            let n = self
+                .next_comment_id
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            Ok(LinearComment {
+                id: format!("lin-c-{n}"),
+                url: Some(format!("https://linear.app/acme/issue/ENG-42#comment-{n}")),
+            })
+        }
+        fn update_comment(&self, comment_id: &str, body: &str) -> Result<Option<LinearComment>> {
+            if let Some(err) = self.update_comment_err.lock().unwrap().clone() {
+                anyhow::bail!("{err}");
+            }
+            self.updated_comments
+                .lock()
+                .unwrap()
+                .push((comment_id.to_owned(), body.to_owned()));
+            if *self.update_comment_not_found.lock().unwrap() {
+                return Ok(None);
+            }
+            Ok(Some(LinearComment {
+                id: comment_id.to_owned(),
+                url: Some(format!(
+                    "https://linear.app/acme/issue/ENG-42#comment-{comment_id}"
+                )),
+            }))
+        }
+    }
+
+    #[derive(Default)]
+    struct PlanSyncMockJira {
+        created: Mutex<Vec<CreateJiraIssueRequest>>,
+        updated_issues: Mutex<Vec<(String, UpdateJiraIssueRequest)>>,
+        created_comments: Mutex<Vec<(String, Value)>>,
+        updated_comments: Mutex<Vec<(String, String, Value)>>,
+        update_comment_not_found: Mutex<bool>,
+        update_comment_err: Mutex<Option<String>>,
+        next_comment_id: std::sync::atomic::AtomicU64,
+    }
+
+    impl JiraApi for PlanSyncMockJira {
+        fn myself(&self) -> Result<JiraUser> {
+            Ok(JiraUser {
+                account_id: "acct-me".to_owned(),
+                display_name: Some("Alice".to_owned()),
+                email_address: None,
+            })
+        }
+        fn get_issue(&self, issue_id_or_key: &str) -> Result<JiraIssue> {
+            Ok(jira_issue(
+                "10042",
+                issue_id_or_key,
+                "Initial",
+                None,
+                Vec::new(),
+            ))
+        }
+        fn list_transitions(&self, _: &str) -> Result<Vec<JiraTransition>> {
+            Ok(Vec::new())
+        }
+        fn transition_issue(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn assign_issue(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn search_issues(&self, _: &str) -> Result<Vec<JiraIssue>> {
+            Ok(Vec::new())
+        }
+        fn create_issue(&self, request: &CreateJiraIssueRequest) -> Result<JiraIssue> {
+            self.created.lock().unwrap().push(request.clone());
+            Ok(jira_issue(
+                "10042",
+                "FGR-42",
+                request
+                    .fields
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Initial"),
+                request.fields.get("description").cloned(),
+                Vec::new(),
+            ))
+        }
+        fn update_issue(
+            &self,
+            issue_id_or_key: &str,
+            request: &UpdateJiraIssueRequest,
+        ) -> Result<()> {
+            self.updated_issues
+                .lock()
+                .unwrap()
+                .push((issue_id_or_key.to_owned(), request.clone()));
+            Ok(())
+        }
+        fn create_comment(&self, issue_id_or_key: &str, body: &Value) -> Result<JiraComment> {
+            self.created_comments
+                .lock()
+                .unwrap()
+                .push((issue_id_or_key.to_owned(), body.clone()));
+            let n = self
+                .next_comment_id
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            Ok(JiraComment {
+                id: format!("jira-c-{n}"),
+                self_url: Some(format!(
+                    "https://example.atlassian.net/rest/api/3/issue/{issue_id_or_key}/comment/jira-c-{n}"
+                )),
+            })
+        }
+        fn update_comment(
+            &self,
+            issue_id_or_key: &str,
+            comment_id: &str,
+            body: &Value,
+        ) -> Result<Option<JiraComment>> {
+            if let Some(err) = self.update_comment_err.lock().unwrap().clone() {
+                anyhow::bail!("{err}");
+            }
+            self.updated_comments.lock().unwrap().push((
+                issue_id_or_key.to_owned(),
+                comment_id.to_owned(),
+                body.clone(),
+            ));
+            if *self.update_comment_not_found.lock().unwrap() {
+                return Ok(None);
+            }
+            Ok(Some(JiraComment {
+                id: comment_id.to_owned(),
+                self_url: Some(format!(
+                    "https://example.atlassian.net/rest/api/3/issue/{issue_id_or_key}/comment/{comment_id}"
+                )),
+            }))
+        }
+        fn add_issue_labels(&self, _: &str, _: &[String]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn seed_plan_sync_task(
+        root: &camino::Utf8Path,
+        prompt: &str,
+        source: Option<TrackerItemSource>,
+        github_source: Option<crate::github::GitHubTaskSource>,
+        plan_markdown: Option<&str>,
+        difficulty: Option<crate::artifacts::PlanClassification>,
+    ) -> Uuid {
+        use crate::artifacts::{StepTaskMetadata, TaskKind, TaskMetadata};
+        use crate::workflows::types::{HarnessKind, PermissionPosture, Step, StepMode};
+
+        let mut metadata = TaskMetadata::new(
+            crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
+            root.to_path_buf(),
+            Some(crate::workflows::types::WorkflowInput {
+                user_prompt: prompt.to_owned(),
+                target: root.to_path_buf(),
+                input: None,
+                image_attachments: Vec::new(),
+            }),
+            TaskKind::Workflow,
+            1,
+        );
+        let plan_step = Step::harness_markdown(
+            "plan",
+            HarnessKind::FakeCodex,
+            "plan.default",
+            Vec::new(),
+            StepMode::ReadOnly,
+            std::time::Duration::from_secs(30),
+            PermissionPosture::ReadOnly,
+        )
+        .unwrap();
+        metadata.steps.push(StepTaskMetadata::pending(&plan_step));
+        metadata.tracker_source = source;
+        metadata.github_source = github_source;
+        metadata.status = TaskStatus::Running;
+        let store = ArtifactStore::create(root, &metadata).unwrap();
+        if let Some(plan_md) = plan_markdown {
+            metadata.step_mut("plan").unwrap().mark_running(None);
+            let seq = metadata.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+            let dir = metadata.execution(seq).unwrap().execution_dir.clone();
+            fs::create_dir_all(store.root().join(&dir)).unwrap();
+            let rel = format!("{dir}/plan.md");
+            fs::write(store.root().join(&rel), plan_md).unwrap();
+            metadata
+                .step_executions
+                .iter_mut()
+                .find(|e| e.sequence == seq)
+                .unwrap()
+                .difficulty = difficulty;
+            metadata
+                .update_step("plan", |s| s.mark_completed(rel))
+                .unwrap();
+            store.replace_metadata(&metadata).unwrap();
+        }
+        metadata.id
+    }
+
+    fn complete_replan_on_task(root: &camino::Utf8Path, task_id: Uuid, replan_markdown: &str) {
+        use crate::artifacts::StepTaskMetadata;
+        use crate::workflows::types::{HarnessKind, PermissionPosture, Step, StepMode};
+
+        let store = ArtifactStore::open(root, task_id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        if metadata.step("replan").is_none() {
+            let step = Step::harness_markdown(
+                "replan",
+                HarnessKind::FakeCodex,
+                "replan.default",
+                Vec::new(),
+                StepMode::ReadOnly,
+                std::time::Duration::from_secs(30),
+                PermissionPosture::ReadOnly,
+            )
+            .unwrap();
+            metadata.steps.push(StepTaskMetadata::pending(&step));
+        }
+        let attempt = metadata.step("replan").unwrap().attempts + 1;
+        metadata.step_mut("replan").unwrap().mark_running(None);
+        let seq =
+            metadata.record_step_execution_start("replan", attempt, OffsetDateTime::now_utc());
+        let dir = metadata.execution(seq).unwrap().execution_dir.clone();
+        fs::create_dir_all(store.root().join(&dir)).unwrap();
+        let rel = format!("{dir}/replan.md");
+        fs::write(store.root().join(&rel), replan_markdown).unwrap();
+        metadata
+            .update_step("replan", |s| s.mark_completed(rel))
+            .unwrap();
+        store.replace_metadata(&metadata).unwrap();
+    }
+
+    fn sample_scored_classification() -> crate::artifacts::PlanClassification {
+        crate::artifacts::PlanClassification::Scored(crate::artifacts::Assessment {
+            breakdown: None,
+            difficulty: 7,
+            raw_difficulty: 5,
+            tier: crate::artifacts::Difficulty::High,
+            architectural_interactions: 1,
+            implementation_complexity: 1,
+            defect_risk: 1,
+            verification_difficulty: 1,
+            material_risks: vec![crate::artifacts::MaterialRisk::DataIntegrity],
+            reason: "Touches persistent task records. Add migration tests.".to_owned(),
+        })
+    }
+
+    #[test]
+    fn plan_sync_updates_locally_created_issues_and_handles_replan_and_idempotency_across_providers()
+     {
+        let (_temp, root) = temp_utf8_dir();
+        let mut cfg = ConnectorConfig::default();
+        let mut gh_cfg =
+            TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+                enabled: true,
+                repo: Some(crate::github::GitHubRepo::parse("owner/repo").unwrap()),
+                claim_on_start: false,
+                ..Default::default()
+            });
+        gh_cfg.create_for_local_tasks = true;
+        cfg.trackers.insert("github".to_owned(), gh_cfg);
+        let mut lin_cfg = linear_tracker_config();
+        lin_cfg.claim_on_start = false;
+        cfg.trackers.insert("linear".to_owned(), lin_cfg);
+        let mut jira_cfg = jira_tracker_config();
+        jira_cfg.claim_on_start = false;
+        cfg.trackers.insert("jira".to_owned(), jira_cfg);
+        save_connector_config(&root, &cfg).unwrap();
+
+        let gh = Arc::new(PlanSyncMockGitHub::default());
+        let lin = Arc::new(PlanSyncMockLinear::default());
+        let jira = Arc::new(PlanSyncMockJira::default());
+        let clients = TrackerClaimClients::default()
+            .with_github(gh.clone())
+            .with_linear(lin.clone())
+            .with_jira(jira.clone());
+
+        let plan_v1 = "# **Harden** Sync Flow\n\n- Step one\n- Step two";
+        let plan_v2_same_title = "# **Harden** Sync Flow\n\n- Revised step one\n- Revised step two";
+        let plan_v3_new_title = "# Redesign Sync Pipeline\n\n- Final step";
+
+        // 1. GitHub locally created issue
+        let gh_source = TrackerItemSource {
+            connector_id: Some("github".to_owned()),
+            provider: TrackerProvider::GitHub,
+            remote_id: "9042".to_owned(),
+            remote_key: "42".to_owned(),
+            url: "https://github.com/owner/repo/issues/42".to_owned(),
+            original_labels: Vec::new(),
+            labels: Vec::new(),
+            label_colors: BTreeMap::new(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
+            locally_created: true,
+        };
+        let gh_task = seed_plan_sync_task(
+            &root,
+            "Original user prompt",
+            Some(gh_source),
+            None,
+            Some(plan_v1),
+            Some(sample_scored_classification()),
+        );
+        assert!(sync_approved_plan_to_remote_tracker(&root, gh_task, &clients).is_empty());
+        {
+            let updates = gh.updated_issues.lock().unwrap();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].1, 42);
+            assert_eq!(updates[0].2.title.as_deref(), Some("Harden Sync Flow"));
+            let body = updates[0].2.body.as_deref().unwrap();
+            assert!(body.starts_with("Original user prompt\n\n## Difficulty\n\nDifficulty: 7/10"));
+            assert!(body.contains("## Plan\n\n# **Harden** Sync Flow"));
+        }
+        // Idempotent re-run sends zero mutations.
+        assert!(sync_approved_plan_to_remote_tracker(&root, gh_task, &clients).is_empty());
+        assert_eq!(gh.updated_issues.lock().unwrap().len(), 1);
+
+        // Replan with unchanged title omits title in PATCH while keeping original difficulty.
+        complete_replan_on_task(&root, gh_task, plan_v2_same_title);
+        assert!(sync_approved_plan_to_remote_tracker(&root, gh_task, &clients).is_empty());
+        {
+            let updates = gh.updated_issues.lock().unwrap();
+            assert_eq!(updates.len(), 2);
+            assert_eq!(updates[1].2.title, None);
+            let body = updates[1].2.body.as_deref().unwrap();
+            assert!(body.contains("## Difficulty\n\nDifficulty: 7/10"));
+            assert!(body.contains("- Revised step one"));
+        }
+
+        // Replan with changed title updates title too.
+        complete_replan_on_task(&root, gh_task, plan_v3_new_title);
+        assert!(sync_approved_plan_to_remote_tracker(&root, gh_task, &clients).is_empty());
+        {
+            let updates = gh.updated_issues.lock().unwrap();
+            assert_eq!(updates.len(), 3);
+            assert_eq!(
+                updates[2].2.title.as_deref(),
+                Some("Redesign Sync Pipeline")
+            );
+        }
+
+        // 2. Linear locally created issue (including Backlog `g`-published local item flow)
+        let lin_source = TrackerItemSource {
+            connector_id: Some("linear".to_owned()),
+            provider: TrackerProvider::Linear,
+            remote_id: "lin-42".to_owned(),
+            remote_key: "ENG-42".to_owned(),
+            url: "https://linear.app/acme/issue/ENG-42".to_owned(),
+            original_labels: Vec::new(),
+            labels: Vec::new(),
+            label_colors: BTreeMap::new(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
+            locally_created: true,
+        };
+        let lin_task = seed_plan_sync_task(
+            &root,
+            "Linear prompt",
+            Some(lin_source),
+            None,
+            Some(plan_v1),
+            Some(sample_scored_classification()),
+        );
+        assert!(sync_approved_plan_to_remote_tracker(&root, lin_task, &clients).is_empty());
+        {
+            let updates = lin.updated_issues.lock().unwrap();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].title.as_deref(), Some("Harden Sync Flow"));
+            let desc = updates[0].description.as_deref().unwrap();
+            assert!(desc.starts_with("Linear prompt\n\n## Difficulty\n\n"));
+            assert!(desc.contains("## Plan\n\n# **Harden** Sync Flow"));
+        }
+
+        // 3. Jira locally created issue produces structured ADF with headings & list
+        let jira_source = TrackerItemSource {
+            connector_id: Some("jira".to_owned()),
+            provider: TrackerProvider::Jira,
+            remote_id: "10042".to_owned(),
+            remote_key: "FGR-42".to_owned(),
+            url: "https://example.atlassian.net/browse/FGR-42".to_owned(),
+            original_labels: Vec::new(),
+            labels: Vec::new(),
+            label_colors: BTreeMap::new(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
+            locally_created: true,
+        };
+        let jira_task = seed_plan_sync_task(
+            &root,
+            "Jira prompt",
+            Some(jira_source),
+            None,
+            Some(plan_v1),
+            Some(sample_scored_classification()),
+        );
+        assert!(sync_approved_plan_to_remote_tracker(&root, jira_task, &clients).is_empty());
+        {
+            let updates = jira.updated_issues.lock().unwrap();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].0, "FGR-42");
+            assert_eq!(updates[0].1.summary.as_deref(), Some("Harden Sync Flow"));
+            let adf = updates[0].1.description.as_ref().unwrap();
+            assert_eq!(adf["type"], "doc");
+            let content = adf["content"].as_array().unwrap();
+            assert!(
+                content
+                    .iter()
+                    .any(|n| n["type"] == "heading" && n["attrs"]["level"] == 2)
+            );
+            assert!(content.iter().any(|n| n["type"] == "bulletList"));
+            let plain = jira_description_plain_text(adf);
+            assert!(plain.contains("Jira prompt"));
+            assert!(plain.contains("Difficulty: 7/10"));
+            assert!(plain.contains("Harden Sync Flow"));
+        }
+
+        // 4. Backlog `g`-published local item carries locally_created == true and updates on plan sync.
+        let backlog_id = Uuid::new_v4();
+        let item = local_backlog_item(
+            backlog_id,
+            "Backlog item title",
+            "Backlog original prompt",
+            crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
+        );
+        seed_backlog(&root, vec![item]).unwrap();
+        let lin_tracker = load_connector_config(&root)
+            .unwrap()
+            .trackers
+            .get("linear")
+            .cloned()
+            .unwrap();
+        create_linear_issue_from_backlog_item(
+            &root,
+            backlog_id,
+            &ResolvedTrackerConnector {
+                id: "linear".to_owned(),
+                config: lin_tracker,
+            },
+            lin.as_ref(),
+        )
+        .unwrap();
+        // Complete Plan on that published task.
+        let backlog_store = ArtifactStore::open(&root, backlog_id).unwrap();
+        let mut backlog_meta = backlog_store.read_metadata().unwrap();
+        assert!(
+            backlog_meta
+                .tracker_source
+                .as_ref()
+                .unwrap()
+                .locally_created
+        );
+        let plan_step = crate::workflows::types::Step::harness_markdown(
+            "plan",
+            crate::workflows::types::HarnessKind::FakeCodex,
+            "plan.default",
+            Vec::new(),
+            crate::workflows::types::StepMode::ReadOnly,
+            std::time::Duration::from_secs(30),
+            crate::workflows::types::PermissionPosture::ReadOnly,
+        )
+        .unwrap();
+        backlog_meta
+            .steps
+            .push(crate::artifacts::StepTaskMetadata::pending(&plan_step));
+        backlog_meta.step_mut("plan").unwrap().mark_running(None);
+        let seq = backlog_meta.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+        let dir = backlog_meta.execution(seq).unwrap().execution_dir.clone();
+        fs::create_dir_all(backlog_store.root().join(&dir)).unwrap();
+        let rel = format!("{dir}/plan.md");
+        fs::write(
+            backlog_store.root().join(&rel),
+            "# Backlog Derived Plan Title\n\n- Implement change",
+        )
+        .unwrap();
+        backlog_meta
+            .update_step("plan", |s| s.mark_completed(rel))
+            .unwrap();
+        backlog_store.replace_metadata(&backlog_meta).unwrap();
+
+        let lin_updates_before = lin.updated_issues.lock().unwrap().len();
+        assert!(sync_approved_plan_to_remote_tracker(&root, backlog_id, &clients).is_empty());
+        let lin_updates = lin.updated_issues.lock().unwrap();
+        assert_eq!(lin_updates.len(), lin_updates_before + 1);
+        assert_eq!(
+            lin_updates.last().unwrap().title.as_deref(),
+            Some("Backlog Derived Plan Title")
+        );
+        assert!(
+            lin_updates
+                .last()
+                .unwrap()
+                .description
+                .as_deref()
+                .unwrap()
+                .starts_with("Backlog original prompt\n\n## Plan\n\n")
+        );
+    }
+
+    #[test]
+    fn plan_sync_upserts_comments_for_remote_issues_with_not_found_fallback_and_error_safety() {
+        let (_temp, root) = temp_utf8_dir();
+        let mut cfg = ConnectorConfig::default();
+        cfg.trackers.insert(
+            "github".to_owned(),
+            TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+                enabled: true,
+                repo: Some(crate::github::GitHubRepo::parse("owner/repo").unwrap()),
+                ..Default::default()
+            }),
+        );
+        cfg.trackers
+            .insert("linear".to_owned(), linear_tracker_config());
+        cfg.trackers
+            .insert("jira".to_owned(), jira_tracker_config());
+        save_connector_config(&root, &cfg).unwrap();
+
+        let gh = Arc::new(PlanSyncMockGitHub::default());
+        let lin = Arc::new(PlanSyncMockLinear::default());
+        let jira = Arc::new(PlanSyncMockJira::default());
+        let clients = TrackerClaimClients::default()
+            .with_github(gh.clone())
+            .with_linear(lin.clone())
+            .with_jira(jira.clone());
+
+        let remote_source =
+            |id: &str, provider: TrackerProvider, remote_id: &str, key: &str, url: &str| {
+                TrackerItemSource {
+                    connector_id: Some(id.to_owned()),
+                    provider,
+                    remote_id: remote_id.to_owned(),
+                    remote_key: key.to_owned(),
+                    url: url.to_owned(),
+                    original_labels: Vec::new(),
+                    labels: Vec::new(),
+                    label_colors: BTreeMap::new(),
+                    remote_status: None,
+                    remote_assignees: Vec::new(),
+                    locally_created: false,
+                }
+            };
+
+        // 1. GitHub remote issue: create comment, update in place on replan, recreate on 404, never duplicate on 500.
+        let gh_task = seed_plan_sync_task(
+            &root,
+            "Untrusted remote issue prompt",
+            Some(remote_source(
+                "github",
+                TrackerProvider::GitHub,
+                "9001",
+                "1",
+                "https://github.com/owner/repo/issues/1",
+            )),
+            None,
+            Some("# Remote Plan V1\n\nInitial details"),
+            Some(sample_scored_classification()),
+        );
+        assert!(sync_approved_plan_to_remote_tracker(&root, gh_task, &clients).is_empty());
+        assert!(gh.updated_issues.lock().unwrap().is_empty());
+        assert_eq!(gh.created_comments.lock().unwrap().len(), 1);
+        assert!(
+            !gh.created_comments.lock().unwrap()[0]
+                .2
+                .contains("Untrusted remote issue prompt")
+        );
+        assert!(
+            gh.created_comments.lock().unwrap()[0]
+                .2
+                .starts_with("## Difficulty\n\nDifficulty: 7/10")
+        );
+        let saved_sync = ArtifactStore::open(&root, gh_task)
+            .unwrap()
+            .read_metadata()
+            .unwrap()
+            .tracker_plan_sync
+            .unwrap();
+        assert_eq!(saved_sync.comment_id.as_deref(), Some("101"));
+
+        // Replan edits comment 101 in-place.
+        complete_replan_on_task(&root, gh_task, "# Remote Plan V2\n\nRevised details");
+        assert!(sync_approved_plan_to_remote_tracker(&root, gh_task, &clients).is_empty());
+        assert_eq!(gh.created_comments.lock().unwrap().len(), 1);
+        assert_eq!(gh.updated_comments.lock().unwrap().len(), 1);
+        assert_eq!(gh.updated_comments.lock().unwrap()[0].1, 101);
+
+        // Deleted comment (Ok(None) / 404) falls back to creating a new comment and updates comment_id.
+        *gh.update_comment_not_found.lock().unwrap() = true;
+        complete_replan_on_task(&root, gh_task, "# Remote Plan V3\n\nAfter deletion");
+        assert!(sync_approved_plan_to_remote_tracker(&root, gh_task, &clients).is_empty());
+        assert_eq!(gh.created_comments.lock().unwrap().len(), 2);
+        let new_sync = ArtifactStore::open(&root, gh_task)
+            .unwrap()
+            .read_metadata()
+            .unwrap()
+            .tracker_plan_sync
+            .unwrap();
+        assert_eq!(new_sync.comment_id.as_deref(), Some("102"));
+
+        // Transient error does NOT create a duplicate comment and records redacted warning.
+        *gh.update_comment_not_found.lock().unwrap() = false;
+        *gh.update_comment_err.lock().unwrap() =
+            Some("HTTP 500 with ghp_123456789012345678901234567890123456".to_owned());
+        complete_replan_on_task(&root, gh_task, "# Remote Plan V4\n\nTransient error");
+        let warnings = sync_approved_plan_to_remote_tracker(&root, gh_task, &clients);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("HTTP 500"));
+        assert!(!warnings[0].contains("ghp_123456789012345678901234567890123456"));
+        assert_eq!(gh.created_comments.lock().unwrap().len(), 2);
+        let gh_state = load_connector_state(&root, "github").unwrap();
+        assert!(gh_state.warnings.iter().any(|w| w.contains("HTTP 500")));
+
+        // 2. Linear remote issue: create comment, update in place, recreate on not-found.
+        let lin_task = seed_plan_sync_task(
+            &root,
+            "Linear remote prompt",
+            Some(remote_source(
+                "linear",
+                TrackerProvider::Linear,
+                "lin-99",
+                "ENG-99",
+                "https://linear.app/acme/issue/ENG-99",
+            )),
+            None,
+            Some("# Linear Plan V1\n\nStep 1"),
+            None,
+        );
+        assert!(sync_approved_plan_to_remote_tracker(&root, lin_task, &clients).is_empty());
+        assert!(lin.updated_issues.lock().unwrap().is_empty());
+        assert_eq!(lin.created_comments.lock().unwrap().len(), 1);
+        assert!(
+            !lin.created_comments.lock().unwrap()[0]
+                .1
+                .contains("## Difficulty")
+        );
+        complete_replan_on_task(&root, lin_task, "# Linear Plan V2\n\nStep 2");
+        assert!(sync_approved_plan_to_remote_tracker(&root, lin_task, &clients).is_empty());
+        assert_eq!(lin.updated_comments.lock().unwrap().len(), 1);
+        assert_eq!(lin.updated_comments.lock().unwrap()[0].0, "lin-c-1");
+        *lin.update_comment_not_found.lock().unwrap() = true;
+        complete_replan_on_task(&root, lin_task, "# Linear Plan V3\n\nStep 3");
+        assert!(sync_approved_plan_to_remote_tracker(&root, lin_task, &clients).is_empty());
+        assert_eq!(lin.created_comments.lock().unwrap().len(), 2);
+
+        // 3. Jira remote issue: ADF comment create, in-place update, 404 recreate.
+        let jira_task = seed_plan_sync_task(
+            &root,
+            "Jira remote prompt",
+            Some(remote_source(
+                "jira",
+                TrackerProvider::Jira,
+                "10099",
+                "FGR-99",
+                "https://example.atlassian.net/browse/FGR-99",
+            )),
+            None,
+            Some("# Jira Plan V1\n\n- Bullet"),
+            Some(sample_scored_classification()),
+        );
+        assert!(sync_approved_plan_to_remote_tracker(&root, jira_task, &clients).is_empty());
+        assert!(jira.updated_issues.lock().unwrap().is_empty());
+        assert_eq!(jira.created_comments.lock().unwrap().len(), 1);
+        assert_eq!(jira.created_comments.lock().unwrap()[0].1["type"], "doc");
+        complete_replan_on_task(&root, jira_task, "# Jira Plan V2\n\n- Updated bullet");
+        assert!(sync_approved_plan_to_remote_tracker(&root, jira_task, &clients).is_empty());
+        assert_eq!(jira.updated_comments.lock().unwrap().len(), 1);
+        assert_eq!(jira.updated_comments.lock().unwrap()[0].1, "jira-c-1");
+        *jira.update_comment_not_found.lock().unwrap() = true;
+        complete_replan_on_task(&root, jira_task, "# Jira Plan V3\n\n- Recreated");
+        assert!(sync_approved_plan_to_remote_tracker(&root, jira_task, &clients).is_empty());
+        assert_eq!(jira.created_comments.lock().unwrap().len(), 2);
+
+        // 4. Disabled, missing, or provider-mismatched originating connector silently skips.
+        cfg.trackers.get_mut("github").unwrap().enabled = false;
+        cfg.trackers
+            .insert("linear".to_owned(), jira_tracker_config());
+        cfg.trackers.remove("jira");
+        save_connector_config(&root, &cfg).unwrap();
+        let gh_before = gh.updated_comments.lock().unwrap().len();
+        let lin_before = lin.updated_comments.lock().unwrap().len();
+        let jira_before = jira.updated_comments.lock().unwrap().len();
+        complete_replan_on_task(&root, gh_task, "# Disabled GH");
+        complete_replan_on_task(&root, lin_task, "# Mismatched Lin");
+        complete_replan_on_task(&root, jira_task, "# Missing Jira");
+        assert!(sync_approved_plan_to_remote_tracker(&root, gh_task, &clients).is_empty());
+        assert!(sync_approved_plan_to_remote_tracker(&root, lin_task, &clients).is_empty());
+        assert!(sync_approved_plan_to_remote_tracker(&root, jira_task, &clients).is_empty());
+        assert_eq!(gh.updated_comments.lock().unwrap().len(), gh_before);
+        assert_eq!(lin.updated_comments.lock().unwrap().len(), lin_before);
+        assert_eq!(jira.updated_comments.lock().unwrap().len(), jira_before);
+    }
+
+    #[test]
+    fn async_local_issue_creation_and_imported_plan_converge_with_approved_plan_sync() {
+        let (_temp, root) = temp_utf8_dir();
+        let mut cfg = ConnectorConfig {
+            default_tracker: Some("github".to_owned()),
+            ..Default::default()
+        };
+        cfg.trackers.insert(
+            "github".to_owned(),
+            TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+                enabled: true,
+                repo: Some(crate::github::GitHubRepo::parse("owner/repo").unwrap()),
+                claim_on_start: false,
+                ..Default::default()
+            }),
+        );
+        save_connector_config(&root, &cfg).unwrap();
+
+        let gh = Arc::new(PlanSyncMockGitHub::default());
+        let clients = TrackerClaimClients::default().with_github(gh.clone());
+
+        // Ordering A: Issue created first, then Plan approved -> update_issue runs on approval.
+        let task_a = seed_plan_sync_task(&root, "Prompt A", None, None, None, None);
+        let _ = create_tracker_issue_for_local_task(&root, task_a, &clients).unwrap();
+        assert_eq!(gh.created.lock().unwrap().len(), 1);
+        assert_eq!(gh.updated_issues.lock().unwrap().len(), 0);
+        {
+            let store = ArtifactStore::open(&root, task_a).unwrap();
+            let mut meta = store.read_metadata().unwrap();
+            meta.step_mut("plan").unwrap().mark_running(None);
+            let seq = meta.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+            let dir = meta.execution(seq).unwrap().execution_dir.clone();
+            fs::create_dir_all(store.root().join(&dir)).unwrap();
+            let rel = format!("{dir}/plan.md");
+            fs::write(store.root().join(&rel), "# Plan A Title\n\nDo A").unwrap();
+            meta.step_executions[0].difficulty = Some(sample_scored_classification());
+            meta.update_step("plan", |s| s.mark_completed(rel)).unwrap();
+            store.replace_metadata(&meta).unwrap();
+        }
+        assert!(sync_approved_plan_to_remote_tracker(&root, task_a, &clients).is_empty());
+        assert_eq!(gh.updated_issues.lock().unwrap().len(), 1);
+        assert_eq!(
+            gh.updated_issues.lock().unwrap()[0].2.title.as_deref(),
+            Some("Plan A Title")
+        );
+
+        // Ordering B: Plan already approved BEFORE create_tracker_issue_for_local_task starts ->
+        // create_issue embeds title + prompt + difficulty + plan directly; follow-up sync is a no-op.
+        let task_b = seed_plan_sync_task(
+            &root,
+            "Prompt B",
+            None,
+            None,
+            Some("# Plan B Title\n\nDo B"),
+            Some(sample_scored_classification()),
+        );
+        let _ = create_tracker_issue_for_local_task(&root, task_b, &clients).unwrap();
+        let created_b = gh.created.lock().unwrap().last().unwrap().clone();
+        assert_eq!(created_b.title, "Plan B Title");
+        assert!(
+            created_b
+                .body
+                .starts_with("Prompt B\n\n## Difficulty\n\nDifficulty: 7/10")
+        );
+        assert!(created_b.body.contains("## Plan\n\n# Plan B Title"));
+        let updates_before_b = gh.updated_issues.lock().unwrap().len();
+        assert!(sync_approved_plan_to_remote_tracker(&root, task_b, &clients).is_empty());
+        assert_eq!(gh.updated_issues.lock().unwrap().len(), updates_before_b);
+
+        // Ordering C: Plan completes & is approved WHILE create_issue is in-flight ->
+        // post-link convergence immediately calls sync_approved_plan_to_remote_tracker.
+        let task_c = seed_plan_sync_task(&root, "Prompt C", None, None, None, None);
+        let root_for_hook = root.clone();
+        *gh.on_create.lock().unwrap() = Some(Box::new(move || {
+            let store = ArtifactStore::open(&root_for_hook, task_c).unwrap();
+            let mut meta = store.read_metadata().unwrap();
+            meta.step_mut("plan").unwrap().mark_running(None);
+            let seq = meta.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+            let dir = meta.execution(seq).unwrap().execution_dir.clone();
+            fs::create_dir_all(store.root().join(&dir)).unwrap();
+            let rel = format!("{dir}/plan.md");
+            fs::write(store.root().join(&rel), "# Mid-Flight Plan C\n\nDo C").unwrap();
+            meta.step_executions[0].difficulty = Some(sample_scored_classification());
+            meta.update_step("plan", |s| s.mark_completed(rel)).unwrap();
+            store.replace_metadata(&meta).unwrap();
+        }));
+        let updates_before_c = gh.updated_issues.lock().unwrap().len();
+        let _ = create_tracker_issue_for_local_task(&root, task_c, &clients).unwrap();
+        assert_eq!(
+            gh.updated_issues.lock().unwrap().len(),
+            updates_before_c + 1
+        );
+        assert_eq!(
+            gh.updated_issues
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .2
+                .title
+                .as_deref(),
+            Some("Mid-Flight Plan C")
+        );
+
+        // Imported interactive plan: initial creation keeps `{prompt}\n\n## Plan\n\n{plan}`.
+        // (a) When approved WITHOUT classification (unchanged) -> zero redundant update.
+        // (b) When approved WITH classification -> updates description to include `## Difficulty`, omitting unchanged title.
+        for (with_difficulty, expected_updates) in [(false, 0usize), (true, 1usize)] {
+            let task_imp = seed_plan_sync_task(&root, "Imported prompt", None, None, None, None);
+            let store = ArtifactStore::open(&root, task_imp).unwrap();
+            let mut meta = store.read_metadata().unwrap();
+            meta.step_mut("plan").unwrap().attempts = 1;
+            let seq = meta.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+            meta.step_executions[0].interactive_import = true;
+            let dir = meta.execution(seq).unwrap().execution_dir.clone();
+            fs::create_dir_all(store.root().join(&dir)).unwrap();
+            let rel = format!("{dir}/plan.md");
+            fs::write(store.root().join(&rel), "# Imported Title\n\nImported body").unwrap();
+            store.replace_metadata(&meta).unwrap();
+
+            let _ = create_tracker_issue_for_local_task(&root, task_imp, &clients).unwrap();
+            let created_imp = gh.created.lock().unwrap().last().unwrap().clone();
+            assert_eq!(created_imp.title, "Imported Title");
+            assert_eq!(
+                created_imp.body,
+                "Imported prompt\n\n## Plan\n\n# Imported Title\n\nImported body"
+            );
+
+            // Approve plan (with or without difficulty).
+            let mut approved = store.read_metadata().unwrap();
+            if with_difficulty {
+                approved.step_executions[0].difficulty = Some(sample_scored_classification());
+            }
+            approved
+                .update_step("plan", |s| s.mark_completed(rel))
+                .unwrap();
+            store.replace_metadata(&approved).unwrap();
+
+            let before = gh.updated_issues.lock().unwrap().len();
+            assert!(sync_approved_plan_to_remote_tracker(&root, task_imp, &clients).is_empty());
+            assert_eq!(
+                gh.updated_issues.lock().unwrap().len(),
+                before + expected_updates
+            );
+            if with_difficulty {
+                let last = gh.updated_issues.lock().unwrap().last().unwrap().2.clone();
+                assert_eq!(last.title, None);
+                assert!(
+                    last.body
+                        .as_deref()
+                        .unwrap()
+                        .contains("## Difficulty\n\nDifficulty: 7/10")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn linear_and_jira_plan_sync_http_apis_handle_not_found_and_single_attempt_mutations() {
+        // Linear: update_issue with title + description, create_comment, update_comment,
+        // entity-not-found -> Ok(None), HTTP 500 -> single-attempt Err.
+        let (lin_endpoint, lin_requests) = spawn_json_responses_recording_requests(vec![
+            json!({
+                "data": {
+                    "issueUpdate": {
+                        "success": true,
+                        "issue": {
+                            "id": "i-1",
+                            "identifier": "ENG-1",
+                            "title": "New Title",
+                            "description": "New Body",
+                            "url": "https://linear.app/acme/issue/ENG-1",
+                            "labels": { "nodes": [] }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "data": {
+                    "commentCreate": {
+                        "success": true,
+                        "comment": { "id": "c-1", "url": "https://linear.app/acme/comment/c-1" }
+                    }
+                }
+            }),
+            json!({
+                "data": {
+                    "commentUpdate": {
+                        "success": true,
+                        "comment": { "id": "c-1", "url": "https://linear.app/acme/comment/c-1" }
+                    }
+                }
+            }),
+            json!({
+                "data": null,
+                "errors": [{ "message": "Entity not found: Comment" }]
+            }),
+        ]);
+        let lin_client = test_linear_client(lin_endpoint);
+        let updated = lin_client
+            .update_issue(&UpdateLinearIssueRequest {
+                issue_id: "i-1".to_owned(),
+                title: Some("New Title".to_owned()),
+                description: Some("New Body".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated.title, "New Title");
+        let created_c = lin_client.create_comment("i-1", "## Plan\n\nHi").unwrap();
+        assert_eq!(created_c.id, "c-1");
+        let updated_c = lin_client.update_comment("c-1", "## Plan\n\nV2").unwrap();
+        assert_eq!(updated_c.unwrap().id, "c-1");
+        assert_eq!(
+            lin_client.update_comment("c-deleted", "## Plan").unwrap(),
+            None
+        );
+        let recorded = lin_requests.lock().unwrap();
+        assert_eq!(
+            recorded[0]["variables"]["input"],
+            json!({ "title": "New Title", "description": "New Body" })
+        );
+
+        let (lin_err_endpoint, lin_err_reqs) = spawn_raw_http_responses(vec![
+            (
+                400,
+                "Bad Request",
+                r#"{"errors":[{"message":"Entity not found: Comment"}]}"#.to_owned(),
+            ),
+            (
+                500,
+                "Internal Server Error",
+                r#"{"errors":[{"message":"Entity not found: Comment"}]}"#.to_owned(),
+            ),
+            (
+                500,
+                "Internal Server Error",
+                r#"{"errors":[{"message":"server error"}]}"#.to_owned(),
+            ),
+        ]);
+        let lin_err_client = test_linear_client(lin_err_endpoint);
+        assert_eq!(
+            lin_err_client
+                .update_comment("c-deleted-400", "## Plan")
+                .unwrap(),
+            None
+        );
+        assert!(lin_err_client.update_comment("c-500", "## Plan").is_err());
+        assert!(lin_err_client.create_comment("i-1", "body").is_err());
+        assert_eq!(lin_err_reqs.lock().unwrap().len(), 3);
+
+        // Jira: update_issue, create_comment, update_comment, HTTP 404 -> Ok(None), HTTP 500 -> single-attempt Err.
+        let (jira_site, jira_reqs) = spawn_raw_http_responses(vec![
+            (204, "No Content", String::new()),
+            (
+                201,
+                "Created",
+                json!({ "id": "1001", "self": "https://example.atlassian.net/rest/api/3/issue/FGR-1/comment/1001" }).to_string(),
+            ),
+            (
+                200,
+                "OK",
+                json!({ "id": "1001", "self": "https://example.atlassian.net/rest/api/3/issue/FGR-1/comment/1001" }).to_string(),
+            ),
+            (404, "Not Found", r#"{"errorMessages":["Comment not found"]}"#.to_owned()),
+            (500, "Internal Server Error", r#"{"errorMessages":["boom"]}"#.to_owned()),
+        ]);
+        let jira_client = test_jira_client(jira_site);
+        let adf = jira_adf_from_markdown("## Plan\n\n- One");
+        jira_client
+            .update_issue(
+                "FGR-1",
+                &UpdateJiraIssueRequest {
+                    summary: Some("Jira Plan Title".to_owned()),
+                    description: Some(adf.clone()),
+                },
+            )
+            .unwrap();
+        let jc = jira_client.create_comment("FGR-1", &adf).unwrap();
+        assert_eq!(jc.id, "1001");
+        assert_eq!(
+            jira_client
+                .update_comment("FGR-1", "1001", &adf)
+                .unwrap()
+                .unwrap()
+                .id,
+            "1001"
+        );
+        assert_eq!(
+            jira_client
+                .update_comment("FGR-1", "missing", &adf)
+                .unwrap(),
+            None
+        );
+        assert!(jira_client.update_comment("FGR-1", "1001", &adf).is_err());
+        assert_eq!(jira_reqs.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn plan_sync_does_not_roll_back_synced_replan_while_retry_is_pending_but_allows_skipped_fallback()
+     {
+        let (_temp, root) = temp_utf8_dir();
+        let mut cfg = ConnectorConfig::default();
+        cfg.trackers
+            .insert("linear".to_owned(), linear_tracker_config());
+        save_connector_config(&root, &cfg).unwrap();
+
+        let lin = Arc::new(PlanSyncMockLinear::default());
+        let clients = TrackerClaimClients::default().with_linear(lin.clone());
+        let source = TrackerItemSource {
+            connector_id: Some("linear".to_owned()),
+            provider: TrackerProvider::Linear,
+            remote_id: "lin-77".to_owned(),
+            remote_key: "ENG-77".to_owned(),
+            url: "https://linear.app/acme/issue/ENG-77".to_owned(),
+            original_labels: Vec::new(),
+            labels: Vec::new(),
+            label_colors: BTreeMap::new(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
+            locally_created: false,
+        };
+        let task_id = seed_plan_sync_task(
+            &root,
+            "Prompt",
+            Some(source),
+            None,
+            Some("# Original Plan\n\nOriginal details"),
+            None,
+        );
+        assert!(sync_approved_plan_to_remote_tracker(&root, task_id, &clients).is_empty());
+        assert_eq!(lin.created_comments.lock().unwrap().len(), 1);
+
+        complete_replan_on_task(&root, task_id, "# Replan V1\n\nRevised details");
+        assert!(sync_approved_plan_to_remote_tracker(&root, task_id, &clients).is_empty());
+        assert_eq!(lin.updated_comments.lock().unwrap().len(), 1);
+        assert!(
+            lin.updated_comments.lock().unwrap()[0]
+                .1
+                .contains("# Replan V1")
+        );
+
+        // Retrying Replan puts it back in Pending: syncing must NOT roll back to Original Plan.
+        let store = ArtifactStore::open(&root, task_id).unwrap();
+        let mut meta = store.read_metadata().unwrap();
+        meta.step_mut("replan").unwrap().reset_for_retry();
+        store.replace_metadata(&meta).unwrap();
+        assert!(sync_approved_plan_to_remote_tracker(&root, task_id, &clients).is_empty());
+        assert_eq!(lin.updated_comments.lock().unwrap().len(), 1);
+
+        // Explicitly skipping the failed retried Replan allows syncing back to the active Original Plan.
+        meta.step_mut("replan").unwrap().mark_skipped();
+        store.replace_metadata(&meta).unwrap();
+        assert!(sync_approved_plan_to_remote_tracker(&root, task_id, &clients).is_empty());
+        assert_eq!(lin.updated_comments.lock().unwrap().len(), 2);
+        assert!(
+            lin.updated_comments.lock().unwrap()[1]
+                .1
+                .contains("# Original Plan")
+        );
     }
 }

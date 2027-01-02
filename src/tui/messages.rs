@@ -272,6 +272,11 @@ pub(super) enum TuiBacklogMessage {
         task_id: Uuid,
         result: Result<Box<crate::connectors::LocalTrackerCreateOutcome>, String>,
     },
+    PlanSyncFinished {
+        task_id: Uuid,
+        source_chip: Option<String>,
+        warnings: Vec<String>,
+    },
     TrackerLabelSync {
         edit_epoch: u64,
         result: Result<crate::connectors::LabelSyncOutcome, String>,
@@ -540,7 +545,9 @@ impl TuiBacklogMessage {
             | Self::LocalIssueCreateFinished { .. } => {
                 TuiMessageEffects::redraw_and_check_work_queues()
             }
-            Self::ClaimFinished { .. } => TuiMessageEffects::redraw(),
+            Self::ClaimFinished { .. } | Self::PlanSyncFinished { .. } => {
+                TuiMessageEffects::redraw()
+            }
             Self::TrackerLabelSync { result, .. } => match result {
                 Ok(
                     crate::connectors::LabelSyncOutcome::SkippedNoDefaultTracker
@@ -1902,6 +1909,39 @@ impl TuiApp {
                                 &tx,
                             );
                         }
+                    }
+                }
+            }
+            TuiBacklogMessage::PlanSyncFinished {
+                task_id,
+                source_chip,
+                warnings,
+            } => {
+                self.request_workflow_refresh(true);
+                if !warnings.is_empty() {
+                    let joined = warnings
+                        .iter()
+                        .map(|warning| {
+                            sanitize_plain_text(&crate::log_redaction::redact_secrets(warning))
+                        })
+                        .filter(|warning| !warning.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    if !joined.is_empty() {
+                        self.dismissed_warnings
+                            .remove(&WarningSource::TrackerPlanSync);
+                        self.tracker_plan_sync_warning = Some(
+                            match source_chip
+                                .as_deref()
+                                .map(sanitize_plain_text)
+                                .filter(|chip| !chip.is_empty())
+                            {
+                                Some(chip) => {
+                                    format!("Tracker plan sync warning ({chip}): {joined}")
+                                }
+                                None => format!("Tracker plan sync warning ({task_id}): {joined}"),
+                            },
+                        );
                     }
                 }
             }

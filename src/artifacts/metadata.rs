@@ -1309,6 +1309,25 @@ pub struct TaskTrackerClaim {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskTrackerPlanSync {
+    pub connector_id: String,
+    pub provider: crate::connectors::TrackerProvider,
+    pub remote_id: String,
+    pub remote_key: String,
+    pub synced_step_id: String,
+    pub synced_sequence: u32,
+    pub content_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_url: Option<String>,
+    pub synced_at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockedWorktreeRecovery {
@@ -1361,6 +1380,8 @@ pub struct TaskMetadata {
     pub tracker_source: Option<crate::connectors::TrackerItemSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracker_claim: Option<TaskTrackerClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker_plan_sync: Option<TaskTrackerPlanSync>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_source: Option<GitHubTaskSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1461,6 +1482,7 @@ impl TaskMetadata {
             favorite: false,
             tracker_source: None,
             tracker_claim: None,
+            tracker_plan_sync: None,
             github_source: None,
             github_issue_closure: None,
             automation_source: None,

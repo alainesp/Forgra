@@ -724,6 +724,75 @@ impl TuiApp {
         }
     }
 
+    pub(in crate::tui) fn tracker_plan_sync_clients(
+        &self,
+    ) -> Option<crate::connectors::TrackerClaimClients> {
+        #[cfg(test)]
+        {
+            self.tracker_claim_clients.clone()
+        }
+        #[cfg(not(test))]
+        {
+            Some(self.tracker_claim_clients())
+        }
+    }
+
+    pub(in crate::tui) fn run_tracker_plan_sync_message(
+        base: &Utf8Path,
+        task_id: Uuid,
+        clients: &crate::connectors::TrackerClaimClients,
+    ) -> Option<TuiBacklogMessage> {
+        let warnings =
+            crate::connectors::sync_approved_plan_to_remote_tracker(base, task_id, clients);
+        let source_chip = crate::connectors::task_tracker_source_chip(base, task_id);
+        if warnings.is_empty() && source_chip.is_none() {
+            None
+        } else {
+            Some(TuiBacklogMessage::PlanSyncFinished {
+                task_id,
+                source_chip,
+                warnings,
+            })
+        }
+    }
+
+    pub(in crate::tui) fn spawn_tracker_plan_sync(
+        &mut self,
+        task_id: Uuid,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        let Some(clients) = self.tracker_plan_sync_clients() else {
+            return;
+        };
+        let base = self.state_dir.clone();
+        if tokio::runtime::Handle::try_current().is_ok()
+            && let Some(tx) = app_tx.cloned().or_else(|| self.runtime_tx.clone())
+        {
+            tokio::spawn(async move {
+                let message = match tokio::task::spawn_blocking(move || {
+                    Self::run_tracker_plan_sync_message(&base, task_id, &clients)
+                })
+                .await
+                {
+                    Ok(message) => message,
+                    Err(error) => Some(TuiBacklogMessage::PlanSyncFinished {
+                        task_id,
+                        source_chip: None,
+                        warnings: vec![crate::log_redaction::redact_secrets(&format!(
+                            "Tracker plan sync worker failed: {error:#}"
+                        ))],
+                    }),
+                };
+                if let Some(message) = message {
+                    let _ = tx.send(TuiMessage::Backlog(message));
+                }
+            });
+        } else if let Some(message) = Self::run_tracker_plan_sync_message(&base, task_id, &clients)
+        {
+            self.handle_backlog_message(message, app_tx);
+        }
+    }
+
     pub(in crate::tui) fn tracker_claim_clients(&self) -> crate::connectors::TrackerClaimClients {
         #[cfg(test)]
         if let Some(clients) = &self.tracker_claim_clients {

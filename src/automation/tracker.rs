@@ -481,6 +481,15 @@ mod tests {
             bail!("not used")
         }
 
+        fn update_issue(
+            &self,
+            _repo: &GitHubRepo,
+            _issue_number: u64,
+            _request: &crate::github::UpdateGitHubIssueRequest,
+        ) -> Result<GitHubIssue> {
+            bail!("not used")
+        }
+
         fn repository(&self, _repo: &GitHubRepo) -> Result<GitHubRepository> {
             bail!("not used")
         }
@@ -545,6 +554,15 @@ mod tests {
             _issue_number: u64,
             _body: &str,
         ) -> Result<GitHubIssueComment> {
+            bail!("not used")
+        }
+
+        fn update_issue_comment(
+            &self,
+            _repo: &GitHubRepo,
+            _comment_id: u64,
+            _body: &str,
+        ) -> Result<Option<GitHubIssueComment>> {
             bail!("not used")
         }
     }
@@ -635,6 +653,22 @@ mod tests {
         fn create_issue(&self, _request: &CreateLinearIssueRequest) -> Result<LinearIssue> {
             bail!("not used")
         }
+
+        fn create_comment(
+            &self,
+            _issue_id: &str,
+            _body: &str,
+        ) -> Result<crate::connectors::LinearComment> {
+            bail!("not used")
+        }
+
+        fn update_comment(
+            &self,
+            _comment_id: &str,
+            _body: &str,
+        ) -> Result<Option<crate::connectors::LinearComment>> {
+            bail!("not used")
+        }
     }
 
     fn linear_issue(id: &str, identifier: &str, labels: &[&str]) -> LinearIssue {
@@ -705,6 +739,31 @@ mod tests {
         }
 
         fn create_issue(&self, _request: &CreateJiraIssueRequest) -> Result<JiraIssue> {
+            bail!("not used")
+        }
+
+        fn update_issue(
+            &self,
+            _issue_id_or_key: &str,
+            _request: &crate::connectors::UpdateJiraIssueRequest,
+        ) -> Result<()> {
+            bail!("not used")
+        }
+
+        fn create_comment(
+            &self,
+            _issue_id_or_key: &str,
+            _body: &serde_json::Value,
+        ) -> Result<crate::connectors::JiraComment> {
+            bail!("not used")
+        }
+
+        fn update_comment(
+            &self,
+            _issue_id_or_key: &str,
+            _comment_id: &str,
+            _body: &serde_json::Value,
+        ) -> Result<Option<crate::connectors::JiraComment>> {
             bail!("not used")
         }
 

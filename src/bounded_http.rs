@@ -421,6 +421,14 @@ struct HttpStatusError {
     retry_after: Option<Duration>,
 }
 
+pub(crate) fn is_http_status(error: &anyhow::Error, status: StatusCode) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<HttpStatusError>()
+            .is_some_and(|err| err.status == status)
+    })
+}
+
 impl std::fmt::Display for HttpStatusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = self.text.trim();

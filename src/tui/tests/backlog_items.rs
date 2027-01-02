@@ -2012,6 +2012,22 @@ impl crate::connectors::LinearApi for MockTuiLinearClaimApi {
     ) -> anyhow::Result<crate::connectors::LinearIssue> {
         anyhow::bail!("unused")
     }
+
+    fn create_comment(
+        &self,
+        _issue_id: &str,
+        _body: &str,
+    ) -> anyhow::Result<crate::connectors::LinearComment> {
+        anyhow::bail!("unused")
+    }
+
+    fn update_comment(
+        &self,
+        _comment_id: &str,
+        _body: &str,
+    ) -> anyhow::Result<Option<crate::connectors::LinearComment>> {
+        anyhow::bail!("unused")
+    }
 }
 
 fn seed_tracker_backlog_task(
@@ -2646,6 +2662,20 @@ async fn tui_local_task_auto_creates_claims_guards_duplicates_surfaces_warnings_
                 team_id: Some("team-1".to_owned()),
             })
         }
+        fn create_comment(
+            &self,
+            _issue_id: &str,
+            _body: &str,
+        ) -> anyhow::Result<crate::connectors::LinearComment> {
+            anyhow::bail!("unused")
+        }
+        fn update_comment(
+            &self,
+            _comment_id: &str,
+            _body: &str,
+        ) -> anyhow::Result<Option<crate::connectors::LinearComment>> {
+            anyhow::bail!("unused")
+        }
     }
 
     let (_temp, root) = temp_git_root();
@@ -3065,6 +3095,14 @@ async fn startup_tracker_label_sync_lifecycle_warnings_settings_and_no_io_repain
         ) -> anyhow::Result<GitHubIssue> {
             anyhow::bail!("unused")
         }
+        fn update_issue(
+            &self,
+            _: &GitHubRepo,
+            _: u64,
+            _: &crate::github::UpdateGitHubIssueRequest,
+        ) -> anyhow::Result<GitHubIssue> {
+            anyhow::bail!("unused")
+        }
         fn repository(&self, _: &GitHubRepo) -> anyhow::Result<GitHubRepository> {
             anyhow::bail!("unused")
         }
@@ -3099,6 +3137,14 @@ async fn startup_tracker_label_sync_lifecycle_warnings_settings_and_no_io_repain
             _: u64,
             _: &str,
         ) -> anyhow::Result<GitHubIssueComment> {
+            anyhow::bail!("unused")
+        }
+        fn update_issue_comment(
+            &self,
+            _: &GitHubRepo,
+            _: u64,
+            _: &str,
+        ) -> anyhow::Result<Option<GitHubIssueComment>> {
             anyhow::bail!("unused")
         }
         fn get_pull_request_body(&self, _: &GitHubRepo, _: u64) -> anyhow::Result<Option<String>> {
@@ -3413,4 +3459,314 @@ async fn startup_tracker_label_sync_lifecycle_warnings_settings_and_no_io_repain
         app.project_refresh_pending.as_ref().unwrap().invalidated,
         "in-flight forced refresh must be invalidated when Settings saves label definitions"
     );
+}
+
+#[tokio::test]
+async fn tui_manual_plan_approval_and_manual_subtask_split_trigger_background_tracker_plan_sync() {
+    use crate::connectors::{
+        ConnectorConfig, CreateLinearIssueRequest, LinearApi, LinearComment, LinearIssue,
+        LinearIssueLabel, LinearTeam, LinearTeamWorkflowState, LinearUser, TrackerClaimClients,
+        TrackerProvider, UpdateLinearIssueRequest, create_tracker_issue_for_local_task,
+        save_connector_config,
+    };
+    use crate::harness_adapters::{FakeAction, FakeHarnessAdapter, HarnessAdapterMap};
+    use crate::task_options::TaskOptions;
+    use crate::task_runner::{TaskControl, TaskRunner};
+    use crate::workflows::built_in_registry;
+    use crate::workflows::types::{StepAutomationMode, WorkflowInput};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct TuiPlanSyncLinearApi {
+        updated: Mutex<Vec<UpdateLinearIssueRequest>>,
+        update_err: Mutex<Option<String>>,
+    }
+
+    impl LinearApi for TuiPlanSyncLinearApi {
+        fn viewer(&self) -> anyhow::Result<LinearUser> {
+            Ok(LinearUser {
+                id: "u-tui".to_owned(),
+                name: Some("Alice".to_owned()),
+                email: None,
+            })
+        }
+        fn get_issue(&self, id: &str) -> anyhow::Result<LinearIssue> {
+            Ok(LinearIssue {
+                id: id.to_owned(),
+                identifier: "ENG-80".to_owned(),
+                title: "Initial".to_owned(),
+                description: None,
+                url: Some("https://linear.app/acme/issue/ENG-80".to_owned()),
+                labels: Vec::new(),
+                state: None,
+                assignee: None,
+                team_id: Some("team-1".to_owned()),
+            })
+        }
+        fn list_team_workflow_states(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<Vec<LinearTeamWorkflowState>> {
+            Ok(Vec::new())
+        }
+        fn update_issue(&self, req: &UpdateLinearIssueRequest) -> anyhow::Result<LinearIssue> {
+            if let Some(err) = self.update_err.lock().unwrap().clone() {
+                anyhow::bail!("{err}");
+            }
+            self.updated.lock().unwrap().push(req.clone());
+            self.get_issue(&req.issue_id)
+        }
+        fn team_by_key_or_id(&self, _: &str) -> anyhow::Result<LinearTeam> {
+            Ok(LinearTeam {
+                id: "team-1".to_owned(),
+                key: Some("ENG".to_owned()),
+            })
+        }
+        fn list_open_issues(&self, _: &str) -> anyhow::Result<Vec<LinearIssue>> {
+            Ok(Vec::new())
+        }
+        fn list_issue_labels(&self, _: &str) -> anyhow::Result<Vec<LinearIssueLabel>> {
+            Ok(Vec::new())
+        }
+        fn create_issue(&self, req: &CreateLinearIssueRequest) -> anyhow::Result<LinearIssue> {
+            Ok(LinearIssue {
+                id: "lin-tui-80".to_owned(),
+                identifier: "ENG-80".to_owned(),
+                title: req.title.clone(),
+                description: Some(req.description.clone()),
+                url: Some("https://linear.app/acme/issue/ENG-80".to_owned()),
+                labels: Vec::new(),
+                state: None,
+                assignee: None,
+                team_id: Some("team-1".to_owned()),
+            })
+        }
+        fn create_comment(&self, _: &str, _: &str) -> anyhow::Result<LinearComment> {
+            anyhow::bail!("unused")
+        }
+        fn update_comment(&self, _: &str, _: &str) -> anyhow::Result<Option<LinearComment>> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    // 1. Manual Plan approval via TUI dialog spawns background plan sync and surfaces warnings cleanly.
+    {
+        let (_temp, root) = temp_git_root();
+        let mut cfg = ConnectorConfig::default();
+        let mut lin_cfg = tracker_connector_for_test(TrackerProvider::Linear, true, 15);
+        lin_cfg.claim_on_start = false;
+        cfg.trackers.insert("linear".to_owned(), lin_cfg);
+        save_connector_config(&root, &cfg).unwrap();
+        crate::harness_config::update_classification_enabled(&root, false).unwrap();
+
+        let api = Arc::new(TuiPlanSyncLinearApi::default());
+        let clients = TrackerClaimClients::default().with_linear(api.clone());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![FakeAction::text(
+                    "# TUI Approved Plan\n\nImplement it.".into(),
+                )],
+            ),
+            (
+                "plan_labeling".into(),
+                vec![FakeAction::json(serde_json::json!({"labels": []}))],
+            ),
+        ]));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::Codex, fake.clone());
+        adapters.insert(HarnessKind::Antigravity, fake);
+        let runner = TaskRunner::new(built_in_registry().unwrap(), adapters)
+            .with_tracker_clients(clients.clone());
+        let prepared = runner
+            .prepare_start_with_options(
+                "plan_implement_review",
+                WorkflowInput {
+                    user_prompt: "TUI manual approval prompt".to_owned(),
+                    target: root.clone(),
+                    input: None,
+                    image_attachments: Vec::new(),
+                },
+                1,
+                TaskOptions::default()
+                    .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+            )
+            .unwrap();
+        create_tracker_issue_for_local_task(&root, prepared.task_id, &clients).unwrap();
+        runner
+            .start_prepared(&root, prepared.task_id, TaskControl::default())
+            .await
+            .unwrap();
+        assert!(api.updated.lock().unwrap().is_empty());
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (log_tx, _log_rx) = mpsc::unbounded_channel();
+        let mut app = test_app(root.clone());
+        app.runtime_tx = Some(tx.clone());
+        app.tracker_claim_clients = Some(clients.clone());
+        app.refresh_tasks();
+        app.selected_task_card = Some(TaskCardSelection::Recent(prepared.task_id));
+        render_to_text(&mut app, 160, 40);
+        assert!(app.pending_user_question_dialog().is_some());
+
+        // Approve via Continue hotkey ('c'): spawns background sync off the UI thread.
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            &tx,
+            &log_tx,
+        )
+        .unwrap();
+        let mut saw_plan_sync = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(msg)) =
+                tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await
+            {
+                let is_sync = matches!(
+                    msg,
+                    TuiMessage::Backlog(TuiBacklogMessage::PlanSyncFinished { .. })
+                );
+                app.handle_tui_message_with_sender(msg, &tx);
+                if is_sync {
+                    saw_plan_sync = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_plan_sync, "expected PlanSyncFinished after approval");
+        assert!(app.tracker_plan_sync_warning.is_none());
+        let updates = api.updated.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].title.as_deref(), Some("TUI Approved Plan"));
+    }
+
+    // 2. Manual Plan subtask split (`submit_split`) runs sync off UI thread and surfaces warning on failure.
+    {
+        let (_temp, root) = temp_git_root();
+        let mut cfg = ConnectorConfig::default();
+        let mut lin_cfg = tracker_connector_for_test(TrackerProvider::Linear, true, 15);
+        lin_cfg.claim_on_start = false;
+        cfg.trackers.insert("linear".to_owned(), lin_cfg);
+        save_connector_config(&root, &cfg).unwrap();
+        crate::harness_config::update_subtasks_minimum(
+            &root,
+            crate::harness_config::RefactorMinimum::Low,
+        )
+        .unwrap();
+
+        let api = Arc::new(TuiPlanSyncLinearApi::default());
+        *api.update_err.lock().unwrap() =
+            Some("Linear rejected update lin_api_secret123456789012345678901234567890".to_owned());
+        let clients = TrackerClaimClients::default().with_linear(api.clone());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![FakeAction::text("# Manual Split Plan\n\nTwo parts.".into())],
+            ),
+            (
+                "plan_difficulty".into(),
+                vec![FakeAction::json(serde_json::json!({
+                    "difficulty": 8,
+                    "architectural_interactions": 2,
+                    "implementation_complexity": 2,
+                    "defect_risk": 1,
+                    "verification_difficulty": 2,
+                    "material_risks": [],
+                    "reason": "Two independent changes. Split them.",
+                    "no_split_reason": null,
+                    "subtasks": [
+                        {
+                            "id": "p1",
+                            "title": "Part One",
+                            "scope": "Do part one",
+                            "verification": "Test part one",
+                            "complexity": "low",
+                            "depends_on": []
+                        },
+                        {
+                            "id": "p2",
+                            "title": "Part Two",
+                            "scope": "Do part two",
+                            "verification": "Test part two",
+                            "complexity": "low",
+                            "depends_on": [{"id": "p1", "reason": "Needs part one"}]
+                        }
+                    ]
+                }))],
+            ),
+            (
+                "plan_labeling".into(),
+                vec![FakeAction::json(serde_json::json!({"labels": []}))],
+            ),
+        ]));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::Codex, fake.clone());
+        adapters.insert(HarnessKind::Antigravity, fake);
+        let runner = TaskRunner::new(built_in_registry().unwrap(), adapters)
+            .with_tracker_clients(clients.clone());
+        let prepared = runner
+            .prepare_start_with_options(
+                "plan_implement_review",
+                WorkflowInput {
+                    user_prompt: "TUI manual split prompt".to_owned(),
+                    target: root.clone(),
+                    input: None,
+                    image_attachments: Vec::new(),
+                },
+                1,
+                TaskOptions::default()
+                    .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+            )
+            .unwrap();
+        create_tracker_issue_for_local_task(&root, prepared.task_id, &clients).unwrap();
+        runner
+            .start_prepared(&root, prepared.task_id, TaskControl::default())
+            .await
+            .unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (log_tx, _log_rx) = mpsc::unbounded_channel();
+        let mut app = test_app(root.clone());
+        app.runtime_tx = Some(tx.clone());
+        app.tracker_claim_clients = Some(clients.clone());
+        app.refresh_tasks();
+        app.selected_task_card = Some(TaskCardSelection::Recent(prepared.task_id));
+        render_to_text(&mut app, 160, 40);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &tx,
+            &log_tx,
+        )
+        .unwrap();
+
+        let mut saw_split = false;
+        let mut saw_sync = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && (!saw_split || !saw_sync) {
+            if let Ok(Some(msg)) =
+                tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await
+            {
+                match &msg {
+                    TuiMessage::PlanSplit(_, Ok(())) => saw_split = true,
+                    TuiMessage::Backlog(TuiBacklogMessage::PlanSyncFinished { .. }) => {
+                        saw_sync = true
+                    }
+                    _ => {}
+                }
+                app.handle_tui_message_with_sender(msg, &tx);
+            }
+        }
+        assert!(saw_split, "expected manual PlanSplit ok");
+        assert!(saw_sync, "expected PlanSyncFinished after manual split");
+        let warning = app
+            .tracker_plan_sync_warning
+            .clone()
+            .expect("sync failure warning surfaced");
+        assert!(warning.contains("lin ENG-80"), "{warning}");
+        assert!(warning.contains("Linear rejected update"), "{warning}");
+        assert!(
+            !warning.contains("lin_api_secret123456789012345678901234567890"),
+            "secret must be redacted: {warning}"
+        );
+    }
 }

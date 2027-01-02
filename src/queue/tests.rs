@@ -142,6 +142,15 @@ impl GitHubApi for ReusingGitHubApiForQueue {
         bail!("issue creation is not expected in queue tests")
     }
 
+    fn update_issue(
+        &self,
+        _repo: &GitHubRepo,
+        _issue_number: u64,
+        _request: &crate::github::UpdateGitHubIssueRequest,
+    ) -> Result<GitHubIssue> {
+        bail!("issue update is not expected in queue tests")
+    }
+
     fn repository(&self, _repo: &GitHubRepo) -> Result<GitHubRepository> {
         Ok(GitHubRepository {
             default_branch: "main".to_owned(),
@@ -368,6 +377,15 @@ impl GitHubApi for ReusingGitHubApiForQueue {
                 repo.owner, repo.name
             ),
         })
+    }
+
+    fn update_issue_comment(
+        &self,
+        _repo: &GitHubRepo,
+        _comment_id: u64,
+        _body: &str,
+    ) -> Result<Option<GitHubIssueComment>> {
+        bail!("issue comment update is not expected in queue tests")
     }
 }
 

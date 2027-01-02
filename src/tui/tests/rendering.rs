@@ -1087,6 +1087,77 @@ fn tracker_claim_warning_renders_in_banner_and_footer_and_dismisses_cleanly() {
 }
 
 #[test]
+fn tracker_plan_sync_warning_renders_in_banner_and_footer_and_dismisses_without_ui_io() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root);
+    let secret = "ghp_123456789012345678901234567890123456";
+
+    app.handle_tui_message(TuiMessage::Backlog(TuiBacklogMessage::PlanSyncFinished {
+        task_id: uuid::Uuid::new_v4(),
+        source_chip: Some("gh#42".to_owned()),
+        warnings: vec![format!("Failed to sync approved plan: HTTP 500 {secret}")],
+    }));
+
+    let warning = app
+        .tracker_plan_sync_warning
+        .clone()
+        .expect("tracker plan sync warning");
+    assert!(warning.contains("gh#42"), "{warning}");
+    assert!(warning.contains("HTTP 500"), "{warning}");
+    assert!(
+        !warning.contains(secret),
+        "secret must be redacted: {warning}"
+    );
+    assert_eq!(
+        app.footer_message(),
+        Some((warning.clone(), FooterTone::Warning))
+    );
+    let text = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_text(&mut app, 140, 30)
+    };
+    assert!(text.contains("Tracker plan sync warning (gh#42)"), "{text}");
+
+    app.dismiss_warnings(&[WarningIdentity {
+        source: WarningSource::TrackerPlanSync,
+        message: warning.clone(),
+        provider_check: None,
+    }]);
+    assert_eq!(
+        app.dismissed_warnings.get(&WarningSource::TrackerPlanSync),
+        Some(&warning)
+    );
+    assert_eq!(app.footer_message(), None);
+    let dismissed = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_text(&mut app, 140, 30)
+    };
+    assert!(
+        !dismissed.contains("Tracker plan sync warning (gh#42)"),
+        "{dismissed}"
+    );
+
+    // A new plan sync warning clears dismissal and re-surfaces.
+    app.handle_tui_message(TuiMessage::Backlog(TuiBacklogMessage::PlanSyncFinished {
+        task_id: uuid::Uuid::new_v4(),
+        source_chip: Some("lin ENG-7".to_owned()),
+        warnings: vec!["Linear write forbidden".to_owned()],
+    }));
+    assert!(
+        !app.dismissed_warnings
+            .contains_key(&WarningSource::TrackerPlanSync)
+    );
+    let resurfaced = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_text(&mut app, 140, 30)
+    };
+    assert!(
+        resurfaced.contains("Linear write forbidden"),
+        "{resurfaced}"
+    );
+}
+
+#[test]
 fn start_anyway_confirmation_renders_over_backlog_detail_with_exact_button_hits() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);

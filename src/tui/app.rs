@@ -137,6 +137,7 @@ pub struct TuiApp {
     pub(super) github_sync_feedback: Option<TrackerSyncFeedback>,
     pub(super) tracker_claim_warning: Option<String>,
     pub(super) tracker_create_warning: Option<String>,
+    pub(super) tracker_plan_sync_warning: Option<String>,
     pub(super) tracker_label_sync_pending: bool,
     pub(super) tracker_label_sync_warning: Option<String>,
     pub(super) pending_backlog_starts: BTreeSet<Uuid>,
@@ -781,6 +782,7 @@ impl TuiApp {
             github_sync_feedback: None,
             tracker_claim_warning: None,
             tracker_create_warning: None,
+            tracker_plan_sync_warning: None,
             tracker_label_sync_pending: false,
             tracker_label_sync_warning: None,
             pending_backlog_starts: BTreeSet::new(),
@@ -1083,6 +1085,7 @@ impl TuiApp {
             WarningSource::TrackerSync => self.github_sync_warning.as_deref(),
             WarningSource::TrackerClaim => self.tracker_claim_warning.as_deref(),
             WarningSource::TrackerCreate => self.tracker_create_warning.as_deref(),
+            WarningSource::TrackerPlanSync => self.tracker_plan_sync_warning.as_deref(),
             WarningSource::TrackerLabelSync => self.tracker_label_sync_warning.as_deref(),
         }
     }

@@ -199,6 +199,7 @@ pub(super) fn is_execution_directory(name: &str) -> bool {
                 | FINAL_PATCH_FILE
                 | ".corrupt"
                 | "execution.lock"
+                | "tracker-plan-sync.lock"
         )
 }
 

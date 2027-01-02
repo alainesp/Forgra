@@ -1032,6 +1032,7 @@ fn claim_linear_issue(
             state_id: state_id.clone(),
             assignee_id: assignee_id.clone(),
             added_label_ids: Vec::new(),
+            ..Default::default()
         };
         match api.update_issue(&request) {
             Ok(updated) => {
@@ -1438,6 +1439,14 @@ mod tests {
         ) -> Result<GitHubIssue> {
             bail!("unused")
         }
+        fn update_issue(
+            &self,
+            _repo: &GitHubRepo,
+            _issue_number: u64,
+            _request: &crate::github::UpdateGitHubIssueRequest,
+        ) -> Result<GitHubIssue> {
+            bail!("unused")
+        }
         fn repository(&self, _repo: &GitHubRepo) -> Result<GitHubRepository> {
             bail!("unused")
         }
@@ -1472,6 +1481,14 @@ mod tests {
             _issue_number: u64,
             _body: &str,
         ) -> Result<GitHubIssueComment> {
+            bail!("unused")
+        }
+        fn update_issue_comment(
+            &self,
+            _repo: &GitHubRepo,
+            _comment_id: u64,
+            _body: &str,
+        ) -> Result<Option<GitHubIssueComment>> {
             bail!("unused")
         }
         fn get_pull_request_body(
@@ -1582,6 +1599,20 @@ mod tests {
         fn create_issue(&self, _request: &CreateLinearIssueRequest) -> Result<LinearIssue> {
             bail!("unused")
         }
+        fn create_comment(
+            &self,
+            _issue_id: &str,
+            _body: &str,
+        ) -> Result<super::super::linear::LinearComment> {
+            bail!("unused")
+        }
+        fn update_comment(
+            &self,
+            _comment_id: &str,
+            _body: &str,
+        ) -> Result<Option<super::super::linear::LinearComment>> {
+            bail!("unused")
+        }
     }
 
     #[derive(Default)]
@@ -1642,6 +1673,28 @@ mod tests {
             Ok(Vec::new())
         }
         fn create_issue(&self, _request: &CreateJiraIssueRequest) -> Result<JiraIssue> {
+            bail!("unused")
+        }
+        fn update_issue(
+            &self,
+            _issue_id_or_key: &str,
+            _request: &super::super::jira::UpdateJiraIssueRequest,
+        ) -> Result<()> {
+            bail!("unused")
+        }
+        fn create_comment(
+            &self,
+            _issue_id_or_key: &str,
+            _body: &serde_json::Value,
+        ) -> Result<super::super::jira::JiraComment> {
+            bail!("unused")
+        }
+        fn update_comment(
+            &self,
+            _issue_id_or_key: &str,
+            _comment_id: &str,
+            _body: &serde_json::Value,
+        ) -> Result<Option<super::super::jira::JiraComment>> {
             bail!("unused")
         }
         fn add_issue_labels(&self, _issue_id_or_key: &str, _labels: &[String]) -> Result<()> {

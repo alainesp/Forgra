@@ -2609,6 +2609,18 @@ fn preserve_user_owned_metadata_fields(metadata: &mut TaskMetadata, current: Tas
                 .clone_from(&current_source.remote_assignees);
         }
     }
+    if let Some(current_sync) = current.tracker_plan_sync {
+        let take_current = match metadata.tracker_plan_sync.as_ref() {
+            None => true,
+            Some(target_sync) => {
+                (current_sync.synced_at, current_sync.synced_sequence)
+                    >= (target_sync.synced_at, target_sync.synced_sequence)
+            }
+        };
+        if take_current {
+            metadata.tracker_plan_sync = Some(current_sync);
+        }
+    }
     if let Some(options) = metadata.runtime_options.as_mut() {
         if let Some(source) = metadata.tracker_source.as_ref()
             && options.tracker_source().is_none_or(|existing| {

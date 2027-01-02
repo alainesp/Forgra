@@ -1877,10 +1877,12 @@ impl TuiApp {
         self.cancel_plan_visual_for_question(&q);
         self.splitting = Some(q.key.clone());
         let base = self.state_dir.clone();
+        let plan_sync_clients = self.tracker_plan_sync_clients();
         tokio::task::spawn_blocking(move || {
             let result = crate::task_runner::plan_subtasks::approve(&base, request)
                 .map_err(|e| format!("{e:#}"));
-            let recovery = if result.is_ok() {
+            let approved = result.is_ok();
+            let recovery = if approved {
                 crate::task_runner::plan_subtasks::reconcile(&base, q.task_id).err()
             } else {
                 None
@@ -1890,6 +1892,13 @@ impl TuiApp {
                 let _ = tx.send(TuiMessage::LinkError(format!(
                     "Plan accepted, group recovery failed: {e:#}"
                 )));
+            }
+            if approved
+                && let Some(clients) = plan_sync_clients
+                && let Some(message) =
+                    TuiApp::run_tracker_plan_sync_message(&base, q.task_id, &clients)
+            {
+                let _ = tx.send(TuiMessage::Backlog(message));
             }
         });
         true

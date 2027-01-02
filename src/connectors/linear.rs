@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use camino::Utf8Path;
+use reqwest::StatusCode;
 use reqwest::blocking::Client as HttpClient;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -27,6 +28,8 @@ pub trait LinearApi: Send + Sync {
     fn list_open_issues(&self, team_id: &str) -> Result<Vec<LinearIssue>>;
     fn list_issue_labels(&self, team_id: &str) -> Result<Vec<LinearIssueLabel>>;
     fn create_issue(&self, request: &CreateLinearIssueRequest) -> Result<LinearIssue>;
+    fn create_comment(&self, issue_id: &str, body: &str) -> Result<LinearComment>;
+    fn update_comment(&self, comment_id: &str, body: &str) -> Result<Option<LinearComment>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +82,15 @@ pub struct UpdateLinearIssueRequest {
     pub state_id: Option<String>,
     pub assignee_id: Option<String>,
     pub added_label_ids: Vec<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearComment {
+    pub id: String,
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +334,12 @@ impl LinearApi for RestLinearClient {
         if !request.added_label_ids.is_empty() {
             input.insert("addedLabelIds".to_owned(), json!(request.added_label_ids));
         }
+        if let Some(title) = &request.title {
+            input.insert("title".to_owned(), json!(title));
+        }
+        if let Some(description) = &request.description {
+            input.insert("description".to_owned(), json!(description));
+        }
         let data: UpdateIssueData = self.graphql(
             r#"
             mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {
@@ -541,6 +559,108 @@ impl LinearApi for RestLinearClient {
             .map(LinearIssue::from)
             .ok_or_else(|| anyhow!("Linear issueCreate did not return an issue"))
     }
+
+    fn create_comment(&self, issue_id: &str, body: &str) -> Result<LinearComment> {
+        #[derive(Deserialize)]
+        struct CreateCommentData {
+            #[serde(rename = "commentCreate")]
+            comment_create: LinearCommentPayload,
+        }
+        #[derive(Deserialize)]
+        struct LinearCommentPayload {
+            success: bool,
+            comment: Option<LinearComment>,
+        }
+        let data: CreateCommentData = self.graphql(
+            r#"
+            mutation CommentCreate($input: CommentCreateInput!) {
+              commentCreate(input: $input) {
+                success
+                comment {
+                  id
+                  url
+                }
+              }
+            }
+            "#,
+            json!({
+                "input": {
+                    "issueId": issue_id,
+                    "body": body,
+                }
+            }),
+            HttpRetryPolicy::Mutation,
+        )?;
+        if !data.comment_create.success {
+            bail!("Linear commentCreate returned success=false");
+        }
+        data.comment_create
+            .comment
+            .ok_or_else(|| anyhow!("Linear commentCreate did not return a comment"))
+    }
+
+    fn update_comment(&self, comment_id: &str, body: &str) -> Result<Option<LinearComment>> {
+        #[derive(Deserialize)]
+        struct UpdateCommentData {
+            #[serde(rename = "commentUpdate")]
+            comment_update: LinearCommentPayload,
+        }
+        #[derive(Deserialize)]
+        struct LinearCommentPayload {
+            success: bool,
+            comment: Option<LinearComment>,
+        }
+        let result: Result<UpdateCommentData> = self.graphql(
+            r#"
+            mutation CommentUpdate($id: String!, $input: CommentUpdateInput!) {
+              commentUpdate(id: $id, input: $input) {
+                success
+                comment {
+                  id
+                  url
+                }
+              }
+            }
+            "#,
+            json!({
+                "id": comment_id,
+                "input": {
+                    "body": body,
+                }
+            }),
+            HttpRetryPolicy::Mutation,
+        );
+        match result {
+            Ok(data) => {
+                if !data.comment_update.success {
+                    bail!("Linear commentUpdate returned success=false");
+                }
+                data.comment_update
+                    .comment
+                    .map(Some)
+                    .ok_or_else(|| anyhow!("Linear commentUpdate did not return a comment"))
+            }
+            Err(error) if is_linear_comment_not_found(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn is_linear_comment_not_found(error: &anyhow::Error) -> bool {
+    let is_graphql_or_client_error =
+        error.chain().any(|cause| {
+            cause
+                .to_string()
+                .starts_with("Linear GraphQL API returned errors:")
+        }) || bounded_http::is_http_status(error, StatusCode::BAD_REQUEST)
+            || bounded_http::is_http_status(error, StatusCode::NOT_FOUND);
+    if !is_graphql_or_client_error {
+        return false;
+    }
+    let message = format!("{error:#}").to_ascii_lowercase();
+    message.contains("entity not found")
+        || message.contains("comment not found")
+        || message.contains("could not find referenced comment")
 }
 
 #[derive(Debug, Deserialize)]

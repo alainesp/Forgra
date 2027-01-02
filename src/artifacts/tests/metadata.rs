@@ -698,3 +698,114 @@ fn request_usage_record_normalizes_exclusive_input_providers_only() {
         assert_eq!(usage.tokens_written, 50, "{provider}");
     }
 }
+
+#[test]
+fn tracker_plan_sync_round_trips_remains_backward_compatible_and_survives_runtime_writes() {
+    let (_temp, root) = temp_utf8_dir();
+    let mut metadata = TaskMetadata::new(
+        "plan_implement_review",
+        root.clone(),
+        None,
+        TaskKind::Workflow,
+        1,
+    );
+
+    // Legacy task.json without tracker_plan_sync deserializes cleanly and omits field when None.
+    let legacy_json = serde_json::to_value(&metadata).unwrap();
+    assert!(legacy_json.get("tracker_plan_sync").is_none());
+    let parsed_legacy: TaskMetadata = serde_json::from_value(legacy_json).unwrap();
+    assert!(parsed_legacy.tracker_plan_sync.is_none());
+
+    let sync_v1 = TaskTrackerPlanSync {
+        connector_id: "linear".to_owned(),
+        provider: crate::connectors::TrackerProvider::Linear,
+        remote_id: "lin-1".to_owned(),
+        remote_key: "ENG-1".to_owned(),
+        synced_step_id: "plan".to_owned(),
+        synced_sequence: 1,
+        content_digest: "digest-v1".to_owned(),
+        synced_title: Some("Plan Title".to_owned()),
+        comment_id: Some("comment-1".to_owned()),
+        comment_url: Some("https://linear.app/acme/issue/ENG-1#comment-1".to_owned()),
+        synced_at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+    };
+    metadata.tracker_plan_sync = Some(sync_v1.clone());
+    let value = serde_json::to_value(&metadata).unwrap();
+    assert_eq!(value["tracker_plan_sync"]["synced_step_id"], json!("plan"));
+    assert_eq!(value["tracker_plan_sync"]["comment_id"], json!("comment-1"));
+    let round_tripped: TaskMetadata = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(round_tripped.tracker_plan_sync, Some(sync_v1.clone()));
+
+    // Unknown fields inside tracker_plan_sync are rejected (deny_unknown_fields).
+    let mut bad = value;
+    bad["tracker_plan_sync"]["unexpected"] = json!(true);
+    assert!(serde_json::from_value::<TaskMetadata>(bad).is_err());
+
+    // Concurrent runner metadata write must preserve tracker_plan_sync written on disk.
+    let store = crate::artifacts::ArtifactStore::create(&root, &metadata).unwrap();
+    let mut stale_runner_copy = store.read_metadata().unwrap();
+    stale_runner_copy.tracker_plan_sync = None;
+    stale_runner_copy.title = "Runner updated title".to_owned();
+    store
+        .write_runtime_metadata_preserving_user_fields(&mut stale_runner_copy)
+        .unwrap();
+    assert_eq!(stale_runner_copy.tracker_plan_sync, Some(sync_v1.clone()));
+    assert_eq!(
+        store.read_metadata().unwrap().tracker_plan_sync,
+        Some(sync_v1.clone())
+    );
+
+    // Newer sequence on disk wins over older sequence in runner memory.
+    let sync_v2 = TaskTrackerPlanSync {
+        synced_step_id: "replan".to_owned(),
+        synced_sequence: 2,
+        content_digest: "digest-v2".to_owned(),
+        synced_at: OffsetDateTime::from_unix_timestamp(1_700_000_100).unwrap(),
+        ..sync_v1.clone()
+    };
+    store
+        .mutate_current_metadata(|current| {
+            current.tracker_plan_sync = Some(sync_v2.clone());
+            Ok(true)
+        })
+        .unwrap();
+    let mut older_runner_copy = store.read_metadata().unwrap();
+    older_runner_copy.tracker_plan_sync = Some(sync_v1);
+    store
+        .write_runtime_metadata_preserving_user_fields(&mut older_runner_copy)
+        .unwrap();
+    assert_eq!(older_runner_copy.tracker_plan_sync, Some(sync_v2.clone()));
+    assert_eq!(
+        store.read_metadata().unwrap().tracker_plan_sync,
+        Some(sync_v2.clone())
+    );
+
+    // Newer synced_at on disk also wins when falling back to an earlier plan sequence
+    // (e.g. after skipping a failed retried replan).
+    let sync_fallback = TaskTrackerPlanSync {
+        synced_step_id: "plan".to_owned(),
+        synced_sequence: 1,
+        content_digest: "digest-fallback".to_owned(),
+        synced_at: OffsetDateTime::from_unix_timestamp(1_700_000_200).unwrap(),
+        ..sync_v2.clone()
+    };
+    store
+        .mutate_current_metadata(|current| {
+            current.tracker_plan_sync = Some(sync_fallback.clone());
+            Ok(true)
+        })
+        .unwrap();
+    let mut pre_fallback_runner_copy = store.read_metadata().unwrap();
+    pre_fallback_runner_copy.tracker_plan_sync = Some(sync_v2);
+    store
+        .write_runtime_metadata_preserving_user_fields(&mut pre_fallback_runner_copy)
+        .unwrap();
+    assert_eq!(
+        pre_fallback_runner_copy.tracker_plan_sync,
+        Some(sync_fallback.clone())
+    );
+    assert_eq!(
+        store.read_metadata().unwrap().tracker_plan_sync,
+        Some(sync_fallback)
+    );
+}

@@ -1073,6 +1073,15 @@ mod tests {
                 anyhow::bail!("not used")
             }
 
+            fn update_issue(
+                &self,
+                _repo: &GitHubRepo,
+                _issue_number: u64,
+                _request: &crate::github::UpdateGitHubIssueRequest,
+            ) -> Result<GitHubIssue> {
+                anyhow::bail!("not used")
+            }
+
             fn repository(&self, _repo: &GitHubRepo) -> Result<GitHubRepository> {
                 anyhow::bail!("not used")
             }
@@ -1167,6 +1176,15 @@ mod tests {
                         repo.owner, repo.name
                     ),
                 })
+            }
+
+            fn update_issue_comment(
+                &self,
+                _repo: &GitHubRepo,
+                _comment_id: u64,
+                _body: &str,
+            ) -> Result<Option<GitHubIssueComment>> {
+                anyhow::bail!("not used")
             }
         }
 
@@ -1675,6 +1693,22 @@ mod tests {
             fn create_issue(&self, _request: &CreateLinearIssueRequest) -> Result<LinearIssue> {
                 anyhow::bail!("unused")
             }
+
+            fn create_comment(
+                &self,
+                _issue_id: &str,
+                _body: &str,
+            ) -> Result<crate::connectors::LinearComment> {
+                anyhow::bail!("unused")
+            }
+
+            fn update_comment(
+                &self,
+                _comment_id: &str,
+                _body: &str,
+            ) -> Result<Option<crate::connectors::LinearComment>> {
+                anyhow::bail!("unused")
+            }
         }
 
         let make_issue =
@@ -1973,6 +2007,22 @@ mod tests {
                     assignee: None,
                     team_id: Some("team-1".to_owned()),
                 })
+            }
+
+            fn create_comment(
+                &self,
+                _issue_id: &str,
+                _body: &str,
+            ) -> Result<crate::connectors::LinearComment> {
+                anyhow::bail!("unused")
+            }
+
+            fn update_comment(
+                &self,
+                _comment_id: &str,
+                _body: &str,
+            ) -> Result<Option<crate::connectors::LinearComment>> {
+                anyhow::bail!("unused")
             }
         }
 

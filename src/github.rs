@@ -350,6 +350,12 @@ pub struct CreateGitHubIssueRequest {
     pub labels: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateGitHubIssueRequest {
+    pub title: Option<String>,
+    pub body: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateGitHubPullRequestRequest {
     pub title: String,
@@ -417,6 +423,12 @@ pub trait GitHubApi: Send + Sync {
         repo: &GitHubRepo,
         request: &CreateGitHubIssueRequest,
     ) -> Result<GitHubIssue>;
+    fn update_issue(
+        &self,
+        repo: &GitHubRepo,
+        issue_number: u64,
+        request: &UpdateGitHubIssueRequest,
+    ) -> Result<GitHubIssue>;
     fn repository(&self, repo: &GitHubRepo) -> Result<GitHubRepository>;
     fn list_open_pull_requests_for_branch(
         &self,
@@ -441,6 +453,12 @@ pub trait GitHubApi: Send + Sync {
         issue_number: u64,
         body: &str,
     ) -> Result<GitHubIssueComment>;
+    fn update_issue_comment(
+        &self,
+        repo: &GitHubRepo,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<Option<GitHubIssueComment>>;
     fn get_pull_request_body(&self, repo: &GitHubRepo, number: u64) -> Result<Option<String>>;
     fn create_pull_request_with_attachments(
         &self,
@@ -1292,11 +1310,7 @@ impl GitHubApi for GhGitHubClient {
             Ok(_) => Ok(()),
             Err(error) => {
                 let lowered = format!("{error:#}").to_ascii_lowercase();
-                if lowered.contains("label does not exist")
-                    || lowered.contains("http 404")
-                    || lowered.contains("status 404")
-                    || lowered.contains("404 not found")
-                {
+                if lowered.contains("label does not exist") || is_gh_not_found_error(&error) {
                     Ok(())
                 } else {
                     Err(error)
@@ -1342,6 +1356,31 @@ impl GitHubApi for GhGitHubClient {
         let output =
             self.run_gh_api("create GitHub issue", "POST", &endpoint, false, Some(&body))?;
         parse_gh_json(&output, "create GitHub issue")
+    }
+
+    fn update_issue(
+        &self,
+        repo: &GitHubRepo,
+        issue_number: u64,
+        request: &UpdateGitHubIssueRequest,
+    ) -> Result<GitHubIssue> {
+        let mut payload = serde_json::Map::new();
+        if let Some(title) = &request.title {
+            payload.insert("title".to_owned(), json!(title));
+        }
+        if let Some(body) = &request.body {
+            payload.insert("body".to_owned(), json!(body));
+        }
+        let endpoint = format!("{}/issues/{issue_number}", repo_endpoint(repo));
+        let value = Value::Object(payload);
+        let output = self.run_gh_api(
+            "update GitHub issue",
+            "PATCH",
+            &endpoint,
+            false,
+            Some(&value),
+        )?;
+        parse_gh_json(&output, "update GitHub issue")
     }
 
     fn repository(&self, repo: &GitHubRepo) -> Result<GitHubRepository> {
@@ -1468,6 +1507,37 @@ impl GitHubApi for GhGitHubClient {
         )?;
         parse_gh_json(&output, "comment on GitHub issue")
     }
+
+    fn update_issue_comment(
+        &self,
+        repo: &GitHubRepo,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<Option<GitHubIssueComment>> {
+        let endpoint = format!("{}/issues/comments/{comment_id}", repo_endpoint(repo));
+        let payload = json!({
+            "body": body,
+        });
+        match self.run_gh_api(
+            "update GitHub issue comment",
+            "PATCH",
+            &endpoint,
+            false,
+            Some(&payload),
+        ) {
+            Ok(output) => parse_gh_json(&output, "update GitHub issue comment").map(Some),
+            Err(error) if is_gh_not_found_error(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn is_gh_not_found_error(error: &anyhow::Error) -> bool {
+    let lowered = format!("{error:#}").to_ascii_lowercase();
+    lowered.contains("http 404")
+        || lowered.contains("status 404")
+        || lowered.contains("404 not found")
+        || (lowered.contains("not found") && lowered.contains("404"))
 }
 
 fn github_link_value_has_next_page(value: &str) -> bool {
@@ -2549,6 +2619,32 @@ mod tests {
             })
         }
 
+        fn update_issue(
+            &self,
+            repo: &GitHubRepo,
+            issue_number: u64,
+            request: &UpdateGitHubIssueRequest,
+        ) -> Result<GitHubIssue> {
+            Ok(GitHubIssue {
+                id: 1000 + issue_number,
+                number: issue_number,
+                title: request
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Updated issue".to_owned()),
+                body: request.body.clone(),
+                html_url: format!(
+                    "https://github.com/{}/{}/issues/{issue_number}",
+                    repo.owner, repo.name
+                ),
+                labels: Vec::new(),
+                pull_request: None,
+                state: Some("open".to_owned()),
+                assignee: None,
+                assignees: Vec::new(),
+            })
+        }
+
         fn repository(&self, _repo: &GitHubRepo) -> Result<GitHubRepository> {
             if let Some(error) = &self.repository_error {
                 bail!("{error}");
@@ -2715,6 +2811,21 @@ mod tests {
                     repo.owner, repo.name
                 ),
             })
+        }
+
+        fn update_issue_comment(
+            &self,
+            repo: &GitHubRepo,
+            comment_id: u64,
+            _body: &str,
+        ) -> Result<Option<GitHubIssueComment>> {
+            Ok(Some(GitHubIssueComment {
+                id: comment_id,
+                html_url: format!(
+                    "https://github.com/{}/{}/issues/1#issuecomment-{comment_id}",
+                    repo.owner, repo.name
+                ),
+            }))
         }
     }
 
@@ -5850,5 +5961,100 @@ mod tests {
             ..ConnectorConfig::default()
         };
         assert!(has_saved_github_connector(&host_only));
+    }
+
+    #[test]
+    fn gh_update_issue_and_comment_apis_patch_fields_and_map_404_to_none() {
+        let issue_json = json!({
+            "id": 500,
+            "number": 42,
+            "title": "New Plan Title",
+            "body": "## Plan\n\nBody",
+            "html_url": "https://github.com/owner/repo/issues/42",
+            "state": "open",
+            "labels": [],
+            "pull_request": null,
+        });
+        let comment_json = json!({
+            "id": 888,
+            "html_url": "https://github.com/owner/repo/issues/42#issuecomment-888",
+        });
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(0, issue_json.to_string(), ""),
+                gh_response(0, issue_json.to_string(), ""),
+                gh_response(0, comment_json.to_string(), ""),
+                gh_response(1, String::new(), "gh: Not Found (HTTP 404)"),
+                gh_response(1, String::new(), "gh: Internal Server Error (HTTP 500)"),
+            ]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let updated = client
+            .update_issue(
+                &repo,
+                42,
+                &UpdateGitHubIssueRequest {
+                    title: Some("New Plan Title".to_owned()),
+                    body: Some("## Plan\n\nBody".to_owned()),
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.title, "New Plan Title");
+
+        let _ = client
+            .update_issue(
+                &repo,
+                42,
+                &UpdateGitHubIssueRequest {
+                    title: None,
+                    body: Some("Body only".to_owned()),
+                },
+            )
+            .unwrap();
+
+        let edited = client
+            .update_issue_comment(&repo, 888, "## Plan\n\nEdited")
+            .unwrap()
+            .expect("updated comment");
+        assert_eq!(edited.id, 888);
+
+        assert_eq!(
+            client
+                .update_issue_comment(&repo, 999, "## Plan\n\nDeleted")
+                .unwrap(),
+            None
+        );
+
+        assert!(
+            client
+                .update_issue_comment(&repo, 888, "## Plan\n\nError")
+                .is_err()
+        );
+
+        let requests = gh_requests(&exe);
+        assert_eq!(requests.len(), 5);
+        assert!(gh_args(&requests[0]).contains(&"PATCH".to_owned()));
+        assert_eq!(
+            gh_args(&requests[0]).last().unwrap(),
+            "repos/owner/repo/issues/42"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(requests[0]["stdin"].as_str().unwrap()).unwrap(),
+            json!({ "title": "New Plan Title", "body": "## Plan\n\nBody" })
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(requests[1]["stdin"].as_str().unwrap()).unwrap(),
+            json!({ "body": "Body only" })
+        );
+        assert_eq!(
+            gh_args(&requests[2]).last().unwrap(),
+            "repos/owner/repo/issues/comments/888"
+        );
+        assert!(gh_args(&requests[2]).contains(&"PATCH".to_owned()));
+        assert_eq!(
+            serde_json::from_str::<Value>(requests[2]["stdin"].as_str().unwrap()).unwrap(),
+            json!({ "body": "## Plan\n\nEdited" })
+        );
     }
 }

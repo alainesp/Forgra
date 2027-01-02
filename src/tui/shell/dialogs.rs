@@ -13950,6 +13950,9 @@ impl TuiApp {
                 self.user_question_state = None;
                 self.saved_user_question_drafts.remove(&key_id);
                 self.refresh_tasks();
+                if !blocking_override && matches!(question.step_id.as_str(), "plan" | "replan") {
+                    self.spawn_tracker_plan_sync(question.task_id, Some(app_tx));
+                }
                 self.launch_resume_with_reason(question.task_id, reason, app_tx)?;
                 if blocking_override {
                     self.status_message = Some(

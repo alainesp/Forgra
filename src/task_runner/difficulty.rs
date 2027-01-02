@@ -1227,6 +1227,45 @@ impl TaskRunner {
         })
     }
 
+    pub(super) async fn sync_approved_plan_step_warnings(
+        &self,
+        store: &ArtifactStore,
+        metadata: &mut TaskMetadata,
+        step_id: &str,
+        control: &TaskControl,
+        storage_base: &Utf8Path,
+    ) -> Result<()> {
+        if metadata.tracker_source.is_none() || metadata.parent_subtask.is_some() {
+            return Ok(());
+        }
+        let base = storage_base.to_path_buf();
+        let task_id = store.task_id();
+        let step_label = step_id.to_owned();
+        let clients = control
+            .tracker_clients
+            .clone()
+            .unwrap_or_else(|| self.tracker_clients.clone());
+        let sync_warnings = tokio::task::spawn_blocking(move || {
+            crate::connectors::sync_approved_plan_to_remote_tracker(&base, task_id, &clients)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            vec![crate::log_redaction::redact_secrets(&format!(
+                "Failed to sync approved {step_label} to remote tracker: {error:#}"
+            ))]
+        });
+        if !sync_warnings.is_empty() {
+            let warnings = &mut metadata.step_mut(step_id)?.warnings;
+            for warning in sync_warnings {
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+            store.write_runtime_metadata_preserving_user_fields(metadata)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish_plan(
         &self,
@@ -1604,7 +1643,17 @@ impl TaskRunner {
                 markdown: plan,
             };
             return match plan_subtasks::create_group(store, metadata, creation) {
-                Ok(()) => Ok(StepDisposition::PlanGroupPublished),
+                Ok(()) => {
+                    self.sync_approved_plan_step_warnings(
+                        store,
+                        metadata,
+                        "plan",
+                        control,
+                        &options.storage_base,
+                    )
+                    .await?;
+                    Ok(StepDisposition::PlanGroupPublished)
+                }
                 Err(error) => Ok(split_block(error)),
             };
         }
@@ -1624,6 +1673,14 @@ impl TaskRunner {
         if decision.automation == StepAutomationMode::Automatic {
             schedule_replan(target, false)?;
             store.write_runtime_metadata_preserving_user_fields(target)?;
+            self.sync_approved_plan_step_warnings(
+                store,
+                target,
+                "plan",
+                control,
+                &options.storage_base,
+            )
+            .await?;
         }
         let result = handle_completed_step(
             step,

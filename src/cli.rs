@@ -660,6 +660,41 @@ async fn run_local_tracker_create_inline(
     }
 }
 
+async fn run_tracker_plan_sync_inline(
+    base: Utf8PathBuf,
+    task_id: Uuid,
+    clients: crate::connectors::TrackerClaimClients,
+) -> Vec<String> {
+    match tokio::task::spawn_blocking(move || {
+        crate::connectors::sync_approved_plan_to_remote_tracker(&base, task_id, &clients)
+    })
+    .await
+    {
+        Ok(warnings) => warnings,
+        Err(error) => vec![crate::log_redaction::redact_secrets(&format!("{error:#}"))],
+    }
+}
+
+async fn accept_plan_approval_and_sync_with_clients(
+    cwd: &Utf8Path,
+    task_id: Uuid,
+    step_id: &str,
+    clients: &crate::connectors::TrackerClaimClients,
+) -> Result<(TaskOutcome, Vec<String>)> {
+    let saved = accept_plan_approval(cwd, task_id, step_id)?;
+    let warnings = if matches!(step_id, "plan" | "replan") {
+        match storage_base_from_task_dir(&saved.task_dir) {
+            Ok(repo_root) => {
+                run_tracker_plan_sync_inline(repo_root, task_id, clients.clone()).await
+            }
+            Err(error) => vec![crate::log_redaction::redact_secrets(&format!("{error:#}"))],
+        }
+    } else {
+        Vec::new()
+    };
+    Ok((saved, warnings))
+}
+
 async fn create_task_with_runner_and_clients(
     args: TaskRunArgs,
     runner: &TaskRunner,
@@ -1556,7 +1591,14 @@ fn read_answer_value(
 async fn answer_user_command(cwd: &Utf8Path, args: AnswerArgs) -> Result<TaskOutcome> {
     let runner = real_runner()?;
     if args.accept {
-        let saved = accept_plan_approval(cwd, args.task_id, &args.step_id)?;
+        let (saved, warnings) = accept_plan_approval_and_sync_with_clients(
+            cwd,
+            args.task_id,
+            &args.step_id,
+            &crate::connectors::TrackerClaimClients::default(),
+        )
+        .await?;
+        print_cli_tracker_warnings(&warnings);
         if crate::artifacts::ArtifactStore::find_from(cwd, args.task_id)?
             .read_metadata()?
             .in_plan_group()
@@ -2792,6 +2834,20 @@ mod tests {
                     team_id: Some("team-1".to_owned()),
                 })
             }
+            fn create_comment(
+                &self,
+                _issue_id: &str,
+                _body: &str,
+            ) -> Result<crate::connectors::LinearComment> {
+                bail!("unused")
+            }
+            fn update_comment(
+                &self,
+                _comment_id: &str,
+                _body: &str,
+            ) -> Result<Option<crate::connectors::LinearComment>> {
+                bail!("unused")
+            }
         }
 
         let (_temp, root) = temp_git_repo();
@@ -3224,5 +3280,214 @@ mod tests {
                 .locally_created
         );
         assert!(unlinked_meta.tracker_claim.is_some());
+    }
+
+    #[tokio::test]
+    async fn cli_plan_and_replan_accept_sync_tracker_and_report_redacted_warnings() {
+        use crate::connectors::{
+            ConnectorConfig, CreateLinearIssueRequest, LinearApi, LinearComment, LinearIssue,
+            LinearIssueLabel, LinearTeam, LinearTeamWorkflowState, LinearUser, TrackerClaimClients,
+            TrackerConnectorConfig, TrackerProvider, UpdateLinearIssueRequest,
+            create_tracker_issue_for_local_task, save_connector_config,
+        };
+        use crate::harness_adapters::{FakeAction, FakeHarnessAdapter};
+        use crate::test_support::temp_git_repo;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct CliPlanSyncLinearApi {
+            updated: Mutex<Vec<UpdateLinearIssueRequest>>,
+            update_err: Mutex<Option<String>>,
+        }
+
+        impl LinearApi for CliPlanSyncLinearApi {
+            fn viewer(&self) -> Result<LinearUser> {
+                Ok(LinearUser {
+                    id: "u-cli".to_owned(),
+                    name: Some("CliUser".to_owned()),
+                    email: None,
+                })
+            }
+            fn get_issue(&self, issue_id: &str) -> Result<LinearIssue> {
+                Ok(LinearIssue {
+                    id: issue_id.to_owned(),
+                    identifier: "ENG-55".to_owned(),
+                    title: "Initial".to_owned(),
+                    description: None,
+                    url: Some("https://linear.app/acme/issue/ENG-55".to_owned()),
+                    labels: Vec::new(),
+                    state: None,
+                    assignee: None,
+                    team_id: Some("team-1".to_owned()),
+                })
+            }
+            fn list_team_workflow_states(&self, _: &str) -> Result<Vec<LinearTeamWorkflowState>> {
+                Ok(Vec::new())
+            }
+            fn update_issue(&self, req: &UpdateLinearIssueRequest) -> Result<LinearIssue> {
+                if let Some(err) = self.update_err.lock().unwrap().clone() {
+                    bail!("{err}");
+                }
+                self.updated.lock().unwrap().push(req.clone());
+                self.get_issue(&req.issue_id)
+            }
+            fn team_by_key_or_id(&self, _: &str) -> Result<LinearTeam> {
+                Ok(LinearTeam {
+                    id: "team-1".to_owned(),
+                    key: Some("ENG".to_owned()),
+                })
+            }
+            fn list_open_issues(&self, _: &str) -> Result<Vec<LinearIssue>> {
+                Ok(Vec::new())
+            }
+            fn list_issue_labels(&self, _: &str) -> Result<Vec<LinearIssueLabel>> {
+                Ok(Vec::new())
+            }
+            fn create_issue(&self, req: &CreateLinearIssueRequest) -> Result<LinearIssue> {
+                Ok(LinearIssue {
+                    id: "lin-cli-55".to_owned(),
+                    identifier: "ENG-55".to_owned(),
+                    title: req.title.clone(),
+                    description: Some(req.description.clone()),
+                    url: Some("https://linear.app/acme/issue/ENG-55".to_owned()),
+                    labels: Vec::new(),
+                    state: None,
+                    assignee: None,
+                    team_id: Some("team-1".to_owned()),
+                })
+            }
+            fn create_comment(&self, _: &str, _: &str) -> Result<LinearComment> {
+                bail!("unused")
+            }
+            fn update_comment(&self, _: &str, _: &str) -> Result<Option<LinearComment>> {
+                bail!("unused")
+            }
+        }
+
+        let (_temp, root) = temp_git_repo();
+        crate::harness_config::update_classification_enabled(&root, false).unwrap();
+        crate::harness_config::update_replan_minimum(
+            &root,
+            crate::harness_config::RefactorMinimum::Low,
+        )
+        .unwrap();
+        let mut cfg = ConnectorConfig::default();
+        cfg.trackers.insert(
+            "linear".to_owned(),
+            TrackerConnectorConfig {
+                enabled: true,
+                provider: TrackerProvider::Linear,
+                sync_interval_minutes: 15,
+                default_workflow_id: "plan_implement_review".to_owned(),
+                auto_start_label: None,
+                claim_on_start: false,
+                create_for_local_tasks: true,
+                backlog_statuses: Vec::new(),
+                in_progress_status: None,
+                backlog_label: None,
+                in_progress_label: None,
+                repo: None,
+                team: Some("ENG".to_owned()),
+                team_id: None,
+                default_issue_create_labels: Vec::new(),
+                default_create_labels: Vec::new(),
+                site_url: None,
+                project_key: None,
+                sync_jql: None,
+                issue_type: None,
+                create_fields: Default::default(),
+            },
+        );
+        save_connector_config(&root, &cfg).unwrap();
+
+        let api = Arc::new(CliPlanSyncLinearApi::default());
+        let clients = TrackerClaimClients::default().with_linear(api.clone());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![FakeAction::text("# CLI Plan V1\n\nBody 1".into())],
+            ),
+            (
+                "plan_labeling".into(),
+                vec![FakeAction::json(serde_json::json!({"labels": []}))],
+            ),
+            (
+                "replan".into(),
+                vec![FakeAction::text("# CLI Plan V2\n\nBody 2".into())],
+            ),
+        ]));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(crate::workflows::types::HarnessKind::Codex, fake.clone());
+        adapters.insert(crate::workflows::types::HarnessKind::Antigravity, fake);
+        let runner = TaskRunner::new(built_in_registry().unwrap(), adapters)
+            .with_tracker_clients(clients.clone());
+        let prepared = runner
+            .prepare_start_with_options(
+                "plan_implement_review",
+                WorkflowInput {
+                    user_prompt: "CLI sync prompt".to_owned(),
+                    target: root.clone(),
+                    input: None,
+                    image_attachments: Vec::new(),
+                },
+                1,
+                TaskOptions::default().with_step_automation_overrides([
+                    (
+                        "plan".into(),
+                        crate::workflows::types::StepAutomationMode::Manual,
+                    ),
+                    (
+                        "replan".into(),
+                        crate::workflows::types::StepAutomationMode::Manual,
+                    ),
+                ]),
+            )
+            .unwrap();
+        create_tracker_issue_for_local_task(&root, prepared.task_id, &clients).unwrap();
+        let waiting = runner
+            .start_prepared(
+                &root,
+                prepared.task_id,
+                crate::task_runner::TaskControl::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        // Unapproved manual plan must not have synced yet.
+        assert!(api.updated.lock().unwrap().is_empty());
+
+        // Approving plan via CLI triggers tracker sync.
+        let (_saved, warnings) =
+            accept_plan_approval_and_sync_with_clients(&root, prepared.task_id, "plan", &clients)
+                .await
+                .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        {
+            let updates = api.updated.lock().unwrap();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].title.as_deref(), Some("CLI Plan V1"));
+            assert!(
+                updates[0]
+                    .description
+                    .as_deref()
+                    .unwrap()
+                    .contains("## Plan\n\n# CLI Plan V1")
+            );
+        }
+
+        // Resume runs replan and pauses for manual approval without syncing draft.
+        let waiting_replan = runner.resume(&root, prepared.task_id).await.unwrap();
+        assert_eq!(waiting_replan.status, TaskStatus::WaitingForUser);
+        assert_eq!(api.updated.lock().unwrap().len(), 1);
+
+        // Failure on replan approval sync returns redacted warning without failing approval.
+        *api.update_err.lock().unwrap() =
+            Some("Linear failed with lin_api_secret123456789012345678901234567890".to_owned());
+        let (_saved_replan, replan_warnings) =
+            accept_plan_approval_and_sync_with_clients(&root, prepared.task_id, "replan", &clients)
+                .await
+                .unwrap();
+        assert_eq!(replan_warnings.len(), 1);
+        assert!(!replan_warnings[0].contains("lin_api_secret123456789012345678901234567890"));
     }
 }

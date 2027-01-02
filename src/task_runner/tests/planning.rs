@@ -4005,6 +4005,14 @@ async fn plan_labeling_syncs_locally_created_tracker_labels_across_providers_and
                 assignees: Vec::new(),
             })
         }
+        fn update_issue(
+            &self,
+            _: &GitHubRepo,
+            _: u64,
+            _: &crate::github::UpdateGitHubIssueRequest,
+        ) -> Result<GitHubIssue> {
+            bail!("unused")
+        }
         fn repository(&self, _: &GitHubRepo) -> Result<GitHubRepository> {
             bail!("unused")
         }
@@ -4039,6 +4047,14 @@ async fn plan_labeling_syncs_locally_created_tracker_labels_across_providers_and
             _: u64,
             _: &str,
         ) -> Result<GitHubIssueComment> {
+            bail!("unused")
+        }
+        fn update_issue_comment(
+            &self,
+            _: &GitHubRepo,
+            _: u64,
+            _: &str,
+        ) -> Result<Option<GitHubIssueComment>> {
             bail!("unused")
         }
         fn get_pull_request_body(&self, _: &GitHubRepo, _: u64) -> Result<Option<String>> {
@@ -4177,6 +4193,16 @@ async fn plan_labeling_syncs_locally_created_tracker_labels_across_providers_and
                 team_id: Some("team-1".to_owned()),
             })
         }
+        fn create_comment(&self, _: &str, _: &str) -> Result<crate::connectors::LinearComment> {
+            bail!("unused")
+        }
+        fn update_comment(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<crate::connectors::LinearComment>> {
+            bail!("unused")
+        }
     }
 
     #[derive(Default)]
@@ -4250,6 +4276,28 @@ async fn plan_labeling_syncs_locally_created_tracker_labels_across_providers_and
                 .unwrap()
                 .push((issue_id_or_key.to_owned(), labels.to_vec()));
             Ok(())
+        }
+        fn update_issue(
+            &self,
+            _: &str,
+            _: &crate::connectors::UpdateJiraIssueRequest,
+        ) -> Result<()> {
+            bail!("unused")
+        }
+        fn create_comment(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<crate::connectors::JiraComment> {
+            bail!("unused")
+        }
+        fn update_comment(
+            &self,
+            _: &str,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<Option<crate::connectors::JiraComment>> {
+            bail!("unused")
         }
     }
 
@@ -4754,6 +4802,16 @@ async fn plan_labeling_syncs_locally_created_tracker_labels_across_providers_and
                     team_id: Some("team-1".to_owned()),
                 })
             }
+            fn create_comment(&self, _: &str, _: &str) -> Result<crate::connectors::LinearComment> {
+                bail!("unused")
+            }
+            fn update_comment(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<Option<crate::connectors::LinearComment>> {
+                bail!("unused")
+            }
         }
 
         let (_temp, target) = temp_git_repo();
@@ -4935,6 +4993,447 @@ async fn plan_labeling_syncs_locally_created_tracker_labels_across_providers_and
                 "add_issue_labels".to_owned(),
             ]
         );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_plan_sync_respects_manual_approval_automatic_replan_and_subtask_isolation()
+-> Result<()> {
+    use crate::connectors::{
+        ConnectorConfig, CreateLinearIssueRequest, LinearApi, LinearComment, LinearIssue,
+        LinearIssueLabel, LinearTeam, LinearTeamWorkflowState, LinearUser, TrackerClaimClients,
+        TrackerConnectorConfig, TrackerItemSource, TrackerProvider, UpdateLinearIssueRequest,
+        create_tracker_issue_for_local_task, save_connector_config,
+        sync_approved_plan_to_remote_tracker,
+    };
+    use crate::harness_config::{
+        RefactorMinimum, update_refactor_minimum, update_replan_minimum, update_subtasks_minimum,
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    #[derive(Default)]
+    struct RunnerPlanSyncLinearApi {
+        updated_issues: Mutex<Vec<UpdateLinearIssueRequest>>,
+        created_comments: Mutex<Vec<(String, String)>>,
+        updated_comments: Mutex<Vec<(String, String)>>,
+        next_comment: AtomicU64,
+    }
+
+    impl LinearApi for RunnerPlanSyncLinearApi {
+        fn viewer(&self) -> Result<LinearUser> {
+            Ok(LinearUser {
+                id: "u-1".to_owned(),
+                name: Some("Alice".to_owned()),
+                email: None,
+            })
+        }
+        fn get_issue(&self, issue_id: &str) -> Result<LinearIssue> {
+            Ok(LinearIssue {
+                id: issue_id.to_owned(),
+                identifier: "ENG-70".to_owned(),
+                title: "Issue".to_owned(),
+                description: None,
+                url: Some("https://linear.app/acme/issue/ENG-70".to_owned()),
+                labels: Vec::new(),
+                state: None,
+                assignee: None,
+                team_id: Some("team-1".to_owned()),
+            })
+        }
+        fn list_team_workflow_states(&self, _: &str) -> Result<Vec<LinearTeamWorkflowState>> {
+            Ok(Vec::new())
+        }
+        fn update_issue(&self, req: &UpdateLinearIssueRequest) -> Result<LinearIssue> {
+            self.updated_issues.lock().unwrap().push(req.clone());
+            self.get_issue(&req.issue_id)
+        }
+        fn team_by_key_or_id(&self, _: &str) -> Result<LinearTeam> {
+            Ok(LinearTeam {
+                id: "team-1".to_owned(),
+                key: Some("ENG".to_owned()),
+            })
+        }
+        fn list_open_issues(&self, _: &str) -> Result<Vec<LinearIssue>> {
+            Ok(Vec::new())
+        }
+        fn list_issue_labels(&self, _: &str) -> Result<Vec<LinearIssueLabel>> {
+            Ok(Vec::new())
+        }
+        fn create_issue(&self, req: &CreateLinearIssueRequest) -> Result<LinearIssue> {
+            Ok(LinearIssue {
+                id: "lin-70".to_owned(),
+                identifier: "ENG-70".to_owned(),
+                title: req.title.clone(),
+                description: Some(req.description.clone()),
+                url: Some("https://linear.app/acme/issue/ENG-70".to_owned()),
+                labels: Vec::new(),
+                state: None,
+                assignee: None,
+                team_id: Some("team-1".to_owned()),
+            })
+        }
+        fn create_comment(&self, issue_id: &str, body: &str) -> Result<LinearComment> {
+            self.created_comments
+                .lock()
+                .unwrap()
+                .push((issue_id.to_owned(), body.to_owned()));
+            let n = self.next_comment.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(LinearComment {
+                id: format!("c-{n}"),
+                url: Some(format!("https://linear.app/acme/comment/c-{n}")),
+            })
+        }
+        fn update_comment(&self, comment_id: &str, body: &str) -> Result<Option<LinearComment>> {
+            self.updated_comments
+                .lock()
+                .unwrap()
+                .push((comment_id.to_owned(), body.to_owned()));
+            Ok(Some(LinearComment {
+                id: comment_id.to_owned(),
+                url: Some(format!("https://linear.app/acme/comment/{comment_id}")),
+            }))
+        }
+    }
+
+    let linear_cfg = || {
+        let mut cfg = ConnectorConfig::default();
+        cfg.trackers.insert(
+            "linear".to_owned(),
+            TrackerConnectorConfig {
+                enabled: true,
+                provider: TrackerProvider::Linear,
+                sync_interval_minutes: 15,
+                default_workflow_id: "plan_implement_review".to_owned(),
+                auto_start_label: None,
+                claim_on_start: false,
+                create_for_local_tasks: true,
+                backlog_statuses: Vec::new(),
+                in_progress_status: None,
+                backlog_label: None,
+                in_progress_label: None,
+                repo: None,
+                team: Some("ENG".to_owned()),
+                team_id: None,
+                default_issue_create_labels: Vec::new(),
+                default_create_labels: Vec::new(),
+                site_url: None,
+                project_key: None,
+                sync_jql: None,
+                issue_type: None,
+                create_fields: Default::default(),
+            },
+        );
+        cfg
+    };
+
+    // 1. Manual Plan mode: WaitingForUser does NOT sync; send-back does NOT sync; approval syncs.
+    {
+        let (_temp, target) = temp_git_repo();
+        save_connector_config(&target, &linear_cfg())?;
+        update_replan_minimum(&target, RefactorMinimum::Disabled)?;
+        update_refactor_minimum(&target, RefactorMinimum::Disabled)?;
+        let api = Arc::new(RunnerPlanSyncLinearApi::default());
+        let clients = TrackerClaimClients::default().with_linear(api.clone());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![
+                    FakeAction::text("# Draft Plan V1\n\nNeeds work.".into()),
+                    FakeAction::text("# Approved Plan V2\n\nReady to build.".into()),
+                ],
+            ),
+            (
+                "plan_difficulty".into(),
+                vec![
+                    FakeAction::json(json!({
+                        "difficulty": 5,
+                        "architectural_interactions": 1,
+                        "implementation_complexity": 1,
+                        "defect_risk": 1,
+                        "verification_difficulty": 1,
+                        "material_risks": [],
+                        "reason": "Touches two modules. Verify integration."
+                    })),
+                    FakeAction::json(json!({
+                        "difficulty": 6,
+                        "architectural_interactions": 2,
+                        "implementation_complexity": 1,
+                        "defect_risk": 1,
+                        "verification_difficulty": 1,
+                        "material_risks": [],
+                        "reason": "Covers revised modules. Verify edge cases."
+                    })),
+                ],
+            ),
+            (
+                "plan_labeling".into(),
+                vec![
+                    FakeAction::json(json!({"labels": []})),
+                    FakeAction::json(json!({"labels": []})),
+                ],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake).with_tracker_clients(clients.clone());
+        let prepared = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "manual prompt"),
+            1,
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )?;
+        create_tracker_issue_for_local_task(&target, prepared.task_id, &clients)?;
+
+        let waiting1 = runner
+            .start_prepared(&target, prepared.task_id, TaskControl::default())
+            .await?;
+        assert_eq!(waiting1.status, TaskStatus::WaitingForUser);
+        assert!(api.updated_issues.lock().unwrap().is_empty());
+
+        // Sending back for revision must not sync either.
+        reject_plan_approval(&target, prepared.task_id, "plan", "Clarify step 2")?;
+        assert!(
+            sync_approved_plan_to_remote_tracker(&target, prepared.task_id, &clients).is_empty()
+        );
+        assert!(api.updated_issues.lock().unwrap().is_empty());
+
+        let waiting2 = runner.resume(&target, prepared.task_id).await?;
+        assert_eq!(waiting2.status, TaskStatus::WaitingForUser);
+        assert!(api.updated_issues.lock().unwrap().is_empty());
+
+        // Approving Plan enables sync with V2 title + difficulty + plan.
+        accept_plan_approval(&target, prepared.task_id, "plan")?;
+        assert!(
+            sync_approved_plan_to_remote_tracker(&target, prepared.task_id, &clients).is_empty()
+        );
+        let updates = api.updated_issues.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].title.as_deref(), Some("Approved Plan V2"));
+        let desc = updates[0].description.as_deref().unwrap();
+        assert!(desc.contains("## Difficulty\n\nDifficulty: 6/10"));
+        assert!(desc.contains("## Plan\n\n# Approved Plan V2"));
+    }
+
+    // 2. Automatic Plan + Automatic Replan: remote tracker issue posts comment on Plan,
+    //    then edits the exact same comment in-place on Replan with original difficulty preserved.
+    {
+        let (_temp, target) = temp_git_repo();
+        save_connector_config(&target, &linear_cfg())?;
+        update_replan_minimum(&target, RefactorMinimum::Low)?;
+        update_refactor_minimum(&target, RefactorMinimum::Disabled)?;
+        let api = Arc::new(RunnerPlanSyncLinearApi::default());
+        let clients = TrackerClaimClients::default().with_linear(api.clone());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![FakeAction::text("# Auto Plan V1\n\nOriginal steps.".into())],
+            ),
+            (
+                "plan_difficulty".into(),
+                vec![FakeAction::json(json!({
+                    "difficulty": 7,
+                    "architectural_interactions": 2,
+                    "implementation_complexity": 2,
+                    "defect_risk": 1,
+                    "verification_difficulty": 1,
+                    "material_risks": [],
+                    "reason": "Crosses service boundaries. Add regression tests."
+                }))],
+            ),
+            (
+                "replan".into(),
+                vec![FakeAction::text(
+                    "# Auto Replan V2\n\nHardened steps.".into(),
+                )],
+            ),
+            (
+                "implement".into(),
+                vec![implementation_edit("auto.txt", "done")],
+            ),
+            (
+                "review".into(),
+                vec![FakeAction::json(json!({"blockers": []}))],
+            ),
+            (
+                "git".into(),
+                vec![FakeAction::json(commit_message_value("Ship auto plan"))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake).with_tracker_clients(clients.clone());
+        let remote_source = TrackerItemSource {
+            connector_id: Some("linear".to_owned()),
+            provider: TrackerProvider::Linear,
+            remote_id: "lin-remote-70".to_owned(),
+            remote_key: "ENG-70".to_owned(),
+            url: "https://linear.app/acme/issue/ENG-70".to_owned(),
+            original_labels: Vec::new(),
+            labels: Vec::new(),
+            label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
+            locally_created: false,
+        };
+        let outcome = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "remote issue prompt"),
+                1,
+                TaskControl::default(),
+                TaskOptions::default()
+                    .with_automation(TaskAutomationMode::Automatic)
+                    .with_tracker_source(remote_source),
+            )
+            .await?;
+        assert!(api.updated_issues.lock().unwrap().is_empty());
+        {
+            let created = api.created_comments.lock().unwrap();
+            assert_eq!(created.len(), 1);
+            assert!(created[0].1.contains("## Difficulty\n\nDifficulty: 7/10"));
+            assert!(created[0].1.contains("# Auto Plan V1"));
+        }
+        {
+            let edited = api.updated_comments.lock().unwrap();
+            assert_eq!(edited.len(), 1);
+            assert_eq!(edited[0].0, "c-1");
+            assert!(edited[0].1.contains("## Difficulty\n\nDifficulty: 7/10"));
+            assert!(edited[0].1.contains("# Auto Replan V2"));
+        }
+        let persisted = ArtifactStore::open(&target, outcome.task_id)?.read_metadata()?;
+        assert_eq!(
+            persisted
+                .tracker_plan_sync
+                .as_ref()
+                .map(|s| s.synced_step_id.as_str()),
+            Some("replan")
+        );
+    }
+
+    // 3. Automatic Plan subtask split: parent syncs Difficulty + Plan (without subtask breakdown),
+    //    and executing child subtasks makes ZERO tracker API calls.
+    {
+        let (_temp, target) = temp_git_repo();
+        save_connector_config(&target, &linear_cfg())?;
+        update_subtasks_minimum(&target, RefactorMinimum::Low)?;
+        let api = Arc::new(RunnerPlanSyncLinearApi::default());
+        let clients = TrackerClaimClients::default().with_linear(api.clone());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![
+                    FakeAction::text("# Parent Split Plan\n\nParent scope only.".into()),
+                    FakeAction::text("# Child 1 Plan\n\nChild scope.".into()),
+                ],
+            ),
+            (
+                "plan_difficulty".into(),
+                vec![
+                    FakeAction::json(json!({
+                        "difficulty": 8,
+                        "architectural_interactions": 2,
+                        "implementation_complexity": 2,
+                        "defect_risk": 1,
+                        "verification_difficulty": 2,
+                        "material_risks": [],
+                        "reason": "Two deliverables. Split cleanly.",
+                        "no_split_reason": null,
+                        "subtasks": [
+                            {
+                                "id": "sub_a",
+                                "title": "Secret Subtask Alpha",
+                                "scope": "Deliver alpha",
+                                "verification": "Test alpha",
+                                "complexity": "low",
+                                "depends_on": []
+                            },
+                            {
+                                "id": "sub_b",
+                                "title": "Secret Subtask Beta",
+                                "scope": "Deliver beta",
+                                "verification": "Test beta",
+                                "complexity": "low",
+                                "depends_on": [{"id": "sub_a", "reason": "Needs alpha"}]
+                            }
+                        ]
+                    })),
+                    FakeAction::json(json!({
+                        "difficulty": 3,
+                        "architectural_interactions": 0,
+                        "implementation_complexity": 1,
+                        "defect_risk": 0,
+                        "verification_difficulty": 1,
+                        "material_risks": [],
+                        "reason": "Single subtask. Simple check."
+                    })),
+                ],
+            ),
+            (
+                "plan_labeling".into(),
+                vec![FakeAction::json(json!({"labels": []}))],
+            ),
+            (
+                "implement".into(),
+                vec![implementation_edit("sub_a.txt", "alpha")],
+            ),
+            (
+                "review".into(),
+                vec![FakeAction::json(json!({"blockers": []}))],
+            ),
+            (
+                "git".into(),
+                vec![FakeAction::json(commit_message_value("Deliver alpha"))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake).with_tracker_clients(clients.clone());
+        let prepared = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "parent split prompt"),
+            1,
+            TaskOptions::default()
+                .with_automation(TaskAutomationMode::Automatic)
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Automatic)]),
+        )?;
+        create_tracker_issue_for_local_task(&target, prepared.task_id, &clients)?;
+
+        let control = TaskControl {
+            tui_owned: true,
+            ..Default::default()
+        };
+        runner
+            .start_prepared(&target, prepared.task_id, control)
+            .await?;
+
+        // Parent synced Difficulty + Plan and omitted subtask breakdown.
+        {
+            let updates = api.updated_issues.lock().unwrap();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].title.as_deref(), Some("Parent Split Plan"));
+            let desc = updates[0].description.as_deref().unwrap();
+            assert!(desc.contains("## Difficulty\n\nDifficulty: 8/10"));
+            assert!(desc.contains("## Plan\n\n# Parent Split Plan"));
+            assert!(!desc.contains("Secret Subtask Alpha"));
+            assert!(!desc.contains("Secret Subtask Beta"));
+        }
+
+        // Reconcile & run Child 1: child must make zero tracker calls.
+        plan_subtasks::reconcile(&target, prepared.task_id)?;
+        let parent_meta = ArtifactStore::open(&target, prepared.task_id)?.read_metadata()?;
+        let child_id = parent_meta.subtasks.as_ref().unwrap().children[0].task_id;
+        runner
+            .start_prepared(
+                &target,
+                child_id,
+                TaskControl {
+                    tui_owned: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(api.updated_issues.lock().unwrap().len(), 1);
+        assert!(api.created_comments.lock().unwrap().is_empty());
     }
 
     Ok(())

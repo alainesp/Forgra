@@ -181,6 +181,7 @@ pub(in crate::tui) enum WarningSource {
     TrackerSync,
     TrackerClaim,
     TrackerCreate,
+    TrackerPlanSync,
     TrackerLabelSync,
 }
 

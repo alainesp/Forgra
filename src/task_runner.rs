@@ -4834,14 +4834,18 @@ impl TaskRunner {
                 let artifact = path.strip_prefix(store.root())?.as_str().replace('\\', "/");
                 let markdown = store.read_markdown_artifact(&step.id)?;
                 let decision = control.decision(&metadata.workflow_id, step, &options.run_options);
-                return finish_replan(
-                    store,
-                    metadata,
-                    step,
-                    artifact,
-                    markdown,
-                    decision.automation,
-                );
+                return self
+                    .finish_replan(
+                        store,
+                        metadata,
+                        step,
+                        artifact,
+                        markdown,
+                        decision.automation,
+                        control,
+                        &options.storage_base,
+                    )
+                    .await;
             }
         }
         let plan_step = difficulty::plan_step(metadata, step);
@@ -5609,14 +5613,18 @@ impl TaskRunner {
                     let artifact = store.stage_markdown_artifact(&step.id, &markdown)?;
                     let decision =
                         control.decision(&metadata.workflow_id, step, &options.run_options);
-                    return finish_replan(
-                        store,
-                        metadata,
-                        step,
-                        artifact,
-                        markdown,
-                        decision.automation,
-                    );
+                    return self
+                        .finish_replan(
+                            store,
+                            metadata,
+                            step,
+                            artifact,
+                            markdown,
+                            decision.automation,
+                            control,
+                            &options.storage_base,
+                        )
+                        .await;
                 }
                 Ok((output, no_change)) => {
                     let mut decision =
@@ -11350,22 +11358,30 @@ fn validate_replan_execution(metadata: &TaskMetadata) -> Result<()> {
     Ok(())
 }
 
-fn finish_replan(
-    store: &ArtifactStore,
-    metadata: &mut TaskMetadata,
-    step: &Step,
-    artifact: String,
-    markdown: String,
-    automation: StepAutomationMode,
-) -> Result<StepDisposition> {
-    validate_replan_execution(metadata)?;
-    metadata.update_step(&step.id, |s| s.mark_completed(artifact))?;
-    update_completed_step_task_title(metadata, step, &HarnessOutput::Markdown(markdown));
-    if automation == StepAutomationMode::Manual {
-        return queue_checkpoint(store, metadata, step, "", checkpoint_presentation(step));
+impl TaskRunner {
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_replan(
+        &self,
+        store: &ArtifactStore,
+        metadata: &mut TaskMetadata,
+        step: &Step,
+        artifact: String,
+        markdown: String,
+        automation: StepAutomationMode,
+        control: &TaskControl,
+        storage_base: &Utf8Path,
+    ) -> Result<StepDisposition> {
+        validate_replan_execution(metadata)?;
+        metadata.update_step(&step.id, |s| s.mark_completed(artifact))?;
+        update_completed_step_task_title(metadata, step, &HarnessOutput::Markdown(markdown));
+        if automation == StepAutomationMode::Manual {
+            return queue_checkpoint(store, metadata, step, "", checkpoint_presentation(step));
+        }
+        store.write_runtime_metadata_preserving_user_fields(metadata)?;
+        self.sync_approved_plan_step_warnings(store, metadata, &step.id, control, storage_base)
+            .await?;
+        Ok(StepDisposition::Continue)
     }
-    store.write_runtime_metadata_preserving_user_fields(metadata)?;
-    Ok(StepDisposition::Continue)
 }
 
 fn initial_steps(graph: &WorkflowGraph) -> Vec<StepTaskMetadata> {

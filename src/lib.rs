@@ -57,12 +57,14 @@ pub(crate) mod task_titles;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod tui;
+pub(crate) mod ui_model;
 pub(crate) mod ui_preview_runner;
 pub mod ui_preview_store;
 pub mod ui_preview_types;
 pub(crate) mod user_questions;
 mod workflow_steering;
 pub mod workflows;
+pub(crate) mod workspace;
 
 pub async fn run() -> anyhow::Result<()> {
     if claude::private_command().await? {

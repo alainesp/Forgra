@@ -1,14 +1,43 @@
-use super::*;
-use crate::artifacts::write_json;
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(test))]
+use std::fs;
+use std::io;
+
+use anyhow::{Result, anyhow};
+use camino::{Utf8Path, Utf8PathBuf};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::artifacts::{TaskDeliveryOptions, forgra_root, write_json};
 use crate::connectors::ConnectorConfig;
-use crate::github::github_settings_from_connector_config;
+use crate::github::{GitHubSettings, github_settings_from_connector_config};
+use crate::harness_adapters::{ApprovalPolicy, CodexServiceTierOverride};
+use crate::labels::ConfiguredLabel;
 use crate::runtime_config::tui_document::{
     self, ComposerModeId, FooterFieldId, IconModeId, InteractiveHarnessId, InteractivePresetId,
     ValidatedTuiDocument,
 };
+use crate::task_options::StepSkillOverride;
+use crate::ui_model::{
+    ReviewFocusColorsSpec, SemanticTone, StyledLine, StyledSpan, StyledText, TextModifiers,
+    TextStyle, ThemeSpec,
+};
+use crate::workflows::types::{HarnessKind, StepAutomationMode};
+
+use super::charts::ChartsFilterState;
+use super::composer::{ComposerConfig, ComposerMode, ComposerTargetConfig};
+use super::diff_view::GitDiffAnchor;
+use super::git_panel::HistorySelection;
+#[cfg(test)]
+use super::guarded_fs as fs;
+use super::interactive::{InteractiveHarness, InteractivePreset};
+use super::workspace_state::validate_tui_state_shape;
 
 pub(super) use crate::runtime_config::tui_document::{ColorToken, ColorValue, ThemeId};
 pub(super) use crate::runtime_config::{default_max_active_tasks, effective_max_active_tasks};
+pub(super) use crate::ui_model::DiffTint;
 pub(super) use tui_document::{DashboardTasksMode, GitConfig, ModelImages};
 
 pub(super) const DEFAULT_SIDE_PANEL_WIDTH: u16 = 32;
@@ -360,11 +389,16 @@ pub(super) struct ReviewFocusColors {
     pub(super) low: Color,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DiffTint {
-    Dark,
-    Light,
-    Token,
+impl From<ReviewFocusColorsSpec> for ReviewFocusColors {
+    fn from(spec: ReviewFocusColorsSpec) -> Self {
+        Self {
+            background: color_from_value(spec.background),
+            text: color_from_value(spec.text),
+            high: color_from_value(spec.high),
+            medium: color_from_value(spec.medium),
+            low: color_from_value(spec.low),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,7 +447,47 @@ pub(super) struct ThemeInfo {
     pub(super) default: bool,
 }
 
+impl From<ThemeSpec> for ThemePalette {
+    fn from(spec: ThemeSpec) -> Self {
+        Self::from_spec(spec)
+    }
+}
+
 impl ThemePalette {
+    pub(super) fn from_spec(spec: ThemeSpec) -> Self {
+        Self {
+            background: color_from_value(spec.background),
+            markdown_accent: color_from_value(spec.markdown_accent),
+            markdown_renamed: color_from_value(spec.markdown_renamed),
+            markdown_warning: color_from_value(spec.markdown_warning),
+            markdown_link: color_from_value(spec.markdown_link),
+            markdown_light_syntax: spec.markdown_light_syntax,
+            diff_add_tint: spec.diff_add_tint,
+            diff_delete_tint: spec.diff_delete_tint,
+            text: color_from_value(spec.text),
+            muted: color_from_value(spec.muted),
+            activity_summary: color_from_value(spec.activity_summary),
+            border: color_from_value(spec.border),
+            separator: color_from_value(spec.separator),
+            accent: color_from_value(spec.accent),
+            composer_bg: color_from_value(spec.composer_bg),
+            composer_hint: color_from_value(spec.composer_hint),
+            footer_bg: color_from_value(spec.footer_bg),
+            selection_fg: color_from_value(spec.selection_fg),
+            selection_bg: color_from_value(spec.selection_bg),
+            review_focus: spec.review_focus.into(),
+            success: color_from_value(spec.success),
+            warning: color_from_value(spec.warning),
+            error: color_from_value(spec.error),
+            renamed: color_from_value(spec.renamed),
+            skipped: color_from_value(spec.skipped),
+            diff_row_tint_percent: spec.diff_row_tint_percent,
+            diff_add_bg: color_from_value(spec.diff_add_bg),
+            diff_modify_bg: color_from_value(spec.diff_modify_bg),
+            diff_delete_bg: color_from_value(spec.diff_delete_bg),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         THEME_INFOS
@@ -421,13 +495,9 @@ impl ThemePalette {
             .find_map(|info| (info.id == id).then_some((info.palette)()))
     }
 
+    #[allow(dead_code)] // Used by tests and retained for Wave 1/2 ThemeId -> ThemePalette callers.
     pub(super) fn from_theme_id(theme: ThemeId) -> Self {
-        match theme {
-            ThemeId::Default => Self::default_theme(),
-            ThemeId::Dark => Self::dark(),
-            ThemeId::Light => Self::light(),
-            ThemeId::HighContrast => Self::high_contrast(),
-        }
+        Self::from_spec(ThemeSpec::from_theme_id(theme))
     }
 
     pub(super) fn surface_style(self) -> Style {
@@ -435,139 +505,19 @@ impl ThemePalette {
     }
 
     pub(super) fn default_theme() -> Self {
-        Self {
-            background: Color::Reset,
-            markdown_accent: Color::Rgb(71, 210, 193),
-            markdown_renamed: Color::Rgb(192, 166, 255),
-            markdown_warning: Color::Rgb(245, 199, 95),
-            markdown_link: Color::Rgb(108, 197, 255),
-            markdown_light_syntax: false,
-            text: Color::Reset,
-            muted: Color::Gray,
-            activity_summary: Color::DarkGray,
-            border: Color::DarkGray,
-            separator: Color::DarkGray,
-            accent: Color::Cyan,
-            composer_bg: Color::Rgb(22, 22, 22),
-            composer_hint: Color::DarkGray,
-            footer_bg: Color::Rgb(16, 16, 16),
-            selection_fg: Color::Black,
-            selection_bg: Color::Cyan,
-            review_focus: ReviewFocusColors {
-                background: Color::Rgb(48, 71, 102),
-                text: Color::Rgb(244, 248, 255),
-                high: Color::Rgb(255, 180, 180),
-                medium: Color::Rgb(255, 224, 137),
-                low: Color::Rgb(193, 221, 255),
-            },
-            success: Color::Green,
-            warning: Color::Yellow,
-            error: Color::Red,
-            renamed: Color::Magenta,
-            skipped: Color::Gray,
-            diff_add_tint: DiffTint::Dark,
-            diff_delete_tint: DiffTint::Dark,
-            diff_row_tint_percent: 25,
-            diff_add_bg: Color::Rgb(18, 75, 35),
-            diff_modify_bg: Color::Rgb(84, 70, 22),
-            diff_delete_bg: Color::Rgb(88, 35, 35),
-        }
+        Self::from_spec(ThemeSpec::default_theme())
     }
 
     pub(super) fn dark() -> Self {
-        Self {
-            background: Color::Rgb(14, 14, 14),
-            text: Color::Gray,
-            muted: Color::DarkGray,
-            activity_summary: Color::DarkGray,
-            accent: Color::LightCyan,
-            composer_bg: Color::Rgb(18, 18, 18),
-            composer_hint: Color::DarkGray,
-            footer_bg: Color::Rgb(12, 12, 12),
-            selection_bg: Color::LightCyan,
-            success: Color::LightGreen,
-            warning: Color::LightYellow,
-            error: Color::LightRed,
-            renamed: Color::LightMagenta,
-            skipped: Color::DarkGray,
-            diff_add_bg: Color::Rgb(21, 68, 39),
-            diff_modify_bg: Color::Rgb(77, 64, 28),
-            diff_delete_bg: Color::Rgb(76, 37, 37),
-            ..Self::default_theme()
-        }
+        Self::from_spec(ThemeSpec::dark())
     }
 
     pub(super) fn light() -> Self {
-        Self {
-            background: Color::Rgb(248, 248, 248),
-            markdown_accent: Color::Rgb(0, 106, 108),
-            markdown_renamed: Color::Rgb(102, 65, 165),
-            markdown_warning: Color::Rgb(143, 85, 0),
-            markdown_link: Color::Rgb(0, 89, 170),
-            markdown_light_syntax: true,
-            text: Color::Black,
-            muted: Color::DarkGray,
-            activity_summary: Color::DarkGray,
-            border: Color::Gray,
-            separator: Color::Gray,
-            accent: Color::Blue,
-            composer_bg: Color::Rgb(238, 238, 238),
-            composer_hint: Color::Gray,
-            footer_bg: Color::Rgb(230, 230, 230),
-            selection_fg: Color::White,
-            selection_bg: Color::Blue,
-            review_focus: ReviewFocusColors {
-                background: Color::Rgb(207, 228, 255),
-                text: Color::Rgb(17, 35, 57),
-                high: Color::Rgb(152, 33, 47),
-                medium: Color::Rgb(116, 67, 0),
-                low: Color::Rgb(49, 76, 103),
-            },
-            diff_add_tint: DiffTint::Light,
-            diff_delete_tint: DiffTint::Light,
-            diff_add_bg: Color::Rgb(211, 242, 218),
-            diff_modify_bg: Color::Rgb(250, 236, 190),
-            diff_delete_bg: Color::Rgb(255, 218, 218),
-            ..Self::default_theme()
-        }
+        Self::from_spec(ThemeSpec::light())
     }
 
     pub(super) fn high_contrast() -> Self {
-        Self {
-            background: Color::Black,
-            markdown_accent: Color::LightCyan,
-            markdown_renamed: Color::LightMagenta,
-            markdown_warning: Color::LightYellow,
-            markdown_link: Color::Rgb(108, 197, 255),
-            text: Color::White,
-            muted: Color::White,
-            activity_summary: Color::White,
-            border: Color::White,
-            separator: Color::White,
-            accent: Color::LightCyan,
-            composer_bg: Color::Black,
-            composer_hint: Color::White,
-            footer_bg: Color::Black,
-            selection_bg: Color::LightYellow,
-            review_focus: ReviewFocusColors {
-                background: Color::LightYellow,
-                text: Color::Black,
-                high: Color::Black,
-                medium: Color::Black,
-                low: Color::Black,
-            },
-            success: Color::LightGreen,
-            warning: Color::LightYellow,
-            error: Color::LightRed,
-            renamed: Color::LightMagenta,
-            diff_add_tint: DiffTint::Token,
-            diff_delete_tint: DiffTint::Token,
-            diff_row_tint_percent: 50,
-            diff_add_bg: Color::Green,
-            diff_modify_bg: Color::Yellow,
-            diff_delete_bg: Color::Red,
-            ..Self::default_theme()
-        }
+        Self::from_spec(ThemeSpec::high_contrast())
     }
 
     pub(super) fn text_style(self) -> Style {
@@ -707,6 +657,18 @@ pub(super) enum FooterTone {
     Success,
     Warning,
     Error,
+}
+
+impl From<FooterTone> for SemanticTone {
+    fn from(tone: FooterTone) -> Self {
+        match tone {
+            FooterTone::Muted => Self::Muted,
+            FooterTone::Accent => Self::Accent,
+            FooterTone::Success => Self::Success,
+            FooterTone::Warning => Self::Warning,
+            FooterTone::Error => Self::Error,
+        }
+    }
 }
 
 impl ThemePalette {
@@ -1139,7 +1101,7 @@ fn interactive_harness_from_id(harness: InteractiveHarnessId) -> InteractiveHarn
     }
 }
 
-fn color_from_value(value: ColorValue) -> Color {
+pub(super) fn color_from_value(value: ColorValue) -> Color {
     match value {
         ColorValue::Reset => Color::Reset,
         ColorValue::Black => Color::Black,
@@ -1160,6 +1122,67 @@ fn color_from_value(value: ColorValue) -> Color {
         ColorValue::White => Color::White,
         ColorValue::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
     }
+}
+
+#[allow(dead_code)] // Wave 1/2 TUI rendering bridges ui_model::TextStyle via this helper.
+pub(super) fn style_to_ratatui(style: TextStyle) -> Style {
+    let mut out = Style::default();
+    if let Some(fg) = style.fg {
+        out = out.fg(color_from_value(fg));
+    }
+    if let Some(bg) = style.bg {
+        out = out.bg(color_from_value(bg));
+    }
+    let mut modifiers = Modifier::empty();
+    if style.modifiers.contains(TextModifiers::BOLD) {
+        modifiers |= Modifier::BOLD;
+    }
+    if style.modifiers.contains(TextModifiers::DIM) {
+        modifiers |= Modifier::DIM;
+    }
+    if style.modifiers.contains(TextModifiers::ITALIC) {
+        modifiers |= Modifier::ITALIC;
+    }
+    if style.modifiers.contains(TextModifiers::UNDERLINED) {
+        modifiers |= Modifier::UNDERLINED;
+    }
+    if style.modifiers.contains(TextModifiers::REVERSED) {
+        modifiers |= Modifier::REVERSED;
+    }
+    if style.modifiers.contains(TextModifiers::CROSSED_OUT) {
+        modifiers |= Modifier::CROSSED_OUT;
+    }
+    if !modifiers.is_empty() {
+        out = out.add_modifier(modifiers);
+    }
+    out
+}
+
+#[allow(dead_code)] // Wave 1/2 TUI rendering bridges ui_model::StyledSpan via this helper.
+pub(super) fn span_to_ratatui(span: StyledSpan) -> Span<'static> {
+    Span::styled(span.content, style_to_ratatui(span.style))
+}
+
+#[allow(dead_code)] // Wave 1/2 TUI rendering bridges ui_model::StyledLine via this helper.
+pub(super) fn line_to_ratatui(line: StyledLine) -> Line<'static> {
+    Line::from(
+        line.spans
+            .into_iter()
+            .map(span_to_ratatui)
+            .collect::<Vec<_>>(),
+    )
+    .style(style_to_ratatui(line.style))
+}
+
+#[allow(dead_code)] // Wave 1/2 TUI rendering bridges ui_model::StyledText via this helper.
+pub(super) fn text_to_ratatui(text: StyledText) -> Text<'static> {
+    Text::from(
+        text.lines
+            .into_iter()
+            .map(line_to_ratatui)
+            .collect::<Vec<_>>(),
+    )
+    .style(style_to_ratatui(text.style))
 }
 
 fn color_value_from_color(color: Color) -> ColorValue {
@@ -1189,53 +1212,7 @@ pub(super) fn resolve_theme_palette(
     theme: ThemeId,
     overrides: &BTreeMap<ColorToken, ColorValue>,
 ) -> ThemePalette {
-    let mut palette = ThemePalette::from_theme_id(theme);
-    for (&token, &value) in overrides {
-        apply_color_override(&mut palette, token, color_from_value(value));
-    }
-    palette
-}
-
-fn apply_color_override(theme: &mut ThemePalette, token: ColorToken, color: Color) {
-    match token {
-        ColorToken::Background => theme.background = color,
-        ColorToken::Text => theme.text = color,
-        ColorToken::Muted => {
-            theme.muted = color;
-            theme.activity_summary = color;
-        }
-        ColorToken::Border => theme.border = color,
-        ColorToken::Separator => theme.separator = color,
-        ColorToken::Accent => {
-            theme.accent = color;
-            theme.markdown_accent = color;
-        }
-        ColorToken::ComposerBg => theme.composer_bg = color,
-        ColorToken::ComposerHint => theme.composer_hint = color,
-        ColorToken::FooterBg => theme.footer_bg = color,
-        ColorToken::SelectionFg => theme.selection_fg = color,
-        ColorToken::SelectionBg => theme.selection_bg = color,
-        ColorToken::Success => theme.success = color,
-        ColorToken::Warning => {
-            theme.warning = color;
-            theme.markdown_warning = color;
-        }
-        ColorToken::Error => theme.error = color,
-        ColorToken::Renamed => {
-            theme.renamed = color;
-            theme.markdown_renamed = color;
-        }
-        ColorToken::Skipped => theme.skipped = color,
-        ColorToken::DiffAddBg => {
-            theme.diff_add_tint = DiffTint::Token;
-            theme.diff_add_bg = color;
-        }
-        ColorToken::DiffModifyBg => theme.diff_modify_bg = color,
-        ColorToken::DiffDeleteBg => {
-            theme.diff_delete_tint = DiffTint::Token;
-            theme.diff_delete_bg = color;
-        }
-    }
+    ThemePalette::from_spec(ThemeSpec::resolve(theme, overrides))
 }
 
 pub(super) fn parse_config_color(value: &str) -> Result<Color> {
@@ -1607,28 +1584,226 @@ mod strict_config_tests {
         let syntax = |theme| {
             crate::tui::syntax::highlight_code_lines(Some("rust"), &["fn main() {}".into()], theme)
         };
-        let mut light = ThemePalette::light();
-        let expected = syntax(light);
+        let mut light_spec = ThemeSpec::light();
+        let expected = syntax(ThemePalette::from_spec(light_spec));
         assert_ne!(expected, syntax(ThemePalette::dark()));
-        apply_color_override(&mut light, ColorToken::DiffAddBg, Color::Green);
-        assert_eq!(syntax(light), expected);
+        light_spec.apply_color_override(ColorToken::DiffAddBg, ColorValue::Green);
+        assert_eq!(syntax(ThemePalette::from_spec(light_spec)), expected);
     }
 
     #[test]
     fn markdown_theme_overrides_preserve_explicit_named_colors() {
-        let mut high = ThemePalette::high_contrast();
-        apply_color_override(&mut high, ColorToken::Border, Color::Red);
+        let mut high_spec = ThemeSpec::high_contrast();
+        high_spec.apply_color_override(ColorToken::Border, ColorValue::Red);
+        let high = ThemePalette::from_spec(high_spec);
         assert_eq!(high.document().accent, Color::LightCyan);
-        for color in [Color::Cyan, Color::LightCyan] {
-            let mut theme = ThemePalette::dark();
-            apply_color_override(&mut theme, ColorToken::Accent, color);
-            apply_color_override(&mut theme, ColorToken::Renamed, Color::Magenta);
-            apply_color_override(&mut theme, ColorToken::Warning, Color::Yellow);
-            let p = theme.document();
+        for (value, color) in [
+            (ColorValue::Cyan, Color::Cyan),
+            (ColorValue::LightCyan, Color::LightCyan),
+        ] {
+            let mut spec = ThemeSpec::dark();
+            spec.apply_color_override(ColorToken::Accent, value);
+            spec.apply_color_override(ColorToken::Renamed, ColorValue::Magenta);
+            spec.apply_color_override(ColorToken::Warning, ColorValue::Yellow);
+            let p = ThemePalette::from_spec(spec).document();
             assert_eq!(
                 (p.accent, p.renamed, p.warning),
                 (color, Color::Magenta, Color::Yellow)
             );
+        }
+    }
+
+    #[test]
+    fn color_from_value_maps_all_named_and_rgb_colors() {
+        let pairs = [
+            (ColorValue::Reset, Color::Reset),
+            (ColorValue::Black, Color::Black),
+            (ColorValue::Red, Color::Red),
+            (ColorValue::Green, Color::Green),
+            (ColorValue::Yellow, Color::Yellow),
+            (ColorValue::Blue, Color::Blue),
+            (ColorValue::Magenta, Color::Magenta),
+            (ColorValue::Cyan, Color::Cyan),
+            (ColorValue::Gray, Color::Gray),
+            (ColorValue::DarkGray, Color::DarkGray),
+            (ColorValue::LightRed, Color::LightRed),
+            (ColorValue::LightGreen, Color::LightGreen),
+            (ColorValue::LightYellow, Color::LightYellow),
+            (ColorValue::LightBlue, Color::LightBlue),
+            (ColorValue::LightMagenta, Color::LightMagenta),
+            (ColorValue::LightCyan, Color::LightCyan),
+            (ColorValue::White, Color::White),
+            (ColorValue::Rgb(12, 34, 56), Color::Rgb(12, 34, 56)),
+        ];
+        for (value, expected) in pairs {
+            assert_eq!(color_from_value(value), expected);
+            assert_eq!(color_value_from_color(expected), value);
+        }
+    }
+
+    #[test]
+    fn style_to_ratatui_maps_colors_and_all_modifiers() {
+        assert_eq!(style_to_ratatui(TextStyle::new()), Style::default());
+
+        assert_eq!(
+            style_to_ratatui(TextStyle::new().fg(ColorValue::Cyan)),
+            Style::default().fg(Color::Cyan)
+        );
+        assert_eq!(
+            style_to_ratatui(TextStyle::new().bg(ColorValue::Rgb(10, 20, 30))),
+            Style::default().bg(Color::Rgb(10, 20, 30))
+        );
+
+        let modifiers = [
+            (TextModifiers::BOLD, Modifier::BOLD),
+            (TextModifiers::DIM, Modifier::DIM),
+            (TextModifiers::ITALIC, Modifier::ITALIC),
+            (TextModifiers::UNDERLINED, Modifier::UNDERLINED),
+            (TextModifiers::REVERSED, Modifier::REVERSED),
+            (TextModifiers::CROSSED_OUT, Modifier::CROSSED_OUT),
+        ];
+        for (ui_mod, ratatui_mod) in modifiers {
+            assert_eq!(
+                style_to_ratatui(TextStyle::new().add_modifier(ui_mod)),
+                Style::default().add_modifier(ratatui_mod)
+            );
+        }
+
+        let all = TextStyle::new()
+            .fg(ColorValue::White)
+            .bg(ColorValue::Black)
+            .bold()
+            .dim()
+            .italic()
+            .underlined()
+            .reversed()
+            .crossed_out();
+        assert_eq!(
+            style_to_ratatui(all),
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Black)
+                .add_modifier(
+                    Modifier::BOLD
+                        | Modifier::DIM
+                        | Modifier::ITALIC
+                        | Modifier::UNDERLINED
+                        | Modifier::REVERSED
+                        | Modifier::CROSSED_OUT
+                )
+        );
+    }
+
+    #[test]
+    fn span_line_and_text_conversions_preserve_styles_and_multiline_splits() {
+        let span_style = TextStyle::new().fg(ColorValue::Green).bold();
+        assert_eq!(
+            span_to_ratatui(StyledSpan::styled("ok", span_style)),
+            Span::styled(
+                "ok",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            )
+        );
+
+        let line_style = TextStyle::new().dim();
+        let line = StyledLine::from_spans(vec![
+            StyledSpan::raw("a"),
+            StyledSpan::styled("b", TextStyle::new().fg(ColorValue::Yellow)),
+        ])
+        .style(line_style);
+        assert_eq!(
+            line_to_ratatui(line),
+            Line::from(vec![
+                Span::raw("a"),
+                Span::styled("b", Style::default().fg(Color::Yellow)),
+            ])
+            .style(Style::default().add_modifier(Modifier::DIM))
+        );
+
+        for sample in ["", "single", "first\nsecond", "a\r\nb\n\nc", "\n"] {
+            assert_eq!(
+                text_to_ratatui(StyledText::raw(sample)),
+                Text::raw(sample),
+                "borrowed mismatch for {sample:?}"
+            );
+            assert_eq!(
+                text_to_ratatui(StyledText::raw(sample.to_owned())),
+                Text::raw(sample.to_owned()),
+                "owned mismatch for {sample:?}"
+            );
+        }
+
+        let text_style = TextStyle::new().fg(ColorValue::Blue).italic();
+        assert_eq!(
+            text_to_ratatui(StyledText::styled("one\ntwo", text_style)),
+            Text::styled(
+                "one\ntwo",
+                Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::ITALIC)
+            )
+        );
+    }
+
+    #[test]
+    fn theme_spec_and_theme_palette_helpers_have_exact_parity_for_all_themes() {
+        let footer_tones = [
+            FooterTone::Muted,
+            FooterTone::Accent,
+            FooterTone::Success,
+            FooterTone::Warning,
+            FooterTone::Error,
+        ];
+
+        for theme_id in ThemeId::ALL {
+            let spec = ThemeSpec::from_theme_id(theme_id);
+            let palette = ThemePalette::from_theme_id(theme_id);
+            assert_eq!(ThemePalette::from(spec), palette);
+
+            assert_eq!(
+                style_to_ratatui(spec.surface_style()),
+                palette.surface_style()
+            );
+            assert_eq!(style_to_ratatui(spec.text_style()), palette.text_style());
+            assert_eq!(style_to_ratatui(spec.muted_style()), palette.muted_style());
+            assert_eq!(
+                style_to_ratatui(spec.border_style()),
+                palette.border_style()
+            );
+            assert_eq!(
+                style_to_ratatui(spec.focus_border_style()),
+                palette.focus_border_style()
+            );
+            assert_eq!(
+                style_to_ratatui(spec.selection_style()),
+                palette.selection_style()
+            );
+            assert_eq!(
+                style_to_ratatui(spec.composer_style()),
+                palette.composer_style()
+            );
+            assert_eq!(
+                style_to_ratatui(spec.composer_hint_style()),
+                palette.composer_hint_style()
+            );
+            assert_eq!(
+                style_to_ratatui(spec.composer_accent_style()),
+                palette.composer_accent_style()
+            );
+            assert_eq!(ThemePalette::from_spec(spec.document()), palette.document());
+
+            for tone in footer_tones {
+                assert_eq!(
+                    color_from_value(spec.tone_color(tone.into())),
+                    palette.tone_color(tone)
+                );
+                assert_eq!(
+                    style_to_ratatui(spec.footer_style(tone.into())),
+                    palette.footer_style(tone)
+                );
+            }
         }
     }
 

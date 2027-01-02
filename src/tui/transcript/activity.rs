@@ -1,26 +1,26 @@
-use super::*;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+use std::ptr;
 
-pub(super) const FALLBACK_CATEGORY: &str = "tool";
+use crate::artifacts::TranscriptEvent;
+use crate::tui::codex_session::is_codex_question;
+use crate::tui::config::IconMode;
+use crate::tui::normalize_shell_command_display;
+use crate::tui::output_buffer::semantic_overflow_marker_body;
+use crate::tui::shared::{
+    display_width, truncate_display_width, truncate_display_width_ascii, tui_running_status_icon,
+};
 
-pub(super) enum ConversationBlock<'a> {
-    Message(usize),
-    Review {
-        key: &'a str,
-        offset: usize,
-        event: usize,
-    },
-    JoinedAgent(usize, String),
-    Activity(Vec<Call<'a>>),
-}
+use super::model::{
+    ActivityIndex, ActivityRenderOptions, Call, CommandLifecycle, ConversationBlock, FoldId,
+    GroupSummary, SemanticLine, SemanticSpan, SemanticStyle, SemanticTone, StatusMarker,
+    TranscriptFoldState, command_lifecycle, command_text, context_compaction_notice_body,
+    is_command_transcript_event, is_muse_steered_prompt_event,
+    is_opencode_injected_background_event, native_prompt_text, push_semantic_indented_body_lines,
+    push_semantic_json_params, semantic_command_header_spans, truncate_semantic_spans_to_width,
+};
 
-pub(super) struct Call<'a> {
-    offset: usize,
-    records: Vec<&'a TranscriptEvent>,
-    category: &'static str,
-    command: Option<String>,
-    status: Option<&'a str>,
-    approval: Option<&'a TranscriptEvent>,
-}
+const FALLBACK_CATEGORY: &str = "tool";
 
 pub(super) fn labels(event: &TranscriptEvent) -> (&str, &str) {
     match event {
@@ -43,7 +43,7 @@ fn category(event: &TranscriptEvent) -> &'static str {
     if is_command_transcript_event(event) {
         return "command";
     }
-    if matches!(event,TranscriptEvent::ToolOutput {method:Some(m),..} if m=="acp/tool/edit")
+    if matches!(event, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == "acp/tool/edit")
         || method == "acp/tool" && name.to_ascii_lowercase().starts_with("update ")
         || method.contains("fileChange")
         || (method == "acp/tool"
@@ -73,7 +73,7 @@ pub(in crate::tui) fn is_message(event: &TranscriptEvent) -> bool {
         || method.starts_with("acp/") && method != "acp/tool"
         || method.ends_with("requestApproval")
         || method.ends_with("requestUserInput")
-        || codex_session::is_codex_question(method)
+        || is_codex_question(method)
         || is_muse_steered_prompt_event(event)
         || is_opencode_injected_background_event(event)
         || matches!(
@@ -144,7 +144,7 @@ impl<'a> Call<'a> {
             return false;
         }
         if self.category == "command" && category(event) == "command" {
-            return !matches!((&self.command,command_text(event)),(Some(left),Some(right)) if *left!=right);
+            return !matches!((&self.command, command_text(event)), (Some(left), Some(right)) if *left != right);
         }
         let previous = labels(first);
         (!name.is_empty()
@@ -160,13 +160,13 @@ impl<'a> Call<'a> {
             .or_else(|| self.approval.and_then(TranscriptEvent::command))
     }
 
-    fn push_details(&self, lines: &mut Vec<Line<'static>>, palette: ThemePalette) {
+    fn push_details(&self, lines: &mut Vec<SemanticLine>) {
         let start = lines.len();
         let (method, name) = labels(self.records[0]);
         let title = self
             .recorded_command()
             .unwrap_or(if name.is_empty() { method } else { name });
-        lines.extend(title.lines().map(|line| Line::raw(line.to_owned())));
+        lines.extend(title.lines().map(|line| SemanticLine::raw(line.to_owned())));
         let mut output = String::new();
         for event in self
             .approval
@@ -176,17 +176,21 @@ impl<'a> Call<'a> {
             if let TranscriptEvent::ToolCall { params, .. } = event
                 && !params.is_null()
             {
-                push_json_params(lines, params, palette);
+                push_semantic_json_params(lines, params);
             }
             output.push_str(event.body());
         }
         if !output.is_empty() {
-            push_indented_body_lines(lines, &output, Style::default().fg(palette.text));
+            push_semantic_indented_body_lines(
+                lines,
+                &output,
+                SemanticStyle::fg(SemanticTone::Text),
+            );
         }
         for line in &mut lines[start..] {
-            line.spans.insert(0, Span::raw("      "));
+            line.spans.insert(0, SemanticSpan::raw("      "));
         }
-        while lines.len() > start && lines.last().is_some_and(line_is_empty) {
+        while lines.len() > start && lines.last().is_some_and(SemanticLine::is_empty) {
             lines.pop();
         }
     }
@@ -214,65 +218,6 @@ impl<'a> Call<'a> {
     }
 }
 
-#[test]
-fn full_access_command_waits_for_execution_and_merges_by_item() {
-    use CommandLifecycle::*;
-    let command = |method: &str, status: Option<&str>| {
-        TranscriptEvent::tool_output(Some(method.into()), Some("command".into()), String::new())
-            .with_item_id(Some("cleanup".into()))
-            .with_command(Some("Remove-Item scratch.tmp".into()))
-            .with_status(status.map(str::to_owned))
-    };
-    let approved = command("item/commandExecution/approved", None);
-    let started = command("item/started", Some("started"));
-    for (events, expected) in [
-        (vec![approved.clone()], Unknown),
-        (vec![approved.clone(), approved.clone()], Unknown),
-        (vec![approved.clone(), started.clone()], Running),
-        (
-            vec![
-                started.clone(),
-                approved.clone(),
-                command("item/completed", Some("failed")),
-            ],
-            Failed,
-        ),
-        (
-            vec![
-                approved.clone(),
-                started.clone(),
-                command("item/completed", Some("completed")),
-            ],
-            Successful,
-        ),
-        (
-            vec![
-                approved,
-                started,
-                command("item/completed", Some("interrupted")),
-            ],
-            Failed,
-        ),
-    ] {
-        let mut blocks = conversation_blocks(&events, &|i| 300 + i);
-        let [ConversationBlock::Activity(calls)] = blocks.as_mut_slice() else {
-            panic!()
-        };
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].offset, 300);
-        assert_eq!(calls[0].lifecycle(), expected);
-        interrupt_unfinished(calls);
-        assert_eq!(
-            calls[0].lifecycle(),
-            if expected == Running {
-                Failed
-            } else {
-                expected
-            }
-        );
-    }
-}
-
 pub(super) fn interrupt_unfinished(calls: &mut [Call<'_>]) {
     for call in calls {
         if call.lifecycle() == CommandLifecycle::Running {
@@ -288,10 +233,10 @@ pub(in crate::tui) fn expanded_records(
     offsets: &[usize],
     folds: &TranscriptFoldState,
 ) -> Vec<(usize, Vec<usize>)> {
-    let indices: std::collections::HashMap<_, _> = events
+    let indices: HashMap<_, _> = events
         .iter()
         .enumerate()
-        .map(|(i, e)| (std::ptr::from_ref(e), i))
+        .map(|(i, e)| (ptr::from_ref(e), i))
         .collect();
     let mut selected = Vec::new();
     for block in conversation_blocks(events, &|i| offsets[i]) {
@@ -309,7 +254,7 @@ pub(in crate::tui) fn expanded_records(
                         call.offset,
                         call.records
                             .into_iter()
-                            .map(|e| indices[&std::ptr::from_ref(e)])
+                            .map(|e| indices[&ptr::from_ref(e)])
                             .collect(),
                     ));
                 }
@@ -649,36 +594,6 @@ fn executable_names(command: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
-#[test]
-fn recorded_executables_require_unambiguous_names() {
-    assert_eq!(
-        executable_names(r#"& 'C:\local tools\git.exe' "a; b" | rg 'a || b'; cargo build"#)
-            .unwrap(),
-        ["git.exe", "rg", "cargo"]
-    );
-    assert_eq!(
-        executable_names("cargo check 2>&1 && git status").unwrap(),
-        ["cargo", "git"]
-    );
-    assert_eq!(
-        executable_names("echo '<<PY' && git").unwrap(),
-        ["echo", "git"]
-    );
-    for command in [
-        "python <<'PY'\nhello = 1\nPY",
-        "for x in a b; do echo $x; done",
-        "git && if test -f file; then cargo; fi",
-        "",
-        "$tool --flag",
-        "VAR=value git",
-        "git 'unfinished",
-        "git &&",
-        "tool | | grep",
-    ] {
-        assert!(executable_names(command).is_none(), "{command}");
-    }
-}
-
 fn executable(word: &str) -> Option<String> {
     if matches!(
         word,
@@ -707,19 +622,8 @@ fn executable(word: &str) -> Option<String> {
     .then(|| name.to_owned())
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::tui) struct GroupSummary {
-    pub(in crate::tui) first: usize,
-    pub(in crate::tui) approvals: BTreeMap<usize, std::sync::Arc<TranscriptEvent>>,
-    pub(in crate::tui) interrupted: BTreeSet<usize>,
-    counts: BTreeMap<&'static str, usize>,
-    failures: usize,
-    running: usize,
-    names: Vec<(&'static str, Option<String>)>,
-}
-
 impl GroupSummary {
-    fn collect(calls: &[Call]) -> Self {
+    fn collect(calls: &[Call<'_>]) -> Self {
         let mut result = Self {
             first: calls[0].offset,
             ..Default::default()
@@ -743,25 +647,17 @@ impl GroupSummary {
     }
 }
 
-#[derive(Debug, Default)]
-pub(in crate::tui) struct ActivityIndex {
-    pub(in crate::tui) groups: Vec<(GroupSummary, Vec<usize>)>,
-    pub(in crate::tui) reviews: Vec<usize>,
-    pub(in crate::tui) approvals: BTreeMap<usize, usize>,
-    pub(in crate::tui) interrupted: BTreeSet<usize>,
-}
-
 pub(in crate::tui) fn workflow_groups(
     events: &[TranscriptEvent],
     offsets: &[usize],
     ended: bool,
 ) -> ActivityIndex {
     let mut index = ActivityIndex::default();
-    let approvals: std::collections::HashMap<_, _> = events
+    let approvals: HashMap<_, _> = events
         .iter()
         .enumerate()
         .filter(|(_, e)| labels(e).0.ends_with("requestApproval"))
-        .map(|(i, e)| (std::ptr::from_ref(e), i))
+        .map(|(i, e)| (ptr::from_ref(e), i))
         .collect();
     for block in conversation_blocks(events, &|i| offsets[i]) {
         match block {
@@ -777,7 +673,7 @@ pub(in crate::tui) fn workflow_groups(
                     if let Some(approval) = call.approval {
                         index
                             .approvals
-                            .insert(call.offset, approvals[&std::ptr::from_ref(approval)]);
+                            .insert(call.offset, approvals[&ptr::from_ref(approval)]);
                     }
                 }
                 index.groups.push((
@@ -840,10 +736,9 @@ fn summary_spans(
     stats: &GroupSummary,
     connected: bool,
     open: bool,
-    width: usize,
-    palette: ThemePalette,
-    options: SemanticTranscriptRenderOptions,
-) -> Vec<Span<'static>> {
+    options: ActivityRenderOptions,
+) -> Vec<SemanticSpan> {
+    let width = options.width.max(1);
     let mode = options.icon_mode;
     let sep = if mode == IconMode::Ascii {
         " | "
@@ -899,11 +794,9 @@ fn summary_spans(
         String::new()
     };
     let suffix_width = display_width(failure_sep) + display_width(&failure);
-    let summary = Style::default().fg(palette.activity_summary);
+    let summary = SemanticStyle::fg(SemanticTone::ActivitySummary);
     let highlight = if active {
-        Style::default()
-            .fg(palette.accent)
-            .add_modifier(Modifier::BOLD)
+        SemanticStyle::fg(SemanticTone::Accent).bold()
     } else {
         summary
     };
@@ -915,8 +808,8 @@ fn summary_spans(
         .into_iter()
         .find(|counts| fixed + display_width(counts) <= width)
     {
-        spans.push(Span::styled(indent, summary));
-        spans.push(Span::styled(format!("{icon}{label}"), highlight));
+        spans.push(SemanticSpan::styled(indent, summary));
+        spans.push(SemanticSpan::styled(format!("{icon}{label}"), highlight));
         let budget = width.saturating_sub(fixed + display_width(&counts) + display_width(sep));
         if active && budget > if mode == IconMode::Ascii { 3 } else { 1 } {
             let names = running_names(stats, mode, budget);
@@ -926,10 +819,13 @@ fn summary_spans(
                 } else {
                     truncate_display_width(&names, budget)
                 };
-                spans.push(Span::styled(format!("{sep}{names}"), highlight));
+                spans.push(SemanticSpan::styled(format!("{sep}{names}"), highlight));
             }
         }
-        spans.push(Span::styled(format!("{gap}{counts}{failure_sep}"), summary));
+        spans.push(SemanticSpan::styled(
+            format!("{gap}{counts}{failure_sep}"),
+            summary,
+        ));
     } else {
         let compact_width = display_width(icon) + 1 + total.to_string().len();
         let connector_width = if connected { display_width(indent) } else { 0 };
@@ -940,22 +836,23 @@ fn summary_spans(
         let needed = compact_width + display_width(failure_sep) + display_width(&failure);
         if needed <= width {
             if connected && needed + connector_width <= width {
-                spans.push(Span::styled(indent, summary));
+                spans.push(SemanticSpan::styled(indent, summary));
             }
-            spans.push(Span::styled(icon, highlight));
-            spans.push(Span::styled(format!(" {}{failure_sep}", total), summary));
+            spans.push(SemanticSpan::styled(icon, highlight));
+            spans.push(SemanticSpan::styled(
+                format!(" {}{failure_sep}", total),
+                summary,
+            ));
         } else if active {
-            spans.push(Span::styled(icon, highlight));
+            spans.push(SemanticSpan::styled(icon, highlight));
         } else if failures == 0 {
-            spans.push(Span::styled(total.to_string(), summary));
+            spans.push(SemanticSpan::styled(total.to_string(), summary));
         }
     }
     if !failure.is_empty() {
-        spans.push(Span::styled(
+        spans.push(SemanticSpan::styled(
             failure,
-            Style::default()
-                .fg(palette.error)
-                .add_modifier(Modifier::BOLD),
+            SemanticStyle::fg(SemanticTone::Error).bold(),
         ));
     }
     spans
@@ -963,21 +860,17 @@ fn summary_spans(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_activity<'a>(
-    lines: &mut Vec<Line<'static>>,
+    lines: &mut Vec<SemanticLine>,
+    base_line: usize,
     headers: &mut Vec<(usize, FoldId)>,
-    fold_lines: &mut Vec<(FoldId, std::ops::Range<usize>)>,
+    fold_lines: &mut Vec<(FoldId, Range<usize>)>,
     calls: &mut [Call<'a>],
     connected: bool,
     state: &'a TranscriptFoldState,
-    palette: ThemePalette,
-    options: SemanticTranscriptRenderOptions,
+    options: ActivityRenderOptions,
 ) -> bool {
     let mode = options.icon_mode;
-    let width = options
-        .viewport_width
-        .or_else(|| options.agent_markdown.and_then(|o| o.max_width))
-        .unwrap_or(usize::MAX)
-        .max(1);
+    let width = options.width.max(1);
     let sep = if mode == IconMode::Ascii {
         " | "
     } else {
@@ -1006,54 +899,42 @@ pub(super) fn render_activity<'a>(
         || calls
             .iter()
             .any(|call| state.is_expanded(FoldId::Group(call.offset)));
-    let spinner = tui_running_status_icon(mode, options.animation_frame);
-    let mut header = |lines: &mut Vec<Line<'static>>, id, spans| {
-        headers.push((lines.len(), id));
-        let mut line = Line::from(truncate_spans_to_width(
+    let mut header = |lines: &mut Vec<SemanticLine>, id, spans| {
+        headers.push((base_line + lines.len(), id));
+        let mut line = SemanticLine::from_spans(truncate_semantic_spans_to_width(
             spans,
-            width.min(u16::MAX as usize) as u16,
+            width.min(u16::MAX as usize),
         ));
         if state.selected == Some(id) {
             for span in &mut line.spans {
-                span.style = span.style.add_modifier(Modifier::REVERSED);
+                span.style = span.style.reversed();
             }
         }
         lines.push(line);
     };
     let group_start = lines.len();
     if stats.first == calls[0].offset {
-        header(
-            lines,
-            group,
-            summary_spans(stats, connected, open, width, palette, options),
-        );
+        header(lines, group, summary_spans(stats, connected, open, options));
     }
     if open {
         for call in calls {
             let id = FoldId::Call(call.offset);
             let call_start = lines.len();
             let expanded = state.is_expanded(id);
-            let (icon, color) = match call.lifecycle() {
-                CommandLifecycle::Running => (spinner, palette.accent),
-                CommandLifecycle::Failed => (command_failure_icon(mode), palette.error),
-                CommandLifecycle::Successful => (tui_success_status_icon(mode), palette.success),
-                CommandLifecycle::Unknown => ("-", palette.muted),
-            };
-            let mut spans = vec![Span::styled(
-                format!("    {} ", marker(mode, expanded)),
-                Style::default().fg(color),
-            )];
-            let icon_style = if call.lifecycle() == CommandLifecycle::Running {
-                Style::default().fg(color).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(color)
-            };
-            spans.push(Span::styled(icon, icon_style));
-            spans.push(Span::raw(" "));
+            let status_marker =
+                StatusMarker::from_lifecycle(call.lifecycle(), options.animation_frame);
+            let status_tone = status_marker.tone();
+            let mut spans = vec![
+                SemanticSpan::styled(
+                    format!("    {} ", marker(mode, expanded)),
+                    SemanticStyle::fg(status_tone),
+                ),
+                SemanticSpan::styled(status_marker.glyph(mode), status_marker.style()),
+                SemanticSpan::raw(" "),
+            ];
             if let Some(command) = &call.command {
-                spans.extend(command_header_spans(
+                spans.extend(semantic_command_header_spans(
                     command.lines().next().unwrap_or_default(),
-                    palette,
                 ));
             } else {
                 let (method, name) = labels(call.records[0]);
@@ -1061,23 +942,254 @@ pub(super) fn render_activity<'a>(
                     .into_iter()
                     .find(|s| !s.is_empty())
                     .unwrap_or_default();
-                spans.push(Span::raw(
+                spans.push(SemanticSpan::raw(
                     title.lines().next().unwrap_or_default().to_owned(),
                 ));
             }
             if call.lifecycle() == CommandLifecycle::Failed {
-                spans.push(Span::styled(
+                spans.push(SemanticSpan::styled(
                     format!("{sep}{}", call.status.unwrap_or("failed")),
-                    Style::default().fg(color),
+                    SemanticStyle::fg(status_tone),
                 ));
             }
             header(lines, id, spans);
             if expanded {
-                call.push_details(lines, palette);
+                call.push_details(lines);
             }
-            fold_lines.push((id, call_start..lines.len()));
+            fold_lines.push((id, (base_line + call_start)..(base_line + lines.len())));
         }
     }
-    fold_lines.push((group, group_start..lines.len()));
+    fold_lines.push((group, (base_line + group_start)..(base_line + lines.len())));
     stats.running != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::artifacts::TranscriptEvent;
+    use crate::tui::config::IconMode;
+    use crate::tui::shared::display_width;
+
+    use super::{
+        ActivityRenderOptions, CommandLifecycle, ConversationBlock, FoldId, GroupSummary,
+        SemanticTone, TranscriptFoldState, conversation_blocks, executable_names,
+        interrupt_unfinished, render_activity, summary_spans,
+    };
+
+    #[test]
+    fn full_access_command_waits_for_execution_and_merges_by_item() {
+        use CommandLifecycle::*;
+        let command = |method: &str, status: Option<&str>| {
+            TranscriptEvent::tool_output(Some(method.into()), Some("command".into()), String::new())
+                .with_item_id(Some("cleanup".into()))
+                .with_command(Some("Remove-Item scratch.tmp".into()))
+                .with_status(status.map(str::to_owned))
+        };
+        let approved = command("item/commandExecution/approved", None);
+        let started = command("item/started", Some("started"));
+        for (events, expected) in [
+            (vec![approved.clone()], Unknown),
+            (vec![approved.clone(), approved.clone()], Unknown),
+            (vec![approved.clone(), started.clone()], Running),
+            (
+                vec![
+                    started.clone(),
+                    approved.clone(),
+                    command("item/completed", Some("failed")),
+                ],
+                Failed,
+            ),
+            (
+                vec![
+                    approved.clone(),
+                    started.clone(),
+                    command("item/completed", Some("completed")),
+                ],
+                Successful,
+            ),
+            (
+                vec![
+                    approved,
+                    started,
+                    command("item/completed", Some("interrupted")),
+                ],
+                Failed,
+            ),
+        ] {
+            let mut blocks = conversation_blocks(&events, &|i| 300 + i);
+            let [ConversationBlock::Activity(calls)] = blocks.as_mut_slice() else {
+                panic!()
+            };
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].offset, 300);
+            assert_eq!(calls[0].lifecycle(), expected);
+            interrupt_unfinished(calls);
+            assert_eq!(
+                calls[0].lifecycle(),
+                if expected == Running {
+                    Failed
+                } else {
+                    expected
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn recorded_executables_require_unambiguous_names() {
+        assert_eq!(
+            executable_names(r#"& 'C:\local tools\git.exe' "a; b" | rg 'a || b'; cargo build"#)
+                .unwrap(),
+            ["git.exe", "rg", "cargo"]
+        );
+        assert_eq!(
+            executable_names("cargo check 2>&1 && git status").unwrap(),
+            ["cargo", "git"]
+        );
+        assert_eq!(
+            executable_names("echo '<<PY' && git").unwrap(),
+            ["echo", "git"]
+        );
+        for command in [
+            "python <<'PY'\nhello = 1\nPY",
+            "for x in a b; do echo $x; done",
+            "git && if test -f file; then cargo; fi",
+            "",
+            "$tool --flag",
+            "VAR=value git",
+            "git 'unfinished",
+            "git &&",
+            "tool | | grep",
+        ] {
+            assert!(executable_names(command).is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn render_activity_emits_semantic_tones_and_selection_modifiers() {
+        let events = vec![
+            TranscriptEvent::tool_output(
+                Some("item/completed".to_owned()),
+                Some("command".to_owned()),
+                "failed output\n",
+            )
+            .with_item_id(Some("cmd-fail".to_owned()))
+            .with_command(Some("cargo test --lib".to_owned()))
+            .with_status(Some("exit 1".to_owned())),
+            TranscriptEvent::tool_output(
+                Some("item/started".to_owned()),
+                Some("command".to_owned()),
+                "",
+            )
+            .with_item_id(Some("cmd-run".to_owned()))
+            .with_command(Some("cargo clippy".to_owned()))
+            .with_status(Some("running".to_owned())),
+        ];
+        let mut blocks = conversation_blocks(&events, &|i| 10 + i);
+        let [ConversationBlock::Activity(calls)] = blocks.as_mut_slice() else {
+            panic!("expected single activity block");
+        };
+
+        let stats = GroupSummary::collect(calls);
+        let narrow = summary_spans(
+            &stats,
+            true,
+            false,
+            ActivityRenderOptions {
+                width: 8,
+                icon_mode: IconMode::Unicode,
+                animation_frame: 0,
+            },
+        );
+        let narrow_text: String = narrow.iter().map(|span| span.content.as_str()).collect();
+        assert!(display_width(&narrow_text) <= 8, "{narrow_text}");
+        assert!(narrow.iter().any(|span| {
+            span.style.fg == Some(SemanticTone::Error)
+                && span.style.modifiers.bold
+                && span.content == "!1"
+        }));
+
+        let mut state = TranscriptFoldState::default();
+        state.toggle(FoldId::Group(10));
+        state.toggle(FoldId::Call(10));
+        let mut lines = Vec::new();
+        let mut headers = Vec::new();
+        let mut fold_lines = Vec::new();
+        let running = render_activity(
+            &mut lines,
+            5,
+            &mut headers,
+            &mut fold_lines,
+            calls,
+            true,
+            &state,
+            ActivityRenderOptions {
+                width: 90,
+                icon_mode: IconMode::Unicode,
+                animation_frame: 1,
+            },
+        );
+
+        assert!(running);
+        assert_eq!(headers[0], (5, FoldId::Group(10)));
+        assert_eq!(headers[1], (6, FoldId::Call(10)));
+        assert_eq!(fold_lines.last().unwrap().0, FoldId::Group(10));
+
+        let group_line = &lines[0];
+        assert!(group_line.spans.iter().any(|span| {
+            span.content.contains("Running a command")
+                && span.style.fg == Some(SemanticTone::Accent)
+                && span.style.modifiers.bold
+        }));
+        assert!(group_line.spans.iter().any(|span| {
+            span.content == "1 failed"
+                && span.style.fg == Some(SemanticTone::Error)
+                && span.style.modifiers.bold
+        }));
+        assert!(group_line.spans.iter().any(|span| {
+            span.content.contains("2 commands")
+                && span.style.fg == Some(SemanticTone::ActivitySummary)
+        }));
+        assert!(
+            group_line
+                .spans
+                .iter()
+                .all(|span| !span.style.modifiers.reversed)
+        );
+
+        let failed_call_line = &lines[1];
+        assert!(
+            failed_call_line
+                .spans
+                .iter()
+                .all(|span| span.style.modifiers.reversed)
+        );
+        assert!(failed_call_line.spans.iter().any(|span| {
+            span.content == "cargo"
+                && span.style.fg == Some(SemanticTone::Accent)
+                && span.style.modifiers.bold
+        }));
+        assert!(failed_call_line.spans.iter().any(|span| {
+            span.content == "--lib" && span.style.fg == Some(SemanticTone::Warning)
+        }));
+        assert!(failed_call_line.spans.iter().any(|span| {
+            span.content.contains("exit 1") && span.style.fg == Some(SemanticTone::Error)
+        }));
+
+        let running_call_row = headers[2].0 - 5;
+        let running_call_line = &lines[running_call_row];
+        assert!(running_call_line.spans.iter().any(|span| {
+            span.style.fg == Some(SemanticTone::Accent) && span.style.modifiers.bold
+        }));
+        assert!(
+            running_call_line
+                .spans
+                .iter()
+                .all(|span| !span.style.modifiers.reversed)
+        );
+        assert!(
+            lines[2..running_call_row]
+                .iter()
+                .any(|line| line.plain_text().contains("failed output"))
+        );
+    }
 }

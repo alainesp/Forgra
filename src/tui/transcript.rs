@@ -1,65 +1,108 @@
-use super::*;
-use crate::artifacts::{
-    TRANSCRIPT_CONTEXT_COMPACTION_METHOD, TRANSCRIPT_CONTEXT_COMPACTION_NAME,
-    TRANSCRIPT_HARNESS_ANSWER_METHOD, TRANSCRIPT_HARNESS_ANSWER_NAME, TranscriptEvent,
-    TranscriptEventKind,
-};
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
+use std::ops::Range;
 
-const CODEX_SESSION_PROMPT_METHOD: &str = "forgra/codex-session-prompt";
-const CODEX_SESSION_PROMPT_NAME: &str = "codex_prompt";
-pub(super) const CODEX_SESSION_ANSWER_METHOD: &str = "forgra/codex-session-answer";
-const CODEX_SESSION_ANSWER_NAME: &str = "codex_answer";
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::Paragraph;
+use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum FoldId {
-    Group(usize),
-    Call(usize),
-}
+use crate::artifacts::TranscriptEvent;
+use crate::tui::app::TuiApp;
+use crate::tui::config::{IconMode, ThemePalette};
+use crate::tui::diff_view::color_rgb;
+use crate::tui::interactive::InteractiveHarness;
+use crate::tui::markdown::{MarkdownPreviewOptions, MarkdownPreviewText, assistant_preview};
+use crate::tui::model_images::Slots;
+use crate::tui::selectable_text::{ExactTextBuilder, SelectableTextBody};
+use crate::tui::shared::display_width;
 
-impl FoldId {
-    pub(super) fn offset(self) -> usize {
-        match self {
-            Self::Group(i) | Self::Call(i) => i,
-        }
+mod activity;
+mod model;
+
+pub(super) use activity::{
+    expanded_records, folded_tool_updates, hidden_initialization, is_message as transcript_message,
+    record_owners, workflow_groups,
+};
+pub(super) use model::{
+    ActivityIndex, CODEX_SESSION_ANSWER_METHOD, DEFERRED_AFTER, DEFERRED_BEFORE, DetailPages,
+    FoldId, GroupSummary, TranscriptFoldState, WorkflowRows, codex_session_answer_marker_event,
+    codex_session_prompt_marker_event, context_compaction_notice_body,
+    fully_expanded_semantic_transcript_text, is_fork_boundary, is_muse_steered_prompt_event,
+    is_opencode_injected_background_event, native_prompt_text, resolved_questions,
+    steering_revisions, visible_call_headers,
+};
+
+use model::{
+    SemanticBg, SemanticLine, SemanticRenderOptions, SemanticSpan, SemanticStyle, SemanticTone,
+    TranscriptRenderBackend, hash_output_spans, render_blocks_with_backend,
+    running_status_icon_replacement,
+};
+
+fn semantic_tone_color(tone: SemanticTone, palette: ThemePalette) -> Color {
+    match tone {
+        SemanticTone::Text => palette.text,
+        SemanticTone::Muted => palette.muted,
+        SemanticTone::Accent => palette.accent,
+        SemanticTone::Success => palette.success,
+        SemanticTone::Warning => palette.warning,
+        SemanticTone::Error => palette.error,
+        SemanticTone::ActivitySummary => palette.activity_summary,
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct WorkflowRows {
-    pub(super) images: model_images::Slots,
-    pub(super) blocks: Vec<(usize, FoldId)>,
-    // Character position at each soft wrap, including one separator per source line.
-    pub(super) offsets: Vec<usize>,
+fn semantic_style_to_ratatui(style: SemanticStyle, palette: ThemePalette) -> Style {
+    let mut converted = Style::default();
+    if let Some(fg) = style.fg {
+        converted = converted.fg(semantic_tone_color(fg, palette));
+    }
+    if let Some(bg) = style.bg {
+        let color = match bg {
+            SemanticBg::UserMessage => user_message_background(palette.composer_bg),
+        };
+        converted = converted.bg(color);
+    }
+    if style.modifiers.bold {
+        converted = converted.add_modifier(Modifier::BOLD);
+    }
+    if style.modifiers.dim {
+        converted = converted.add_modifier(Modifier::DIM);
+    }
+    if style.modifiers.reversed {
+        converted = converted.add_modifier(Modifier::REVERSED);
+    }
+    converted
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct TranscriptFoldState {
-    expanded: BTreeSet<FoldId>,
-    pub(super) workflow: bool,
-    pub(super) groups: BTreeMap<usize, GroupSummary>,
-    pub(super) movement: preview_layout::Navigation,
-    pub(super) anchor: Option<(FoldId, usize)>,
-    // Image rows share the preceding text offset. Keep a separate displacement
-    // so restoring a paused viewport doesn't jump to the last row of a preview.
-    anchor_image_row: usize,
-    // Source position at the opposite edge of the viewport during a shift.
-    pub(super) overlap: Option<usize>,
-    pub(super) seen_size: Option<u64>,
-    seen_extent: Option<(usize, usize)>,
-    remote_output: Option<usize>,
-    pub(super) header_jump: Option<FoldId>,
-    pub(super) section: Option<usize>,
-    pub(super) page_jump: Option<(usize, bool)>,
-    pub(super) pages: BTreeMap<usize, usize>,
-    pub(super) selected: Option<FoldId>,
-    pub(super) turn_ended: bool,
-    paused_version: Option<u64>,
-    below_signature: Option<u64>,
-    below_rows: usize,
-    unseen: bool,
-    pub(super) paused_top: Option<usize>,
+fn semantic_span_to_ratatui(span: SemanticSpan, palette: ThemePalette) -> Span<'static> {
+    if span.style.is_default() {
+        Span::raw(span.content)
+    } else {
+        Span::styled(span.content, semantic_style_to_ratatui(span.style, palette))
+    }
+}
+
+fn semantic_line_to_ratatui(line: SemanticLine, palette: ThemePalette) -> Line<'static> {
+    let spans = line
+        .spans
+        .into_iter()
+        .map(|span| semantic_span_to_ratatui(span, palette))
+        .collect::<Vec<_>>();
+    let converted = Line::from(spans);
+    if line.style.is_default() {
+        converted
+    } else {
+        converted.style(semantic_style_to_ratatui(line.style, palette))
+    }
+}
+
+fn ratatui_line_is_empty(line: &Line<'static>) -> bool {
+    line.spans
+        .iter()
+        .all(|span| span.content.as_ref().trim().is_empty())
 }
 
 // All frames have equal width. Change only the status span, never a
@@ -67,11 +110,10 @@ pub(super) struct TranscriptFoldState {
 pub(super) fn animate_status(spans: &mut [Span<'static>], mode: IconMode, frame: usize) -> bool {
     for span in spans.iter_mut().take(2) {
         if span.style.add_modifier.contains(Modifier::BOLD) {
-            let icon = tui_running_status_icon(mode, frame);
-            if !span.content.starts_with(icon)
-                && (0..4).any(|f| span.content.starts_with(tui_running_status_icon(mode, f)))
+            if let Some((matched_len, icon)) =
+                running_status_icon_replacement(span.content.as_ref(), mode, frame)
             {
-                span.content.to_mut().replace_range(..icon.len(), icon);
+                span.content.to_mut().replace_range(..matched_len, icon);
                 return true;
             }
             break;
@@ -93,460 +135,7 @@ pub(super) fn animate_headers(
     }
 }
 
-pub(super) fn visible_call_headers(
-    headers: &[(usize, FoldId)],
-    calls: &[std::ops::Range<usize>],
-    top: usize,
-) -> Vec<(usize, FoldId)> {
-    let mut rows = headers.to_vec();
-    if let Some(range) = calls.iter().find(|range| range.contains(&top))
-        && let Some(header) = rows.iter_mut().find(|h| h.0 == range.start)
-    {
-        header.0 = top;
-    }
-    rows
-}
-
-pub(super) const DEFERRED_BEFORE: usize = usize::MAX;
-pub(super) const DEFERRED_AFTER: usize = usize::MAX - 1;
-
-#[derive(Clone, Copy)]
-pub(super) struct DetailPages<'a> {
-    pub(super) headers: &'a [(usize, FoldId)],
-    pub(super) calls: &'a [std::ops::Range<usize>],
-    pub(super) counts: &'a BTreeMap<usize, usize>,
-    pub(super) height: usize,
-}
-
-struct DetailEdge {
-    top: usize,
-    id: usize,
-    page: Option<usize>,
-}
-
 impl TranscriptFoldState {
-    pub(super) fn at_tail(&self, counts: &BTreeMap<usize, usize>) -> bool {
-        self.section
-            .is_none_or(|s| s + 1 >= counts.get(&usize::MAX).copied().unwrap_or(1))
-    }
-
-    pub(super) fn pin_section(&mut self, counts: &BTreeMap<usize, usize>) {
-        if self.workflow {
-            return;
-        }
-        self.section
-            .get_or_insert(counts.get(&usize::MAX).copied().unwrap_or(1) - 1);
-    }
-
-    pub(super) fn change_page(
-        &mut self,
-        headers: &[(usize, FoldId)],
-        calls: &[std::ops::Range<usize>],
-        counts: &BTreeMap<usize, usize>,
-        rows: usize,
-        viewport: std::ops::Range<usize>,
-        delta: isize,
-    ) -> bool {
-        if delta < 0 {
-            self.pin_section(counts);
-        }
-        if counts.is_empty() || delta == isize::MIN || delta == 0 {
-            return false;
-        }
-        let top = viewport.start;
-        let height = viewport.len();
-        let details = DetailPages {
-            headers,
-            calls,
-            counts,
-            height,
-        };
-        if let Some(edge) = self.detail_edge(details, top, delta > 0)
-            && edge.top == top
-        {
-            self.open_detail(edge, delta > 0);
-            return true;
-        }
-        // No record can begin at usize::MAX. Reserve it for history sections.
-        let Some(&count) = counts.get(&usize::MAX) else {
-            return false;
-        };
-        let current = self.section.unwrap_or(count - 1);
-        let next = if delta < 0 && top == 0 && current > 0 {
-            current - 1
-        } else if delta > 0 && top.saturating_add(height) >= rows && current + 1 < count {
-            current + 1
-        } else {
-            return false;
-        };
-        self.section = Some(next);
-        self.page_jump = Some((usize::MAX, delta > 0));
-        true
-    }
-
-    // First viewport position where the next detail page can be opened.
-    // Deferred calls load as their headers enter the viewport.
-    fn detail_edge(
-        &self,
-        details: DetailPages<'_>,
-        top: usize,
-        forward: bool,
-    ) -> Option<DetailEdge> {
-        let bottom = top.saturating_add(details.height);
-        let edge = |range: &std::ops::Range<usize>| {
-            if (forward && top >= range.end) || (!forward && bottom <= range.start) {
-                return None;
-            }
-            let FoldId::Call(id) = details.headers.iter().find(|h| h.0 == range.start)?.1 else {
-                return None;
-            };
-            let count = *details.counts.get(&id)?;
-            let current = self.pages.get(&id).copied().unwrap_or_default();
-            let (row, page) = match count {
-                DEFERRED_AFTER if forward => (range.start, None),
-                DEFERRED_BEFORE if !forward => (range.end, None),
-                DEFERRED_AFTER | DEFERRED_BEFORE => return None,
-                _ if forward && current + 1 < count => (range.end, Some(current + 1)),
-                _ if !forward && current > 0 => (range.start, Some(current - 1)),
-                _ => return None,
-            };
-            Some(DetailEdge {
-                top: if forward {
-                    row.saturating_sub(details.height).max(top)
-                } else {
-                    row.min(top)
-                },
-                id,
-                page,
-            })
-        };
-        if forward {
-            details.calls.iter().find_map(edge)
-        } else {
-            details.calls.iter().rev().find_map(edge)
-        }
-    }
-
-    fn open_detail(&mut self, edge: DetailEdge, forward: bool) {
-        self.pages.insert(usize::MAX, edge.id);
-        if let Some(page) = edge.page {
-            self.pages.insert(edge.id, page);
-        }
-        self.page_jump = Some((edge.id, forward));
-    }
-
-    pub(super) fn page_top(
-        &mut self,
-        headers: &[(usize, FoldId)],
-        calls: &[std::ops::Range<usize>],
-        height: usize,
-    ) -> Option<usize> {
-        let (id, forward) = self.page_jump.take()?;
-        if id == usize::MAX {
-            return Some(if forward { 0 } else { usize::MAX - 1 });
-        }
-        let row = headers.iter().find(|h| h.1 == FoldId::Call(id))?.0;
-        let range = calls.iter().find(|r| r.start == row)?;
-        Some(if forward {
-            row
-        } else {
-            range.end.saturating_sub(height).max(row)
-        })
-    }
-
-    pub(super) fn workflow_edge(&mut self, end: bool) {
-        self.anchor = None;
-        self.overlap = None;
-        self.header_jump = None;
-        self.section = (!end).then_some(0);
-        self.page_jump = None;
-        self.movement.edge(end);
-        self.remote_output = None;
-        self.below_signature = None;
-    }
-
-    // The same offset may identify both a group and its first call. Keep
-    // the discriminator as well as the wrapped displacement within the block.
-    pub(super) fn remember_row(&mut self, positions: &WorkflowRows, top: usize) {
-        self.anchor_image_row = 0;
-        self.anchor = positions
-            .blocks
-            .iter()
-            .rev()
-            .find(|p| p.0 <= top)
-            .map(|&(row, id)| {
-                let within = positions.offsets.get(top).map_or(top - row, |offset| {
-                    let before = positions.offsets[row..top].partition_point(|n| n < offset);
-                    self.anchor_image_row = top - row - before;
-                    offset - positions.offsets[row]
-                });
-                (id, within)
-            });
-    }
-
-    pub(super) fn position_workflow(
-        &mut self,
-        window: &tasks::WorkflowWindow,
-        positions: &WorkflowRows,
-        details: DetailPages<'_>,
-        current: Option<usize>,
-        max: usize,
-        loading: bool,
-    ) -> Option<usize> {
-        self.workflow = true;
-        if loading {
-            return current;
-        }
-        if self.seen_extent.is_some_and(|(first, last)| {
-            first != window.extent.0
-                || (last != window.extent.1 && self.seen_size == Some(window.size))
-        }) {
-            self.below_signature = None;
-        }
-        if current.is_none() || self.seen_size.is_some_and(|n| n > window.size) {
-            self.remote_output = None;
-        } else if self.seen_size.is_some_and(|n| n < window.size) {
-            self.remote_output = self.remote_output.max(window.remote_change);
-        }
-        self.seen_size = Some(window.size);
-        self.seen_extent = Some(window.extent);
-        // Keep painting the previous position until the destination is resident.
-        let current = match self.movement.take_destination() {
-            Some(usize::MAX) => None,
-            Some(row) => Some(row),
-            None => current,
-        };
-        let restored = self.anchor.and_then(|(id, within)| {
-            let Some(index) = positions.blocks.iter().position(|p| p.1 == id) else {
-                let &(row, _) = positions
-                    .blocks
-                    .iter()
-                    .min_by_key(|p| p.1.offset().abs_diff(id.offset()))?;
-                self.remember_row(positions, row);
-                return Some(row);
-            };
-            let start = positions.blocks[index].0;
-            let end = positions
-                .blocks
-                .get(index + 1)
-                .map_or(positions.offsets.len(), |p| p.0);
-            if start >= end {
-                return Some(start);
-            }
-            let target = positions.offsets[start] + within;
-            let offsets = &positions.offsets[start..end];
-            let last = offsets
-                .partition_point(|&offset| offset <= target)
-                .saturating_sub(1);
-            let first = offsets[..last].partition_point(|&offset| offset < offsets[last]);
-            Some(start + (first + self.anchor_image_row).min(last))
-        });
-        let jump = self
-            .header_jump
-            .take()
-            .and_then(|id| positions.blocks.iter().find(|p| p.1 == id).map(|p| p.0));
-        let requested = jump.unwrap_or_else(|| current.map_or(max, |row| restored.unwrap_or(row)));
-        let top = requested.min(max);
-        let visible_end = |row: usize| {
-            positions
-                .blocks
-                .iter()
-                .rev()
-                .find(|p| p.0 < row.saturating_add(details.height))
-                .map(|p| p.1.offset())
-        };
-        // A tall or sparse window can run out of rows even before a scroll.
-        // Retain the opposite edge and the entire pending delta while filling.
-        let short = positions.offsets.len() < details.height;
-        if !window.explicit && (short || requested > max) {
-            let extend =
-                if current.or(jump).is_some() && !window.after_part && window.next.is_some() {
-                    window.next.map(|next| (next, window.extent.0))
-                } else if short && !window.before_part {
-                    window.previous.map(|prev| (prev, window.extent.1))
-                } else {
-                    None
-                };
-            if let Some((section, keep)) = extend {
-                self.section = Some(section);
-                self.overlap = Some(keep);
-                if jump.is_some() || (current.is_some() && self.anchor.is_none()) {
-                    // A backward page jump requests the end with a sentinel.
-                    // Only a real source row can survive the next prepend.
-                    self.remember_row(
-                        positions,
-                        requested.min(positions.offsets.len().saturating_sub(1)),
-                    );
-                }
-                return current.or(jump).map(|_| top);
-            }
-        }
-        let delta = std::mem::take(&mut self.movement.delta);
-        let target = top.saturating_add_signed(delta).min(max);
-        let forward = delta > 0;
-        if delta != 0
-            && !details.counts.is_empty()
-            && let Some(edge) = self.detail_edge(details, top, forward)
-            && top.abs_diff(edge.top) <= top.abs_diff(target)
-        {
-            if edge.top == top {
-                self.open_detail(edge, forward);
-                return Some(top);
-            }
-            self.remember_row(positions, edge.top);
-            return Some(edge.top);
-        }
-        if self.remote_output.is_some() && visible_end(target) >= self.remote_output {
-            self.remote_output = None;
-        }
-        let (neighbor, part) = if forward {
-            (window.next, window.after_part)
-        } else {
-            (window.previous, window.before_part)
-        };
-        let moved = target as isize - top as isize;
-        if moved != delta
-            && let Some(next) = neighbor
-        {
-            if window.explicit || part {
-                if moved == 0 {
-                    self.page_jump = Some((usize::MAX, forward));
-                    self.section = Some(next);
-                    self.overlap = None;
-                    self.anchor = None;
-                    return Some(top);
-                }
-            } else {
-                self.section = Some(next);
-                self.movement.delta = delta - moved;
-                if current.is_none() && moved == 0 && !forward {
-                    self.overlap = Some(window.extent.1);
-                    return None;
-                }
-                self.remember_row(positions, target);
-                self.overlap = Some(if forward {
-                    self.anchor.map_or(window.extent.0, |(id, _)| id.offset())
-                } else {
-                    visible_end(target).unwrap_or(window.extent.1)
-                });
-                return Some(target);
-            }
-        }
-        if (forward && target == max && window.next.is_none())
-            || (current.is_none() && moved == 0 && jump.is_none())
-        {
-            self.anchor = None;
-            self.remote_output = None;
-            if current.is_some() {
-                self.section = None;
-                self.overlap = None;
-            }
-            return None;
-        }
-        if jump.is_some() || restored.is_none() || delta != 0 {
-            self.remember_row(positions, target);
-        }
-        Some(target)
-    }
-
-    pub(super) fn toggle(&mut self, event_index: FoldId) {
-        self.below_signature = None;
-        self.overlap = None;
-        self.page_jump = None;
-        self.selected = Some(event_index);
-        if self.workflow && matches!(event_index, FoldId::Group(_)) && self.anchor.is_some() {
-            // Repacking after a group toggle can change every subsequent section.
-            self.section = None;
-        }
-        if let FoldId::Call(id) = event_index {
-            self.pages.insert(usize::MAX, id);
-            self.pages.remove(&id);
-        }
-        if !self.expanded.remove(&event_index) {
-            self.expanded.insert(event_index);
-        }
-    }
-
-    pub(super) fn is_expanded(&self, event_index: FoldId) -> bool {
-        self.expanded.contains(&event_index)
-    }
-
-    pub(super) fn retain_from(&mut self, start: usize, previous: &[(usize, FoldId)]) {
-        self.retain_from_with_pending(start, previous, None);
-    }
-
-    pub(super) fn retain_from_with_pending(
-        &mut self,
-        start: usize,
-        previous: &[(usize, FoldId)],
-        pending: Option<FoldId>,
-    ) -> Option<FoldId> {
-        // If the old group header left the buffer, its first surviving
-        // child now owns the group. The call itself keeps its identity.
-        if start == 0 {
-            return pending;
-        }
-        let surviving_group = previous
-            .iter()
-            .find(|(_, id)| id.offset() >= start)
-            .and_then(|(_, id)| match id {
-                FoldId::Call(offset) => Some(FoldId::Group(*offset)),
-                _ => None,
-            });
-        if let Some(group) = surviving_group {
-            self.expanded.insert(group);
-        }
-        self.expanded.retain(|id| id.offset() >= start);
-        self.selected = self.selected.filter(|id| id.offset() >= start);
-        pending.and_then(|id| {
-            if id.offset() >= start {
-                Some(id)
-            } else {
-                match id {
-                    FoldId::Group(_) => surviving_group,
-                    FoldId::Call(_) => None,
-                }
-            }
-        })
-    }
-
-    pub(super) fn navigate(
-        &mut self,
-        rows: &[(usize, FoldId)],
-        top: usize,
-        height: usize,
-        direction: i8,
-    ) -> Option<(usize, FoldId)> {
-        let end = top + height.max(1);
-        let selected = rows
-            .iter()
-            .position(|&(row, id)| Some(id) == self.selected && (top..end).contains(&row));
-        let target = if let Some(index) = selected {
-            match direction {
-                1 => rows
-                    .iter()
-                    .skip(index + 1)
-                    .find(|(_, id)| Some(*id) != self.selected),
-                -1 => rows[..index]
-                    .iter()
-                    .rev()
-                    .find(|(_, id)| Some(*id) != self.selected),
-                _ => rows.get(index),
-            }
-        } else if direction < 0 {
-            rows.iter().rev().find(|(row, _)| *row < end)
-        } else {
-            rows.iter()
-                .find(|(row, _)| *row >= top && (direction != 0 || *row < end))
-        }?;
-        self.selected = Some(target.1);
-        Some((
-            top.min(target.0)
-                .max((target.0 + 1).saturating_sub(height.max(1))),
-            target.1,
-        ))
-    }
-
     pub(super) fn new_output<'a>(
         &mut self,
         version: u64,
@@ -561,77 +150,18 @@ impl TranscriptFoldState {
             hash.finish()
         })
     }
-
-    pub(super) fn cached_new_output(&mut self, version: u64, paused: bool, below: &[u64]) -> bool {
-        self.check_new_output(version, paused, below.len(), || {
-            below.first().copied().unwrap_or_default()
-        })
-    }
-
-    fn check_new_output(
-        &mut self,
-        version: u64,
-        paused: bool,
-        rows: usize,
-        signature: impl FnOnce() -> u64,
-    ) -> bool {
-        if !paused {
-            self.remote_output = None;
-            self.paused_version = None;
-            self.paused_top = None;
-            self.below_signature = None;
-            self.unseen = false;
-            return false;
-        }
-        if self.paused_version == Some(version)
-            && self.below_signature.is_some()
-            && self.below_rows == rows
-        {
-            return self.unseen || self.remote_output.is_some();
-        }
-        self.below_rows = rows;
-        let signature = signature();
-        if self.below_rows == 0 {
-            self.unseen = false;
-        } else if self.paused_version.is_some_and(|v| v != version)
-            && self
-                .below_signature
-                .is_some_and(|previous| previous != signature)
-        {
-            self.unseen = true;
-        }
-        self.paused_version = Some(version);
-        self.below_signature = Some(signature);
-        self.unseen || self.remote_output.is_some()
-    }
-
-    pub(super) fn signature(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.turn_ended.hash(&mut hasher);
-        self.selected.hash(&mut hasher);
-        self.expanded.hash(&mut hasher);
-        self.workflow.hash(&mut hasher);
-        self.section.hash(&mut hasher);
-        self.overlap.hash(&mut hasher);
-        self.pages.hash(&mut hasher);
-        hasher.finish()
-    }
 }
 
 fn hash_output_row(hash: &mut DefaultHasher, row: &[Span<'static>]) {
-    row.len().hash(hash);
-    for span in row {
-        let text = span.content.as_ref();
-        // Animated spinner frames alone are not new content.
-        if span.style.add_modifier.contains(Modifier::BOLD)
-            && matches!(text, "◐" | "◓" | "◑" | "◒" | "-" | "\\" | "|" | "/")
-        {
-            continue;
-        }
-        text.split_once(" Running ")
-            .map_or(text, |(_, tail)| tail)
-            .hash(hash);
-    }
+    hash_output_spans(
+        hash,
+        row.iter().map(|span| {
+            (
+                span.content.as_ref(),
+                span.style.add_modifier.contains(Modifier::BOLD),
+            )
+        }),
+    );
 }
 
 // Hash from the tail once during layout so each possible viewport bottom
@@ -644,19 +174,6 @@ pub(super) fn transcript_suffix_signatures(text: &Text<'static>) -> Vec<u64> {
         *signature = hash.finish();
     }
     signatures
-}
-
-#[test]
-fn large_preview_cached_new_output_tracks_only_the_paused_suffix() {
-    let original = transcript_suffix_signatures(&Text::from("first\nsecond\nlast"));
-    let changed = transcript_suffix_signatures(&Text::from("above\nsecond\nlast"));
-    let appended = transcript_suffix_signatures(&Text::from("above\nsecond\nlast\nnew"));
-    let mut state = TranscriptFoldState::default();
-    assert!(!state.cached_new_output(1, true, &original));
-    assert!(!state.cached_new_output(1, true, &original[1..]));
-    assert!(!state.cached_new_output(2, true, &changed[1..]));
-    assert!(state.cached_new_output(3, true, &appended[1..]));
-    assert!(!state.cached_new_output(3, true, &[]));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -706,12 +223,21 @@ fn render_new_output(
     );
     Some(rect)
 }
+
+pub(super) fn user_message_background(base: Color) -> Color {
+    let lift = |channel: u8| channel.saturating_add(((255 - channel) / 20).max(1));
+    match color_rgb(base) {
+        Some((r, g, b)) => Color::Rgb(lift(r), lift(g), lift(b)),
+        None => base,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct SemanticTranscriptRender {
     pub(super) positions: WorkflowRows,
     pub(super) documents: Vec<(usize, MarkdownPreviewText)>,
-    pub(super) call_lines: Vec<std::ops::Range<usize>>,
-    pub(super) fold_lines: Vec<(FoldId, std::ops::Range<usize>)>,
+    pub(super) call_lines: Vec<Range<usize>>,
+    pub(super) fold_lines: Vec<(FoldId, Range<usize>)>,
     pub(super) messages: Vec<UserMessage>,
     pub(super) text: Text<'static>,
     pub(super) header_lines: Vec<(usize, FoldId)>,
@@ -720,7 +246,7 @@ pub(super) struct SemanticTranscriptRender {
 
 #[derive(Debug, Clone)]
 pub(super) struct UserMessage {
-    pub(super) lines: std::ops::Range<usize>,
+    pub(super) lines: Range<usize>,
     pub(super) indent: usize,
     pub(super) edge: Option<Span<'static>>,
 }
@@ -802,62 +328,102 @@ pub(super) struct SemanticTranscriptRenderOptions<'a> {
     pub(super) animation_frame: usize,
 }
 
-pub(super) fn is_fork_boundary(event: &TranscriptEvent, boundary: &str) -> bool {
-    matches!(event, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == boundary)
-}
-
-pub(super) fn native_prompt_text(event: &TranscriptEvent) -> Option<&str> {
-    match event {
-        TranscriptEvent::ToolOutput {
-            method: Some(method),
-            body,
-            ..
-        } if method == CODEX_SESSION_PROMPT_METHOD => Some(body),
-        _ => None,
+impl<'a> SemanticTranscriptRenderOptions<'a> {
+    fn to_semantic(self) -> SemanticRenderOptions<'a> {
+        SemanticRenderOptions {
+            direct_offsets: self.direct_offsets,
+            preceding_prompt: self.preceding_prompt,
+            harness: self.harness,
+            viewport_width: self.viewport_width,
+            markdown_max_width: self.agent_markdown.and_then(|o| o.max_width),
+            render_agent_markdown: self.agent_markdown.is_some(),
+            copy_markdown: self.copy_markdown,
+            icon_mode: self.icon_mode,
+            animation_frame: self.animation_frame,
+        }
     }
 }
 
-pub(super) fn codex_session_prompt_marker_event(
-    turn_generation: u64,
-    prompt: &str,
-) -> Option<TranscriptEvent> {
-    codex_session_user_marker_event(
-        CODEX_SESSION_PROMPT_METHOD,
-        CODEX_SESSION_PROMPT_NAME,
-        turn_generation,
-        prompt,
-    )
+struct RatatuiTranscriptBackend {
+    palette: ThemePalette,
+    agent_markdown: Option<MarkdownPreviewOptions>,
+    lines: Vec<Line<'static>>,
+    documents: Vec<(usize, MarkdownPreviewText)>,
+    message_doc_start: usize,
 }
 
-pub(super) fn codex_session_answer_marker_event(
-    turn_generation: u64,
-    answer: &str,
-) -> Option<TranscriptEvent> {
-    codex_session_user_marker_event(
-        CODEX_SESSION_ANSWER_METHOD,
-        CODEX_SESSION_ANSWER_NAME,
-        turn_generation,
-        answer,
-    )
-}
-
-fn codex_session_user_marker_event(
-    method: &str,
-    name: &str,
-    turn_generation: u64,
-    body: &str,
-) -> Option<TranscriptEvent> {
-    if body.trim().is_empty() {
-        return None;
+impl RatatuiTranscriptBackend {
+    fn new(palette: ThemePalette, agent_markdown: Option<MarkdownPreviewOptions>) -> Self {
+        Self {
+            palette,
+            agent_markdown,
+            lines: Vec::new(),
+            documents: Vec::new(),
+            message_doc_start: 0,
+        }
     }
-    Some(
-        TranscriptEvent::tool_output(
-            Some(method.to_owned()),
-            Some(name.to_owned()),
-            body.to_owned(),
-        )
-        .with_item_id(Some(format!("codex-turn:{turn_generation}"))),
-    )
+}
+
+impl TranscriptRenderBackend for RatatuiTranscriptBackend {
+    fn push_line(&mut self, line: SemanticLine) {
+        self.lines
+            .push(semantic_line_to_ratatui(line, self.palette));
+    }
+
+    fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn line_is_empty(&self, index: usize) -> bool {
+        ratatui_line_is_empty(&self.lines[index])
+    }
+
+    fn begin_agent_message(&mut self) {
+        self.message_doc_start = self.documents.len();
+    }
+
+    fn push_agent_markdown(&mut self, body: &str) -> bool {
+        let Some(markdown_options) = self.agent_markdown else {
+            return false;
+        };
+        let mut preview = assistant_preview(body, self.palette, markdown_options);
+        let start = preview
+            .text
+            .lines
+            .iter()
+            .take_while(|line| ratatui_line_is_empty(line))
+            .count();
+        let Some(last) = preview
+            .text
+            .lines
+            .iter()
+            .rposition(|line| !ratatui_line_is_empty(line))
+        else {
+            return true;
+        };
+        preview.layout = preview.layout.drain(start..=last).collect();
+        preview.line_source_spans = preview.line_source_spans.drain(start..=last).collect();
+        let base = self.lines.len();
+        self.lines.extend(preview.text.lines.drain(start..=last));
+        preview.text = Text::default();
+        self.documents.push((base, preview));
+        true
+    }
+
+    fn finish_agent_message(
+        &mut self,
+        images: &mut Slots,
+        image_message: Option<&str>,
+        generation: Option<u64>,
+        end_line: usize,
+    ) {
+        images.collect_message(
+            &self.documents[self.message_doc_start..],
+            image_message,
+            generation,
+            end_line,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -874,34 +440,11 @@ pub(super) fn render_semantic_transcript(
     )
 }
 
-pub(super) fn fully_expanded_semantic_transcript_text(events: &[TranscriptEvent]) -> String {
-    let mut rendered = render_blocks(
-        events,
-        &TranscriptFoldState::default(),
-        ThemePalette::default(),
-        SemanticTranscriptRenderOptions::default(),
-        None,
-    );
-    rendered.omit_waiting_cues();
-    rendered
-        .text
-        .lines
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 pub(super) fn render_semantic_transcript_with_options(
     events: &[TranscriptEvent],
     fold_state: &TranscriptFoldState,
     palette: ThemePalette,
-    options: SemanticTranscriptRenderOptions,
+    options: SemanticTranscriptRenderOptions<'_>,
 ) -> SemanticTranscriptRender {
     render_semantic_at(events, fold_state, palette, options, |i| i)
 }
@@ -910,1502 +453,89 @@ pub(super) fn render_semantic_at(
     events: &[TranscriptEvent],
     fold_state: &TranscriptFoldState,
     palette: ThemePalette,
-    options: SemanticTranscriptRenderOptions,
+    options: SemanticTranscriptRenderOptions<'_>,
     offset: impl Fn(usize) -> usize,
 ) -> SemanticTranscriptRender {
     render_blocks(events, fold_state, palette, options, Some(&offset))
-}
-
-pub(in crate::tui) fn resolved_questions(
-    events: &[TranscriptEvent],
-) -> std::collections::HashSet<&String> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            TranscriptEvent::ToolCall {
-                method,
-                item_id: Some(id),
-                status: Some(state),
-                ..
-            } if method == crate::user_questions::EXCHANGE
-                && matches!(state.as_str(), "answered" | "unanswered" | "resolved") =>
-            {
-                Some(id)
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-// Resolve the latest status at the initial offset, before pagination or export.
-// An absent entry uses the original event. None hides a later receipt.
-pub(in crate::tui) fn steering_revisions(
-    events: &[TranscriptEvent],
-) -> BTreeMap<usize, Option<usize>> {
-    let mut first = BTreeMap::new();
-    let mut revisions = BTreeMap::new();
-    for (i, event) in events.iter().enumerate() {
-        if is_steering_event(event)
-            && let Some(id) = event.item_id()
-        {
-            let start = *first.entry(id).or_insert(i);
-            if start != i {
-                revisions.insert(start, Some(i));
-                revisions.insert(i, None);
-            }
-        }
-    }
-    revisions
 }
 
 fn render_blocks(
     events: &[TranscriptEvent],
     fold_state: &TranscriptFoldState,
     palette: ThemePalette,
-    options: SemanticTranscriptRenderOptions,
+    options: SemanticTranscriptRenderOptions<'_>,
     offset: Option<&dyn Fn(usize) -> usize>,
 ) -> SemanticTranscriptRender {
-    // Raw replay and export can bypass interactive history projection.
-    let legacy;
-    let raw = events;
-    let events = if options.harness.is_some()
-        || events.iter().any(|event| match event {
-            TranscriptEvent::ToolCall { method, params, .. }
-                if codex_session::is_codex_question(method) =>
-            {
-                params["questions"]
-                    .as_array()
-                    .is_some_and(|qs| qs.iter().any(codex_session::secret_question))
-            }
-            TranscriptEvent::ToolOutput {
-                method: Some(method),
-                ..
-            } => {
-                method == codex_session::ACP_PLAN_QUESTION
-                    || method == codex_session::PLAN_STREAM
-                    || crate::codex_semantic::assistant_marker(event)
-            }
-            _ => false,
-        }) {
-        legacy = codex_session::conversation_events(
-            events,
-            options.harness.unwrap_or(InteractiveHarness::Codex),
-        );
-        legacy.as_ref()
-    } else {
-        events
-    };
-    let mut lines = Vec::new();
-    let mut header_lines = Vec::new();
-    let mut call_lines = Vec::new();
-    let mut fold_lines = Vec::new();
-    let mut messages = Vec::new();
-    let mut documents = Vec::new();
-    let mut has_running_commands = false;
-    // Export retains raw tool lifecycle events. Steering receipts, however,
-    // update a single message in both export and interactive replay.
-    let blocks = match offset {
-        Some(offset) => conversation_blocks(events, offset),
-        None => (0..events.len()).map(ConversationBlock::Message).collect(),
-    };
-    let mut positions = WorkflowRows::default();
-    let mut follows_comment = false;
-    let resolved = resolved_questions(events);
-    let last_prompt = events.iter().rposition(|e| native_prompt_text(e).is_some());
-    let corrections = steering_revisions(events);
-    let mut blocks = blocks.into_iter();
-    let mut agent_bytes = 0;
-    let mut pending_images = Vec::new();
-    let mut prompt = options.preceding_prompt;
-    let mut structured = BTreeMap::new();
-    let replaced = replaced_summaries(raw, events, &mut structured);
-    while let Some(block) = blocks.next() {
-        if matches!(&block, ConversationBlock::Message(i) if replaced.contains(i) || corrections.get(i) == Some(&None))
-        {
-            continue;
-        }
-        let connected = std::mem::take(&mut follows_comment);
-        let joined;
-        let message_offset;
-        let mut image_message = None;
-        let mut captured_fields = None;
-        if !matches!(block, ConversationBlock::JoinedAgent(..))
-            && !matches!(&block, ConversationBlock::Message(i)
-            if matches!(events[*i], TranscriptEvent::Agent { .. })
-                || image_history::reference(&events[*i]).is_some())
-        {
-            agent_bytes = 0;
-            pending_images.clear();
-        }
-        let event = match block {
-            ConversationBlock::Activity(mut calls) => {
-                if fold_state.turn_ended {
-                    interrupt_unfinished(&mut calls);
-                }
-                let first = header_lines.len();
-                has_running_commands |= render_activity(
-                    &mut lines,
-                    &mut header_lines,
-                    &mut fold_lines,
-                    &mut calls,
-                    connected,
-                    fold_state,
-                    palette,
-                    options,
-                );
-                for i in first..header_lines.len() {
-                    let (start, id) = header_lines[i];
-                    if matches!(id, FoldId::Call(_)) && fold_state.is_expanded(id) {
-                        let end = header_lines.get(i + 1).map_or(lines.len(), |h| h.0);
-                        call_lines.push(start..end);
-                    }
-                }
-                continue;
-            }
-            ConversationBlock::Review { offset, event, .. } => {
-                let id = FoldId::Call(offset);
-                let mut body = events[event].body().lines();
-                header_lines.push((lines.len(), id));
-                lines.push(Line::styled(
-                    body.next().unwrap_or_default().to_owned(),
-                    Style::default().fg(palette.text),
-                ));
-                if fold_state.is_expanded(id) {
-                    for detail in body {
-                        lines.push(Line::styled(
-                            format!("  {detail}"),
-                            Style::default().fg(palette.muted),
-                        ));
-                    }
-                }
-                continue;
-            }
-            ConversationBlock::Message(i) => {
-                if let Some(id) = crate::tui::image_history::reference(&events[i]) {
-                    if let Some(&offset) = options.direct_offsets.and_then(|map| map.get(&id))
-                        && offset > agent_bytes
-                    {
-                        pending_images
-                            .push((offset - agent_bytes, positions.images.receipts.len()));
-                    }
-                    positions.images.receipts.push((lines.len(), id));
-                    follows_comment = connected;
-                    continue;
-                }
-                if last_prompt == Some(i) {
-                    positions.images.live_start = lines.len();
-                }
-                if native_prompt_text(&events[i]).is_some() {
-                    prompt = events[i].item_id();
-                }
-                captured_fields = structured.get(&i);
-                if crate::codex_semantic::assistant_marker(&raw[i]) {
-                    image_message = raw[i].item_id().map(str::to_owned);
-                } else if matches!(&raw[i], TranscriptEvent::ToolOutput { method: Some(method), .. } if method == codex_session::PLAN_STREAM)
-                {
-                    image_message = raw[i].item_id().map(|turn| format!("plan-{turn}"));
-                }
-                message_offset = offset.filter(|_| fold_state.workflow).map(|f| f(i));
-                if matches!(&events[i], TranscriptEvent::ToolCall { method, status: Some(status), .. } if method == crate::user_questions::EXCHANGE && status == "resolved")
-                {
-                    if !events[i].body().is_empty() {
-                        if let Some(id) = message_offset {
-                            positions.blocks.push((lines.len(), FoldId::Call(id)));
-                        }
-                        lines.push(Line::styled(
-                            "Validation failed",
-                            Style::default().fg(palette.error),
-                        ));
-                    }
-                    continue;
-                }
-                if let TranscriptEvent::ToolCall {
-                    method,
-                    params,
-                    item_id,
-                    status,
-                    ..
-                } = &events[i]
-                    && method == crate::user_questions::EXCHANGE
-                    && let Some(question) = params["question"].as_str()
-                {
-                    if matches!(status.as_deref(), Some("pending" | "interrupted"))
-                        && params["retry"] == true
-                    {
-                        lines.push(Line::styled(
-                            "Validation failed",
-                            Style::default().fg(palette.error),
-                        ));
-                    }
-                    if status.as_deref() == Some("pending")
-                        && item_id.as_ref().is_some_and(|id| resolved.contains(id))
-                    {
-                        continue;
-                    }
-                    if !lines.is_empty() {
-                        lines.push(Line::raw(""));
-                    }
-                    if let Some(id) = message_offset {
-                        positions.blocks.push((lines.len(), FoldId::Call(id)));
-                    }
-                    let edge = Span::styled(
-                        if options.icon_mode == IconMode::Ascii {
-                            "| "
-                        } else {
-                            "│ "
-                        },
-                        Style::default().fg(palette.accent),
-                    );
-                    let mut push = |label: &'static str, text: &str, style: Style| {
-                        let start = lines.len();
-                        for (n, line) in text.split('\n').enumerate() {
-                            let mut spans = Vec::new();
-                            if n == 0 && !label.is_empty() {
-                                spans.push(Span::styled(
-                                    label,
-                                    Style::default()
-                                        .fg(palette.accent)
-                                        .add_modifier(Modifier::BOLD),
-                                ));
-                            }
-                            spans.push(Span::styled(
-                                line.strip_suffix('\r').unwrap_or(line).to_owned(),
-                                style,
-                            ));
-                            lines.push(Line::from(spans).style(style));
-                        }
-                        messages.push(UserMessage {
-                            lines: start..lines.len(),
-                            indent: 0,
-                            edge: Some(edge.clone()),
-                        });
-                    };
-                    let style = Style::default().fg(palette.text);
-                    push("Model ", question, style);
-                    if let Some(answer) = params["answer"].as_str() {
-                        push(
-                            "You ",
-                            answer,
-                            style.bg(user_message_background(palette.composer_bg)),
-                        );
-                    } else {
-                        let cue = if fold_state.turn_ended
-                            || last_prompt.is_some_and(|prompt| i < prompt)
-                            || matches!(status.as_deref(), Some("unanswered" | "interrupted"))
-                        {
-                            "No answer recorded"
-                        } else {
-                            "Waiting for your answer"
-                        };
-                        push(
-                            "",
-                            cue,
-                            Style::default()
-                                .fg(palette.muted)
-                                .add_modifier(Modifier::DIM),
-                        );
-                    }
-                    continue;
-                }
-                if let TranscriptEvent::ToolOutput {
-                    method: Some(method),
-                    name: Some(title),
-                    ..
-                } = &events[i]
-                    && method == "forgra/fork"
-                {
-                    let id = FoldId::Call(offset.map_or(i, |f| f(i)));
-                    let expanded = offset.is_none() || fold_state.is_expanded(id);
-                    header_lines.push((lines.len(), id));
-                    lines.push(Line::styled(
-                        format!("{} {title}", if expanded { "−" } else { "+" }),
-                        Style::default().fg(palette.accent),
-                    ));
-                    if !expanded
-                        && let Some(end) = events
-                            .iter()
-                            .position(|event| is_fork_boundary(event, "forgra/fork-end"))
-                    {
-                        for block in blocks.by_ref() {
-                            if matches!(block, ConversationBlock::Message(i) if i==end) {
-                                break;
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if is_fork_boundary(&events[i], "forgra/fork-end") {
-                    continue;
-                }
-                if let TranscriptEvent::ToolCall { method, params, .. } = &events[i]
-                    && codex_session::is_codex_question(method)
-                {
-                    joined = TranscriptEvent::agent(codex_session::question_text(method, params));
-                    &joined
-                } else {
-                    &events[corrections.get(&i).copied().flatten().unwrap_or(i)]
-                }
-            }
-            ConversationBlock::JoinedAgent(first, body) => {
-                message_offset = fold_state.workflow.then_some(first);
-                joined = TranscriptEvent::agent(body);
-                &joined
-            }
-        };
-        if !lines.is_empty() {
-            lines.push(Line::raw(""));
-        }
-        if let Some(id) = message_offset {
-            positions.blocks.push((lines.len(), FoldId::Call(id)));
-        }
-        if let Some(marker) = codex_session_user_marker(event, options.icon_mode) {
-            if !messages.is_empty() && positions.images.answer_end.is_none() {
-                positions.images.answer_end = Some(lines.len().saturating_sub(1));
-            }
-            messages.push(push_user_message(
-                &mut lines,
-                marker.marker,
-                Style::default().fg(marker.tone.foreground(palette)),
-                marker.status_prefix,
-                marker.body,
-                palette,
-                false,
-            ));
-            continue;
-        }
-        if let Some(body) = harness_answer_quote_body(event) {
-            messages.push(push_user_message(
-                &mut lines,
-                "> ",
-                Style::default().fg(palette.text),
-                None,
-                body.strip_suffix('\n').unwrap_or(body),
-                palette,
-                true,
-            ));
-            continue;
-        }
-        if let Some(body) = semantic_overflow_marker_body(event) {
-            push_semantic_overflow_marker_lines(&mut lines, body, palette);
-            continue;
-        }
-        if let Some(body) = context_compaction_notice_body(event) {
-            push_context_compaction_notice_lines(&mut lines, body, palette, options);
-            continue;
-        }
-        if let Some(body) = structured_stdout_body(event) {
-            let start = lines.len();
-            // A log can resemble a structured answer. Keep the human-readable
-            // summary, but only assistant messages may initiate image reads.
-            push_agent_body_lines_with_options(
-                &mut documents,
-                &mut lines,
-                &body,
-                Style::default().fg(palette.text),
-                palette,
-                options,
-            );
-            follows_comment = lines[start..].iter().any(|line| !line_is_empty(line));
-            continue;
-        }
-        if offset.is_some() && !matches!(event, TranscriptEvent::Agent { .. }) {
-            let (method, name) = labels(event);
-            let label = if name.is_empty() { method } else { name };
-            let style = Style::default().fg(if name == "error" {
-                palette.error
-            } else {
-                palette.warning
-            });
-            if let TranscriptEvent::ToolCall { params, .. } = event {
-                lines.push(Line::styled(format!("{label} {params}"), style));
-            }
-            if event.body().is_empty() && matches!(event, TranscriptEvent::ToolOutput { .. }) {
-                lines.push(Line::styled(label.to_owned(), style));
-            }
-            if !event.body().is_empty() {
-                if method == "error" && event.body().contains("willRetry") {
-                    let records = serde_json::Deserializer::from_str(event.body())
-                        .into_iter::<serde_json::Value>()
-                        .collect::<Result<Vec<_>, _>>();
-                    if let Ok(records) = records {
-                        for record in records {
-                            let params = record.get("params").unwrap_or(&record);
-                            if params["willRetry"] == true {
-                                let message = params["error"]["message"]
-                                    .as_str()
-                                    .or_else(|| params["message"].as_str())
-                                    .and_then(|s| s.lines().next())
-                                    .unwrap_or("temporary provider error");
-                                lines.push(Line::styled(
-                                    format!("Retrying: {message}"),
-                                    Style::default().fg(palette.warning),
-                                ));
-                            } else {
-                                push_body_lines(&mut lines, &record.to_string(), style);
-                            }
-                        }
-                        continue;
-                    }
-                }
-                push_body_lines(&mut lines, event.body(), style);
-            }
-            continue;
-        }
-        match event {
-            TranscriptEvent::Agent { body } => {
-                let start = lines.len();
-                let first = documents.len();
-                if options.copy_markdown {
-                    positions.images.copy_embeds(body);
-                }
-                // ACP may retain a sensitive or unfinished line across a direct
-                // image. Its saved offset counts redacted UTF-8 bytes, including
-                // chunks that were already emitted before the receipt.
-                let mut cursor = 0;
-                let mut push = |text: &str| {
-                    push_human_body_lines_with_options(
-                        &mut documents,
-                        &mut lines,
-                        text,
-                        Style::default().fg(palette.text),
-                        palette,
-                        options,
-                        captured_fields,
-                    );
-                    lines.len()
-                };
-                let mut row = start;
-                for (at, receipt) in pending_images.drain(..) {
-                    if let Some(prefix) = body.get(cursor..at) {
-                        if !prefix.is_empty() {
-                            row = push(prefix);
-                        }
-                        positions.images.receipts[receipt].0 = row;
-                        cursor = at;
-                    }
-                }
-                if cursor < body.len() || cursor == 0 {
-                    push(&body[cursor..]);
-                }
-                agent_bytes += body.len();
-                let generation = prompt.and_then(|id| id.strip_prefix("codex-turn:")?.parse().ok());
-                positions.images.collect_message(
-                    &documents[first..],
-                    image_message.as_deref(),
-                    generation,
-                    lines.len(),
-                );
-                follows_comment = lines[start..].iter().any(|line| !line_is_empty(line));
-            }
-            TranscriptEvent::ToolCall { params, body, .. } => {
-                push_tool_header(&mut lines, event, palette);
-                push_json_params(&mut lines, params, palette);
-                push_body_lines(&mut lines, body, Style::default().fg(palette.text));
-            }
-            TranscriptEvent::ToolOutput { body, .. } => {
-                push_tool_header(&mut lines, event, palette);
-                push_body_lines(&mut lines, body, Style::default().fg(palette.text));
-            }
-        }
-    }
-    if lines.is_empty() {
-        lines.push(Line::raw(""));
-    }
-    if fold_state.workflow {
-        positions.blocks.extend(header_lines.iter().copied());
-    }
-    positions.images.answer_end.get_or_insert(lines.len());
-    SemanticTranscriptRender {
-        positions,
-        documents,
-        call_lines,
-        fold_lines,
-        text: Text::from(lines),
-        messages,
-        header_lines,
-        has_running_commands,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UserMarkerTone {
-    Prompt,
-    SteerAccepted,
-    SteerMuted,
-    SteerWarning,
-    SteerError,
-}
-
-impl UserMarkerTone {
-    fn foreground(self, palette: ThemePalette) -> Color {
-        match self {
-            Self::Prompt | Self::SteerAccepted => palette.accent,
-            Self::SteerMuted => palette.muted,
-            Self::SteerWarning => palette.warning,
-            Self::SteerError => palette.error,
-        }
-    }
-}
-
-struct UserMarker<'a> {
-    marker: &'static str,
-    status_prefix: Option<&'a str>,
-    body: &'a str,
-    tone: UserMarkerTone,
-}
-
-const STEER_STATUSES: [(&str, UserMarkerTone); 4] = [
-    ("Steering", UserMarkerTone::SteerMuted),
-    ("Queued", UserMarkerTone::SteerMuted),
-    ("Unconfirmed", UserMarkerTone::SteerWarning),
-    ("Not sent", UserMarkerTone::SteerError),
-];
-
-fn steer_status_prefix(body: &str) -> Option<(&str, &str, UserMarkerTone)> {
-    let first_line = body.split('\n').next().unwrap_or(body);
-    for (status, tone) in STEER_STATUSES {
-        let Some(rest) = first_line.strip_prefix(status) else {
-            continue;
-        };
-        if rest.starts_with(" - ") {
-            let end = status.len() + " - ".len();
-            return Some((&body[..end], &body[end..], tone));
-        }
-        if let Some(rest) = rest.strip_prefix(" [")
-            && let Some((count, _)) = rest.split_once(" image(s)] - ")
-            && !count.is_empty()
-            && count.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            let end = status.len() + " [".len() + count.len() + " image(s)] - ".len();
-            return Some((&body[..end], &body[end..], tone));
-        }
-    }
-    None
-}
-
-fn opencode_injected_background_body(event: &TranscriptEvent) -> Option<&str> {
-    let TranscriptEvent::ToolOutput {
-        method: Some(method),
-        name,
-        body,
-        item_id,
-        ..
-    } = event
-    else {
-        return None;
-    };
-    if method != "opencode/background" {
-        return None;
-    }
-    match name.as_deref() {
-        Some(crate::acp::chat_host::OPENCODE_BACKGROUND_INJECTED_NAME) => Some(body),
-        Some("Background") => {
-            if let Some(rest) = body.strip_prefix("You (injected): ") {
-                Some(crate::acp::chat_host::injected_background_body(rest))
-            } else if body.is_empty()
-                && item_id
-                    .as_deref()
-                    .is_some_and(|id| id.contains(":injected:"))
-            {
-                // TranscriptIndex classifies saved records from metadata before loading bodies.
-                Some(body)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn is_opencode_injected_background_event(event: &TranscriptEvent) -> bool {
-    opencode_injected_background_body(event).is_some()
-}
-
-fn muse_steered_prompt_body(event: &TranscriptEvent) -> Option<&str> {
-    let TranscriptEvent::ToolOutput {
-        method: Some(method),
-        body,
-        ..
-    } = event
-    else {
-        return None;
-    };
-    (method == super::codex_session::MUSE_STEERED_PROMPT_METHOD).then(|| {
-        body.strip_prefix("**Steered into a Muse background turn**\n\n")
-            .unwrap_or(body)
-    })
-}
-
-pub(super) fn is_muse_steered_prompt_event(event: &TranscriptEvent) -> bool {
-    muse_steered_prompt_body(event).is_some()
-}
-
-fn codex_session_user_marker(event: &TranscriptEvent, mode: IconMode) -> Option<UserMarker<'_>> {
-    let TranscriptEvent::ToolOutput {
-        method, name, body, ..
-    } = event
-    else {
-        return None;
-    };
-    let method = method.as_deref()?;
-    let name = name.as_deref();
-    let steer_marker = match mode {
-        IconMode::Ascii => "-> ",
-        IconMode::Unicode | IconMode::Nerd => "↪ ",
-    };
-    if method == "forgra/steer" {
-        if name == Some(super::codex_session::steering::ACCEPTED_CORRECTION) {
-            return Some(UserMarker {
-                marker: steer_marker,
-                status_prefix: None,
-                body,
-                tone: UserMarkerTone::SteerAccepted,
-            });
-        }
-        if let Some((status_prefix, rest, tone)) = steer_status_prefix(body) {
-            return Some(UserMarker {
-                marker: steer_marker,
-                status_prefix: Some(status_prefix),
-                body: rest,
-                tone,
-            });
-        }
-        let tone = name
-            .and_then(|name| {
-                STEER_STATUSES
-                    .iter()
-                    .find_map(|&(status, tone)| (status == name).then_some(tone))
-            })
-            .unwrap_or(UserMarkerTone::SteerAccepted);
-        return Some(UserMarker {
-            marker: steer_marker,
-            status_prefix: None,
-            body,
-            tone,
-        });
-    }
-    if let Some(body) = opencode_injected_background_body(event) {
-        return Some(UserMarker {
-            marker: steer_marker,
-            status_prefix: None,
-            body,
-            tone: UserMarkerTone::SteerAccepted,
-        });
-    }
-    if let Some(body) = muse_steered_prompt_body(event) {
-        return Some(UserMarker {
-            marker: steer_marker,
-            status_prefix: None,
-            body,
-            tone: UserMarkerTone::SteerAccepted,
-        });
-    }
-    if (method == CODEX_SESSION_PROMPT_METHOD && name == Some(CODEX_SESSION_PROMPT_NAME))
-        || (method == CODEX_SESSION_ANSWER_METHOD && name == Some(CODEX_SESSION_ANSWER_NAME))
-    {
-        return Some(UserMarker {
-            marker: "> ",
-            status_prefix: None,
-            body,
-            tone: UserMarkerTone::Prompt,
-        });
-    }
-    None
-}
-
-fn push_user_message(
-    lines: &mut Vec<Line<'static>>,
-    marker: &'static str,
-    marker_style: Style,
-    status_prefix: Option<&str>,
-    body: &str,
-    palette: ThemePalette,
-    quoted: bool,
-) -> UserMessage {
-    let start = lines.len();
-    let text = Style::default().fg(palette.text);
-    let bg = user_message_background(palette.composer_bg);
-    for line in body.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let line = if quoted {
-            match line {
-                ">" => "",
-                _ => line.strip_prefix("> ").unwrap_or(line),
-            }
-        } else {
-            line
-        };
-        let mut spans = Vec::new();
-        if lines.len() == start {
-            spans.push(Span::styled(marker, marker_style));
-            if let Some(prefix) = status_prefix {
-                spans.push(Span::styled(prefix.to_owned(), marker_style));
-            }
-        }
-        spans.push(Span::styled(line.to_owned(), text));
-        lines.push(Line::from(spans).style(Style::default().bg(bg)));
-    }
-    UserMessage {
-        lines: start..lines.len(),
-        indent: display_width(marker),
-        edge: None,
-    }
-}
-
-pub(super) fn user_message_background(base: Color) -> Color {
-    let lift = |channel: u8| channel.saturating_add(((255 - channel) / 20).max(1));
-    match super::diff_view::color_rgb(base) {
-        Some((r, g, b)) => Color::Rgb(lift(r), lift(g), lift(b)),
-        None => base,
-    }
-}
-
-fn push_semantic_overflow_marker_lines(
-    lines: &mut Vec<Line<'static>>,
-    body: &str,
-    palette: ThemePalette,
-) {
-    push_body_lines(lines, body, Style::default().fg(palette.muted));
-}
-
-fn harness_answer_quote_body(event: &TranscriptEvent) -> Option<&str> {
-    match event {
-        TranscriptEvent::ToolOutput {
-            method, name, body, ..
-        } if method.as_deref() == Some(TRANSCRIPT_HARNESS_ANSWER_METHOD)
-            || name.as_deref() == Some(TRANSCRIPT_HARNESS_ANSWER_NAME) =>
-        {
-            Some(body)
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn context_compaction_notice_body(event: &TranscriptEvent) -> Option<&str> {
-    match event {
-        TranscriptEvent::ToolOutput {
-            method, name, body, ..
-        } if method.as_deref() == Some(TRANSCRIPT_CONTEXT_COMPACTION_METHOD)
-            && name.as_deref() == Some(TRANSCRIPT_CONTEXT_COMPACTION_NAME) =>
-        {
-            Some(body)
-        }
-        _ => None,
-    }
-}
-
-fn push_context_compaction_notice_lines(
-    lines: &mut Vec<Line<'static>>,
-    body: &str,
-    palette: ThemePalette,
-    options: SemanticTranscriptRenderOptions,
-) {
-    let Some(width) = options.viewport_width else {
-        push_body_lines(
-            lines,
-            body.strip_suffix('\n').unwrap_or(body),
-            Style::default().fg(palette.muted),
-        );
-        return;
-    };
-    let label = "Context compacted";
-    let accent = Style::default().fg(palette.accent);
-    let bold = accent.add_modifier(Modifier::BOLD);
-    if width < display_width(label) {
-        for word in label.split_ascii_whitespace() {
-            for mut row in soft_wrap_line(&Line::styled(word, bold), width.max(1) as u16) {
-                let padding = width.saturating_sub(row.width()) / 2;
-                row.spans
-                    .insert(0, Span::styled(" ".repeat(padding), accent));
-                lines.push(row);
-            }
-        }
-        return;
-    }
-    let spare = width - display_width(label);
-    let left = spare / 2;
-    if spare < 4 {
-        lines.push(Line::from(vec![
-            Span::styled(" ".repeat(left), accent),
-            Span::styled(label, bold),
-        ]));
-        return;
-    }
-    let rule = if options.icon_mode == IconMode::Ascii {
-        "-"
-    } else {
-        "─"
-    };
-    lines.push(Line::from(vec![
-        Span::styled(format!("{} ", rule.repeat(left - 1)), accent),
-        Span::styled(label, bold),
-        Span::styled(format!(" {}", rule.repeat(spare - left - 1)), accent),
-    ]));
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommandLifecycle {
-    Unknown,
-    Running,
-    Successful,
-    Failed,
-}
-
-fn command_lifecycle(status: Option<&str>) -> CommandLifecycle {
-    let status = status.map(str::trim).filter(|status| !status.is_empty());
-    let Some(status) = status else {
-        return CommandLifecycle::Running;
-    };
-    let normalized = status.to_ascii_lowercase();
-    if matches!(
-        normalized.as_str(),
-        "started" | "running" | "pending" | "in_progress" | "inprogress"
-    ) {
-        return CommandLifecycle::Running;
-    }
-    if matches!(normalized.as_str(), "completed" | "success" | "succeeded")
-        || parse_command_exit_code(&normalized) == Some(0)
-    {
-        return CommandLifecycle::Successful;
-    }
-    if parse_command_exit_code(&normalized).is_some()
-        || matches!(
-            normalized.as_str(),
-            "failure"
-                | "failed"
-                | "error"
-                | "cancelled"
-                | "canceled"
-                | "interrupted"
-                | "rejected"
-                | "denied"
-                | "timed_out"
-                | "timeout"
-                | "declined"
-        )
-    {
-        CommandLifecycle::Failed
-    } else {
-        CommandLifecycle::Unknown
-    }
-}
-
-fn parse_command_exit_code(status: &str) -> Option<i64> {
-    status
-        .strip_prefix("exit ")
-        .and_then(|code| code.trim().parse().ok())
-}
-
-mod activity;
-use activity::*;
-pub(super) use activity::{
-    ActivityIndex, GroupSummary, expanded_records, folded_tool_updates, hidden_initialization,
-    is_message as transcript_message, record_owners, workflow_groups,
-};
-
-fn command_failure_icon(mode: IconMode) -> &'static str {
-    tui_command_failure_icon(mode)
-}
-
-fn push_indented_body_lines(lines: &mut Vec<Line<'static>>, body: &str, style: Style) {
-    let body = normalize_codex_shell_wrapper_lines(body);
-    for line in body.lines() {
-        lines.push(Line::from(vec![
-            Span::styled("   ", style),
-            Span::styled(line.to_owned(), style),
-        ]));
-    }
-    if body.ends_with('\n') {
-        lines.push(Line::from(Span::styled("   ", style)));
-    }
-}
-
-fn command_text(event: &TranscriptEvent) -> Option<String> {
-    event
-        .command()
-        .map(normalize_shell_command_display)
-        .or_else(|| match event {
-            TranscriptEvent::ToolOutput {
-                name: Some(name), ..
-            }
-            | TranscriptEvent::ToolCall {
-                name: Some(name), ..
-            } if name != "command" && name != "command_approval" => {
-                Some(normalize_shell_command_display(name))
-            }
-            _ => None,
+    let mut backend = RatatuiTranscriptBackend::new(palette, options.agent_markdown);
+    let meta = render_blocks_with_backend(
+        &mut backend,
+        events,
+        fold_state,
+        options.to_semantic(),
+        offset,
+    );
+    let messages = meta
+        .messages
+        .into_iter()
+        .map(|message| UserMessage {
+            lines: message.lines,
+            indent: message.indent,
+            edge: message
+                .edge
+                .map(|edge| semantic_span_to_ratatui(edge, palette)),
         })
-}
-
-fn is_command_transcript_event(event: &TranscriptEvent) -> bool {
-    event.command().is_some() || is_command_method_or_name(event)
-}
-
-fn is_command_method_or_name(event: &TranscriptEvent) -> bool {
-    match event {
-        TranscriptEvent::ToolCall { method, name, .. } => {
-            method.contains("commandExecution")
-                || method.contains("execCommand")
-                || matches!(name.as_deref(), Some("command" | "command_approval"))
-        }
-        TranscriptEvent::ToolOutput { method, name, .. } => {
-            method.as_deref().is_some_and(|method| {
-                method.contains("commandExecution") || method.contains("command/exec")
-            }) || matches!(name.as_deref(), Some("command" | "command_approval"))
-        }
-        TranscriptEvent::Agent { .. } => false,
+        .collect();
+    SemanticTranscriptRender {
+        positions: meta.positions,
+        documents: backend.documents,
+        call_lines: meta.call_lines,
+        fold_lines: meta.fold_lines,
+        text: Text::from(backend.lines),
+        messages,
+        header_lines: meta.header_lines,
+        has_running_commands: meta.has_running_commands,
     }
 }
 
-fn push_tool_header(
-    lines: &mut Vec<Line<'static>>,
-    event: &TranscriptEvent,
-    palette: ThemePalette,
-) {
-    let marker = "- ";
-    let style = match event.kind() {
-        TranscriptEventKind::ToolCall => Style::default()
-            .fg(palette.accent)
-            .add_modifier(Modifier::BOLD),
-        TranscriptEventKind::ToolOutput => Style::default()
-            .fg(palette.warning)
-            .add_modifier(Modifier::BOLD),
-        TranscriptEventKind::Agent => Style::default().fg(palette.text),
-    };
-    let mut spans = vec![
-        Span::styled(marker, style),
-        Span::styled(tool_summary(event), style),
-    ];
-    let summary = tool_header_summary(event);
-    if !summary.is_empty() {
-        spans.push(Span::styled(
-            format!("  {}", summary.join(", ")),
-            Style::default().fg(palette.muted),
-        ));
-    }
-    lines.push(Line::from(spans));
-    if let Some(command) = event.command() {
-        push_body_lines(lines, command, Style::default().fg(palette.text));
-    }
-}
-
-fn tool_summary(event: &TranscriptEvent) -> String {
-    match event {
-        TranscriptEvent::Agent { .. } => "agent".to_owned(),
-        TranscriptEvent::ToolCall { method, name, .. } => {
-            format!("call {}", name.as_deref().unwrap_or(method))
-        }
-        TranscriptEvent::ToolOutput { method, name, .. } => {
-            let label = name.as_deref().or(method.as_deref()).unwrap_or("tool");
-            format!("{label} output")
-        }
-    }
-}
-
-fn tool_header_summary(event: &TranscriptEvent) -> Vec<String> {
-    let mut summary = Vec::new();
-    if let Some(lines) = line_count_summary(event.body().lines().count()) {
-        summary.push(lines);
-    }
-    if let Some(status) = event.status().filter(|status| !status.trim().is_empty()) {
-        summary.push(status.to_owned());
-    }
-    summary
-}
-
-fn line_count_summary(line_count: usize) -> Option<String> {
-    match line_count {
-        0 => None,
-        1 => Some("1 line".to_owned()),
-        count => Some(format!("{count} lines")),
-    }
-}
-
-fn command_header_spans(command: &str, palette: ThemePalette) -> Vec<Span<'static>> {
-    let mut spans = vec![
-        Span::styled("$", Style::default().fg(palette.muted)),
-        Span::styled(" ", Style::default().fg(palette.text)),
-    ];
-    let executable_style = Style::default()
-        .fg(palette.accent)
-        .add_modifier(Modifier::BOLD);
-    let parameter_style = Style::default().fg(palette.warning);
-    let normal_style = Style::default().fg(palette.text);
-    let mut saw_executable = false;
-    for segment in command_segments(command) {
-        if segment.chars().all(char::is_whitespace) {
-            spans.push(Span::styled(segment, normal_style));
-        } else if !saw_executable {
-            spans.push(Span::styled(segment, executable_style));
-            saw_executable = true;
-        } else if is_command_option_token(&segment) {
-            spans.push(Span::styled(segment, parameter_style));
-        } else {
-            spans.push(Span::styled(segment, normal_style));
-        }
-    }
-    spans
-}
-
-fn command_segments(command: &str) -> Vec<String> {
-    let mut segments = Vec::new();
-    let mut start = None;
-    let mut current_whitespace = false;
-    for (index, ch) in command.char_indices() {
-        let whitespace = ch.is_whitespace();
-        match start {
-            None => {
-                start = Some(index);
-                current_whitespace = whitespace;
-            }
-            Some(segment_start) if whitespace != current_whitespace => {
-                segments.push(command[segment_start..index].to_owned());
-                start = Some(index);
-                current_whitespace = whitespace;
-            }
-            Some(_) => {}
-        }
-    }
-    if let Some(segment_start) = start {
-        segments.push(command[segment_start..].to_owned());
-    }
-    segments
-}
-
-fn is_command_option_token(token: &str) -> bool {
-    let token = token.trim();
-    token.starts_with('-') && token.len() > 1 || token.starts_with("/p:")
-}
-
-fn push_json_params(
-    lines: &mut Vec<Line<'static>>,
-    params: &serde_json::Value,
-    palette: ThemePalette,
-) {
-    lines.push(Line::from(Span::styled(
-        "params:",
-        Style::default()
-            .fg(palette.muted)
-            .add_modifier(Modifier::BOLD),
-    )));
-    let pretty = serde_json::to_string_pretty(params).unwrap_or_else(|_| params.to_string());
-    for line in pretty.lines() {
-        lines.push(json_syntax_line(line, palette));
-    }
-}
-
-fn json_syntax_line(line: &str, palette: ThemePalette) -> Line<'static> {
-    let mut spans = Vec::new();
-    let mut chars = line.char_indices().peekable();
-    while let Some((start, ch)) = chars.next() {
-        if ch == '"' {
-            let mut end = start + ch.len_utf8();
-            let mut escaped = false;
-            for (index, next) in chars.by_ref() {
-                end = index + next.len_utf8();
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                if next == '\\' {
-                    escaped = true;
-                } else if next == '"' {
-                    break;
-                }
-            }
-            let token = &line[start..end];
-            let after = line[end..].trim_start();
-            let color = if after.starts_with(':') {
-                palette.accent
-            } else {
-                palette.success
-            };
-            spans.push(Span::styled(token.to_owned(), Style::default().fg(color)));
-        } else if ch.is_ascii_digit() || ch == '-' {
-            let mut end = start + ch.len_utf8();
-            while let Some((index, next)) = chars.peek().copied() {
-                if next.is_ascii_digit() || matches!(next, '.' | 'e' | 'E' | '+' | '-') {
-                    chars.next();
-                    end = index + next.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            spans.push(Span::styled(
-                line[start..end].to_owned(),
-                Style::default().fg(palette.warning),
-            ));
-        } else {
-            let mut end = start + ch.len_utf8();
-            while let Some((index, next)) = chars.peek().copied() {
-                if next == '"' || next.is_ascii_digit() || next == '-' {
-                    break;
-                }
-                chars.next();
-                end = index + next.len_utf8();
-            }
-            spans.push(Span::styled(
-                line[start..end].to_owned(),
-                Style::default().fg(palette.muted),
-            ));
-        }
-    }
-    Line::from(spans)
-}
-
-fn push_body_lines(lines: &mut Vec<Line<'static>>, body: &str, style: Style) {
-    if body.is_empty() {
-        return;
-    }
-    for line in body.lines() {
-        lines.push(Line::from(Span::styled(line.to_owned(), style)));
-    }
-    if body.ends_with('\n') {
-        lines.push(Line::raw(""));
-    }
-}
-
-fn push_agent_body_lines(lines: &mut Vec<Line<'static>>, body: &str, style: Style) {
-    for line in normalized_agent_body_lines(body) {
-        lines.push(Line::from(Span::styled(line, style)));
-    }
-}
-
-fn push_human_body_lines(lines: &mut Vec<Line<'static>>, body: &str, style: Style) {
-    match structured_transcript_body(body) {
-        Some(StructuredTranscriptBody::Known(body)) => push_agent_body_lines(lines, &body, style),
-        Some(StructuredTranscriptBody::UnknownJson) => push_body_lines(lines, body, style),
-        None => push_agent_body_lines(lines, body, style),
-    }
-}
-
-// Multiple findings can have the same key. A named capture replaces only its
-// own field, including when inline image data was replaced by a receipt.
-type CapturedFields<'a> = BTreeSet<(&'a str, &'a str)>;
-
-fn captured_field(fields: &CapturedFields<'_>, name: &str, original: &str) -> bool {
-    fields.contains(&(name, original))
-        || (original.contains("![")
-            && fields
-                .iter()
-                .any(|&(key, body)| key == name && body.contains("forgra:image/")))
-}
-
-fn replaced_summaries<'a>(
-    raw: &'a [TranscriptEvent],
-    events: &[TranscriptEvent],
-    captured: &mut BTreeMap<usize, CapturedFields<'a>>,
-) -> BTreeSet<usize> {
-    let mut replaced = BTreeSet::new();
-    let mut candidate: Option<usize> = None;
-    for (i, event) in raw.iter().enumerate() {
-        if let TranscriptEvent::ToolOutput {
-            name: Some(name), ..
-        } = event
-            && crate::codex_semantic::assistant_marker(event)
-            && name != "async"
-        {
-            if let Some(index) = candidate {
-                let fields = captured.entry(index).or_default();
-                fields.insert((name, event.body()));
-                if name == "summary"
-                    && let Ok(value) =
-                        serde_json::from_str::<serde_json::Value>(events[index].body())
-                    && let Some(original) = value["summary"].as_str()
-                    && captured_field(fields, name, original)
-                {
-                    replaced.insert(index);
-                }
-            }
-        } else if matches!(events[i], TranscriptEvent::Agent { .. })
-            || matches!(event, TranscriptEvent::ToolOutput { method: Some(m), .. }
-                if matches!(m.as_str(), "workflow/stdout" | "harness/stdout"))
-        {
-            candidate = Some(i);
-        }
-    }
-    // An uncaptured link-only field still belongs to the original JSON.
-    replaced.retain(|index| {
-        !matches!(events[*index], TranscriptEvent::Agent { .. })
-            || image_fields(events[*index].body(), captured.get(index)).is_none()
-    });
-    replaced
-}
-
-enum JsonLine {
-    Literal(String),
-    Prose(String),
-}
-
-fn image_fields(body: &str, captured: Option<&CapturedFields<'_>>) -> Option<Vec<JsonLine>> {
-    if !body.trim_start().starts_with('{') || !body.contains(['[', '/']) {
-        return None;
-    }
-    let mut value = serde_json::from_str::<serde_json::Value>(body).ok()?;
-    let mut fields = Vec::new();
-    let summary = value["summary"].is_string();
-    if summary {
-        let text = value["summary"].take();
-        let text = text.as_str()?;
-        if !captured.is_some_and(|fields| captured_field(fields, "summary", text)) {
-            fields.push(JsonLine::Prose(text.trim().to_owned()));
-        }
-    }
-    let pretty = serde_json::to_string_pretty(&value).ok()?;
-    let mut found = false;
-    for line in pretty.lines() {
-        if let Some((label, field)) = image_history::json_image_field(line) {
-            let key = label.trim().trim_matches('"');
-            if !captured.is_some_and(|fields| captured_field(fields, key, &field)) {
-                fields.push(JsonLine::Literal(format!("{label}:")));
-                fields.push(JsonLine::Prose(field));
-                found = true;
-            }
-        } else if !summary {
-            fields.push(JsonLine::Literal(line.to_owned()));
-        }
-    }
-    found.then_some(fields)
-}
-
-fn push_human_body_lines_with_options(
-    documents: &mut Vec<(usize, MarkdownPreviewText)>,
-    lines: &mut Vec<Line<'static>>,
-    body: &str,
-    style: Style,
-    palette: ThemePalette,
-    options: SemanticTranscriptRenderOptions,
-    captured: Option<&CapturedFields<'_>>,
-) {
-    if options.agent_markdown.is_none() && !options.copy_markdown {
-        push_human_body_lines(lines, body, style);
-        return;
-    }
-    if let Some(fields) = image_fields(body, captured) {
-        for line in fields {
-            match line {
-                JsonLine::Prose(field) => push_agent_body_lines_with_options(
-                    documents, lines, &field, style, palette, options,
-                ),
-                JsonLine::Literal(text) => lines.push(Line::styled(text, style)),
-            }
-        }
-        return;
-    }
-    match structured_transcript_body(body) {
-        Some(StructuredTranscriptBody::Known(body)) => {
-            push_agent_body_lines_with_options(documents, lines, &body, style, palette, options);
-        }
-        Some(StructuredTranscriptBody::UnknownJson) => push_body_lines(lines, body, style),
-        None => push_agent_body_lines_with_options(documents, lines, body, style, palette, options),
-    }
-}
-
-fn push_agent_body_lines_with_options(
-    documents: &mut Vec<(usize, MarkdownPreviewText)>,
-    lines: &mut Vec<Line<'static>>,
-    body: &str,
-    style: Style,
-    palette: ThemePalette,
-    options: SemanticTranscriptRenderOptions,
-) {
-    if options.copy_markdown {
-        // Background transcript export preserves source without rendering large documents.
-        lines.extend(body.split('\n').map(|s| Line::raw(s.to_owned())));
-        return;
-    }
-    let Some(markdown_options) = options.agent_markdown else {
-        push_agent_body_lines(lines, &normalize_codex_shell_wrapper_lines(body), style);
-        return;
-    };
-    let mut preview = assistant_preview(body, palette, markdown_options);
-    let start = preview
-        .text
-        .lines
-        .iter()
-        .take_while(|l| line_is_empty(l))
-        .count();
-    let Some(last) = preview.text.lines.iter().rposition(|l| !line_is_empty(l)) else {
-        return;
-    };
-    preview.layout = preview.layout.drain(start..=last).collect();
-    preview.line_source_spans = preview.line_source_spans.drain(start..=last).collect();
-    let base = lines.len();
-    lines.extend(preview.text.lines.drain(start..=last));
-    preview.text = Text::default();
-    documents.push((base, preview));
-}
-
-fn line_is_empty(line: &Line<'static>) -> bool {
-    line.spans
-        .iter()
-        .all(|span| span.content.as_ref().trim().is_empty())
-}
-
-fn structured_stdout_body(event: &TranscriptEvent) -> Option<String> {
-    let TranscriptEvent::ToolOutput { method, body, .. } = event else {
-        return None;
-    };
-    if is_command_transcript_event(event) {
-        return None;
-    }
-    if !matches!(
-        method.as_deref(),
-        Some("harness/stdout" | "workflow/stdout")
-    ) {
-        return None;
-    }
-    match structured_transcript_body(body) {
-        Some(StructuredTranscriptBody::Known(body)) => Some(body),
-        Some(StructuredTranscriptBody::UnknownJson) | None => None,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum StructuredTranscriptBody {
-    Known(String),
-    UnknownJson,
-}
-
-fn structured_transcript_body(body: &str) -> Option<StructuredTranscriptBody> {
-    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-    let Some(object) = value.as_object() else {
-        return Some(StructuredTranscriptBody::UnknownJson);
-    };
-    if let Some(summary) = object.get("summary").and_then(serde_json::Value::as_str) {
-        return Some(StructuredTranscriptBody::Known(summary.trim().to_owned()));
-    }
-    if let Some(subject) = object.get("subject").and_then(serde_json::Value::as_str) {
-        let mut message = subject.trim().to_owned();
-        if let Some(body) = object
-            .get("body")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|body| !body.is_empty())
-        {
-            if !message.is_empty() {
-                message.push_str("\n\n");
-            }
-            message.push_str(body);
-        }
-        return Some(StructuredTranscriptBody::Known(message));
-    }
-    Some(StructuredTranscriptBody::UnknownJson)
-}
-
-fn normalized_agent_body_lines(body: &str) -> Vec<String> {
-    let mut normalized = Vec::new();
-    let mut prose = Vec::new();
-    let mut in_fence = false;
-    for line in body.lines() {
-        let display_line = normalize_codex_shell_wrapper_lines(line);
-        if in_fence {
-            normalized.push(display_line);
-            if is_fence_line(line) {
-                in_fence = false;
-            }
-            continue;
-        }
-        if display_line != line {
-            flush_prose(&mut normalized, &mut prose);
-            normalized.push(display_line);
-            continue;
-        }
-        if line.trim().is_empty() {
-            flush_prose(&mut normalized, &mut prose);
-            normalized.push(String::new());
-            continue;
-        }
-        if is_fence_line(line) {
-            flush_prose(&mut normalized, &mut prose);
-            normalized.push(line.to_owned());
-            in_fence = true;
-            continue;
-        }
-        if is_markdown_preserved_line(line) {
-            flush_prose(&mut normalized, &mut prose);
-            normalized.push(line.to_owned());
-        } else {
-            prose.push(line.trim().to_owned());
-        }
-    }
-    flush_prose(&mut normalized, &mut prose);
-    if body.ends_with('\n') {
-        normalized.push(String::new());
-    }
-    if normalized.is_empty() && !body.is_empty() {
-        normalized.push(String::new());
-    }
-    normalized
-}
-
-fn flush_prose(lines: &mut Vec<String>, prose: &mut Vec<String>) {
-    if prose.is_empty() {
-        return;
-    }
-    lines.push(prose.join(" "));
-    prose.clear();
-}
-
-fn is_fence_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with("```") || trimmed.starts_with("~~~")
-}
-
-fn is_markdown_preserved_line(line: &str) -> bool {
-    is_indented_code_line(line)
-        || is_heading_line(line)
-        || is_list_line(line)
-        || is_blockquote_line(line)
-        || is_table_line(line)
-}
-
-fn is_indented_code_line(line: &str) -> bool {
-    line.starts_with("    ") || line.starts_with('\t')
-}
-
-fn markdown_marker_trimmed(line: &str) -> &str {
-    line.trim_start_matches(' ')
-}
-
-fn is_heading_line(line: &str) -> bool {
-    let trimmed = markdown_marker_trimmed(line);
-    let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
-    (1..=6).contains(&hashes) && trimmed.chars().nth(hashes).is_some_and(char::is_whitespace)
-}
-
-fn is_list_line(line: &str) -> bool {
-    let trimmed = markdown_marker_trimmed(line);
-    let mut chars = trimmed.chars();
-    if matches!(chars.next(), Some('-' | '*' | '+')) {
-        return chars.next().is_some_and(char::is_whitespace);
-    }
-    let digits = trimmed.chars().take_while(|ch| ch.is_ascii_digit()).count();
-    digits > 0
-        && trimmed
-            .chars()
-            .nth(digits)
-            .is_some_and(|ch| matches!(ch, '.' | ')'))
-        && trimmed
-            .chars()
-            .nth(digits + 1)
-            .is_some_and(char::is_whitespace)
-}
-
-fn is_blockquote_line(line: &str) -> bool {
-    markdown_marker_trimmed(line).starts_with('>')
-}
-
-fn is_table_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.starts_with('|') || trimmed.ends_with('|') || trimmed.contains(" | ")
+#[cfg(test)]
+#[test]
+fn large_preview_cached_new_output_tracks_only_the_paused_suffix() {
+    let original = transcript_suffix_signatures(&Text::from("first\nsecond\nlast"));
+    let changed = transcript_suffix_signatures(&Text::from("above\nsecond\nlast"));
+    let appended = transcript_suffix_signatures(&Text::from("above\nsecond\nlast\nnew"));
+    let mut state = TranscriptFoldState::default();
+    assert!(!state.cached_new_output(1, true, &original));
+    assert!(!state.cached_new_output(1, true, &original[1..]));
+    assert!(!state.cached_new_output(2, true, &changed[1..]));
+    assert!(state.cached_new_output(3, true, &appended[1..]));
+    assert!(!state.cached_new_output(3, true, &[]));
 }
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Text};
     use serde_json::json;
 
-    use super::*;
+    use crate::artifacts::{
+        TRANSCRIPT_CONTEXT_COMPACTION_METHOD, TRANSCRIPT_CONTEXT_COMPACTION_NAME,
+        TRANSCRIPT_HARNESS_ANSWER_METHOD, TRANSCRIPT_HARNESS_ANSWER_NAME, TranscriptEvent,
+    };
+    use crate::tui::config::{IconMode, ThemePalette};
+    use crate::tui::interactive::InteractiveHarness;
+    use crate::tui::markdown::MarkdownPreviewOptions;
+    use crate::tui::output_buffer::{SemanticOverflowStats, semantic_overflow_marker_event};
+    use crate::tui::selectable_text::{
+        SelectableTextBody, SelectableTextPosition, SelectableTextRange,
+    };
+    use crate::tui::shared::{display_width, tui_running_status_icon};
+
+    use super::model::{CommandLifecycle, command_lifecycle};
+    use super::{
+        FoldId, SemanticTranscriptRenderOptions, TranscriptFoldState,
+        codex_session_prompt_marker_event, fully_expanded_semantic_transcript_text,
+        render_semantic_at, render_semantic_transcript, render_semantic_transcript_with_options,
+    };
 
     fn line_strings(text: &Text<'static>) -> Vec<String> {
         text.lines
@@ -3880,8 +2010,10 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn workflow_transcript_navigation_preserves_net_distance_across_replacements() {
+    use crate::tui::tasks::{WorkflowWindow, wrap_calls};
+
     let mut folds = TranscriptFoldState::default();
-    let window = tasks::WorkflowWindow {
+    let window = WorkflowWindow {
         groups: Default::default(),
         size: 1024,
         extent: (0, 511),
@@ -3934,7 +2066,7 @@ fn workflow_transcript_navigation_preserves_net_distance_across_replacements() {
             blocks: vec![(0, FoldId::Call(42))],
             ..Default::default()
         };
-        tasks::wrap_calls(
+        wrap_calls(
             &Text::from("abcdefghijklmnopqrstuvwxyz"),
             &[],
             &[],
@@ -3949,8 +2081,8 @@ fn workflow_transcript_navigation_preserves_net_distance_across_replacements() {
     let body = (0..100).map(|i| format!("part{i:02} ")).collect::<String>();
     for event in [
         TranscriptEvent::tool_output(
-            Some(CODEX_SESSION_PROMPT_METHOD.into()),
-            Some(CODEX_SESSION_PROMPT_NAME.into()),
+            Some(model::CODEX_SESSION_PROMPT_METHOD.into()),
+            Some(model::CODEX_SESSION_PROMPT_NAME.into()),
             body.clone(),
         ),
         crate::user_questions::exchange(
@@ -3960,17 +2092,15 @@ fn workflow_transcript_navigation_preserves_net_distance_across_replacements() {
             false,
         ),
     ] {
-        let mut state = TranscriptFoldState {
-            workflow: true,
-            ..Default::default()
-        };
+        let mut state = TranscriptFoldState::default();
+        state.workflow = true;
         let layout = |width| {
             let mut render = render_semantic_transcript(
                 std::slice::from_ref(&event),
                 &state,
                 ThemePalette::default(),
             );
-            let (text, _) = tasks::wrap_calls(
+            let (text, _) = wrap_calls(
                 &render.text,
                 &[],
                 &render.messages,
@@ -4030,22 +2160,20 @@ fn workflow_transcript_navigation_preserves_net_distance_across_replacements() {
     );
     assert_eq!(folds.movement.delta, 275);
     folds.movement.shift(-1, 100);
-    let next = tasks::WorkflowWindow {
+    let next = WorkflowWindow {
         previous: Some(0),
         next: None,
         ..window.clone()
     };
     let second = positions(256);
-    let before_answer = tasks::WorkflowWindow {
+    let before_answer = WorkflowWindow {
         extent: (767, 767),
         previous: Some(1),
         after_part: true,
         ..window.clone()
     };
-    let mut backward = TranscriptFoldState {
-        page_jump: Some((usize::MAX, false)),
-        ..Default::default()
-    };
+    let mut backward = TranscriptFoldState::default();
+    backward.page_jump = Some((usize::MAX, false));
     let end = backward.page_top(&[], &[], details.height);
     let short = WorkflowRows {
         blocks: vec![(0, FoldId::Call(767))],
@@ -4060,14 +2188,14 @@ fn workflow_transcript_navigation_preserves_net_distance_across_replacements() {
     );
     let mut paused = TranscriptFoldState::default();
     paused.position_workflow(&window, &first, details, Some(490), 500, false);
-    let growth = tasks::WorkflowWindow {
+    let growth = WorkflowWindow {
         size: 2048,
         remote_change: Some(545),
         ..window.clone()
     };
     paused.position_workflow(&growth, &first, details, Some(490), 500, false);
     assert!(paused.cached_new_output(1, true, &[123]));
-    let shifted = tasks::WorkflowWindow {
+    let shifted = WorkflowWindow {
         extent: (256, 767),
         remote_change: None,
         ..growth

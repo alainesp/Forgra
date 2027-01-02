@@ -605,7 +605,7 @@ async fn onboarding_git_checks_ignore_stale_results_and_preserve_edits() {
     {
         let _guard = super::super::guarded_fs::forbid_io();
         use OnboardingStep::*;
-        for step in [Harnesses, Automation, Models, Tasks, Tests] {
+        for step in [Harnesses, Automation, Models, Tasks, GitHub, Tests] {
             app.onboarding.as_mut().unwrap().set_step(step);
             let buffer = render_to_buffer(&mut app, 80, 24);
             let hit = onboarding_body_hit(&app);
@@ -1762,6 +1762,7 @@ fn onboarding_setup_keys_focus_harnesses_disable_primary_and_advance() {
         OnboardingStep::Automation,
         OnboardingStep::Models,
         OnboardingStep::Tasks,
+        OnboardingStep::GitHub,
     ] {
         assert_eq!(app.onboarding.as_ref().unwrap().step, step);
         app.handle_onboarding_key(
@@ -2720,19 +2721,21 @@ async fn onboarding_tests_only_shows_enter_footer_and_applies() {
     )));
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.tests_only = true;
+        onboarding.project_setup_only = true;
         onboarding.step = OnboardingStep::Tests;
         onboarding.detection_started = true;
         onboarding.test_commands = vec![check.clone()];
     }
 
     let text = render_to_text(&mut app, 100, 30);
-    assert!(text.contains("Project Tests"), "{text}");
+    assert!(text.contains("1 Git & GitHub"), "{text}");
+    assert!(text.contains("2 Project Tests"), "{text}");
     assert!(!text.contains("1 Harnesses"), "{text}");
     assert!(
         !text.contains("Primary Codex") && !text.contains("17 roles"),
         "{text}"
     );
+    assert!(text.contains("[Backspace Back]"), "{text}");
     assert!(text.contains("[Enter Run tests & save]"), "{text}");
 
     let compact = render_to_text(&mut app, 40, 30);
@@ -2863,7 +2866,7 @@ fn onboarding_overflowing_tests_show_range_and_keep_chrome_visible() {
     let hit = onboarding_body_hit(&app);
 
     assert!(hit.max_scroll > 0);
-    assert!(text.contains("5 Project Tests"), "{text}");
+    assert!(text.contains("6 Project Tests"), "{text}");
     assert!(
         text.contains(&format!(
             "1-{}/{}",
@@ -2877,7 +2880,7 @@ fn onboarding_overflowing_tests_show_range_and_keep_chrome_visible() {
         Some(hit.body_area.y)
     );
     assert!(row_containing(&buffer, "[Backspace Back]").unwrap() >= hit.body_area.bottom());
-    assert!(row_containing(&buffer, "5 Project Tests").unwrap() < hit.body_area.y);
+    assert!(row_containing(&buffer, "6 Project Tests").unwrap() < hit.body_area.y);
 }
 
 #[test]
@@ -2948,7 +2951,7 @@ fn onboarding_summary_and_tab_locks_without_io() {
         app.handle_onboarding_key(KeyEvent::new(code, KeyModifiers::NONE), &tx)
             .unwrap()
     };
-    key(&mut app, KeyCode::Char('5'));
+    key(&mut app, KeyCode::Char('6'));
     let text = render_to_text(&mut app, 100, 30);
     assert!(
         text.contains("Primary Codex  |  Full Access  |  Balance"),
@@ -3783,10 +3786,10 @@ fn onboarding_running_test_phases_render_inline_stop() {
     let mut app = TuiApp::new(root).unwrap();
     app.icon_mode = IconMode::Ascii;
     let set_pending =
-        |app: &mut TuiApp, phase: Option<OnboardingTestRunPhase>, tests_only: bool| {
+        |app: &mut TuiApp, phase: Option<OnboardingTestRunPhase>, project_setup_only: bool| {
             let onboarding = app.onboarding.as_mut().unwrap();
             onboarding.step = OnboardingStep::Tests;
-            onboarding.tests_only = tests_only;
+            onboarding.project_setup_only = project_setup_only;
             onboarding.primary_harness = Some(HarnessKind::Codex);
             onboarding.detection_pending = false;
             onboarding.test_run_pending = true;
@@ -3800,7 +3803,7 @@ fn onboarding_running_test_phases_render_inline_stop() {
                 vec!["cargo".to_owned(), "test".to_owned()],
             ];
         };
-    for (phase, message, tests_only) in [
+    for (phase, message, project_setup_only) in [
         (
             None,
             "running test commands before saving onboarding...",
@@ -3827,7 +3830,7 @@ fn onboarding_running_test_phases_render_inline_stop() {
             true,
         ),
     ] {
-        set_pending(&mut app, phase, tests_only);
+        set_pending(&mut app, phase, project_setup_only);
         let buffer = render_to_buffer(&mut app, 120, 30);
         let text = buffer_to_text(&buffer);
         let body = onboarding_body_hit(&app).body_area;
@@ -3861,7 +3864,7 @@ fn onboarding_running_test_phases_render_inline_stop() {
                 .any(|(_, action)| { matches!(action, OnboardingAction::Key(KeyCode::Enter)) }),
             "save must stay unavailable while checking: {text}"
         );
-        if tests_only {
+        if project_setup_only {
             assert!(text.contains("Project Tests"), "{text}");
             assert!(
                 row_containing(&buffer, "Project Tests").unwrap() < stop_row,
@@ -4018,7 +4021,7 @@ fn onboarding_non_running_test_states_keep_separate_footer_layout() {
     let reset = |app: &mut TuiApp| {
         let onboarding = app.onboarding.as_mut().unwrap();
         onboarding.step = OnboardingStep::Tests;
-        onboarding.tests_only = false;
+        onboarding.project_setup_only = false;
         onboarding.primary_harness = Some(HarnessKind::Codex);
         onboarding.detection_pending = false;
         onboarding.detection_started = true;
@@ -4100,7 +4103,7 @@ fn onboarding_inline_stop_click_and_s_key_both_cancel() {
     let set_pending = |app: &mut TuiApp| {
         let onboarding = app.onboarding.as_mut().unwrap();
         onboarding.step = OnboardingStep::Tests;
-        onboarding.tests_only = false;
+        onboarding.project_setup_only = false;
         onboarding.primary_harness = Some(HarnessKind::Codex);
         onboarding.detection_pending = false;
         onboarding.test_run_pending = true;
@@ -4157,4 +4160,899 @@ fn onboarding_inline_stop_click_and_s_key_both_cancel() {
     let stopped_row = row_containing(&buffer, "test run stopped").expect("stopped row");
     let edit_row = row_containing(&buffer, "[E Edit]").expect("edit footer row");
     assert_ne!(stopped_row, edit_row, "{text}");
+}
+
+fn ready_github_probe_report(
+    gh_version: &str,
+    supports_pr_attach: bool,
+) -> crate::github::GitHubReadinessReport {
+    crate::github::GitHubReadinessReport {
+        status: crate::github::GitHubReadinessStatus::Ready,
+        gh_version: Some(gh_version.to_owned()),
+        supports_pr_attach: Some(supports_pr_attach),
+        authenticated_user: Some("octocat".to_owned()),
+        repo: Some(crate::github::GitHubRepo::parse("acme/forgra").unwrap()),
+        repo_source: crate::github::GitHubRepoSource::Origin,
+        default_branch: Some("main".to_owned()),
+    }
+}
+
+#[test]
+fn onboarding_git_github_renders_focuses_toggles_and_clicks_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    app.start_onboarding_github_check(&tx);
+    let request_id = app
+        .onboarding
+        .as_ref()
+        .unwrap()
+        .github_probe_request_id
+        .unwrap();
+    app.handle_tui_message(TuiMessage::Onboarding(
+        TuiOnboardingMessage::GitHubChecked {
+            request_id,
+            report: ready_github_probe_report("2.99.0", true),
+        },
+    ));
+    app.onboarding
+        .as_mut()
+        .unwrap()
+        .set_step(OnboardingStep::GitHub);
+
+    let _guard = super::super::guarded_fs::forbid_io();
+    // Cold and warm renders at 80x24, 120x40, and 40x24 in both Unicode and ASCII modes.
+    for mode in [IconMode::Unicode, IconMode::Ascii] {
+        app.icon_mode = mode;
+        for (width, height) in [(80, 24), (120, 40), (40, 24)] {
+            for _pass in 0..2 {
+                let buffer = render_to_buffer(&mut app, width, height);
+                let text = buffer_to_text(&buffer);
+                assert!(
+                    text.contains("[R Recheck]"),
+                    "{mode:?} {width}x{height}\n{text}"
+                );
+                assert!(
+                    text.contains("Delivery"),
+                    "{mode:?} {width}x{height}\n{text}"
+                );
+                assert!(text.contains("GitHub"), "{mode:?} {width}x{height}\n{text}");
+                assert!(text.contains("Ready"), "{mode:?} {width}x{height}\n{text}");
+                if width >= 80 {
+                    let hit = onboarding_body_hit(&app);
+                    assert_eq!(hit.max_scroll, 0, "{mode:?} {width}x{height}\n{text}");
+                    for label in [
+                        "Destination",
+                        "Push current branch",
+                        "PR UI preview",
+                        "GitHub integration",
+                        "Create issues for local tasks",
+                        "Claim issues on start",
+                    ] {
+                        assert!(text.contains(label), "{mode:?} {width}x{height}\n{text}");
+                    }
+                }
+                if mode == IconMode::Ascii {
+                    assert!(
+                        !text.contains('‹')
+                            && !text.contains('›')
+                            && !text.contains('·')
+                            && !text.contains('→'),
+                        "ASCII mode emitted Unicode glyphs at {width}x{height}:\n{text}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Keyboard navigation and toggling without I/O.
+    app.icon_mode = IconMode::Unicode;
+    render_to_buffer(&mut app, 80, 24);
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().setup_focus,
+        OnboardingSetupFocus::DeliveryDestination
+    );
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().pr_mode,
+        GitHubPrMode::PullRequest
+    );
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().setup_focus,
+        OnboardingSetupFocus::PushCurrentBranch
+    );
+    // Contextual help for Push current branch when Destination is Pull request.
+    let body_text = |app: &mut TuiApp| {
+        let buffer = render_to_buffer(app, 80, 24);
+        let body = buffer_area_text(&buffer, onboarding_body_hit(app).body_area);
+        body.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let push_pr_text = body_text(&mut app);
+    assert!(
+        push_pr_text.contains("Pull requests always push their own branch."),
+        "{push_pr_text}"
+    );
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert!(
+        !app.onboarding
+            .as_ref()
+            .unwrap()
+            .remote_push_after_task_delivery
+    );
+
+    // Move to PR UI preview and toggle, then check contextual help when Destination returns to Current branch.
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().setup_focus,
+        OnboardingSetupFocus::PrUiPreview
+    );
+    let preview_pr_text = body_text(&mut app);
+    assert!(
+        preview_pr_text.contains("attach them to GitHub pull requests"),
+        "{preview_pr_text}"
+    );
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert!(!app.onboarding.as_ref().unwrap().pr_ui_preview);
+    app.onboarding.as_mut().unwrap().pr_mode = GitHubPrMode::DirectApply;
+    let preview_direct_text = body_text(&mut app);
+    assert!(
+        preview_direct_text.contains("whenever a task delivers via pull request"),
+        "{preview_direct_text}"
+    );
+
+    // Label click focuses without toggling; value click focuses and toggles.
+    render_to_buffer(&mut app, 80, 24);
+    let claim_before = app.onboarding.as_ref().unwrap().github_claim_on_start;
+    onboarding_click(
+        &mut app,
+        OnboardingAction::FocusSetting(OnboardingSetupFocus::GitHubClaimOnStart),
+    );
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().setup_focus,
+        OnboardingSetupFocus::GitHubClaimOnStart
+    );
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().github_claim_on_start,
+        claim_before
+    );
+    onboarding_click(
+        &mut app,
+        OnboardingAction::Setting(OnboardingSetupFocus::GitHubClaimOnStart, KeyCode::Char(' ')),
+    );
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().github_claim_on_start,
+        !claim_before
+    );
+}
+
+#[test]
+fn onboarding_github_off_grays_skips_and_preserves_issue_automation_controls() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    {
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.step = OnboardingStep::GitHub;
+        wizard.setup_focus = OnboardingSetupFocus::GitHubEnabled;
+        wizard.github_enabled = true;
+        wizard.github_create_for_local_tasks = false;
+        wizard.github_claim_on_start = false;
+    }
+
+    let _guard = super::super::guarded_fs::forbid_io();
+    // Turn GitHub integration Off.
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert!(!app.onboarding.as_ref().unwrap().github_enabled);
+    assert!(
+        !app.onboarding
+            .as_ref()
+            .unwrap()
+            .github_create_for_local_tasks
+    );
+    assert!(!app.onboarding.as_ref().unwrap().github_claim_on_start);
+
+    let buffer = render_to_buffer(&mut app, 80, 24);
+    for label in ["Create issues for local tasks", "Claim issues on start"] {
+        let (x, y) = text_position(&buffer, label).unwrap();
+        assert_eq!(buffer[(x, y)].fg, app.palette.muted, "{label}");
+    }
+    assert!(
+        !app.layout.onboarding_actions.iter().any(|(_, action)| {
+            matches!(
+                action,
+                OnboardingAction::FocusSetting(
+                    OnboardingSetupFocus::GitHubCreateForLocalTasks
+                        | OnboardingSetupFocus::GitHubClaimOnStart
+                ) | OnboardingAction::Setting(
+                    OnboardingSetupFocus::GitHubCreateForLocalTasks
+                        | OnboardingSetupFocus::GitHubClaimOnStart,
+                    _
+                )
+            )
+        }),
+        "disabled GitHub issue automation controls must expose no mouse hit targets"
+    );
+
+    // Down / Tab from GitHubEnabled wraps straight to DeliveryDestination, skipping disabled controls.
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().setup_focus,
+        OnboardingSetupFocus::DeliveryDestination
+    );
+    // Up / BackTab from DeliveryDestination wraps straight back to GitHubEnabled.
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().setup_focus,
+        OnboardingSetupFocus::GitHubEnabled
+    );
+
+    // Direct toggle attempts while focused on a disabled control do not mutate values.
+    app.onboarding.as_mut().unwrap().setup_focus = OnboardingSetupFocus::GitHubClaimOnStart;
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert!(!app.onboarding.as_ref().unwrap().github_claim_on_start);
+    // Stepping focus snaps out of disabled control cleanly.
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().setup_focus,
+        OnboardingSetupFocus::PrUiPreview
+    );
+
+    // Turning GitHub integration back On preserves saved values (false, false).
+    app.onboarding.as_mut().unwrap().setup_focus = OnboardingSetupFocus::GitHubEnabled;
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx)
+        .unwrap();
+    let wizard = app.onboarding.as_ref().unwrap();
+    assert!(wizard.github_enabled);
+    assert!(!wizard.github_create_for_local_tasks);
+    assert!(!wizard.github_claim_on_start);
+}
+
+#[test]
+fn onboarding_github_probe_lifecycle_auto_enable_stale_and_recheck() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.onboarding
+        .as_mut()
+        .unwrap()
+        .set_step(OnboardingStep::GitHub);
+    app.onboarding.as_mut().unwrap().detection_started = true;
+    app.onboarding.as_mut().unwrap().detection_result.source = "preserved-detection".to_owned();
+
+    // 1. Fresh project: Ready probe auto-enables GitHub integration.
+    app.start_onboarding_github_check(&tx);
+    let first_id = app
+        .onboarding
+        .as_ref()
+        .unwrap()
+        .github_probe_request_id
+        .unwrap();
+    let first_token = app
+        .onboarding
+        .as_ref()
+        .unwrap()
+        .github_probe_cancellation_token
+        .clone()
+        .unwrap();
+
+    // Pressing R cancels previous token, starts a new request, and does NOT reset Project Tests detection.
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert!(first_token.is_cancelled());
+    let second_id = app
+        .onboarding
+        .as_ref()
+        .unwrap()
+        .github_probe_request_id
+        .unwrap();
+    assert_ne!(second_id, first_id);
+    assert!(app.onboarding.as_ref().unwrap().detection_started);
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().detection_result.source,
+        "preserved-detection"
+    );
+
+    // Stale first_id result is ignored.
+    app.handle_tui_message(TuiMessage::Onboarding(
+        TuiOnboardingMessage::GitHubChecked {
+            request_id: first_id,
+            report: ready_github_probe_report("2.99.0", true),
+        },
+    ));
+    assert!(!app.onboarding.as_ref().unwrap().github_enabled);
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().github_probe,
+        OnboardingGitHubProbe::Pending
+    );
+
+    // Current second_id Ready result auto-enables GitHub integration.
+    app.handle_tui_message(TuiMessage::Onboarding(
+        TuiOnboardingMessage::GitHubChecked {
+            request_id: second_id,
+            report: ready_github_probe_report("2.99.0", true),
+        },
+    ));
+    assert!(app.onboarding.as_ref().unwrap().github_enabled);
+
+    // Clicking [R Recheck] starts a new check and cancels any prior token.
+    render_to_buffer(&mut app, 80, 24);
+    onboarding_click(&mut app, OnboardingAction::RecheckGitHub);
+    let third_id = app
+        .onboarding
+        .as_ref()
+        .unwrap()
+        .github_probe_request_id
+        .unwrap();
+    assert_ne!(third_id, second_id);
+
+    // 2. Fresh project where user manually toggled GitHub integration before Ready arrives.
+    let (_temp2, root2) = temp_root();
+    let mut app2 = TuiApp::new(root2).unwrap();
+    app2.onboarding
+        .as_mut()
+        .unwrap()
+        .set_step(OnboardingStep::GitHub);
+    app2.onboarding.as_mut().unwrap().setup_focus = OnboardingSetupFocus::GitHubEnabled;
+    app2.start_onboarding_github_check(&tx);
+    let req_id = app2
+        .onboarding
+        .as_ref()
+        .unwrap()
+        .github_probe_request_id
+        .unwrap();
+    // Toggle On then back Off -> touched is true, value is false.
+    app2.handle_onboarding_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx)
+        .unwrap();
+    app2.handle_onboarding_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert!(!app2.onboarding.as_ref().unwrap().github_enabled);
+    assert!(app2.onboarding.as_ref().unwrap().github_enabled_touched);
+    app2.handle_tui_message(TuiMessage::Onboarding(
+        TuiOnboardingMessage::GitHubChecked {
+            request_id: req_id,
+            report: ready_github_probe_report("2.99.0", true),
+        },
+    ));
+    assert!(
+        !app2.onboarding.as_ref().unwrap().github_enabled,
+        "late Ready probe must not override explicit user toggle"
+    );
+
+    // 3. Existing project with explicit saved disabled GitHub connector does NOT auto-enable.
+    let (_temp3, root3) = temp_root();
+    write_tui_config(
+        &root3,
+        &json!({
+            "connectors": {
+                "default_tracker": "github",
+                "trackers": {
+                    "github": { "enabled": false, "provider": "github" }
+                }
+            }
+        })
+        .to_string(),
+    );
+    let mut app3 = TuiApp::new(root3).unwrap();
+    assert!(app3.onboarding.as_ref().unwrap().has_saved_github_connector);
+    app3.start_onboarding_github_check(&tx);
+    let req_id = app3
+        .onboarding
+        .as_ref()
+        .unwrap()
+        .github_probe_request_id
+        .unwrap();
+    app3.handle_tui_message(TuiMessage::Onboarding(
+        TuiOnboardingMessage::GitHubChecked {
+            request_id: req_id,
+            report: ready_github_probe_report("2.99.0", true),
+        },
+    ));
+    assert!(
+        !app3.onboarding.as_ref().unwrap().github_enabled,
+        "saved disabled GitHub connector must not auto-enable"
+    );
+}
+
+#[test]
+fn onboarding_github_warnings_are_advisory_and_non_blocking() {
+    use crate::github::{GitHubReadinessReport, GitHubReadinessStatus, GitHubRepoSource};
+
+    let (_temp, root) = temp_root();
+    write_tui_config(
+        &root,
+        &json!({
+            "workflow_git_delivery": {
+                "plan_implement_review": {
+                    "branch_mode": "current_branch",
+                    "push": false,
+                    "pull_request": false
+                }
+            }
+        })
+        .to_string(),
+    );
+    let mut app = TuiApp::new(root).unwrap();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    {
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.set_step(OnboardingStep::GitHub);
+        assert!(wizard.has_workflow_delivery_override);
+        wizard.github_enabled = true;
+    }
+
+    let cases = [
+        (GitHubReadinessStatus::CliMissing, "Install GitHub CLI (gh)"),
+        (
+            GitHubReadinessStatus::NotAuthenticated {
+                detail: "not logged in".to_owned(),
+            },
+            "gh auth login",
+        ),
+        (
+            GitHubReadinessStatus::NoGitHubRepo,
+            "No GitHub origin remote detected",
+        ),
+        (
+            GitHubReadinessStatus::RepoInaccessible {
+                detail: "HTTP 404".to_owned(),
+            },
+            "Cannot access GitHub repository: HTTP 404",
+        ),
+        (
+            GitHubReadinessStatus::Error {
+                detail: "timeout".to_owned(),
+            },
+            "GitHub readiness check failed: timeout",
+        ),
+    ];
+    for (status, expected_warning) in cases {
+        app.onboarding.as_mut().unwrap().github_probe =
+            OnboardingGitHubProbe::Checked(GitHubReadinessReport {
+                status,
+                gh_version: Some("2.99.0".to_owned()),
+                supports_pr_attach: Some(true),
+                authenticated_user: Some("alice".to_owned()),
+                repo: None,
+                repo_source: GitHubRepoSource::None,
+                default_branch: None,
+            });
+        let text = render_to_text(&mut app, 100, 32);
+        assert!(text.contains(expected_warning), "{text}");
+        assert!(
+            text.contains(
+                "Saved workflow delivery settings for plan_implement_review override this default."
+            ),
+            "{text}"
+        );
+        // Probe failures never block Apply.
+        assert!(app.onboarding.as_ref().unwrap().apply_enabled());
+    }
+
+    // gh < 2.99.0 warning renders when PR UI preview is On, and hides when Off.
+    {
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.github_probe =
+            OnboardingGitHubProbe::Checked(ready_github_probe_report("2.65.0", false));
+        wizard.pr_ui_preview = true;
+    }
+    let warn_text = render_to_text(&mut app, 100, 32);
+    assert!(
+        warn_text.contains("gh 2.65.0 does not support --attach; upgrade to v2.99.0+"),
+        "{warn_text}"
+    );
+    app.onboarding.as_mut().unwrap().pr_ui_preview = false;
+    let hidden_text = render_to_text(&mut app, 100, 32);
+    assert!(
+        !hidden_text.contains("does not support --attach"),
+        "{hidden_text}"
+    );
+}
+
+#[tokio::test]
+async fn onboarding_full_apply_persists_git_github_preserves_siblings_and_rolls_back() {
+    // 1. Fresh non-GitHub project with default GitHub settings omits disabled connectors stub.
+    let (_tmp_fresh, fresh_root) = temp_git_root();
+    let mut fresh_app = TuiApp::new(fresh_root.clone()).unwrap();
+    fresh_app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    // Automation Full Access no longer overwrites Push current branch = Off.
+    fresh_app
+        .onboarding
+        .as_mut()
+        .unwrap()
+        .remote_push_after_task_delivery = false;
+    fresh_app.onboarding.as_mut().unwrap().pr_ui_preview = false;
+    apply_onboarding_with_test_command(&mut fresh_app, &fresh_root, "onboarding-fresh-no-gh").await;
+    assert!(
+        fresh_app.onboarding.is_none(),
+        "{:?}",
+        fresh_app.error_message
+    );
+    assert!(!fresh_app.remote_push_after_task_delivery);
+    assert!(!fresh_app.pr_ui_preview);
+    let saved_fresh: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&fresh_root)).unwrap()).unwrap();
+    assert_eq!(saved_fresh["git"]["remote_push_after_task_delivery"], false);
+    assert_eq!(saved_fresh["git"]["pr_ui_preview"], false);
+    assert!(
+        saved_fresh.get("connectors").is_none(),
+        "fresh non-GitHub project should not write a disabled connectors stub: {saved_fresh}"
+    );
+
+    // 2. Existing Linear/Jira connectors, custom GitHub fields, and workflow_git_delivery survive Apply.
+    let (_tmp, root) = temp_git_root();
+    write_tui_config(
+        &root,
+        &json!({
+            "workflow_git_delivery": {
+                "plan_implement_review": {
+                    "branch_mode": "current_branch",
+                    "push": false,
+                    "pull_request": false
+                }
+            },
+            "connectors": {
+                "default_tracker": "linear-work",
+                "default_code_host": "github-work",
+                "trackers": {
+                    "linear-work": {
+                        "enabled": true,
+                        "provider": "linear",
+                        "team": "ENG"
+                    },
+                    "github-work": {
+                        "enabled": false,
+                        "provider": "github",
+                        "repo": "acme/existing",
+                        "auto_start_label": "go",
+                        "backlog_label": "todo",
+                        "in_progress_label": "wip",
+                        "default_issue_create_labels": ["triage"],
+                        "default_workflow_id": "ask"
+                    }
+                },
+                "code_hosts": {
+                    "github-work": {
+                        "enabled": false,
+                        "provider": "github",
+                        "repo": "acme/existing",
+                        "pr_mode": "direct_apply",
+                        "base_branch": "develop"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    let gen_before = app.connector_config_projection.published_generation();
+    {
+        let wizard = app.onboarding.as_mut().unwrap();
+        assert!(wizard.has_workflow_delivery_override);
+        wizard.pr_mode = GitHubPrMode::PullRequest;
+        wizard.remote_push_after_task_delivery = false;
+        wizard.pr_ui_preview = true;
+        wizard.github_enabled = true;
+        wizard.github_create_for_local_tasks = false;
+        wizard.github_claim_on_start = false;
+        wizard.step = OnboardingStep::Tests;
+    }
+    let summary_text = render_to_text(&mut app, 120, 30);
+    assert!(
+        summary_text.contains("Pull request · PR UI preview · GitHub On"),
+        "{summary_text}"
+    );
+
+    apply_onboarding_with_test_command(&mut app, &root, "onboarding-preserve-siblings").await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    assert!(!app.remote_push_after_task_delivery);
+    assert!(app.pr_ui_preview);
+    assert!(app.github_settings.enabled);
+    assert_eq!(app.github_settings.pr_mode, GitHubPrMode::PullRequest);
+    assert!(!app.github_settings.create_for_local_tasks);
+    assert!(!app.github_settings.claim_on_start);
+    assert!(
+        app.connector_config_projection.published_generation() > gen_before,
+        "connector_config_projection must publish after Apply so sync schedules immediately"
+    );
+
+    let connectors = crate::connectors::load_connector_config(&root).unwrap();
+    assert_eq!(connectors.default_tracker.as_deref(), Some("linear-work"));
+    assert_eq!(connectors.default_code_host.as_deref(), Some("github-work"));
+    assert!(connectors.trackers.contains_key("linear-work"));
+    let gh = &connectors.trackers["github-work"];
+    assert!(gh.enabled);
+    assert_eq!(
+        gh.repo,
+        Some(crate::github::GitHubRepo::parse("acme/existing").unwrap())
+    );
+    assert_eq!(gh.auto_start_label.as_deref(), Some("go"));
+    assert_eq!(gh.backlog_label.as_deref(), Some("todo"));
+    assert_eq!(gh.in_progress_label.as_deref(), Some("wip"));
+    assert_eq!(gh.default_issue_create_labels, vec!["triage"]);
+    assert_eq!(gh.default_workflow_id, "ask");
+    assert_eq!(
+        connectors.code_hosts["github-work"].base_branch.as_deref(),
+        Some("develop")
+    );
+    let saved_doc = crate::runtime_config::tui_document::read_strict(&root)
+        .unwrap()
+        .unwrap();
+    assert!(
+        saved_doc
+            .workflow_git_delivery
+            .contains_key("plan_implement_review")
+    );
+
+    // 3. Injected tui.json write failure rolls back config.json and leaves live Git/GitHub unchanged.
+    app.start_onboarding_from_settings();
+    let probe_token = app
+        .onboarding
+        .as_ref()
+        .unwrap()
+        .github_probe_cancellation_token
+        .clone();
+    let previous_config = fs::read_to_string(forgra_config_path(&root)).unwrap();
+    {
+        let wizard = app.onboarding.as_mut().unwrap();
+        assert!(wizard.github_enabled);
+        assert_eq!(wizard.pr_mode, GitHubPrMode::PullRequest);
+        wizard.github_enabled = false;
+        wizard.pr_mode = GitHubPrMode::DirectApply;
+        wizard.remote_push_after_task_delivery = true;
+    }
+    let tui_path = tui_config_path(&root);
+    let fault_path = tui_path.clone();
+    {
+        let _fault = set_before_persist_fault_hook(move |persist_path| {
+            if persist_path == fault_path.as_std_path() {
+                anyhow::bail!("injected git/github apply failure");
+            }
+            Ok(())
+        });
+        apply_onboarding_with_test_command(&mut app, &root, "onboarding-gh-rollback").await;
+    }
+    assert!(app.onboarding.is_some());
+    assert!(app.github_settings.enabled);
+    assert_eq!(app.github_settings.pr_mode, GitHubPrMode::PullRequest);
+    assert!(!app.remote_push_after_task_delivery);
+    assert_eq!(
+        fs::read_to_string(forgra_config_path(&root)).unwrap(),
+        previous_config
+    );
+
+    // 4. Esc Skip cancels pending GitHub probe token without hitting real `gh`, suppresses sending
+    // GitHubChecked, and leaves git & connectors untouched.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    app.start_onboarding_github_check_with(&tx, move |_, _, _, _| {
+        let _ = gate_rx.recv();
+        let _ = done_tx.send(());
+        ready_github_probe_report("2.99.0", true)
+    });
+    let pending_token = app
+        .onboarding
+        .as_ref()
+        .unwrap()
+        .github_probe_cancellation_token
+        .clone()
+        .unwrap();
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx)
+        .unwrap();
+    drop(gate_tx);
+    let _ = done_rx.await;
+    assert!(app.onboarding.is_none());
+    assert!(pending_token.is_cancelled());
+    assert!(
+        rx.try_recv().is_err(),
+        "cancelled GitHub probe must not send GitHubChecked"
+    );
+    if let Some(tok) = probe_token {
+        assert!(tok.is_cancelled());
+    }
+    assert!(app.github_settings.enabled);
+    assert_eq!(app.github_settings.pr_mode, GitHubPrMode::PullRequest);
+}
+
+#[tokio::test]
+async fn onboarding_rerun_untouched_preserves_code_host_only_github_and_probe_sends_result() {
+    let (_tmp, root) = temp_git_root();
+    write_tui_config(
+        &root,
+        &json!({
+            "onboarding": {
+                "completed_version": 1,
+                "completed_at": "2026-06-01T00:00:00Z",
+                "skipped": false
+            },
+            "connectors": {
+                "default_tracker": "linear-work",
+                "default_code_host": "github",
+                "trackers": {
+                    "linear-work": {
+                        "enabled": true,
+                        "provider": "linear",
+                        "team": "ENG"
+                    }
+                },
+                "code_hosts": {
+                    "github": {
+                        "enabled": true,
+                        "provider": "github",
+                        "repo": "acme/code-only",
+                        "pr_mode": "pull_request",
+                        "base_branch": "release"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    app.start_onboarding_from_settings();
+
+    // Deterministic async probe passes configured repo and has_git_repo and delivers GitHubChecked.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.start_onboarding_github_check_with(&tx, |_, configured_repo, has_git_repo, _| {
+        assert_eq!(
+            configured_repo,
+            Some(crate::github::GitHubRepo::parse("acme/code-only").unwrap())
+        );
+        assert!(has_git_repo);
+        ready_github_probe_report("2.99.0", true)
+    });
+    let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("probe should finish promptly")
+        .expect("probe should send GitHubChecked");
+    app.handle_tui_message(msg);
+    assert!(matches!(
+        app.onboarding.as_ref().unwrap().github_probe,
+        OnboardingGitHubProbe::Checked(_)
+    ));
+    // Saved code-host-only GitHub connector counts as saved, so Ready probe does not auto-enable.
+    assert!(!app.onboarding.as_ref().unwrap().github_enabled);
+
+    // Applying Rerun Onboarding without changing any GitHub setting preserves the code-host-only
+    // connector config untouched (keeps code_hosts.github.enabled == true and adds no trackers.github).
+    apply_onboarding_with_test_command(&mut app, &root, "onboarding-code-host-only").await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    let connectors = crate::connectors::load_connector_config(&root).unwrap();
+    assert_eq!(connectors.default_tracker.as_deref(), Some("linear-work"));
+    assert_eq!(connectors.default_code_host.as_deref(), Some("github"));
+    assert!(!connectors.trackers.contains_key("github"));
+    assert!(connectors.code_hosts["github"].enabled);
+    assert_eq!(
+        connectors.code_hosts["github"].pr_mode,
+        GitHubPrMode::PullRequest
+    );
+    assert_eq!(
+        connectors.code_hosts["github"].base_branch.as_deref(),
+        Some("release")
+    );
+}
+
+#[test]
+fn onboarding_git_github_height_equalization_ascii_truncation_footer_and_animation() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.terminal_focused = false;
+    app.dashboard_empty_wordmark_animating = false;
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+
+    // 1. Animation visibility: ticks when github_probe is Pending on GitHub, stops when Checked
+    // even if eager detection_pending is true, and ticks on Tests when detection_pending is true.
+    let now = Instant::now();
+    {
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.project_setup_only = true;
+        wizard.set_step(OnboardingStep::GitHub);
+        wizard.detection_pending = true;
+        wizard.github_probe = OnboardingGitHubProbe::Pending;
+    }
+    assert!(app.next_animation_redraw_at(now).is_some());
+    app.onboarding.as_mut().unwrap().github_probe =
+        OnboardingGitHubProbe::Checked(ready_github_probe_report("2.99.0", true));
+    assert_eq!(app.next_animation_redraw_at(now), None);
+    app.onboarding
+        .as_mut()
+        .unwrap()
+        .set_step(OnboardingStep::Tests);
+    assert!(app.next_animation_redraw_at(now).is_some());
+
+    // 2. Full-mode dialog height stays identical between Tasks & Review and Git & GitHub even when
+    // Git & GitHub has warnings making it taller than Tasks & Review.
+    {
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.project_setup_only = false;
+        wizard.detection_pending = false;
+        wizard.github_enabled = true;
+        wizard.pr_ui_preview = true;
+        wizard.has_workflow_delivery_override = true;
+        wizard.github_probe =
+            OnboardingGitHubProbe::Checked(crate::github::GitHubReadinessReport {
+                status: crate::github::GitHubReadinessStatus::RepoInaccessible {
+                    detail:
+                        "HTTP 404 Not Found on a very long repository path for truncation testing"
+                            .to_owned(),
+                },
+                gh_version: Some("2.65.0".to_owned()),
+                supports_pr_attach: Some(false),
+                authenticated_user: Some("octocat".to_owned()),
+                repo: Some(crate::github::GitHubRepo::parse("acme/forgra").unwrap()),
+                repo_source: crate::github::GitHubRepoSource::Origin,
+                default_branch: None,
+            });
+    }
+    app.onboarding
+        .as_mut()
+        .unwrap()
+        .set_step(OnboardingStep::Tasks);
+    render_to_buffer(&mut app, 80, 32);
+    let tasks_body_height = onboarding_body_hit(&app).viewport_height;
+
+    app.onboarding
+        .as_mut()
+        .unwrap()
+        .set_step(OnboardingStep::GitHub);
+    render_to_buffer(&mut app, 80, 32);
+    let github_body_height = onboarding_body_hit(&app).viewport_height;
+    assert_eq!(
+        tasks_body_height, github_body_height,
+        "switching between Tasks & Review and Git & GitHub should not jump dialog height"
+    );
+
+    // 3. ASCII mode truncation emits no Unicode ellipsis, narrow footer does not clip at inner
+    // width 44 (terminal width 46), and wrapped focused toggle rows emit only one `> ` pointer.
+    app.icon_mode = IconMode::Ascii;
+    let buf_46 = render_to_buffer(&mut app, 46, 24);
+    let text_46 = buffer_to_text(&buf_46);
+    assert!(
+        !text_46.contains('…'),
+        "ASCII truncation emitted ellipsis:\n{text_46}"
+    );
+    assert!(
+        text_46.contains("Arrows Move/Toggle  R Recheck"),
+        "width 46 should use narrow GitHub footer hint without clipping:\n{text_46}"
+    );
+
+    let buf_30 = render_to_buffer(&mut app, 30, 24);
+    let text_30 = buffer_to_text(&buf_30);
+    assert_eq!(
+        text_30.matches("> ").count(),
+        1,
+        "wrapped focused toggle row should emit exactly one focus pointer:\n{text_30}"
+    );
 }

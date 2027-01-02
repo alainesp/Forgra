@@ -451,6 +451,24 @@ impl TuiApp {
         self.persist_github_settings("Create issues for local tasks", &settings);
     }
 
+    pub(in crate::tui) fn reload_connector_config_and_github_settings(&mut self) -> bool {
+        match load_connector_config_projection(&self.state_dir).and_then(|projection| {
+            let settings =
+                crate::github::github_settings_from_connector_config(projection.config.clone())?;
+            Ok((projection, settings))
+        }) {
+            Ok((projection, settings)) => {
+                self.connector_config_projection.publish_now(projection);
+                self.github_settings = settings;
+                true
+            }
+            Err(error) => {
+                self.error_message = Some(format!("GitHub settings reload failed: {error:#}"));
+                false
+            }
+        }
+    }
+
     pub(super) fn persist_github_settings(
         &mut self,
         label: &str,
@@ -461,21 +479,8 @@ impl TuiApp {
         }
         match save_github_settings(&self.state_dir, settings) {
             Ok(()) => {
-                match load_connector_config_projection(&self.state_dir).and_then(|projection| {
-                    let settings = crate::github::github_settings_from_connector_config(
-                        projection.config.clone(),
-                    )?;
-                    Ok((projection, settings))
-                }) {
-                    Ok((projection, settings)) => {
-                        self.connector_config_projection.publish_now(projection);
-                        self.github_settings = settings;
-                    }
-                    Err(error) => {
-                        self.error_message =
-                            Some(format!("GitHub settings reload failed: {error:#}"));
-                        return false;
-                    }
+                if !self.reload_connector_config_and_github_settings() {
+                    return false;
                 }
                 self.config_warning = None;
                 self.status_message = Some(format!("{label} updated"));

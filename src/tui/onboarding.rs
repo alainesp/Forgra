@@ -1,4 +1,5 @@
 use super::*;
+use crate::github::{GitHubReadinessReport, GitHubReadinessStatus};
 use crate::harness_config::{ModelPreset, default_subtasks_minimum};
 
 use crate::harness_config::ForgraConfig;
@@ -28,17 +29,20 @@ pub(super) enum OnboardingStep {
     Automation,
     Models,
     Tasks,
+    GitHub,
     Tests,
 }
 
 impl OnboardingStep {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Harnesses,
         Self::Automation,
         Self::Models,
         Self::Tasks,
+        Self::GitHub,
         Self::Tests,
     ];
+    const PROJECT_SETUP: [Self; 2] = [Self::GitHub, Self::Tests];
 
     fn label(self) -> &'static str {
         match self {
@@ -46,6 +50,7 @@ impl OnboardingStep {
             Self::Automation => "Automation",
             Self::Models => "Models",
             Self::Tasks => "Tasks & Review",
+            Self::GitHub => "Git & GitHub",
             Self::Tests => "Project Tests",
         }
     }
@@ -62,6 +67,18 @@ pub(super) enum OnboardingSetupFocus {
     Refactor,
     Review,
     Effort,
+    DeliveryDestination,
+    PushCurrentBranch,
+    PrUiPreview,
+    GitHubEnabled,
+    GitHubCreateForLocalTasks,
+    GitHubClaimOnStart,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OnboardingGitHubProbe {
+    Pending,
+    Checked(GitHubReadinessReport),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,10 +149,6 @@ impl OnboardingAutomationChoice {
             Self::Auto => ApprovalPolicy::Auto,
             Self::FullAccess => ApprovalPolicy::FullAccess,
         }
-    }
-
-    fn remote_push_after_task_delivery(self) -> bool {
-        true
     }
 }
 
@@ -280,12 +293,26 @@ enum CommandSource {
 
 #[derive(Debug, Clone)]
 pub(super) struct OnboardingWizard {
-    pub(super) tests_only: bool,
+    pub(super) project_setup_only: bool,
     pub(super) max_active: Option<usize>,
     pub(super) effort: ReviewReworkEffort,
     pub(super) subtasks: crate::harness_config::RefactorMinimum,
     pub(super) refactor: crate::harness_config::RefactorMinimum,
     pub(super) minimum: ReviewMinimum,
+    pub(super) pr_mode: GitHubPrMode,
+    pub(super) remote_push_after_task_delivery: bool,
+    pub(super) pr_ui_preview: bool,
+    pub(super) github_enabled: bool,
+    pub(super) github_create_for_local_tasks: bool,
+    pub(super) github_claim_on_start: bool,
+    pub(super) github_configured_repo: Option<GitHubRepo>,
+    pub(super) github_pr_base_branch: Option<String>,
+    pub(super) has_saved_github_connector: bool,
+    pub(super) github_enabled_touched: bool,
+    pub(super) has_workflow_delivery_override: bool,
+    pub(super) github_probe: OnboardingGitHubProbe,
+    pub(super) github_probe_request_id: Option<u64>,
+    pub(super) github_probe_cancellation_token: Option<CancellationToken>,
     cpu_limit: usize,
     git_request: Option<u64>,
     git: OnboardingGit,
@@ -333,13 +360,29 @@ struct OnboardingBodyViewport {
 impl OnboardingWizard {
     pub(super) fn new(doctor_report: Option<&DoctorReport>) -> Self {
         let fallback = unknown_project();
+        let git_defaults = GitConfig::default();
+        let github_defaults = GitHubSettings::default();
         let mut wizard = Self {
-            tests_only: false,
+            project_setup_only: false,
             max_active: None,
             subtasks: default_subtasks_minimum(),
             refactor: Default::default(),
             minimum: ReviewMinimum::default(),
             effort: ReviewReworkEffort::Adaptive,
+            pr_mode: github_defaults.pr_mode,
+            remote_push_after_task_delivery: git_defaults.remote_push_after_task_delivery,
+            pr_ui_preview: git_defaults.pr_ui_preview,
+            github_enabled: github_defaults.enabled,
+            github_create_for_local_tasks: github_defaults.create_for_local_tasks,
+            github_claim_on_start: github_defaults.claim_on_start,
+            github_configured_repo: github_defaults.repo,
+            github_pr_base_branch: github_defaults.pr_base_branch,
+            has_saved_github_connector: false,
+            github_enabled_touched: false,
+            has_workflow_delivery_override: false,
+            github_probe: OnboardingGitHubProbe::Pending,
+            github_probe_request_id: None,
+            github_probe_cancellation_token: None,
             cpu_limit: crate::runtime_config::available_cpus(),
             git_request: None,
             git: OnboardingGit::Pending,
@@ -400,7 +443,28 @@ impl OnboardingWizard {
         self.set_detection_result(self.local.clone());
     }
 
-    pub(super) fn project_tests_only(
+    pub(super) fn with_git_and_github(
+        mut self,
+        git: GitConfig,
+        github: &GitHubSettings,
+        has_saved_github_connector: bool,
+        has_workflow_delivery_override: bool,
+    ) -> Self {
+        self.remote_push_after_task_delivery = git.remote_push_after_task_delivery;
+        self.pr_ui_preview = git.pr_ui_preview;
+        self.pr_mode = github.pr_mode;
+        self.github_enabled = github.enabled;
+        self.github_create_for_local_tasks = github.create_for_local_tasks;
+        self.github_claim_on_start = github.claim_on_start;
+        self.github_configured_repo = github.repo.clone();
+        self.github_pr_base_branch = github.pr_base_branch.clone();
+        self.has_saved_github_connector = has_saved_github_connector;
+        self.github_enabled_touched = false;
+        self.has_workflow_delivery_override = has_workflow_delivery_override;
+        self
+    }
+
+    pub(super) fn project_setup_only(
         &mut self,
         launch_dir: &Utf8Path,
         base: &Utf8Path,
@@ -408,8 +472,9 @@ impl OnboardingWizard {
         fresh: bool,
     ) {
         self.set_local(detect_project_locally(launch_dir));
-        self.tests_only = true;
-        self.step = OnboardingStep::Tests;
+        self.project_setup_only = true;
+        self.step = OnboardingStep::GitHub;
+        self.setup_focus = OnboardingSetupFocus::DeliveryDestination;
         self.detection_started = !fresh;
         if crate::harness_config::has_queue_tests(base).unwrap_or(false) {
             self.detection_started = true;
@@ -422,6 +487,20 @@ impl OnboardingWizard {
             self.detection_result.environment_setup = Some(setup.clone());
             self.local.environment_setup = Some(setup.clone());
         }
+    }
+
+    pub(super) fn steps(&self) -> &'static [OnboardingStep] {
+        if self.project_setup_only {
+            &OnboardingStep::PROJECT_SETUP
+        } else {
+            &OnboardingStep::ALL
+        }
+    }
+
+    pub(super) fn animation_visible(&self) -> bool {
+        (self.step == OnboardingStep::Tests && (self.detection_pending || self.test_run_pending))
+            || (self.step == OnboardingStep::GitHub
+                && matches!(self.github_probe, OnboardingGitHubProbe::Pending))
     }
 
     pub(super) fn apply_doctor_report(&mut self, report: &DoctorReport) -> bool {
@@ -492,6 +571,31 @@ impl OnboardingWizard {
         self.minimum != ReviewMinimum::Disabled
     }
 
+    pub(super) fn github_issue_automation_controls_enabled(&self) -> bool {
+        self.github_enabled
+    }
+
+    pub(super) fn setup_focus_enabled(&self, focus: OnboardingSetupFocus) -> bool {
+        match focus {
+            OnboardingSetupFocus::Effort => self.review_effort_controls_enabled(),
+            OnboardingSetupFocus::GitHubCreateForLocalTasks
+            | OnboardingSetupFocus::GitHubClaimOnStart => {
+                self.github_issue_automation_controls_enabled()
+            }
+            _ => true,
+        }
+    }
+
+    pub(super) fn effective_setup_focus(&self) -> OnboardingSetupFocus {
+        if self.setup_focus_enabled(self.setup_focus) {
+            self.setup_focus
+        } else if self.setup_focus == OnboardingSetupFocus::Effort {
+            OnboardingSetupFocus::Review
+        } else {
+            OnboardingSetupFocus::GitHubEnabled
+        }
+    }
+
     fn focus_order(&self) -> &'static [OnboardingSetupFocus] {
         use OnboardingSetupFocus::*;
         match self.step {
@@ -502,12 +606,26 @@ impl OnboardingWizard {
                 &[MaxActive, Review, Effort, Subtasks, Refactor]
             }
             OnboardingStep::Tasks => &[MaxActive, Review, Subtasks, Refactor],
+            OnboardingStep::GitHub if self.github_issue_automation_controls_enabled() => &[
+                DeliveryDestination,
+                PushCurrentBranch,
+                PrUiPreview,
+                GitHubEnabled,
+                GitHubCreateForLocalTasks,
+                GitHubClaimOnStart,
+            ],
+            OnboardingStep::GitHub => &[
+                DeliveryDestination,
+                PushCurrentBranch,
+                PrUiPreview,
+                GitHubEnabled,
+            ],
             OnboardingStep::Tests => &[],
         }
     }
 
-    fn apply_enabled(&self) -> bool {
-        (self.tests_only || self.enabled_primary_harness_exists())
+    pub(super) fn apply_enabled(&self) -> bool {
+        (self.project_setup_only || self.enabled_primary_harness_exists())
             && self
                 .test_commands
                 .iter()
@@ -545,17 +663,47 @@ impl OnboardingWizard {
     }
 
     fn move_focus(&mut self, delta: isize) {
-        if self.setup_focus == OnboardingSetupFocus::Effort
-            && !self.review_effort_controls_enabled()
-        {
-            self.setup_focus = OnboardingSetupFocus::Review;
-        }
+        self.setup_focus = self.effective_setup_focus();
         let order = self.focus_order();
+        if order.is_empty() {
+            return;
+        }
         let current = order
             .iter()
             .position(|focus| *focus == self.setup_focus)
             .unwrap_or(0);
         self.setup_focus = order[offset_index(current, order.len(), delta)];
+    }
+
+    fn toggle_github_setting(&mut self) {
+        if !self.setup_focus_enabled(self.setup_focus) {
+            return;
+        }
+        match self.setup_focus {
+            OnboardingSetupFocus::DeliveryDestination => {
+                self.pr_mode = match self.pr_mode {
+                    GitHubPrMode::DirectApply => GitHubPrMode::PullRequest,
+                    GitHubPrMode::PullRequest => GitHubPrMode::DirectApply,
+                };
+            }
+            OnboardingSetupFocus::PushCurrentBranch => {
+                self.remote_push_after_task_delivery = !self.remote_push_after_task_delivery;
+            }
+            OnboardingSetupFocus::PrUiPreview => {
+                self.pr_ui_preview = !self.pr_ui_preview;
+            }
+            OnboardingSetupFocus::GitHubEnabled => {
+                self.github_enabled_touched = true;
+                self.github_enabled = !self.github_enabled;
+            }
+            OnboardingSetupFocus::GitHubCreateForLocalTasks => {
+                self.github_create_for_local_tasks = !self.github_create_for_local_tasks;
+            }
+            OnboardingSetupFocus::GitHubClaimOnStart => {
+                self.github_claim_on_start = !self.github_claim_on_start;
+            }
+            _ => {}
+        }
     }
 
     fn adjust(&mut self, delta: isize) {
@@ -595,24 +743,38 @@ impl OnboardingWizard {
                 let index = values.iter().position(|v| *v == self.minimum).unwrap();
                 self.minimum = values[offset_index(index, values.len(), delta)];
             }
+            OnboardingSetupFocus::DeliveryDestination
+            | OnboardingSetupFocus::PushCurrentBranch
+            | OnboardingSetupFocus::PrUiPreview
+            | OnboardingSetupFocus::GitHubEnabled
+            | OnboardingSetupFocus::GitHubCreateForLocalTasks
+            | OnboardingSetupFocus::GitHubClaimOnStart => self.toggle_github_setting(),
         }
     }
 
     fn can_select(&self, step: OnboardingStep) -> bool {
-        !self.tests_only
-            && !self.test_run_pending
-            && self.editing_command.is_none()
-            && (step == OnboardingStep::Harnesses || self.enabled_primary_harness_exists())
+        if self.test_run_pending || self.editing_command.is_some() {
+            return false;
+        }
+        if self.project_setup_only {
+            matches!(step, OnboardingStep::GitHub | OnboardingStep::Tests)
+        } else {
+            step == OnboardingStep::Harnesses || self.enabled_primary_harness_exists()
+        }
     }
 
     fn destination(&self, key: KeyCode) -> Option<OnboardingStep> {
-        use OnboardingStep as Step;
-        let index = self.step as usize;
+        let steps = self.steps();
+        let index = steps.iter().position(|step| *step == self.step)?;
         match key {
-            KeyCode::Char(c @ '1'..='5') => Some(Step::ALL[c as usize - '1' as usize]),
-            KeyCode::Enter | KeyCode::Char('n' | 'N') => Step::ALL.get(index + 1).copied(),
-            KeyCode::Backspace if !self.enabled_primary_harness_exists() => Some(Step::Harnesses),
-            KeyCode::Backspace => index.checked_sub(1).map(|i| Step::ALL[i]),
+            KeyCode::Char(c @ '1'..='6') => steps.get(c as usize - '1' as usize).copied(),
+            KeyCode::Enter | KeyCode::Char('n' | 'N') => steps.get(index + 1).copied(),
+            KeyCode::Backspace
+                if !self.project_setup_only && !self.enabled_primary_harness_exists() =>
+            {
+                Some(OnboardingStep::Harnesses)
+            }
+            KeyCode::Backspace => index.checked_sub(1).map(|i| steps[i]),
             _ => None,
         }
     }
@@ -736,7 +898,7 @@ impl OnboardingWizard {
     }
 
     fn start_detection(&mut self, request_id: u64, cancellation_token: CancellationToken) {
-        self.local_pending = !self.tests_only;
+        self.local_pending = !self.project_setup_only;
         self.set_detection_result(self.local.clone());
         if self.step == OnboardingStep::Tests {
             self.reset_body_scroll();
@@ -756,7 +918,7 @@ impl OnboardingWizard {
         self.detection_pending = false;
         self.detection_warning = None;
         let mut result = result;
-        if self.tests_only && self.local.environment_setup.is_some() {
+        if self.project_setup_only && self.local.environment_setup.is_some() {
             result
                 .environment_setup
                 .clone_from(&self.local.environment_setup);
@@ -780,9 +942,16 @@ impl OnboardingWizard {
         }
     }
 
+    fn cancel_github_probe_token(&mut self) {
+        if let Some(token) = self.github_probe_cancellation_token.take() {
+            token.cancel();
+        }
+    }
+
     fn cancel_pending_tokens(&mut self) {
         self.cancel_detection_token();
         self.cancel_test_run_token();
+        self.cancel_github_probe_token();
     }
 
     fn toggle_selected_harness(&mut self) -> bool {
@@ -1054,7 +1223,10 @@ impl TuiApp {
         let (Some(report), Some(onboarding)) = (&self.doctor_report, &mut self.onboarding) else {
             return;
         };
-        if onboarding.step != OnboardingStep::Tests && onboarding.apply_doctor_report(report) {
+        if !onboarding.project_setup_only
+            && onboarding.step != OnboardingStep::Tests
+            && onboarding.apply_doctor_report(report)
+        {
             onboarding.reveal_focus = true;
             self.reset_onboarding_detection();
         }
@@ -1085,7 +1257,7 @@ impl TuiApp {
         let Some(wizard) = &self.onboarding else {
             return;
         };
-        if wizard.tests_only || wizard.step != OnboardingStep::Harnesses {
+        if wizard.project_setup_only || wizard.step != OnboardingStep::Harnesses {
             return;
         }
         if self.muse_recheck_pending {
@@ -1210,7 +1382,11 @@ impl TuiApp {
         if self.onboarding.is_none() {
             return;
         }
-        if self.onboarding.as_ref().is_some_and(|w| w.tests_only) {
+        if self
+            .onboarding
+            .as_ref()
+            .is_some_and(|w| w.project_setup_only)
+        {
             self.start_onboarding_detection_if_needed(tx);
         }
         let request_id = self.next_onboarding_request_id();
@@ -1226,6 +1402,87 @@ impl TuiApp {
                 status,
             }));
         });
+    }
+
+    pub(super) fn start_onboarding_github_check(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>) {
+        self.start_onboarding_github_check_with(
+            tx,
+            |base, configured_repo, has_git_repo, token| {
+                crate::github::probe_github_readiness(
+                    &base,
+                    configured_repo.as_ref(),
+                    has_git_repo,
+                    &token,
+                )
+            },
+        );
+    }
+
+    pub(super) fn start_onboarding_github_check_with<F>(
+        &mut self,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+        probe: F,
+    ) where
+        F: FnOnce(
+                Utf8PathBuf,
+                Option<GitHubRepo>,
+                bool,
+                CancellationToken,
+            ) -> GitHubReadinessReport
+            + Send
+            + 'static,
+    {
+        if self.onboarding.is_none() {
+            return;
+        }
+        let request_id = self.next_onboarding_request_id();
+        let token = CancellationToken::new();
+        let (configured_repo, has_git_repo) = {
+            let Some(wizard) = &mut self.onboarding else {
+                return;
+            };
+            wizard.cancel_github_probe_token();
+            wizard.github_probe = OnboardingGitHubProbe::Pending;
+            wizard.github_probe_request_id = Some(request_id);
+            wizard.github_probe_cancellation_token = Some(token.clone());
+            (
+                wizard.github_configured_repo.clone(),
+                self.git_dir.is_some() || wizard.git == OnboardingGit::Ready,
+            )
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let base = self.base_dir.clone();
+        let tx = tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let report = probe(base, configured_repo, has_git_repo, token.clone());
+            if !token.is_cancelled() {
+                let _ = tx.send(TuiMessage::Onboarding(
+                    TuiOnboardingMessage::GitHubChecked { request_id, report },
+                ));
+            }
+        });
+    }
+
+    pub(super) fn finish_onboarding_github_check(
+        &mut self,
+        request_id: u64,
+        report: GitHubReadinessReport,
+    ) {
+        if let Some(wizard) = &mut self.onboarding
+            && wizard.github_probe_request_id == Some(request_id)
+        {
+            wizard.github_probe_request_id = None;
+            wizard.github_probe_cancellation_token = None;
+            if !wizard.has_saved_github_connector
+                && !wizard.github_enabled_touched
+                && report.status == GitHubReadinessStatus::Ready
+            {
+                wizard.github_enabled = true;
+            }
+            wizard.github_probe = OnboardingGitHubProbe::Checked(report);
+        }
     }
 
     pub(super) fn finish_onboarding_git_check(&mut self, request_id: u64, status: OnboardingGit) {
@@ -1252,6 +1509,12 @@ impl TuiApp {
         if let Some(onboarding) = &mut self.onboarding {
             onboarding.cancel_pending_tokens();
         }
+        let has_saved_github_connector = crate::github::has_saved_github_connector(
+            &self.connector_config_projection.snapshot().config,
+        );
+        let has_workflow_delivery_override = self
+            .workflow_git_delivery
+            .contains_key(PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID);
         let mut wizard = OnboardingWizard::new(self.doctor_report.as_ref())
             .with_effort(Some(
                 self.forgra_config.review.rework_effort.unwrap_or_default(),
@@ -1259,6 +1522,15 @@ impl TuiApp {
             .with_settings(
                 self.max_active_tasks_config,
                 self.forgra_config.review.minimum_impact,
+            )
+            .with_git_and_github(
+                GitConfig {
+                    remote_push_after_task_delivery: self.remote_push_after_task_delivery,
+                    pr_ui_preview: self.pr_ui_preview,
+                },
+                &self.github_settings,
+                has_saved_github_connector,
+                has_workflow_delivery_override,
             );
         wizard.subtasks = self.forgra_config.subtasks.minimum_difficulty;
         wizard.refactor = self.forgra_config.refactor.minimum_difficulty;
@@ -1268,6 +1540,7 @@ impl TuiApp {
             && tokio::runtime::Handle::try_current().is_ok()
         {
             self.start_onboarding_git_check(&tx);
+            self.start_onboarding_github_check(&tx);
             self.refresh_provider_account(&tx, &CancellationToken::new());
             self.request_muse_recheck(&tx);
         }
@@ -1283,7 +1556,7 @@ impl TuiApp {
         let Some(w) = self.onboarding.as_mut() else {
             return;
         };
-        if w.step == step || w.tests_only || w.test_run_pending || w.editing_command.is_some() {
+        if w.step == step || w.test_run_pending || w.editing_command.is_some() {
             return;
         }
         if !w.can_select(step) {
@@ -1291,10 +1564,11 @@ impl TuiApp {
             return;
         }
         let leaving_tests = w.step == OnboardingStep::Tests;
+        let project_setup_only = w.project_setup_only;
         w.set_step(step);
         if step == OnboardingStep::Tests {
             self.start_onboarding_detection_if_needed(tx);
-        } else if leaving_tests {
+        } else if leaving_tests && !project_setup_only {
             self.sync_onboarding_harnesses_from_doctor();
         }
         if step == OnboardingStep::Harnesses {
@@ -1318,6 +1592,7 @@ impl TuiApp {
         }
         let mut reset_detection = false;
         let mut apply_onboarding = false;
+        let mut recheck_github = false;
         if self.handle_onboarding_scroll_key(key) {
             return Ok(());
         }
@@ -1410,11 +1685,37 @@ impl TuiApp {
                         }
                         OnboardingSetupFocus::Effort => {}
                         OnboardingSetupFocus::Automation => {}
+                        OnboardingSetupFocus::DeliveryDestination
+                        | OnboardingSetupFocus::PushCurrentBranch
+                        | OnboardingSetupFocus::PrUiPreview
+                        | OnboardingSetupFocus::GitHubEnabled
+                        | OnboardingSetupFocus::GitHubCreateForLocalTasks
+                        | OnboardingSetupFocus::GitHubClaimOnStart => {}
                     },
                     KeyCode::Char('p') | KeyCode::Char('P')
                         if onboarding.setup_focus == OnboardingSetupFocus::Harnesses =>
                     {
                         reset_detection = onboarding.make_selected_primary();
+                    }
+                    _ => {}
+                },
+                OnboardingStep::GitHub => match key.code {
+                    KeyCode::Up | KeyCode::BackTab => onboarding.move_focus(-1),
+                    KeyCode::Down => onboarding.move_focus(1),
+                    KeyCode::Tab => {
+                        onboarding.move_focus(if key.modifiers.contains(KeyModifiers::SHIFT) {
+                            -1
+                        } else {
+                            1
+                        })
+                    }
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
+                        onboarding.toggle_github_setting();
+                    }
+                    KeyCode::Char('r' | 'R')
+                        if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                    {
+                        recheck_github = true;
                     }
                     _ => {}
                 },
@@ -1446,6 +1747,9 @@ impl TuiApp {
         }
         if reset_detection {
             self.reset_onboarding_detection();
+        }
+        if recheck_github {
+            self.start_onboarding_github_check(app_tx);
         }
         if let Some(wizard) = &mut self.onboarding {
             wizard.reveal_focus = true;
@@ -1548,7 +1852,7 @@ impl TuiApp {
         let Some(onboarding) = self.onboarding.as_ref() else {
             return;
         };
-        if onboarding.step != OnboardingStep::Tests
+        if (!onboarding.project_setup_only && onboarding.step != OnboardingStep::Tests)
             || onboarding.detection_started
             || onboarding.detection_pending
         {
@@ -1567,20 +1871,20 @@ impl TuiApp {
             return;
         };
         let cancellation_token = CancellationToken::new();
-        if onboarding.tests_only {
+        if onboarding.project_setup_only {
             onboarding.primary_harness = Some(setup_harness);
         }
         onboarding.start_detection(request_id, cancellation_token.clone());
         let tx = app_tx.clone();
         let base = self.base_dir.clone();
         let state_dir = self.state_dir.clone();
-        let tests_only = onboarding.tests_only;
+        let project_setup_only = onboarding.project_setup_only;
         tokio::spawn(async move {
             let launch_dir = base.clone();
             let local_tx = tx.clone();
             let check = tokio::task::spawn_blocking(move || {
                 let local = detect_project_locally(&launch_dir);
-                if !tests_only {
+                if !project_setup_only {
                     let _ = local_tx.send(TuiMessage::Onboarding(
                         TuiOnboardingMessage::LocalDetected {
                             request_id,
@@ -1646,7 +1950,7 @@ impl TuiApp {
             wizard.detection_cancellation_token = None;
             wizard.detection_pending = false;
             wizard.local_pending = false;
-            wizard.detection_started = wizard.tests_only;
+            wizard.detection_started = wizard.project_setup_only;
             wizard.detection_warning = Some(error.clone());
             self.error_message = Some(error);
         }
@@ -1737,7 +2041,7 @@ impl TuiApp {
         let Some(onboarding) = &mut self.onboarding else {
             return;
         };
-        if onboarding.tests_only {
+        if onboarding.project_setup_only {
             onboarding.primary_harness = repair_profile.as_ref().map(|profile| profile.harness);
         }
         onboarding.start_test_run(request_id, cancellation_token.clone());
@@ -1813,6 +2117,36 @@ impl TuiApp {
         }
     }
 
+    fn onboarding_connectors_value(
+        &self,
+        onboarding: &OnboardingWizard,
+    ) -> std::result::Result<Option<serde_json::Value>, String> {
+        let current = crate::connectors::load_connector_config(&self.state_dir)
+            .map_err(|error| format!("TUI config save failed: {error:#}"))?;
+        let original = crate::github::github_settings_from_connector_config(current.clone())
+            .map_err(|error| format!("TUI config save failed: {error:#}"))?;
+        let mut settings = original.clone();
+        settings.enabled = onboarding.github_enabled;
+        settings.pr_mode = onboarding.pr_mode;
+        settings.create_for_local_tasks = onboarding.github_create_for_local_tasks;
+        settings.claim_on_start = onboarding.github_claim_on_start;
+        if settings == original {
+            return Ok(None);
+        }
+        let updated = crate::github::apply_github_settings_to_connector_config(current, &settings)
+            .map_err(|error| format!("TUI config save failed: {error:#}"))?;
+        let wire = crate::runtime_config::tui_document::ConnectorConfigWire::from(updated);
+        serde_json::to_value(wire)
+            .map(Some)
+            .map_err(|error| format!("TUI config save failed: {error:#}"))
+    }
+
+    fn publish_applied_git_and_github(&mut self, git: GitConfig) {
+        self.remote_push_after_task_delivery = git.remote_push_after_task_delivery;
+        self.pr_ui_preview = git.pr_ui_preview;
+        let _ = self.reload_connector_config_and_github_settings();
+    }
+
     fn persist_onboarding_config(
         &mut self,
         commands: &[Vec<String>],
@@ -1823,11 +2157,16 @@ impl TuiApp {
         let Some(onboarding) = &self.onboarding else {
             return Ok(());
         };
-        if onboarding.tests_only {
+        let git = GitConfig {
+            remote_push_after_task_delivery: onboarding.remote_push_after_task_delivery,
+            pr_ui_preview: onboarding.pr_ui_preview,
+        };
+        if onboarding.project_setup_only {
             let (current, warning) = load_tui_config(&self.state_dir);
             if let Some(error) = warning {
                 return Err(format!("TUI config save failed: {error}"));
             }
+            let connectors = self.onboarding_connectors_value(onboarding)?;
             let mut overrides = current.workflow_overrides;
             ensure_replan_manual_automation(&mut overrides);
             set_onboarding_test_commands(&mut overrides, commands);
@@ -1836,10 +2175,12 @@ impl TuiApp {
                 commands,
                 onboarding.detection_result.environment_setup.as_ref(),
                 || {
-                    save_tui_project_tests_config(
+                    save_tui_project_setup_config(
                         &self.state_dir,
                         &onboarding_completed_at(),
                         &overrides,
+                        git,
+                        connectors.clone(),
                     )
                 },
             )
@@ -1847,8 +2188,12 @@ impl TuiApp {
             self.invalidate_config_inputs();
             self.workflow_overrides = overrides;
             self.publish_workspace_automation();
+            self.publish_applied_git_and_github(git);
+            if let Some(onboarding) = &mut self.onboarding {
+                onboarding.cancel_pending_tokens();
+            }
             self.onboarding = None;
-            self.status_message = Some("Project tests saved".into());
+            self.status_message = Some("Project setup saved".into());
             return Ok(());
         }
         let enabled_harnesses = onboarding.enabled_harnesses();
@@ -1871,7 +2216,7 @@ impl TuiApp {
             .map_err(|error| format!("Reading onboarding configuration failed: {error:#}"))?;
         let mut config_write = None;
         let persist_result =
-            (|| -> std::result::Result<(ForgraConfig, WorkflowOverrides, GitConfig), String> {
+            (|| -> std::result::Result<(ForgraConfig, WorkflowOverrides), String> {
                 let written = crate::harness_config::apply_onboarding_config(
                     &self.state_dir,
                     &enabled_harnesses,
@@ -1895,10 +2240,7 @@ impl TuiApp {
                 if let Some(error) = warning {
                     return Err(format!("TUI config save failed: {error}"));
                 }
-                let git = GitConfig {
-                    remote_push_after_task_delivery: automation.remote_push_after_task_delivery(),
-                    pr_ui_preview: current.git.pr_ui_preview,
-                };
+                let connectors = self.onboarding_connectors_value(onboarding)?;
                 let mut overrides = current.workflow_overrides;
                 apply_onboarding_workflow_overrides(
                     &mut overrides,
@@ -1918,13 +2260,14 @@ impl TuiApp {
                     marker,
                     &overrides,
                     git,
+                    connectors,
                     max_active,
                     approval_policy,
                 )
                 .map_err(|error| format!("TUI config save failed: {error:#}"))?;
-                Ok::<_, String>((config, overrides, git))
+                Ok::<_, String>((config, overrides))
             })();
-        let (mut config, overrides, git) = match persist_result {
+        let (mut config, overrides) = match persist_result {
             Ok(result) => result,
             Err(error) => {
                 let mut message = error;
@@ -1952,7 +2295,6 @@ impl TuiApp {
         };
         // Persistence succeeded; publish the new runtime preference immediately.
         config.model_preset = model_preset;
-        self.pr_ui_preview = git.pr_ui_preview;
         self.invalidate_config_inputs();
         self.onboarding_preset = model_preset;
         self.max_active_tasks_config = max_active;
@@ -1961,10 +2303,13 @@ impl TuiApp {
         self.workflow_overrides = overrides;
         self.publish_workspace_automation();
         self.apply_chat_default_mode_approval(approval_policy);
-        self.remote_push_after_task_delivery = git.remote_push_after_task_delivery;
+        self.publish_applied_git_and_github(git);
         self.config_warning = None;
         self.harness_limits_refresh_due = true;
         self.invalidate_opencode_limits();
+        if let Some(onboarding) = &mut self.onboarding {
+            onboarding.cancel_pending_tokens();
+        }
         self.onboarding = None;
         self.status_message = Some("onboarding applied".to_owned());
         Ok(())
@@ -2159,7 +2504,7 @@ fn is_onboarding_stop_key(key: KeyEvent) -> bool {
 impl TuiApp {
     fn onboarding_setup_profile(&self, role: HarnessRole) -> Option<HarnessProfile> {
         let wizard = self.onboarding.as_ref()?;
-        if wizard.tests_only {
+        if wizard.project_setup_only {
             let mut profile =
                 effective_profile_for_role(&self.forgra_config, &self.model_catalog, role);
             profile.codex_sandbox = (profile.harness.real_kind() == HarnessKind::Codex)
@@ -3858,8 +4203,6 @@ mod tests {
             OnboardingAutomationChoice::default(),
             OnboardingAutomationChoice::FullAccess
         );
-        assert!(OnboardingAutomationChoice::Auto.remote_push_after_task_delivery());
-        assert!(OnboardingAutomationChoice::FullAccess.remote_push_after_task_delivery());
         assert_eq!(OnboardingAutomationChoice::Auto.step_automation(), None);
         assert_eq!(
             OnboardingAutomationChoice::FullAccess.step_automation(),

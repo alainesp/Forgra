@@ -324,6 +324,10 @@ pub(super) enum TuiOnboardingMessage {
         request_id: u64,
         status: OnboardingGit,
     },
+    GitHubChecked {
+        request_id: u64,
+        report: crate::github::GitHubReadinessReport,
+    },
     LocalDetected {
         request_id: u64,
         result: ProjectDetectionResult,
@@ -2065,6 +2069,9 @@ impl TuiApp {
         match message {
             TuiOnboardingMessage::GitChecked { request_id, status } => {
                 self.finish_onboarding_git_check(request_id, status)
+            }
+            TuiOnboardingMessage::GitHubChecked { request_id, report } => {
+                self.finish_onboarding_github_check(request_id, report)
             }
             TuiOnboardingMessage::LocalDetected { request_id, result } => {
                 self.handle_onboarding_local_detection(request_id, result);

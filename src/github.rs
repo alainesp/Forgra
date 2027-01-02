@@ -13,6 +13,7 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
 use url::form_urlencoded;
 use uuid::Uuid;
 
@@ -20,8 +21,8 @@ use crate::artifacts::TaskDeliveryOptions;
 #[cfg(test)]
 use crate::artifacts::forgra_root;
 use crate::bounded_process::{
-    BoundedProcessTimeout, GITHUB_CLI_ATTACH_TIMEOUT, GITHUB_CLI_TIMEOUT, OutputLimits,
-    ProcessOptions, ProcessTermination, run_blocking_command_with_input,
+    BoundedProcessTimeout, DOCTOR_PROBE_TIMEOUT, GITHUB_CLI_ATTACH_TIMEOUT, GITHUB_CLI_TIMEOUT,
+    OutputLimits, ProcessOptions, ProcessTermination, run_blocking_command_with_input,
 };
 use crate::connectors::{
     CodeHostConnectorConfig, CodeHostProvider, CodeHostPullRequestLink, ConnectorConfig,
@@ -456,8 +457,71 @@ pub trait GitHubApi: Send + Sync {
 
 const GH_NOT_FOUND_MESSAGE: &str = "GitHub CLI ('gh') was not found on PATH. \
 Install GitHub CLI (gh) and authenticate with `gh auth login`.";
+const GH_ATTACH_MIN_VERSION: (u64, u64, u64) = (2, 99, 0);
+const GITHUB_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const GITHUB_PROBE_ERROR_MAX_CHARS: usize = 160;
 const GH_MAX_STDOUT_BYTES: usize = 10 * 1024 * 1024;
 const GH_MAX_ERROR_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GitHubRepoSource {
+    Configured,
+    Origin,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitHubReadinessStatus {
+    Ready,
+    CliMissing,
+    NotAuthenticated { detail: String },
+    NoGitHubRepo,
+    RepoInaccessible { detail: String },
+    Error { detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitHubReadinessReport {
+    pub(crate) status: GitHubReadinessStatus,
+    pub(crate) gh_version: Option<String>,
+    pub(crate) supports_pr_attach: Option<bool>,
+    pub(crate) authenticated_user: Option<String>,
+    pub(crate) repo: Option<GitHubRepo>,
+    pub(crate) repo_source: GitHubRepoSource,
+    pub(crate) default_branch: Option<String>,
+}
+
+pub(crate) fn parse_gh_version(output: &str) -> Option<(String, (u64, u64, u64))> {
+    let first_line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let mut parts = first_line.split_whitespace();
+    if !parts.next()?.eq_ignore_ascii_case("gh") || !parts.next()?.eq_ignore_ascii_case("version") {
+        return None;
+    }
+    let raw_version = parts.next()?;
+    let display = raw_version
+        .strip_prefix('v')
+        .or_else(|| raw_version.strip_prefix('V'))
+        .unwrap_or(raw_version);
+    if display.is_empty() {
+        return None;
+    }
+    let core = display.split(['-', '+']).next()?;
+    let mut nums = core.split('.');
+    let major = nums.next()?.parse::<u64>().ok()?;
+    let minor = nums.next()?.parse::<u64>().ok()?;
+    let patch = nums.next()?.parse::<u64>().ok()?;
+    if nums.next().is_some() {
+        return None;
+    }
+    Some((display.to_owned(), (major, minor, patch)))
+}
+
+pub(crate) fn supports_pr_attach_for_version(parsed: (u64, u64, u64)) -> bool {
+    parsed >= GH_ATTACH_MIN_VERSION
+}
 const PATH_SEGMENT_SET: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
@@ -508,6 +572,35 @@ impl GhGitHubClient {
             timeout: GITHUB_CLI_TIMEOUT,
             attach_timeout: GITHUB_CLI_ATTACH_TIMEOUT,
         })
+    }
+
+    pub(crate) fn for_probe() -> Result<Self> {
+        let mut client = Self::new()?;
+        client.timeout = GITHUB_PROBE_TIMEOUT;
+        client.attach_timeout = GITHUB_PROBE_TIMEOUT;
+        Ok(client)
+    }
+
+    pub(crate) fn probe_version(&self) -> Option<String> {
+        let mut command = self.new_gh_command();
+        command.arg("--version");
+        let output = self
+            .run_gh_command(
+                command,
+                "check GitHub CLI version",
+                DOCTOR_PROBE_TIMEOUT,
+                None,
+            )
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
     }
 
     #[cfg(test)]
@@ -818,6 +911,208 @@ fn bounded_redacted_detail(bytes: &[u8], truncated: bool) -> String {
     format!("{}… [truncated]", &redacted[..end])
 }
 
+fn is_github_auth_error_text(lowered: &str) -> bool {
+    [
+        "gh auth login",
+        "not logged into",
+        "authentication",
+        "bad credentials",
+        "http 401",
+        "requires authentication",
+    ]
+    .iter()
+    .any(|pattern| lowered.contains(pattern))
+}
+
+fn concise_probe_error(error: &anyhow::Error) -> String {
+    let redacted = crate::log_redaction::redact_secrets(&format!("{error:#}"));
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let truncated: String = chars.by_ref().take(GITHUB_PROBE_ERROR_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+pub(crate) fn probe_github_readiness(
+    base: &Utf8Path,
+    configured_repo: Option<&GitHubRepo>,
+    has_git_repo: bool,
+    cancellation_token: &CancellationToken,
+) -> GitHubReadinessReport {
+    probe_github_readiness_with(
+        configured_repo,
+        has_git_repo,
+        cancellation_token,
+        || infer_repo_from_origin(base),
+        GhGitHubClient::for_probe,
+        GhGitHubClient::probe_version,
+        |client| client as &dyn GitHubApi,
+    )
+}
+
+fn probe_github_readiness_with<C, I, R, V, A>(
+    configured_repo: Option<&GitHubRepo>,
+    has_git_repo: bool,
+    cancellation_token: &CancellationToken,
+    infer_origin: I,
+    resolve_client: R,
+    probe_version: V,
+    as_api: A,
+) -> GitHubReadinessReport
+where
+    I: FnOnce() -> Result<GitHubRepo>,
+    R: FnOnce() -> Result<C>,
+    V: FnOnce(&C) -> Option<String>,
+    A: Fn(&C) -> &dyn GitHubApi,
+{
+    let cancelled_report = |repo: Option<GitHubRepo>,
+                            repo_source: GitHubRepoSource,
+                            gh_version: Option<String>,
+                            supports_pr_attach: Option<bool>,
+                            authenticated_user: Option<String>| {
+        GitHubReadinessReport {
+            status: GitHubReadinessStatus::Error {
+                detail: "GitHub check cancelled".to_owned(),
+            },
+            gh_version,
+            supports_pr_attach,
+            authenticated_user,
+            repo,
+            repo_source,
+            default_branch: None,
+        }
+    };
+
+    if cancellation_token.is_cancelled() {
+        return cancelled_report(None, GitHubRepoSource::None, None, None, None);
+    }
+
+    let (repo, repo_source) = if let Some(repo) = configured_repo {
+        (Some(repo.clone()), GitHubRepoSource::Configured)
+    } else if has_git_repo {
+        match infer_origin() {
+            Ok(repo) => (Some(repo), GitHubRepoSource::Origin),
+            Err(_) => (None, GitHubRepoSource::None),
+        }
+    } else {
+        (None, GitHubRepoSource::None)
+    };
+
+    if cancellation_token.is_cancelled() {
+        return cancelled_report(repo, repo_source, None, None, None);
+    }
+
+    let client = match resolve_client() {
+        Ok(client) => client,
+        Err(_) => {
+            return GitHubReadinessReport {
+                status: GitHubReadinessStatus::CliMissing,
+                gh_version: None,
+                supports_pr_attach: None,
+                authenticated_user: None,
+                repo,
+                repo_source,
+                default_branch: None,
+            };
+        }
+    };
+
+    if cancellation_token.is_cancelled() {
+        return cancelled_report(repo, repo_source, None, None, None);
+    }
+
+    let version_output = probe_version(&client);
+    let (gh_version, supports_pr_attach) = match version_output
+        .as_deref()
+        .and_then(parse_gh_version)
+    {
+        Some((version, parsed)) => (Some(version), Some(supports_pr_attach_for_version(parsed))),
+        None => (None, None),
+    };
+
+    if cancellation_token.is_cancelled() {
+        return cancelled_report(repo, repo_source, gh_version, supports_pr_attach, None);
+    }
+
+    let api = as_api(&client);
+    let authenticated_user = match api.authenticated_user() {
+        Ok(user) => {
+            let login = user.login.trim().to_owned();
+            (!login.is_empty()).then_some(login)
+        }
+        Err(error) => {
+            let detail = concise_probe_error(&error);
+            let lowered = format!("{error:#}").to_ascii_lowercase();
+            let status = if is_github_auth_error_text(&lowered) {
+                GitHubReadinessStatus::NotAuthenticated { detail }
+            } else {
+                GitHubReadinessStatus::Error { detail }
+            };
+            return GitHubReadinessReport {
+                status,
+                gh_version,
+                supports_pr_attach,
+                authenticated_user: None,
+                repo,
+                repo_source,
+                default_branch: None,
+            };
+        }
+    };
+
+    let Some(target_repo) = repo.as_ref() else {
+        return GitHubReadinessReport {
+            status: GitHubReadinessStatus::NoGitHubRepo,
+            gh_version,
+            supports_pr_attach,
+            authenticated_user,
+            repo: None,
+            repo_source,
+            default_branch: None,
+        };
+    };
+
+    if cancellation_token.is_cancelled() {
+        return cancelled_report(
+            repo,
+            repo_source,
+            gh_version,
+            supports_pr_attach,
+            authenticated_user,
+        );
+    }
+
+    match api.repository(target_repo) {
+        Ok(repository) => {
+            let trimmed_branch = repository.default_branch.trim();
+            let default_branch = (!trimmed_branch.is_empty()).then(|| trimmed_branch.to_owned());
+            GitHubReadinessReport {
+                status: GitHubReadinessStatus::Ready,
+                gh_version,
+                supports_pr_attach,
+                authenticated_user,
+                repo,
+                repo_source,
+                default_branch,
+            }
+        }
+        Err(error) => GitHubReadinessReport {
+            status: GitHubReadinessStatus::RepoInaccessible {
+                detail: concise_probe_error(&error),
+            },
+            gh_version,
+            supports_pr_attach,
+            authenticated_user,
+            repo,
+            repo_source,
+            default_branch: None,
+        },
+    }
+}
+
 fn gh_command_error(
     label: &str,
     output: &crate::bounded_process::BoundedCommandOutput,
@@ -830,17 +1125,7 @@ fn gh_command_error(
     };
     let code = output.status.code();
     let lowered = detail.to_ascii_lowercase();
-    let authentication_failure = code == Some(4)
-        || [
-            "gh auth login",
-            "not logged into",
-            "authentication",
-            "bad credentials",
-            "http 401",
-            "requires authentication",
-        ]
-        .iter()
-        .any(|pattern| lowered.contains(pattern));
+    let authentication_failure = code == Some(4) || is_github_auth_error_text(&lowered);
     let code_text = code
         .map(|code| code.to_string())
         .unwrap_or_else(|| "unknown".to_owned());
@@ -1311,9 +1596,23 @@ fn first_github_code_host_entry(
         .map(|(id, code_host)| (id.clone(), code_host.clone()))
 }
 
-pub fn save_github_settings(base: &Utf8Path, settings: &GitHubSettings) -> Result<()> {
+pub(crate) fn has_saved_github_connector(config: &ConnectorConfig) -> bool {
+    config
+        .trackers
+        .values()
+        .any(|tracker| tracker.provider == TrackerProvider::GitHub)
+        || config
+            .code_hosts
+            .values()
+            .any(|code_host| code_host.provider == CodeHostProvider::GitHub)
+}
+
+pub(crate) fn apply_github_settings_to_connector_config(
+    config: ConnectorConfig,
+    settings: &GitHubSettings,
+) -> Result<ConnectorConfig> {
     let settings = normalize_settings(settings.clone())?;
-    let mut config = load_connector_config(base)?;
+    let mut config = config.normalized()?;
     let existing = github_settings_from_native_connector_config(config.clone())?;
     let tracker_id = existing
         .tracker
@@ -1353,7 +1652,13 @@ pub fn save_github_settings(base: &Utf8Path, settings: &GitHubSettings) -> Resul
     if config.default_code_host.is_none() {
         config.default_code_host = Some(code_host_id);
     }
-    save_connector_config(base, &config)
+    config.normalized()
+}
+
+pub fn save_github_settings(base: &Utf8Path, settings: &GitHubSettings) -> Result<()> {
+    let config = load_connector_config(base)?;
+    let updated = apply_github_settings_to_connector_config(config, settings)?;
+    save_connector_config(base, &updated)
 }
 
 fn normalize_settings(mut settings: GitHubSettings) -> Result<GitHubSettings> {
@@ -2008,6 +2313,8 @@ mod tests {
     pub(super) struct FakeGitHubApi {
         authenticated_user: Option<GitHubUser>,
         authenticated_user_error: Option<String>,
+        repository_default_branch: Option<String>,
+        repository_error: Option<String>,
         issues: Vec<GitHubIssue>,
         repository_labels: Vec<GitHubLabel>,
         list_repository_labels_error: Option<String>,
@@ -2243,8 +2550,14 @@ mod tests {
         }
 
         fn repository(&self, _repo: &GitHubRepo) -> Result<GitHubRepository> {
+            if let Some(error) = &self.repository_error {
+                bail!("{error}");
+            }
             Ok(GitHubRepository {
-                default_branch: "main".to_owned(),
+                default_branch: self
+                    .repository_default_branch
+                    .clone()
+                    .unwrap_or_else(|| "main".to_owned()),
             })
         }
 
@@ -5142,5 +5455,400 @@ mod tests {
         );
         let state = load_connector_state(&root, "work").unwrap();
         assert!(state.warnings.is_empty(), "{:?}", state.warnings);
+    }
+
+    #[test]
+    fn parse_gh_version_and_attach_support_threshold() {
+        for (input, expected_ver, expected_tuple, expected_attach) in [
+            (
+                "gh version 2.99.0 (2026-04-01)\nhttps://github.com/cli/cli/releases/tag/v2.99.0\n",
+                "2.99.0",
+                (2, 99, 0),
+                true,
+            ),
+            ("gh version 2.99.1 (2026-04-15)", "2.99.1", (2, 99, 1), true),
+            ("gh version 3.0.0", "3.0.0", (3, 0, 0), true),
+            (
+                "gh version 2.99.0-rc.1 (2026-03-20)",
+                "2.99.0-rc.1",
+                (2, 99, 0),
+                true,
+            ),
+            (
+                "gh version 2.98.9-pre.2 (2026-03-10)",
+                "2.98.9-pre.2",
+                (2, 98, 9),
+                false,
+            ),
+            (
+                "gh version 2.65.0 (2025-01-01)",
+                "2.65.0",
+                (2, 65, 0),
+                false,
+            ),
+            ("gh version v2.99.0", "2.99.0", (2, 99, 0), true),
+        ] {
+            let (ver, tuple) = parse_gh_version(input)
+                .unwrap_or_else(|| panic!("expected valid version for {input:?}"));
+            assert_eq!(ver, expected_ver, "{input:?}");
+            assert_eq!(tuple, expected_tuple, "{input:?}");
+            assert_eq!(
+                supports_pr_attach_for_version(tuple),
+                expected_attach,
+                "{input:?}"
+            );
+        }
+
+        for malformed in [
+            "",
+            "   \n  ",
+            "git version 2.47.0",
+            "gh version",
+            "gh version 2.99",
+            "gh version 2.99.0.1",
+            "gh version abc.def.ghi",
+            "gh version v",
+        ] {
+            assert_eq!(parse_gh_version(malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn gh_client_probe_version_uses_bounded_cli_and_parses_first_line() {
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(
+                    0,
+                    "gh version 2.99.0 (2026-04-01)\nhttps://github.com/cli/cli/releases/tag/v2.99.0\n"
+                        .to_owned(),
+                    "",
+                ),
+                gh_response(1, String::new(), "error"),
+            ]
+        }));
+        let line = client.probe_version().expect("version line");
+        assert_eq!(line, "gh version 2.99.0 (2026-04-01)");
+        assert_eq!(
+            parse_gh_version(&line),
+            Some(("2.99.0".to_owned(), (2, 99, 0)))
+        );
+        assert_eq!(client.probe_version(), None);
+        let requests = gh_requests(&exe);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(gh_args(&requests[0]), vec!["--version"]);
+        assert_eq!(requests[0]["gh_prompt_disabled"], json!(true));
+    }
+
+    #[test]
+    fn probe_github_readiness_covers_all_statuses_precedence_redaction_and_cancellation() {
+        let origin_repo = GitHubRepo::parse("acme/origin-repo").unwrap();
+        let configured_repo = GitHubRepo::parse("acme/configured-repo").unwrap();
+
+        // 1. Ready with gh >= 2.99.0 from origin.
+        let report = probe_github_readiness_with(
+            None,
+            true,
+            &CancellationToken::new(),
+            || Ok(origin_repo.clone()),
+            || {
+                Ok(FakeGitHubApi {
+                    authenticated_user: Some(GitHubUser {
+                        login: "  octocat  ".to_owned(),
+                    }),
+                    repository_default_branch: Some("  develop  ".to_owned()),
+                    ..FakeGitHubApi::default()
+                })
+            },
+            |_| Some("gh version 2.99.0 (2026-04-01)".to_owned()),
+            |api| api as &dyn GitHubApi,
+        );
+        assert_eq!(report.status, GitHubReadinessStatus::Ready);
+        assert_eq!(report.gh_version.as_deref(), Some("2.99.0"));
+        assert_eq!(report.supports_pr_attach, Some(true));
+        assert_eq!(report.authenticated_user.as_deref(), Some("octocat"));
+        assert_eq!(report.repo, Some(origin_repo.clone()));
+        assert_eq!(report.repo_source, GitHubRepoSource::Origin);
+        assert_eq!(report.default_branch.as_deref(), Some("develop"));
+
+        // 2. Ready with gh < 2.99.0 + configured repo takes precedence over origin.
+        let report = probe_github_readiness_with(
+            Some(&configured_repo),
+            true,
+            &CancellationToken::new(),
+            || panic!("origin should not be queried when configured repo is set"),
+            || {
+                Ok(FakeGitHubApi {
+                    authenticated_user: Some(GitHubUser {
+                        login: "alice".to_owned(),
+                    }),
+                    ..FakeGitHubApi::default()
+                })
+            },
+            |_| Some("gh version 2.65.0 (2025-01-01)".to_owned()),
+            |api| api as &dyn GitHubApi,
+        );
+        assert_eq!(report.status, GitHubReadinessStatus::Ready);
+        assert_eq!(report.gh_version.as_deref(), Some("2.65.0"));
+        assert_eq!(report.supports_pr_attach, Some(false));
+        assert_eq!(report.repo, Some(configured_repo.clone()));
+        assert_eq!(report.repo_source, GitHubRepoSource::Configured);
+
+        // 3. CliMissing retains origin repo.
+        let report = probe_github_readiness_with(
+            None,
+            true,
+            &CancellationToken::new(),
+            || Ok(origin_repo.clone()),
+            || Err::<FakeGitHubApi, _>(anyhow!("gh not found")),
+            |_| panic!("probe_version should not run when gh is missing"),
+            |api| api as &dyn GitHubApi,
+        );
+        assert_eq!(report.status, GitHubReadinessStatus::CliMissing);
+        assert_eq!(report.repo, Some(origin_repo.clone()));
+        assert_eq!(report.repo_source, GitHubRepoSource::Origin);
+        assert_eq!(report.gh_version, None);
+        assert_eq!(report.supports_pr_attach, None);
+
+        // 4. NotAuthenticated classifies auth errors and redacts secrets.
+        let report = probe_github_readiness_with(
+            None,
+            true,
+            &CancellationToken::new(),
+            || Ok(origin_repo.clone()),
+            || {
+                Ok(FakeGitHubApi {
+                    authenticated_user_error: Some(
+                        "HTTP 401 Bad credentials GITHUB_TOKEN=ghp_supersecret123456\nline 2"
+                            .to_owned(),
+                    ),
+                    ..FakeGitHubApi::default()
+                })
+            },
+            |_| Some("gh version 2.99.0".to_owned()),
+            |api| api as &dyn GitHubApi,
+        );
+        match report.status {
+            GitHubReadinessStatus::NotAuthenticated { detail } => {
+                assert!(detail.contains("[REDACTED]"), "{detail}");
+                assert!(!detail.contains("ghp_supersecret123456"), "{detail}");
+                assert!(!detail.contains('\n'), "{detail}");
+            }
+            other => panic!("expected NotAuthenticated, got {other:?}"),
+        }
+        assert_eq!(report.authenticated_user, None);
+
+        // 5. Generic Error on authenticated_user.
+        let report = probe_github_readiness_with(
+            None,
+            true,
+            &CancellationToken::new(),
+            || Ok(origin_repo.clone()),
+            || {
+                Ok(FakeGitHubApi {
+                    authenticated_user_error: Some(
+                        "network timeout GITHUB_TOKEN=secret_xyz".to_owned(),
+                    ),
+                    ..FakeGitHubApi::default()
+                })
+            },
+            |_| Some("gh version 2.99.0".to_owned()),
+            |api| api as &dyn GitHubApi,
+        );
+        match report.status {
+            GitHubReadinessStatus::Error { detail } => {
+                assert!(detail.contains("network timeout"), "{detail}");
+                assert!(!detail.contains("secret_xyz"), "{detail}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+
+        // 6. NoGitHubRepo when !has_git_repo (does not call infer_origin) and keeps user.
+        let report = probe_github_readiness_with(
+            None,
+            false,
+            &CancellationToken::new(),
+            || panic!("origin should not be queried without git repo"),
+            || {
+                Ok(FakeGitHubApi {
+                    authenticated_user: Some(GitHubUser {
+                        login: "alice".to_owned(),
+                    }),
+                    ..FakeGitHubApi::default()
+                })
+            },
+            |_| Some("gh version 2.99.0".to_owned()),
+            |api| api as &dyn GitHubApi,
+        );
+        assert_eq!(report.status, GitHubReadinessStatus::NoGitHubRepo);
+        assert_eq!(report.authenticated_user.as_deref(), Some("alice"));
+        assert_eq!(report.repo, None);
+        assert_eq!(report.repo_source, GitHubRepoSource::None);
+
+        // 7. RepoInaccessible redacts secrets and truncates to single line.
+        let long_secret_err = format!(
+            "HTTP 404 Not Found GITHUB_TOKEN=ghp_hidden999\n{}",
+            "x".repeat(300)
+        );
+        let report = probe_github_readiness_with(
+            None,
+            true,
+            &CancellationToken::new(),
+            || Ok(origin_repo.clone()),
+            || {
+                Ok(FakeGitHubApi {
+                    authenticated_user: Some(GitHubUser {
+                        login: "alice".to_owned(),
+                    }),
+                    repository_error: Some(long_secret_err),
+                    ..FakeGitHubApi::default()
+                })
+            },
+            |_| Some("gh version 2.99.0".to_owned()),
+            |api| api as &dyn GitHubApi,
+        );
+        match report.status {
+            GitHubReadinessStatus::RepoInaccessible { detail } => {
+                assert!(detail.contains("[REDACTED]"), "{detail}");
+                assert!(!detail.contains("ghp_hidden999"), "{detail}");
+                assert!(!detail.contains('\n'), "{detail}");
+                assert!(detail.ends_with('…'), "{detail}");
+            }
+            other => panic!("expected RepoInaccessible, got {other:?}"),
+        }
+        assert_eq!(report.authenticated_user.as_deref(), Some("alice"));
+        assert_eq!(report.repo, Some(origin_repo));
+
+        // 8. Cancelled token short-circuits before calling external closures.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let report = probe_github_readiness_with(
+            None,
+            true,
+            &cancelled,
+            || panic!("infer_origin must not run when cancelled"),
+            || -> Result<FakeGitHubApi> { panic!("resolve_client must not run when cancelled") },
+            |_| panic!("probe_version must not run when cancelled"),
+            |api| api as &dyn GitHubApi,
+        );
+        assert!(matches!(report.status, GitHubReadinessStatus::Error { .. }));
+    }
+
+    #[test]
+    fn has_saved_github_connector_and_apply_preserve_siblings_and_custom_ids() {
+        let empty = ConnectorConfig::default();
+        assert!(!has_saved_github_connector(&empty));
+
+        let mut config = ConnectorConfig {
+            default_tracker: Some("linear-work".to_owned()),
+            default_code_host: None,
+            trackers: BTreeMap::from([
+                (
+                    "linear-work".to_owned(),
+                    TrackerConnectorConfig {
+                        enabled: true,
+                        provider: TrackerProvider::Linear,
+                        team: Some("ENG".to_owned()),
+                        ..TrackerConnectorConfig::from_github_settings(&GitHubSettings::default())
+                    },
+                ),
+                (
+                    "jira-work".to_owned(),
+                    TrackerConnectorConfig {
+                        enabled: true,
+                        provider: TrackerProvider::Jira,
+                        site_url: Some("https://acme.atlassian.net".to_owned()),
+                        project_key: Some("ACM".to_owned()),
+                        ..TrackerConnectorConfig::from_github_settings(&GitHubSettings::default())
+                    },
+                ),
+            ]),
+            code_hosts: BTreeMap::new(),
+        };
+        assert!(!has_saved_github_connector(&config));
+
+        // Adding GitHub preserves Linear/Jira and existing default_tracker, while setting default_code_host.
+        let gh_settings = GitHubSettings {
+            enabled: true,
+            pr_mode: GitHubPrMode::PullRequest,
+            create_for_local_tasks: false,
+            claim_on_start: false,
+            ..GitHubSettings::default()
+        };
+        let merged =
+            apply_github_settings_to_connector_config(config.clone(), &gh_settings).unwrap();
+        assert!(has_saved_github_connector(&merged));
+        assert_eq!(merged.default_tracker.as_deref(), Some("linear-work"));
+        assert_eq!(merged.default_code_host.as_deref(), Some("github"));
+        assert!(merged.trackers.contains_key("linear-work"));
+        assert!(merged.trackers.contains_key("jira-work"));
+        assert!(merged.trackers["github"].enabled);
+        assert!(!merged.trackers["github"].create_for_local_tasks);
+        assert!(!merged.trackers["github"].claim_on_start);
+        assert_eq!(
+            merged.code_hosts["github"].pr_mode,
+            GitHubPrMode::PullRequest
+        );
+
+        // Custom GitHub connector ID and untouched fields (repo, pr_base_branch, labels) are preserved.
+        let mut custom_tracker = TrackerConnectorConfig::from_github_settings(&GitHubSettings {
+            enabled: false,
+            repo: Some(GitHubRepo::parse("acme/custom").unwrap()),
+            auto_start_label: Some("auto-go".to_owned()),
+            backlog_label: Some("todo".to_owned()),
+            in_progress_label: Some("doing".to_owned()),
+            default_issue_create_labels: vec!["triage".to_owned()],
+            default_workflow_id: "ask".to_owned(),
+            sync_interval_minutes: 30,
+            ..GitHubSettings::default()
+        });
+        custom_tracker.backlog_statuses = vec!["Ready".to_owned()];
+        config
+            .trackers
+            .insert("github-work".to_owned(), custom_tracker);
+        config.code_hosts.insert(
+            "github-work".to_owned(),
+            CodeHostConnectorConfig {
+                enabled: false,
+                provider: CodeHostProvider::GitHub,
+                repo: Some(GitHubRepo::parse("acme/custom").unwrap()),
+                pr_mode: GitHubPrMode::DirectApply,
+                base_branch: Some("release".to_owned()),
+            },
+        );
+        config.default_code_host = Some("github-work".to_owned());
+        assert!(has_saved_github_connector(&config));
+
+        let mut derived = github_settings_from_connector_config(config.clone()).unwrap();
+        derived.enabled = true;
+        derived.pr_mode = GitHubPrMode::PullRequest;
+        let updated = apply_github_settings_to_connector_config(config, &derived).unwrap();
+        assert!(updated.trackers.contains_key("github-work"));
+        assert!(!updated.trackers.contains_key("github"));
+        assert_eq!(updated.default_tracker.as_deref(), Some("linear-work"));
+        assert_eq!(updated.default_code_host.as_deref(), Some("github-work"));
+        let gh = &updated.trackers["github-work"];
+        assert!(gh.enabled);
+        assert_eq!(gh.repo, Some(GitHubRepo::parse("acme/custom").unwrap()));
+        assert_eq!(gh.auto_start_label.as_deref(), Some("auto-go"));
+        assert_eq!(gh.backlog_label.as_deref(), Some("todo"));
+        assert_eq!(gh.in_progress_label.as_deref(), Some("doing"));
+        assert_eq!(gh.default_issue_create_labels, vec!["triage"]);
+        assert_eq!(gh.default_workflow_id, "ask");
+        assert_eq!(gh.sync_interval_minutes, 30);
+        assert_eq!(gh.backlog_statuses, vec!["Ready"]);
+        let host = &updated.code_hosts["github-work"];
+        assert!(host.enabled);
+        assert_eq!(host.pr_mode, GitHubPrMode::PullRequest);
+        assert_eq!(host.base_branch.as_deref(), Some("release"));
+
+        // Code-host-only GitHub entry also counts as a saved GitHub connector.
+        let host_only = ConnectorConfig {
+            code_hosts: BTreeMap::from([(
+                "gh-host".to_owned(),
+                CodeHostConnectorConfig::from_github_settings(&GitHubSettings::default()),
+            )]),
+            ..ConnectorConfig::default()
+        };
+        assert!(has_saved_github_connector(&host_only));
     }
 }

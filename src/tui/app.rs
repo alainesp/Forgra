@@ -616,15 +616,27 @@ impl TuiApp {
         };
         let crash_warning = crate::crash::tui_recent_crash_warning(&state_dir);
         let worktree_snapshot = WorktreeSnapshot::default();
+        let has_saved_github_connector = crate::github::has_saved_github_connector(
+            &connector_config_projection.snapshot().config,
+        );
+        let has_workflow_delivery_override = config
+            .workflow_git_delivery
+            .contains_key(crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID);
         let onboarding = (!config.onboarding.completed_v1()).then(|| {
             let mut wizard = OnboardingWizard::new(None)
                 .with_effort(forgra_config.review.rework_effort)
-                .with_settings(config.tasks.max_active, forgra_config.review.minimum_impact);
+                .with_settings(config.tasks.max_active, forgra_config.review.minimum_impact)
+                .with_git_and_github(
+                    config.git,
+                    &config.github,
+                    has_saved_github_connector,
+                    has_workflow_delivery_override,
+                );
             wizard.subtasks = forgra_config.subtasks.minimum_difficulty;
             wizard.refactor = forgra_config.refactor.minimum_difficulty;
             wizard.model_preset = config.onboarding.model_preset;
             if config.project_tests_pending && owns_workspace && git_dir.is_some() {
-                wizard.project_tests_only(
+                wizard.project_setup_only(
                     &base_dir,
                     &state_dir,
                     &forgra_config,

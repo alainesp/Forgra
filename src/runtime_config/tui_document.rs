@@ -1476,22 +1476,45 @@ pub(crate) fn update_workflow_git_delivery(base: &Utf8Path, delivery: Option<Val
     })
 }
 
+fn set_onboarding_completion_marker(
+    root: &mut Map<String, Value>,
+    completed_version: u32,
+    skipped: bool,
+    completed_at: &str,
+) {
+    let onboarding = section_object(root, "onboarding");
+    onboarding.remove("project_tests_pending");
+    onboarding.insert("completed_version".to_owned(), completed_version.into());
+    onboarding.insert("completed_at".to_owned(), completed_at.into());
+    onboarding.insert("skipped".to_owned(), skipped.into());
+}
+
 pub(crate) fn update_onboarding_marker(
     base: &Utf8Path,
     completed_version: u32,
     skipped: bool,
     completed_at: &str,
-    workflow_overrides: Option<Value>,
 ) -> Result<()> {
     update_document(base, UpdateContext::Tui, |root| {
-        if let Some(overrides) = workflow_overrides {
-            root.insert("workflow_overrides".to_owned(), overrides);
+        set_onboarding_completion_marker(root, completed_version, skipped, completed_at);
+    })
+}
+
+pub(crate) fn update_project_setup_apply(
+    base: &Utf8Path,
+    completed_version: u32,
+    completed_at: &str,
+    workflow_overrides: Value,
+    git: Value,
+    connectors: Option<Value>,
+) -> Result<()> {
+    update_document(base, UpdateContext::Tui, |root| {
+        root.insert("workflow_overrides".to_owned(), workflow_overrides);
+        root.insert("git".to_owned(), git);
+        if let Some(connectors) = connectors {
+            root.insert("connectors".to_owned(), connectors);
         }
-        let onboarding = section_object(root, "onboarding");
-        onboarding.remove("project_tests_pending");
-        onboarding.insert("completed_version".to_owned(), completed_version.into());
-        onboarding.insert("completed_at".to_owned(), completed_at.into());
-        onboarding.insert("skipped".to_owned(), skipped.into());
+        set_onboarding_completion_marker(root, completed_version, false, completed_at);
     })
 }
 
@@ -1500,6 +1523,7 @@ pub(crate) fn update_onboarding_apply(
     onboarding: Value,
     workflow_overrides: Option<Value>,
     git: Value,
+    connectors: Option<Value>,
     max_active: Option<usize>,
     chat_default_mode_approval: ApprovalPolicy,
 ) -> Result<()> {
@@ -1512,6 +1536,9 @@ pub(crate) fn update_onboarding_apply(
         root.insert("onboarding".to_owned(), onboarding);
         set_optional_value(root, "workflow_overrides", workflow_overrides);
         root.insert("git".to_owned(), git);
+        if let Some(connectors) = connectors {
+            root.insert("connectors".to_owned(), connectors);
+        }
         section_object(root, "chats").insert(
             "default_mode_approval".to_owned(),
             json!(chat_default_mode_approval.config_value()),
@@ -1755,12 +1782,13 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         for limit in [Some(1), None] {
             fs::write(&path, r#"{"tasks":null,"onboarding":null}"#).unwrap();
-            update_onboarding_marker(&root, 1, true, "2026-01-01T00:00:00Z", None).unwrap();
+            update_onboarding_marker(&root, 1, true, "2026-01-01T00:00:00Z").unwrap();
             update_onboarding_apply(
                 &root,
                 json!({}),
                 None,
                 json!({}),
+                None,
                 limit,
                 ApprovalPolicy::FullAccess,
             )
@@ -1847,6 +1875,7 @@ mod tests {
             json!({}),
             None,
             json!({}),
+            None,
             Some(1),
             ApprovalPolicy::Auto,
         )
@@ -2686,5 +2715,92 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn onboarding_and_project_setup_apply_persist_git_and_connectors_atomically() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = tui_config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            json!({
+                "icons": "ascii",
+                "onboarding": { "project_tests_pending": true, "model_preset": "cheap" },
+                "workflow_git_delivery": {
+                    "plan_implement_review": {
+                        "branch_mode": "current_branch",
+                        "push": false,
+                        "pull_request": false
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let connectors = json!({
+            "default_tracker": "github",
+            "default_code_host": "github",
+            "trackers": {
+                "github": {
+                    "enabled": true,
+                    "provider": "github",
+                    "create_for_local_tasks": false,
+                    "claim_on_start": false
+                }
+            },
+            "code_hosts": {
+                "github": {
+                    "enabled": true,
+                    "provider": "github",
+                    "pr_mode": "pull_request"
+                }
+            }
+        });
+        update_project_setup_apply(
+            &root,
+            1,
+            "2026-07-01T00:00:00Z",
+            json!({"plan_implement_review": {"tests": {"commands": [["cargo", "test"]]}}}),
+            json!({"remote_push_after_task_delivery": false, "pr_ui_preview": false}),
+            Some(connectors.clone()),
+        )
+        .unwrap();
+
+        let doc = read_strict(&root).unwrap().unwrap();
+        assert!(!doc.onboarding.project_tests_pending);
+        assert_eq!(doc.onboarding.completed_version, Some(1));
+        assert!(!doc.onboarding.skipped);
+        assert!(!doc.git.remote_push_after_task_delivery);
+        assert!(!doc.git.pr_ui_preview);
+        assert!(doc.connectors.trackers["github"].enabled);
+        assert!(!doc.connectors.trackers["github"].create_for_local_tasks);
+        assert!(!doc.connectors.trackers["github"].claim_on_start);
+        assert_eq!(
+            doc.connectors.code_hosts["github"].pr_mode,
+            GitHubPrModeWire::PullRequest
+        );
+        assert!(
+            doc.workflow_git_delivery
+                .contains_key("plan_implement_review")
+        );
+
+        // Passing `connectors: None` in update_onboarding_apply preserves existing connectors.
+        update_onboarding_apply(
+            &root,
+            json!({"completed_version": 1, "model_preset": "balance", "skipped": false}),
+            None,
+            json!({"remote_push_after_task_delivery": true, "pr_ui_preview": true}),
+            None,
+            Some(1),
+            ApprovalPolicy::Auto,
+        )
+        .unwrap();
+        let doc = read_strict(&root).unwrap().unwrap();
+        assert!(doc.git.remote_push_after_task_delivery);
+        assert!(doc.git.pr_ui_preview);
+        assert!(doc.connectors.trackers["github"].enabled);
+        assert_eq!(doc.chat_default_mode_approval, ApprovalPolicy::Auto);
     }
 }

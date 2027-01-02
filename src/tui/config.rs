@@ -1307,20 +1307,23 @@ pub(super) fn save_tui_onboarding_marker_config(
     skipped: bool,
     completed_at: &str,
 ) -> Result<()> {
-    tui_document::update_onboarding_marker(base, ONBOARDING_VERSION, skipped, completed_at, None)
+    tui_document::update_onboarding_marker(base, ONBOARDING_VERSION, skipped, completed_at)
 }
 
-pub(super) fn save_tui_project_tests_config(
+pub(super) fn save_tui_project_setup_config(
     base: &Utf8Path,
     completed_at: &str,
     overrides: &WorkflowOverrides,
+    git: GitConfig,
+    connectors: Option<serde_json::Value>,
 ) -> Result<()> {
-    tui_document::update_onboarding_marker(
+    tui_document::update_project_setup_apply(
         base,
         ONBOARDING_VERSION,
-        false,
         completed_at,
-        Some(workflow_overrides_config_value(overrides)),
+        workflow_overrides_config_value(overrides),
+        git_config_value(git),
+        connectors,
     )
 }
 
@@ -1329,6 +1332,7 @@ pub(super) fn save_tui_onboarding_apply_config(
     onboarding: OnboardingConfig,
     overrides: &WorkflowOverrides,
     git: GitConfig,
+    connectors: Option<serde_json::Value>,
     max_active: Option<usize>,
     chat_default_mode_approval: ApprovalPolicy,
 ) -> Result<()> {
@@ -1337,6 +1341,7 @@ pub(super) fn save_tui_onboarding_apply_config(
         onboarding_config_value(onboarding),
         (!overrides.is_empty()).then(|| workflow_overrides_config_value(overrides)),
         git_config_value(git),
+        connectors,
         max_active,
         chat_default_mode_approval,
     )

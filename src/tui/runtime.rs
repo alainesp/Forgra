@@ -173,7 +173,7 @@ impl TuiApp {
     fn has_pending_onboarding_animation(&self) -> bool {
         self.onboarding
             .as_ref()
-            .is_some_and(|onboarding| onboarding.detection_pending || onboarding.test_run_pending)
+            .is_some_and(OnboardingWizard::animation_visible)
     }
 
     fn composer_caret_animation_visible(&self) -> bool {
@@ -1397,6 +1397,7 @@ async fn run_loop(
     app.start_plan_visual_maintenance();
     app.start_project_registration(&app_tx);
     app.start_onboarding_git_check(&app_tx);
+    app.start_onboarding_github_check(&app_tx);
     if app.owns_workspace() {
         app.writer = Some(WorkspaceWriter::start(app.state_dir.clone()));
         app.save_provider_health();

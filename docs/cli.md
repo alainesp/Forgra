@@ -44,7 +44,7 @@ Ask sends your question directly to the Ask role in an isolated worktree based o
 
 To follow up on a completed answer, open its output in the TUI and choose **Continue**. This opens an [interactive chat](tui.md#composer-workflows) for that execution in Default mode with the configured Settings chat approval (`chats.default_mode_approval`), or in read-only Plan mode when you switch modes. Use `task resume` for unfinished workflow work.
 
-Only the owning TUI in a Git project imports [global defaults](tui.md#global-defaults) from `~/.forgra/defaults.json`. Each existing project file wins in full. If defaults create `.forgra/tui.json`, setup opens **Project Tests** directly. Review the commands before saving, since Forgra runs them locally.
+Only the owning TUI in a Git project imports [global defaults](tui.md#global-defaults) from `~/.forgra/defaults.json`. Each existing project file wins in full. If defaults create `.forgra/tui.json`, setup opens the 2-tab project setup (**Git & GitHub** and **Project Tests**). Review the settings and test commands before saving, since Forgra runs the test commands locally.
 
 Resuming a diagram task from the CLI still uses its original workspace for diagram settings and its Git target for roles. Review repair choices and approved Plan edits take priority. Clear an unavailable diagram model to inherit the target role, then retry. Pending provider answers continue the original request. Earlier forecasts and attempts stay unchanged.
 

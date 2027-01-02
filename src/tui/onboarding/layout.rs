@@ -10,7 +10,9 @@ pub(in crate::tui) enum OnboardingAction {
     Automation(OnboardingAutomationChoice),
     Preset(ModelPreset),
     Harness(usize, KeyCode),
+    FocusSetting(Focus),
     Setting(Focus, KeyCode),
+    RecheckGitHub,
     Command(usize),
 }
 
@@ -35,6 +37,15 @@ impl TuiApp {
         let key = match action {
             Action::SelectTab(step) => {
                 self.select_onboarding_tab(step, tx);
+                return Ok(());
+            }
+            Action::RecheckGitHub => {
+                if w.step == OnboardingStep::GitHub
+                    && !w.test_run_pending
+                    && w.editing_command.is_none()
+                {
+                    self.start_onboarding_github_check(tx);
+                }
                 return Ok(());
             }
             Action::Key(key) => key,
@@ -70,8 +81,16 @@ impl TuiApp {
                 w.selected_harness = i;
                 key
             }
+            Action::FocusSetting(focus) => {
+                if !w.setup_focus_enabled(focus) {
+                    return Ok(());
+                }
+                w.setup_focus = focus;
+                w.reveal_focus = true;
+                return Ok(());
+            }
             Action::Setting(focus, key) => {
-                if focus == Focus::Effort && !w.review_effort_controls_enabled() {
+                if !w.setup_focus_enabled(focus) {
                     return Ok(());
                 }
                 w.setup_focus = focus;
@@ -451,6 +470,13 @@ impl Body {
     fn warning(&mut self, text: &str) {
         self.wrap(0, text, Style::default().fg(self.p.warning))
     }
+    fn truncate(&self, text: &str, max_width: usize) -> String {
+        if self.ascii {
+            truncate_display_width_ascii(text, max_width)
+        } else {
+            truncate_display_width(text, max_width)
+        }
+    }
     fn permissions(&mut self, w: &OnboardingWizard) {
         match w.automation {
             OnboardingAutomationChoice::Auto => {
@@ -799,7 +825,7 @@ impl Body {
                 self.rows.push(Row::default());
             }
             let start = self.rows.len();
-            let disabled = focus == Focus::Effort && !w.review_effort_controls_enabled();
+            let disabled = !w.setup_focus_enabled(focus);
             let focused = focus == w.setup_focus && !disabled;
             let text_style = if disabled {
                 p.muted_style()
@@ -1234,18 +1260,431 @@ impl Body {
         }
     }
 
+    fn git_and_github(&mut self, w: &OnboardingWizard, app: &TuiApp) {
+        struct ToggleRow<'a> {
+            focus: Focus,
+            label: &'a str,
+            short_label: &'a str,
+            value: &'a str,
+            disabled: bool,
+        }
+
+        self.github_status_row(w, app);
+
+        let value_col = if self.width < 56 {
+            2 + display_width("Create local issues") + 2
+        } else {
+            2 + display_width("Create issues for local tasks") + 2
+        };
+        let on_off = |enabled| if enabled { "On" } else { "Off" };
+        let destination = match w.pr_mode {
+            GitHubPrMode::DirectApply => "Current branch",
+            GitHubPrMode::PullRequest => "Pull request",
+        };
+        let effective_focus = w.effective_setup_focus();
+        let active_focus = (w.step == OnboardingStep::GitHub).then_some(effective_focus);
+        let issue_automation_disabled = !w.github_issue_automation_controls_enabled();
+
+        let groups = [
+            (
+                "Delivery",
+                [
+                    ToggleRow {
+                        focus: Focus::DeliveryDestination,
+                        label: "Destination",
+                        short_label: "Destination",
+                        value: destination,
+                        disabled: false,
+                    },
+                    ToggleRow {
+                        focus: Focus::PushCurrentBranch,
+                        label: "Push current branch",
+                        short_label: "Push branch",
+                        value: on_off(w.remote_push_after_task_delivery),
+                        disabled: false,
+                    },
+                    ToggleRow {
+                        focus: Focus::PrUiPreview,
+                        label: "PR UI preview",
+                        short_label: "PR UI preview",
+                        value: on_off(w.pr_ui_preview),
+                        disabled: false,
+                    },
+                ],
+            ),
+            (
+                "GitHub",
+                [
+                    ToggleRow {
+                        focus: Focus::GitHubEnabled,
+                        label: "GitHub integration",
+                        short_label: "GitHub sync",
+                        value: on_off(w.github_enabled),
+                        disabled: false,
+                    },
+                    ToggleRow {
+                        focus: Focus::GitHubCreateForLocalTasks,
+                        label: "Create issues for local tasks",
+                        short_label: "Create local issues",
+                        value: on_off(w.github_create_for_local_tasks),
+                        disabled: issue_automation_disabled,
+                    },
+                    ToggleRow {
+                        focus: Focus::GitHubClaimOnStart,
+                        label: "Claim issues on start",
+                        short_label: "Claim on start",
+                        value: on_off(w.github_claim_on_start),
+                        disabled: issue_automation_disabled,
+                    },
+                ],
+            ),
+        ];
+
+        for (heading, rows) in groups {
+            self.heading(heading);
+            for row in rows {
+                let focused = active_focus == Some(row.focus) && !row.disabled;
+                self.git_github_toggle_row(
+                    row.focus,
+                    if self.width < 56 {
+                        row.short_label
+                    } else {
+                        row.label
+                    },
+                    row.value,
+                    value_col,
+                    focused,
+                    row.disabled,
+                );
+            }
+        }
+
+        let arrow = if self.ascii { "->" } else { "→" };
+        // Fall back to the first control when equalizing heights from another tab.
+        let description_focus = match effective_focus {
+            Focus::DeliveryDestination
+            | Focus::PushCurrentBranch
+            | Focus::PrUiPreview
+            | Focus::GitHubEnabled
+            | Focus::GitHubCreateForLocalTasks
+            | Focus::GitHubClaimOnStart => effective_focus,
+            _ => Focus::DeliveryDestination,
+        };
+        let description = match description_focus {
+            Focus::DeliveryDestination => match &w.github_pr_base_branch {
+                Some(base) => format!(
+                    "Choose Current branch or Pull request delivery (PR base branch: {base})."
+                ),
+                None => "Choose whether completed tasks apply to the current branch or open a pull request."
+                    .to_owned(),
+            },
+            Focus::PushCurrentBranch => {
+                if w.pr_mode == GitHubPrMode::PullRequest {
+                    "Push after current-branch delivery. Pull requests always push their own branch."
+                        .to_owned()
+                } else {
+                    "Push the current branch to its remote after local task delivery succeeds."
+                        .to_owned()
+                }
+            }
+            Focus::PrUiPreview => {
+                if w.pr_mode == GitHubPrMode::DirectApply {
+                    "Capture UI screenshots on the Git step whenever a task delivers via pull request."
+                        .to_owned()
+                } else {
+                    "Capture UI screenshots on the Git step and attach them to GitHub pull requests."
+                        .to_owned()
+                }
+            }
+            Focus::GitHubEnabled => format!(
+                "Enable GitHub issue tracking and PR hosting together. Customize repo and labels in Settings {arrow} Git & GitHub."
+            ),
+            Focus::GitHubCreateForLocalTasks => {
+                "Automatically create and track GitHub issues for locally created plan_implement_review tasks."
+                    .to_owned()
+            }
+            Focus::GitHubClaimOnStart => {
+                "Verify open and unassigned status before starting, then assign GitHub issues to you."
+                    .to_owned()
+            }
+            _ => unreachable!("description_focus is constrained to Git & GitHub controls"),
+        };
+        self.rows.push(Row::default());
+        self.wrap(0, &description, self.p.muted_style());
+
+        if let OnboardingGitHubProbe::Checked(report) = &w.github_probe {
+            if w.github_enabled || w.pr_mode == GitHubPrMode::PullRequest {
+                match &report.status {
+                    GitHubReadinessStatus::Ready => {}
+                    GitHubReadinessStatus::CliMissing => {
+                        self.warning(
+                            "Install GitHub CLI (gh) and run `gh auth login` to use GitHub features.",
+                        );
+                    }
+                    GitHubReadinessStatus::NotAuthenticated { .. } => {
+                        self.warning(
+                            "Run `gh auth login` to authenticate GitHub CLI before syncing or opening PRs.",
+                        );
+                    }
+                    GitHubReadinessStatus::NoGitHubRepo => {
+                        self.warning(&format!(
+                            "No GitHub origin remote detected. Set Repository in Settings {arrow} Git & GitHub."
+                        ));
+                    }
+                    GitHubReadinessStatus::RepoInaccessible { detail } => {
+                        self.warning(&format!("Cannot access GitHub repository: {detail}"));
+                    }
+                    GitHubReadinessStatus::Error { detail } => {
+                        self.warning(&format!("GitHub readiness check failed: {detail}"));
+                    }
+                }
+            }
+            if w.pr_ui_preview && report.supports_pr_attach == Some(false) {
+                let version = report.gh_version.as_deref().unwrap_or("unknown");
+                self.warning(&format!(
+                    "gh {version} does not support --attach; upgrade to v2.99.0+ for PR UI preview images (PRs fall back to text-only)."
+                ));
+            }
+        }
+        if w.has_workflow_delivery_override {
+            self.warning(
+                "Saved workflow delivery settings for plan_implement_review override this default.",
+            );
+        }
+    }
+
+    fn github_status_row(&mut self, w: &OnboardingWizard, app: &TuiApp) {
+        let p = self.p;
+        let sep = if self.ascii { " - " } else { " · " };
+        let recheck_label = "[R Recheck]";
+        let recheck_width = display_width(recheck_label);
+        let (badge, badge_style, detail) = match &w.github_probe {
+            OnboardingGitHubProbe::Pending => (
+                format!(
+                    "{} Checking GitHub CLI and repository...",
+                    tui_running_status_icon(app.icon_mode, tui_running_status_frame())
+                ),
+                p.muted_style(),
+                String::new(),
+            ),
+            OnboardingGitHubProbe::Checked(report) => match &report.status {
+                GitHubReadinessStatus::Ready => {
+                    let mut detail = match (&report.authenticated_user, &report.repo) {
+                        (Some(user), Some(repo)) => format!("@{user}{sep}{}", repo.slug()),
+                        (Some(user), None) => format!("@{user}"),
+                        (None, Some(repo)) => repo.slug(),
+                        (None, None) => String::new(),
+                    };
+                    if let Some(branch) = &report.default_branch {
+                        let with_branch = if detail.is_empty() {
+                            format!("(default: {branch})")
+                        } else {
+                            format!("{detail} (default: {branch})")
+                        };
+                        let prefix_width = display_width("GitHub  Ready  ");
+                        if prefix_width + display_width(&with_branch) + 1 + recheck_width
+                            <= self.width
+                        {
+                            detail = with_branch;
+                        }
+                    }
+                    (
+                        "Ready".to_owned(),
+                        Style::default().fg(p.success).add_modifier(Modifier::BOLD),
+                        detail,
+                    )
+                }
+                GitHubReadinessStatus::CliMissing => (
+                    "gh missing".to_owned(),
+                    Style::default().fg(p.error).add_modifier(Modifier::BOLD),
+                    "Install GitHub CLI (gh)".to_owned(),
+                ),
+                GitHubReadinessStatus::NotAuthenticated { .. } => (
+                    "Sign in required".to_owned(),
+                    Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+                    "Run gh auth login".to_owned(),
+                ),
+                GitHubReadinessStatus::NoGitHubRepo => {
+                    let label = match &report.authenticated_user {
+                        Some(user) => format!("@{user}{sep}No GitHub origin"),
+                        None => "No GitHub origin".to_owned(),
+                    };
+                    (label, Style::default().fg(p.warning), String::new())
+                }
+                GitHubReadinessStatus::RepoInaccessible { detail } => (
+                    "Repo inaccessible".to_owned(),
+                    Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+                    detail.clone(),
+                ),
+                GitHubReadinessStatus::Error { detail } => (
+                    "Check failed".to_owned(),
+                    Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+                    detail.clone(),
+                ),
+            },
+        };
+
+        let recheck_action =
+            (!w.test_run_pending && w.editing_command.is_none()).then_some(Action::RecheckGitHub);
+        let recheck_style = if recheck_action.is_some() {
+            primary_dialog_button_style(p)
+        } else {
+            p.muted_style()
+        };
+        let prefix = "GitHub  ";
+        let left_budget = self.width.saturating_sub(recheck_width + 1);
+        if self.width >= 44 && display_width(prefix) + display_width(&badge) <= left_budget {
+            let mut row = Row::default();
+            row.push(prefix, p.text_style().add_modifier(Modifier::BOLD));
+            row.push(badge, badge_style);
+            if !detail.is_empty() {
+                let remaining = left_budget.saturating_sub(row.line.width() + 2);
+                if remaining >= 4 {
+                    row.push("  ", p.muted_style());
+                    let shown = if display_width(&detail) <= remaining {
+                        detail
+                    } else {
+                        self.truncate(&detail, remaining)
+                    };
+                    row.push(shown, p.muted_style());
+                }
+            }
+            row.pad(self.width.saturating_sub(recheck_width));
+            row.control(recheck_label, recheck_style, recheck_action);
+            self.rows.push(row);
+        } else {
+            let mut row = Row::default();
+            if display_width(prefix) + display_width(&badge) + 1 + recheck_width <= self.width {
+                row.push(prefix, p.text_style().add_modifier(Modifier::BOLD));
+                row.push(badge, badge_style);
+                row.pad(self.width.saturating_sub(recheck_width));
+                row.control(recheck_label, recheck_style, recheck_action);
+                self.rows.push(row);
+            } else {
+                let badge_budget = self.width.saturating_sub(display_width(prefix));
+                row.push(prefix, p.text_style().add_modifier(Modifier::BOLD));
+                let shown_badge = if display_width(&badge) <= badge_budget {
+                    badge
+                } else if badge_budget > 0 {
+                    self.truncate(&badge, badge_budget)
+                } else {
+                    String::new()
+                };
+                if !shown_badge.is_empty() {
+                    row.push(shown_badge, badge_style);
+                }
+                self.rows.push(row);
+                if self.width >= recheck_width {
+                    let mut btn = Row::default();
+                    btn.pad(2.min(self.width.saturating_sub(recheck_width)));
+                    btn.control(recheck_label, recheck_style, recheck_action);
+                    self.rows.push(btn);
+                }
+            }
+            if !detail.is_empty() {
+                self.wrap(2, &detail, p.muted_style());
+            }
+        }
+    }
+
+    fn git_github_toggle_row(
+        &mut self,
+        focus: Focus,
+        label_text: &str,
+        value: &str,
+        value_col: usize,
+        focused: bool,
+        disabled: bool,
+    ) {
+        let p = self.p;
+        let start = self.rows.len();
+        let (prev, next) = if self.ascii {
+            ("[<]", "[>]")
+        } else {
+            ("[‹]", "[›]")
+        };
+        let (text_style, button_style) = if disabled {
+            (p.muted_style(), p.muted_style())
+        } else {
+            (p.text_style(), primary_dialog_button_style(p))
+        };
+        let focus_action = (!disabled).then_some(Action::FocusSetting(focus));
+        let toggle_action = |key| (!disabled).then_some(Action::Setting(focus, key));
+        let push_controls = |row: &mut Row| {
+            row.control(prev, button_style, toggle_action(KeyCode::Left));
+            row.push(" ", text_style);
+            row.control(value, text_style, toggle_action(KeyCode::Char(' ')));
+            row.push(" ", text_style);
+            row.control(next, button_style, toggle_action(KeyCode::Right));
+        };
+        let control_width =
+            display_width(prev) + 1 + display_width(value) + 1 + display_width(next);
+
+        let mut row = self.row(focused);
+        row.control(label_text, text_style, focus_action);
+        let inline_col = value_col.max(row.line.width() + 1);
+        if inline_col + control_width <= self.width {
+            row.pad(inline_col);
+            push_controls(&mut row);
+            self.rows.push(row);
+        } else if row.line.width() + 1 + control_width <= self.width {
+            row.push(" ", text_style);
+            push_controls(&mut row);
+            self.rows.push(row);
+        } else {
+            self.rows.push(row);
+            let mut value_row = Row {
+                focused,
+                ..Row::default()
+            };
+            value_row.pad(2);
+            push_controls(&mut value_row);
+            self.rows.push(value_row);
+        }
+        if focused {
+            self.focus = start..self.rows.len();
+        }
+    }
+
+    fn git_github_summary(&self, w: &OnboardingWizard) -> String {
+        let sep = if self.ascii { ", " } else { " · " };
+        let mut parts = Vec::new();
+        match w.pr_mode {
+            GitHubPrMode::DirectApply => {
+                if w.remote_push_after_task_delivery {
+                    parts.push("Current branch (push)");
+                } else {
+                    parts.push("Current branch (no push)");
+                }
+            }
+            GitHubPrMode::PullRequest => {
+                parts.push("Pull request");
+                if w.pr_ui_preview {
+                    parts.push("PR UI preview");
+                }
+            }
+        }
+        parts.push(if w.github_enabled {
+            "GitHub On"
+        } else {
+            "GitHub Off"
+        });
+        parts.join(sep)
+    }
+
     fn tests(&mut self, w: &OnboardingWizard, app: &TuiApp, commands: &[String]) {
         let p = self.p;
         if !self.rows.is_empty() {
             self.rows.push(Row::default());
         }
-        if !w.tests_only
-            && let Some(primary) = w.primary_harness
-        {
+        let delivery_summary = self.git_github_summary(w);
+        if w.project_setup_only {
+            self.wrap(0, &delivery_summary, primary_dialog_button_style(p));
+        } else if let Some(primary) = w.primary_harness {
             self.wrap(
                 0,
                 &format!(
-                    "Primary {}  |  {}  |  {:?}",
+                    "Primary {}  |  {}  |  {:?}  |  {delivery_summary}",
                     primary.display_name(),
                     w.automation.label(),
                     w.model_preset
@@ -1506,8 +1945,10 @@ fn feedback(w: &OnboardingWizard) -> Option<String> {
         return w.edit_error.clone();
     }
     if w.step != OnboardingStep::Tests {
-        return (w.step != OnboardingStep::Harnesses && !w.enabled_primary_harness_exists())
-            .then(|| "Back to Harnesses to enable a primary harness.".into());
+        return (!w.project_setup_only
+            && w.step != OnboardingStep::Harnesses
+            && !w.enabled_primary_harness_exists())
+        .then(|| "Back to Harnesses to enable a primary harness.".into());
     }
     if w.detection_pending {
         return Some("[Detecting]".into());
@@ -1582,9 +2023,20 @@ fn footer(w: &OnboardingWizard, width: usize, p: ThemePalette, owner: bool) -> V
         row.control(label, style, enabled.then_some(Action::Key(key)));
     };
     let small = width < 42;
+    let first_step = w.steps()[0];
+    let can_advance = w.project_setup_only || w.enabled_primary_harness_exists();
     if w.step != OnboardingStep::Tests {
         if w.detection_pending {
             button(&mut left, "[S Stop]", Char('s'), true, true);
+        } else if w.step == OnboardingStep::GitHub {
+            left.push(
+                if width < 46 {
+                    "Arrows Move/Toggle  R Recheck"
+                } else {
+                    "Up/Down Focus  Space/Arrows Toggle  R Recheck"
+                },
+                p.muted_style(),
+            );
         } else {
             left.push(
                 if small {
@@ -1605,14 +2057,14 @@ fn footer(w: &OnboardingWizard, width: usize, p: ThemePalette, owner: bool) -> V
                 p.muted_style(),
             );
         }
-        if w.step != OnboardingStep::Harnesses {
+        if w.step != first_step {
             button(&mut right, "[Back]", Backspace, true, false);
         }
         button(
             &mut right,
             if width < 70 { "[Next]" } else { "[Enter Next]" },
             Enter,
-            w.enabled_primary_harness_exists(),
+            can_advance,
             true,
         );
     } else if w.editing_command.is_some() {
@@ -1646,7 +2098,7 @@ fn footer(w: &OnboardingWizard, width: usize, p: ThemePalette, owner: bool) -> V
             );
         }
         if !w.test_run_pending {
-            if !w.tests_only {
+            if w.step != first_step {
                 button(
                     &mut right,
                     if small { "[Back]" } else { "[Backspace Back]" },
@@ -1670,18 +2122,12 @@ fn footer(w: &OnboardingWizard, width: usize, p: ThemePalette, owner: bool) -> V
         if w.detection_pending && width < 22 {
             let mut compact = Row::default();
             button(&mut compact, "[S]", Char('s'), true, false);
-            if w.step != OnboardingStep::Harnesses {
+            if w.step != first_step {
                 button(&mut compact, "[<]", Backspace, true, false);
             } else {
                 compact.pad(7);
             }
-            button(
-                &mut compact,
-                "[>]",
-                Enter,
-                w.enabled_primary_harness_exists(),
-                true,
-            );
+            button(&mut compact, "[>]", Enter, can_advance, true);
             return vec![compact];
         }
         if !w.detection_pending {
@@ -1737,7 +2183,7 @@ impl TuiApp {
             .unwrap_or_default();
         let outer = if area.width >= 90 { 4 } else { 0 };
         let requested_popup_width = (longest + 10).clamp(100, 65535) as u16;
-        let desired_popup_width = if w.step != OnboardingStep::Tests {
+        let desired_popup_width = if !w.project_setup_only && w.step != OnboardingStep::Tests {
             match w.primary_harness {
                 Some(primary) => requested_popup_width.max(role_profiles_popup_width(
                     Some(&self.model_catalog),
@@ -1789,13 +2235,14 @@ impl TuiApp {
                 OnboardingStep::Automation => body.automation(w),
                 OnboardingStep::Models => body.models(w, &self.model_catalog),
                 OnboardingStep::Tasks => body.tasks(w),
+                OnboardingStep::GitHub => body.git_and_github(w, self),
                 OnboardingStep::Tests => body.tests(w, self, &commands),
             }
             body
         };
         let body = build_body(w.step);
         let mut rows = body.rows.len();
-        if w.step != OnboardingStep::Tests {
+        if !w.project_setup_only && w.step != OnboardingStep::Tests {
             for step in OnboardingStep::ALL {
                 if step != w.step && step != OnboardingStep::Tests {
                     rows = rows.max(build_body(step).rows.len());
@@ -1812,8 +2259,7 @@ impl TuiApp {
         spare -= header;
         if spare == 1
             && footer.len() == 2
-            && (w.step != OnboardingStep::Tests
-                || (!w.tests_only && !w.busy() && w.editing_command.is_none()))
+            && (w.step != OnboardingStep::Tests || (!w.busy() && w.editing_command.is_none()))
         {
             footer.remove(0);
         }
@@ -1923,51 +2369,55 @@ impl TuiApp {
         }
         if header > 0 {
             let mut row = Row::default();
-            if w.tests_only {
-                row.push("Project Tests", primary_dialog_button_style(p));
+            let count = (max_scroll > 0)
+                .then(|| format!("{}-{}/{}", scroll + 1, scroll + visible, body.rows.len()));
+            let tab_width = match &count {
+                Some(count) if width > count.len() + 2 => width - count.len() - 2,
+                _ => width,
+            };
+            let steps = w.steps();
+            let n = steps.len();
+            let gaps = n.saturating_sub(1);
+            let full = steps
+                .iter()
+                .map(|step| step.label().len() + 2)
+                .sum::<usize>();
+            let active_only = n + 1 + w.step.label().len();
+            let gap = if tab_width >= full + 2 * gaps
+                || (tab_width < full + gaps && tab_width >= active_only + 2 * gaps)
+            {
+                "  "
+            } else if tab_width >= n + gaps {
+                " "
             } else {
-                let steps = OnboardingStep::ALL;
-                let full = steps
-                    .iter()
-                    .map(|step| step.label().len() + 2)
-                    .sum::<usize>();
-                let gap = if width >= full + 8
-                    || (width < full + 4 && width >= 14 + w.step.label().len())
-                {
-                    "  "
-                } else if width >= 9 {
-                    " "
-                } else {
-                    ""
-                };
-                let available = width.saturating_sub(4 * gap.len());
-                for (index, step) in steps.into_iter().enumerate() {
-                    if index > 0 {
-                        row.push(gap, p.muted_style());
-                    }
-                    let active = step == w.step;
-                    let mut label = (index + 1).to_string();
-                    if available >= full || (active && available >= 6 + step.label().len()) {
-                        label.push(' ');
-                        label.push_str(step.label());
-                    }
-                    row.control(
-                        &label,
-                        if active {
-                            primary_dialog_button_style(p)
-                        } else {
-                            p.muted_style()
-                        },
-                        (!active && w.can_select(step)).then_some(Action::SelectTab(step)),
-                    );
+                ""
+            };
+            let available = tab_width.saturating_sub(gaps * gap.len());
+            for (index, &step) in steps.iter().enumerate() {
+                if index > 0 {
+                    row.push(gap, p.muted_style());
                 }
+                let active = step == w.step;
+                let mut label = (index + 1).to_string();
+                if available >= full || (active && available >= n + 1 + step.label().len()) {
+                    label.push(' ');
+                    label.push_str(step.label());
+                }
+                row.control(
+                    &label,
+                    if active {
+                        primary_dialog_button_style(p)
+                    } else {
+                        p.muted_style()
+                    },
+                    (!active && w.can_select(step)).then_some(Action::SelectTab(step)),
+                );
             }
-            if max_scroll > 0 {
-                let count = format!("{}-{}/{}", scroll + 1, scroll + visible, body.rows.len());
-                if row.line.width() + count.len() < width {
-                    row.pad(width - count.len());
-                    row.push(count, p.muted_style())
-                }
+            if let Some(count) = count
+                && row.line.width() + count.len() < width
+            {
+                row.pad(width - count.len());
+                row.push(count, p.muted_style());
             }
             row.draw(frame, line(top), p, hits);
         }

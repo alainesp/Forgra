@@ -1,4 +1,25 @@
-use super::*;
+#[cfg(not(test))]
+use std::fs;
+use std::path::PathBuf;
+#[cfg(all(unix, not(any(test, target_os = "macos"))))]
+use std::thread;
+
+use anyhow::{Context, Result, anyhow, bail};
+use camino::{Utf8Path, Utf8PathBuf};
+
+use crate::tui::config::IconMode;
+use crate::tui::explorer::FILE_SIZE_LIMIT;
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
+#[cfg(all(target_os = "macos", not(test)))]
+use crate::tui::project_launcher::{MAC_LAUNCH_TIMEOUT, MacLaunch, run_mac_launch};
+use crate::tui::transcript::fully_expanded_semantic_transcript_text;
+
+#[cfg(not(any(test, target_os = "macos")))]
+use super::Command;
+#[cfg(test)]
+use super::TEST_OPENED_ARTIFACTS_FOLDER;
+use super::transcript_reader::{TranscriptAwareContent, read_copyable_transcript_aware};
 
 pub(in crate::tui::tasks) fn artifacts_folder_icon(mode: IconMode) -> &'static str {
     match mode {
@@ -253,7 +274,11 @@ pub(in crate::tui) fn launch_file_manager(path: &Utf8Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::PathBuf;
+
+    use camino::Utf8Path;
+
+    use super::{finder_command, resolve_linux_file_manager_launch};
 
     #[test]
     fn finder_opens_the_whole_folder_as_one_argument() {

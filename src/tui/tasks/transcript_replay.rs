@@ -1,32 +1,21 @@
-use super::*;
+#[cfg(not(test))]
+use std::fs;
 
-pub(in crate::tui::tasks) fn task_terminal_size_for_content_area(
-    area: Rect,
-) -> HarnessTerminalSize {
-    HarnessTerminalSize {
-        rows: area.height.max(1),
-        cols: area.width.max(1),
-    }
-}
+use camino::{Utf8Path, Utf8PathBuf};
 
-pub(in crate::tui::tasks) fn sync_active_task_terminal_parser(active: &mut ActiveTask) {
-    active.terminal.sync_parser();
-}
+use crate::tui::config::IconMode;
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
+use crate::tui::normalize_codex_jsonl_display_text;
+use crate::tui::shared::{format_byte_size, sanitize_plain_text};
+use crate::tui::state::RecentTask;
 
-pub(in crate::tui::tasks) fn terminal_screen_has_visible_content(screen: &vt100::Screen) -> bool {
-    screen
-        .contents()
-        .chars()
-        .any(|ch| !ch.is_control() && !ch.is_whitespace())
-}
-
-pub(in crate::tui::tasks) fn saved_task_parser(size: HarnessTerminalSize) -> vt100::Parser {
-    vt100::Parser::new(
-        size.rows.max(1),
-        size.cols.max(1),
-        SAVED_TASK_SCROLLBACK_LIMIT,
-    )
-}
+use super::output_entries::latest_execution_transcript_path;
+use super::output_preview::render_semantic_replay_plain_text;
+use super::transcript_reader::{
+    SemanticTranscriptSource, TranscriptAwareContent, read_transcript_aware_tail,
+};
+use super::{SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT, SAVED_TASK_REPLAY_SIZE_LIMIT};
 
 pub(in crate::tui::tasks) struct TaskTranscriptReplayRender {
     pub(in crate::tui::tasks) bytes: Vec<u8>,
@@ -137,51 +126,12 @@ fn semantic_transcript_replay_text(
     if let Some(warning) = semantic.warning {
         parts.push(warning);
     }
-    let mut rendered = render_semantic_transcript_with_options(
-        &semantic.events,
-        &TranscriptFoldState::default(),
-        ThemePalette::default(),
-        SemanticTranscriptRenderOptions {
-            icon_mode,
-            animation_frame,
-            ..SemanticTranscriptRenderOptions::default()
-        },
-    );
-    if let Some(width) = width {
-        // Message ranges refer to logical lines. Expand them in reverse so a
-        // narrow exchange never moves the next range we still need to visit.
-        for message in rendered.messages.into_iter().rev() {
-            if let Some(edge) = message.edge {
-                let rows = rendered.text.lines[message.lines.clone()]
-                    .iter()
-                    .flat_map(|line| exchange_preview(line, width, &edge))
-                    .collect::<Vec<_>>();
-                rendered.text.lines.splice(message.lines, rows);
-            } else {
-                for line in &mut rendered.text.lines[message.lines.start + 1..message.lines.end] {
-                    line.spans.insert(0, Span::raw(" ".repeat(message.indent)));
-                }
-            }
-        }
-    } else {
-        rendered.omit_waiting_cues();
-    }
-    let text = rendered
-        .text
-        .lines
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let (text, has_running_commands) =
+        render_semantic_replay_plain_text(&semantic.events, icon_mode, animation_frame, width);
     if !text.is_empty() {
         parts.push(text);
     }
-    (parts.join("\n\n"), rendered.has_running_commands)
+    (parts.join("\n\n"), has_running_commands)
 }
 
 pub(in crate::tui::tasks) fn contains_terminal_controls(bytes: &[u8]) -> bool {

@@ -1,13 +1,39 @@
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(test))]
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::ops::Range;
+
+use anyhow::Context;
+use camino::{Utf8Path, Utf8PathBuf};
+use uuid::Uuid;
 
 use crate::artifacts::{
     TRANSCRIPT_V3_MARKER_PREFIX, TranscriptEvent, decode_transcript_events_lossy,
     first_semantic_marker, transcript_probe_body_range, transcript_source_has_semantic_markers,
 };
+use crate::tui::codex_session;
+use crate::tui::composer::InteractiveLaunchOptions;
+use crate::tui::explorer::FILE_SIZE_LIMIT;
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
+use crate::tui::image_history;
+use crate::tui::interactive::InteractiveHarness;
+use crate::tui::interactive_sessions::{
+    InteractiveSessionRecord, ReplyMarker, ReplySource, is_steering_event,
+};
+use crate::tui::shared::{format_byte_size, sanitize_plain_text, sanitize_plain_text_with_skips};
+use crate::tui::transcript::{
+    self, ActivityIndex, CODEX_SESSION_ANSWER_METHOD, DEFERRED_AFTER, DEFERRED_BEFORE, FoldId,
+    GroupSummary, TranscriptFoldState, context_compaction_notice_body, expanded_records,
+    hidden_initialization, native_prompt_text, record_owners, resolved_questions,
+    steering_revisions, transcript_message, workflow_groups,
+};
 
-use super::*;
+use super::SAVED_TASK_REPLAY_SIZE_LIMIT;
+use super::output_preview::visit_semantic_copy_lines;
+use super::transcript_replay::contains_terminal_controls;
 
 pub(in crate::tui) const TRANSCRIPT_RECORD_OMISSION_WARNING: &str =
     "Forgra omitted malformed or incomplete semantic transcript content.";
@@ -37,6 +63,25 @@ impl TranscriptTotals {
 pub(in crate::tui) struct AnswerPart {
     pub(super) number: NonZeroUsize,
     pub(super) count: usize,
+}
+
+impl AnswerPart {
+    pub(in crate::tui) fn number(self) -> NonZeroUsize {
+        self.number
+    }
+
+    pub(in crate::tui) fn count(self) -> usize {
+        self.count
+    }
+
+    pub(in crate::tui) fn label_for_width(self, available: usize) -> Option<String> {
+        let full = format!(" Answer part {} of {} ", self.number(), self.count());
+        if full.len() <= available {
+            return Some(full);
+        }
+        let compact = format!("{}/{}", self.number(), self.count());
+        (compact.len() <= available).then_some(compact)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1278,42 +1323,19 @@ pub(in crate::tui) fn copy_history(
     let offsets = images
         .as_ref()
         .and_then(|(catalog, scope)| Some(catalog.as_ref().ok()?.direct_offsets(scope).collect()));
-    let mut rendered = render_semantic_at(
-        &source.events,
-        folds,
-        ThemePalette::default(),
-        SemanticTranscriptRenderOptions {
-            direct_offsets: offsets.as_ref(),
-            harness: Some(harness),
-            copy_markdown: true,
-            ..Default::default()
-        },
-        |i| source.event_offsets[i],
-    );
-    rendered.omit_waiting_cues();
-    if let Some((catalog, scope)) = images {
-        let slots = &mut rendered.positions.images;
-        slots.ask_answer = source.includes_ask_answer;
-        slots.copy_labels(scope, catalog, &mut rendered.text);
-    }
     let mut output = source
         .warning
         .as_ref()
         .map(|w| format!("{w}\n\n"))
         .unwrap_or_default();
-    for (i, line) in rendered.text.lines.iter().enumerate() {
-        if i != 0 {
-            anyhow::ensure!(output.len() < COPY_LIMIT, "transcript copy exceeds 16 MiB");
-            output.push('\n');
-        }
-        for span in &line.spans {
-            anyhow::ensure!(
-                output.len() + span.content.len() <= COPY_LIMIT,
-                "transcript copy exceeds 16 MiB"
-            );
-            output.push_str(&span.content);
-        }
-    }
+    visit_semantic_copy_lines(source, folds, harness, offsets.as_ref(), images, |chunk| {
+        anyhow::ensure!(
+            output.len() + chunk.len() <= COPY_LIMIT,
+            "transcript copy exceeds 16 MiB"
+        );
+        output.push_str(chunk);
+        Ok(())
+    })?;
     Ok(output)
 }
 
@@ -2232,10 +2254,37 @@ fn utf8_prefix(bytes: &[u8]) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use crate::artifacts::encode_transcript_event;
-    use crate::test_support::temp_utf8_dir;
+    use std::num::NonZeroUsize;
 
-    use super::*;
+    use uuid::Uuid;
+
+    use crate::artifacts::{TRANSCRIPT_V3_MARKER_PREFIX, TranscriptEvent, encode_transcript_event};
+    use crate::test_support::temp_utf8_dir;
+    use crate::tui::codex_session;
+    use crate::tui::config::{IconMode, ThemePalette};
+    use crate::tui::guarded_fs as fs;
+    use crate::tui::image_history;
+    use crate::tui::interactive::InteractiveHarness;
+    use crate::tui::interactive_sessions::{ReplyMarker, ReplySource};
+    use crate::tui::selectable_text::{SelectableTextPosition, SelectableTextRange};
+    use crate::tui::transcript::{
+        self, CODEX_SESSION_ANSWER_METHOD, DEFERRED_BEFORE, DetailPages, FoldId,
+        SemanticTranscriptRenderOptions, TranscriptFoldState, codex_session_prompt_marker_event,
+        render_semantic_at, render_semantic_transcript, render_semantic_transcript_with_options,
+    };
+
+    use super::super::SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT;
+    use super::super::SAVED_TASK_REPLAY_SIZE_LIMIT;
+    use super::super::output_actions::read_copyable_artifact_text;
+    use super::super::output_preview::{read_artifact_preview_source, wrap_calls};
+    use super::super::transcript_replay::task_transcript_replay_render;
+    use super::{
+        AnswerPart, CHUNK_BYTES, COPY_LIMIT, IndexedFile, LOOKBACK, SECTION_BYTES, SECTION_ITEMS,
+        SemanticTranscriptSource, TRANSCRIPT_RECORD_OMISSION_WARNING, TranscriptAwareContent,
+        TranscriptAwareRead, TranscriptIndex, copy_folded_transcript, copy_history,
+        execution_images, image_ids, indexed_copy, indexed_history, read_copyable_transcript_aware,
+        read_reply, read_step_history, read_transcript_aware_tail, verified_reply,
+    };
 
     fn notice(body: &str) -> String {
         encode_transcript_event(&TranscriptEvent::tool_output(
@@ -2447,7 +2496,7 @@ mod tests {
                     let top = current.unwrap_or(max);
                     return text.lines[top..top + height]
                         .iter()
-                        .map(Line::to_string)
+                        .map(ToString::to_string)
                         .collect::<Vec<_>>();
                 }
             }

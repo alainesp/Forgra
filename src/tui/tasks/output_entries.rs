@@ -1,5 +1,25 @@
-use super::*;
+use std::collections::BTreeSet;
+#[cfg(not(test))]
+use std::fs;
+use std::time::SystemTime;
+
+use camino::{Utf8Path, Utf8PathBuf};
+use uuid::Uuid;
+
+use crate::artifacts::{
+    StepExecutionRecord, StepStatus, TaskMetadata, TranscriptRequest, rework_number,
+};
 use crate::path_containment::ContainmentRoots;
+use crate::tui::config::IconMode;
+use crate::tui::explorer::tree_expansion_marker;
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
+use crate::tui::model_execution;
+use crate::tui::projections::record_projection_load;
+use crate::tui::shared::sanitize_plain_text;
+use crate::tui::state::{RecentTask, TaskKey};
+use crate::tui::step_display_name;
+use crate::tui::tabs::{TaskOutputFocus, TaskOutputSelectionKey};
 
 pub(in crate::tui) const CANONICAL_VISIBLE_FILES: &[&str] = &[
     "prompt.md",
@@ -51,7 +71,7 @@ impl TaskOutputEntry {
             Self::Folder { label, .. } => sanitize_plain_text(label),
             Self::File { step_id, label, .. } => format!(
                 "{}/{}",
-                sanitize_plain_text(&crate::artifacts::rework_number(step_id).map_or_else(
+                sanitize_plain_text(&rework_number(step_id).map_or_else(
                     || step_display_name(step_id).to_owned(),
                     |n| format!("Rework #{n}")
                 )),
@@ -202,7 +222,9 @@ pub(in crate::tui::tasks) fn task_output_entries_cache_key(
 }
 
 fn metadata_hash(metadata: &TaskMetadata) -> u64 {
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
+
+    use super::Hash;
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     metadata.id.hash(&mut hasher);
@@ -260,7 +282,7 @@ pub(in crate::tui) fn task_output_entries(
     run: &RecentTask,
     expanded_steps: &BTreeSet<String>,
 ) -> Vec<TaskOutputEntry> {
-    crate::tui::projections::record_projection_load();
+    record_projection_load();
     let mut entries = Vec::new();
     let meta = &run.metadata;
     if model_execution::attempts(meta).next().is_some() {
@@ -276,7 +298,7 @@ pub(in crate::tui) fn task_output_entries(
         let expanded = expanded_steps.contains(&key);
         entries.push(TaskOutputEntry::Folder {
             key,
-            label: if crate::artifacts::rework_number(&execution.step_id).is_some() {
+            label: if rework_number(&execution.step_id).is_some() {
                 format!("{:02}-rework", execution.sequence)
             } else {
                 execution.execution_dir.clone()
@@ -339,7 +361,7 @@ pub(in crate::tui) fn task_output_entries(
 
 fn execution_visible_files(
     run: &RecentTask,
-    execution: &crate::artifacts::StepExecutionRecord,
+    execution: &StepExecutionRecord,
 ) -> Vec<(String, String)> {
     let dir = run.task_dir.join(&execution.execution_dir);
     if !dir.is_dir() {
@@ -365,16 +387,10 @@ fn execution_visible_files(
     let mut auxiliary = Vec::new();
     for record in &execution.transcripts {
         let (order, mut label) = match record.request {
-            crate::artifacts::TranscriptRequest::Explain { number, .. } => {
-                (0u8, format!("Explain {number:02}"))
-            }
-            crate::artifacts::TranscriptRequest::Classification { .. } => {
-                (1u8, record.request.filename())
-            }
-            crate::artifacts::TranscriptRequest::Labeling { .. } => {
-                (2u8, record.request.filename())
-            }
-            crate::artifacts::TranscriptRequest::UiPreview { .. } => (3u8, "UI Preview".to_owned()),
+            TranscriptRequest::Explain { number, .. } => (0u8, format!("Explain {number:02}")),
+            TranscriptRequest::Classification { .. } => (1u8, record.request.filename()),
+            TranscriptRequest::Labeling { .. } => (2u8, record.request.filename()),
+            TranscriptRequest::UiPreview { .. } => (3u8, "UI Preview".to_owned()),
         };
         if let Some(notice) = record.status.notice() {
             label.push_str(&format!(" ({notice})"));
@@ -439,16 +455,12 @@ pub(in crate::tui) fn is_hidden_execution_file(file_name: &str) -> bool {
         || file_name.starts_with("retry-feedback-")
 }
 
-fn execution_is_running_or_waiting(
-    run: &RecentTask,
-    execution: &crate::artifacts::StepExecutionRecord,
-) -> bool {
+fn execution_is_running_or_waiting(run: &RecentTask, execution: &StepExecutionRecord) -> bool {
     run.metadata.step(&execution.step_id).is_some_and(|step| {
         execution.attempt == step.attempts
             && matches!(
                 step.status,
-                crate::artifacts::StepStatus::Running
-                    | crate::artifacts::StepStatus::WaitingForUser
+                StepStatus::Running | StepStatus::WaitingForUser
             )
     })
 }
@@ -537,7 +549,7 @@ fn step_id_is_running_or_waiting(run: &RecentTask, step_id: &str) -> bool {
     run.metadata.step(step_id).is_some_and(|step| {
         matches!(
             step.status,
-            crate::artifacts::StepStatus::Running | crate::artifacts::StepStatus::WaitingForUser
+            StepStatus::Running | StepStatus::WaitingForUser
         )
     })
 }
@@ -582,7 +594,7 @@ pub(in crate::tui::tasks) fn cycle_task_output_focus(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{IconMode, TaskOutputEntry};
 
     #[test]
     fn history_attempt_tree_entry_has_no_marker_or_folder_key() {

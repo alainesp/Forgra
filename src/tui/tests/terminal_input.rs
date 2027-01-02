@@ -363,9 +363,9 @@ fn finished_terminal_preserves_final_output_when_status_bar_shrinks_pane() {
 fn finished_terminal_keyboard_navigation_and_manual_close() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    let mut tab = process_stub(&root, "terminal: seq 1 40");
+    let mut tab = process_stub(&root, "terminal: seq 1 80");
     tab.keep_open_on_success = true;
-    let lines = (1..=40)
+    let lines = (1..=80)
         .map(|line| format!("line-{line:02}"))
         .collect::<Vec<_>>()
         .join("\r\n");
@@ -374,6 +374,11 @@ fn finished_terminal_keyboard_navigation_and_manual_close() {
     let tab_id = app.push_tab(MainTabKind::Process(Box::new(tab)));
     app.focus_pane = FocusPane::Main;
 
+    let page = usize::from(process_tab_ref(&app, tab_id).size.rows)
+        .saturating_sub(1)
+        .max(1);
+    assert_eq!(page, 23);
+
     app.handle_process_tab_key_by_id(tab_id, key_event(KeyCode::Up));
     assert_eq!(process_tab_ref(&app, tab_id).scrollback, 1);
     app.handle_process_tab_key_by_id(tab_id, key_event(KeyCode::Up));
@@ -381,13 +386,13 @@ fn finished_terminal_keyboard_navigation_and_manual_close() {
     app.handle_process_tab_key_by_id(tab_id, key_event(KeyCode::Down));
     assert_eq!(process_tab_ref(&app, tab_id).scrollback, 1);
     app.handle_process_tab_key_by_id(tab_id, key_event(KeyCode::PageUp));
-    assert_eq!(process_tab_ref(&app, tab_id).scrollback, 11);
+    assert_eq!(process_tab_ref(&app, tab_id).scrollback, 1 + page);
     app.handle_process_tab_key_by_id(tab_id, key_event(KeyCode::PageDown));
     assert_eq!(process_tab_ref(&app, tab_id).scrollback, 1);
 
     app.handle_process_tab_key_by_id(tab_id, key_event(KeyCode::Home));
     let max_scrollback = process_tab_ref(&app, tab_id).scrollback;
-    assert!(max_scrollback > 11, "{max_scrollback}");
+    assert!(max_scrollback > 1 + page, "{max_scrollback}");
     assert_eq!(
         max_scrollback,
         process_tab_ref(&app, tab_id).parser.screen().scrollback()
@@ -515,4 +520,54 @@ fn finished_terminal_shrink_keeps_scrolled_reading_position_stable() {
     assert_eq!(process_tab_ref(&app, tab_id).scrollback, 7);
     assert!(after.starts_with("line-12\n"), "{after}");
     assert!(after.contains("line-33"), "{after}");
+}
+
+#[test]
+fn finished_terminal_page_step_tracks_resized_viewport_and_running_terminal_forwards_to_pty() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let mut exited = process_stub(&root, "terminal: seq 1 80");
+    exited.keep_open_on_success = true;
+    let lines = (1..=80)
+        .map(|line| format!("line-{line:02}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    exited.parser.process(lines.as_bytes());
+    exited.status = PtyStatus::Exited(success_exit());
+    let exited_id = app.push_tab(MainTabKind::Process(Box::new(exited)));
+
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+
+        // Area height 16: 2-row exit status footer + 2 border rows => 12 inner terminal rows.
+        let _ = render_process(&mut app, exited_id, 82, 16);
+        assert_eq!(process_tab_ref(&app, exited_id).size.rows, 12);
+        app.handle_process_tab_key_by_id(exited_id, key_event(KeyCode::PageUp));
+        assert_eq!(process_tab_ref(&app, exited_id).scrollback, 11);
+        app.handle_process_tab_key_by_id(exited_id, key_event(KeyCode::PageUp));
+        assert_eq!(process_tab_ref(&app, exited_id).scrollback, 22);
+        app.handle_process_tab_key_by_id(exited_id, key_event(KeyCode::PageDown));
+        assert_eq!(process_tab_ref(&app, exited_id).scrollback, 11);
+
+        // Area height 5: 2-row exit status footer + 2 border rows => 1 inner row (floor step 1).
+        let _ = render_process(&mut app, exited_id, 82, 5);
+        assert_eq!(process_tab_ref(&app, exited_id).size.rows, 1);
+        let before_tiny = process_tab_ref(&app, exited_id).scrollback;
+        app.handle_process_tab_key_by_id(exited_id, key_event(KeyCode::PageUp));
+        assert_eq!(process_tab_ref(&app, exited_id).scrollback, before_tiny + 1);
+        app.handle_process_tab_key_by_id(exited_id, key_event(KeyCode::PageDown));
+        assert_eq!(process_tab_ref(&app, exited_id).scrollback, before_tiny);
+    }
+
+    // Running terminal still encodes PageUp / PageDown directly to the PTY writer.
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let mut running = process_stub(&root, "terminal");
+    running.writer = Some(recording_writer(written.clone()));
+    running.status = PtyStatus::Running;
+    let running_id = app.push_tab(MainTabKind::Process(Box::new(running)));
+
+    app.handle_process_tab_key_by_id(running_id, key_event(KeyCode::PageUp));
+    app.handle_process_tab_key_by_id(running_id, key_event(KeyCode::PageDown));
+    assert_eq!(written.lock().unwrap().as_slice(), b"\x1b[5~\x1b[6~");
+    assert_eq!(process_tab_ref(&app, running_id).scrollback, 0);
 }

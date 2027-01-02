@@ -700,3 +700,787 @@ fn clear_and_review_protect_live_muse_and_opencode_work_and_clear_composer() {
         "running OpenCode foreground host must stay attached after /clear"
     );
 }
+
+fn push_multiline_chat_tab(
+    app: &mut TuiApp,
+    root: &Utf8Path,
+    harness: InteractiveHarness,
+    line_count: usize,
+) -> u64 {
+    let tab_id = app.next_tab_id;
+    app.next_tab_id += 1;
+    let mut tab = app.new_chat_draft(tab_id, harness, root.to_path_buf());
+    tab.is_draft = false;
+    tab.title = format!("{} chat {tab_id}", harness.label());
+    let body = (1..=line_count)
+        .map(|i| format!("- row-{i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    tab.semantic_transcript.append(
+        TranscriptEvent::agent(body),
+        &mut tab.semantic_overflow,
+        tab.markdown_log_path.as_str(),
+    );
+    tab.semantic_transcript_version = 1;
+    app.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
+    app.activate_tab_by_id(tab_id);
+    tab_id
+}
+
+fn transcript_body_hit(app: &TuiApp, tab_id: u64) -> CodexSessionTranscriptBodyHit {
+    *app.layout
+        .codex_session_transcript_body_hits
+        .iter()
+        .find(|hit| hit.tab_id == tab_id)
+        .expect("codex session transcript body hit")
+}
+
+#[test]
+fn interactive_session_page_scrolling_uses_viewport_minus_one_clamps_and_tracks_viewports() {
+    let (_temp, root) = temp_git_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    let tab_id = push_multiline_chat_tab(&mut app, &root, InteractiveHarness::Codex, 120);
+    app.focus_pane = FocusPane::Main;
+
+    let _guard = crate::tui::guarded_fs::forbid_io();
+
+    let _ = render_to_buffer(&mut app, 100, 30);
+    let hit = transcript_body_hit(&app, tab_id);
+    assert!(
+        hit.area.height > 11,
+        "expected viewport height distinct from legacy 10-line jump, got {}",
+        hit.area.height
+    );
+    let step = usize::from(hit.area.height).saturating_sub(1).max(1);
+    let max_scroll = hit
+        .row_count
+        .saturating_sub(usize::from(hit.area.height).max(1));
+    assert!(max_scroll > step * 2, "{max_scroll} vs {step}");
+    assert!(codex_session_tab_ref(&app, tab_id).follow_tail);
+    assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, max_scroll);
+
+    // PageUp disables follow_tail and moves up by viewport - 1 (keeping 1 overlapping row).
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(!codex_session_tab_ref(&app, tab_id).follow_tail);
+    assert_eq!(
+        codex_session_tab_ref(&app, tab_id).scroll,
+        max_scroll - step
+    );
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        codex_session_tab_ref(&app, tab_id).scroll,
+        max_scroll - step * 2
+    );
+
+    // PageDown moves down by viewport - 1 and re-engages follow_tail upon reaching max_scroll.
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(!codex_session_tab_ref(&app, tab_id).follow_tail);
+    assert_eq!(
+        codex_session_tab_ref(&app, tab_id).scroll,
+        max_scroll - step
+    );
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(codex_session_tab_ref(&app, tab_id).follow_tail);
+    assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, max_scroll);
+
+    // Immediate clamping: PageDown with fewer than a full page remaining clamps to max_scroll
+    // so an immediate PageUp before redraw steps back from max_scroll rather than an overshoot.
+    for _ in 0..3 {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+    }
+    assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, max_scroll - 3);
+    assert!(!codex_session_tab_ref(&app, tab_id).follow_tail);
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, max_scroll);
+    assert!(codex_session_tab_ref(&app, tab_id).follow_tail);
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        codex_session_tab_ref(&app, tab_id).scroll,
+        max_scroll - step
+    );
+    assert!(!codex_session_tab_ref(&app, tab_id).follow_tail);
+
+    // Dynamic viewport sizing: terminal resize changes hit height and page step.
+    app.follow_chat_tail(tab_id);
+    let _ = render_to_buffer(&mut app, 100, 18);
+    let resized_hit = transcript_body_hit(&app, tab_id);
+    assert!(resized_hit.area.height < hit.area.height);
+    let resized_step = usize::from(resized_hit.area.height)
+        .saturating_sub(1)
+        .max(1);
+    let resized_max = resized_hit
+        .row_count
+        .saturating_sub(usize::from(resized_hit.area.height).max(1));
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        codex_session_tab_ref(&app, tab_id).scroll,
+        resized_max - resized_step
+    );
+
+    // Growing the embedded composer with a multiline draft shrinks the transcript viewport
+    // and updates the page step accordingly.
+    app.follow_chat_tail(tab_id);
+    let _ = render_to_buffer(&mut app, 100, 26);
+    let baseline_hit = transcript_body_hit(&app, tab_id);
+    app.composer
+        .set_prompt("line 1\nline 2\nline 3\nline 4\nline 5".to_owned());
+    let _ = render_to_buffer(&mut app, 100, 26);
+    let shrunk_hit = transcript_body_hit(&app, tab_id);
+    assert!(shrunk_hit.area.height < baseline_hit.area.height);
+    let shrunk_step = usize::from(shrunk_hit.area.height).saturating_sub(1).max(1);
+    let shrunk_max = shrunk_hit
+        .row_count
+        .saturating_sub(usize::from(shrunk_hit.area.height).max(1));
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        codex_session_tab_ref(&app, tab_id).scroll,
+        shrunk_max - shrunk_step
+    );
+    app.composer.clear_prompt();
+
+    // Tiny 1-row viewport floors step at 1.
+    let tiny_tab_id = push_multiline_chat_tab(&mut app, &root, InteractiveHarness::Codex, 40);
+    app.codex_session_tab_mut_by_id(tiny_tab_id)
+        .unwrap()
+        .transcript_only = true;
+    app.focus_pane = FocusPane::Main;
+    app.layout.codex_session_transcript_body_hits.clear();
+    let mut tiny_terminal = Terminal::new(TestBackend::new(60, 3)).unwrap();
+    tiny_terminal
+        .draw(|frame| {
+            app.render_codex_session_tab(frame, Rect::new(0, 0, 60, 3), tiny_tab_id, true)
+        })
+        .unwrap();
+    let tiny_hit = transcript_body_hit(&app, tiny_tab_id);
+    assert_eq!(tiny_hit.area.height, 1);
+    let tiny_max = tiny_hit.row_count.saturating_sub(1);
+    assert_eq!(codex_session_tab_ref(&app, tiny_tab_id).scroll, tiny_max);
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        codex_session_tab_ref(&app, tiny_tab_id).scroll,
+        tiny_max - 1
+    );
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(codex_session_tab_ref(&app, tiny_tab_id).scroll, tiny_max);
+    drop(_guard);
+
+    // Split panes: two chat tabs with different rendered viewport heights each use their own hit.
+    let (mut split_app, split_tx, split_logs) = test_app_with_channels(root.clone());
+    let tall_tab = push_multiline_chat_tab(&mut split_app, &root, InteractiveHarness::Codex, 120);
+    split_app
+        .codex_session_tab_mut_by_id(tall_tab)
+        .unwrap()
+        .transcript_only = true;
+    let short_tab = push_multiline_chat_tab(&mut split_app, &root, InteractiveHarness::Claude, 120);
+    let first_pane = split_app.active_pane_id;
+    let second_pane = split_app.next_pane_id;
+    split_app.next_pane_id += 1;
+    split_app
+        .pane_tree
+        .split_pane(
+            first_pane,
+            PaneAxis::Horizontal,
+            second_pane,
+            PaneSplitSource::MoveActiveTab,
+        )
+        .expect("split pane");
+    assert!(
+        split_app
+            .pane_tree
+            .set_active_tab_for_pane(first_pane, Some(tall_tab))
+    );
+    assert!(
+        split_app
+            .pane_tree
+            .set_active_tab_for_pane(second_pane, Some(short_tab))
+    );
+    split_app.active_pane_id = second_pane;
+    split_app.sync_active_tab_index_from_pane();
+    split_app.focus_pane = FocusPane::Main;
+
+    let _split_guard = crate::tui::guarded_fs::forbid_io();
+    let _ = render_to_buffer(&mut split_app, 140, 32);
+    let tall_hit = transcript_body_hit(&split_app, tall_tab);
+    let short_hit = transcript_body_hit(&split_app, short_tab);
+    assert!(
+        tall_hit.area.height > short_hit.area.height,
+        "transcript-only pane ({}) should be taller than embedded-composer pane ({})",
+        tall_hit.area.height,
+        short_hit.area.height
+    );
+    let tall_max = tall_hit
+        .row_count
+        .saturating_sub(usize::from(tall_hit.area.height).max(1));
+    let short_max = short_hit
+        .row_count
+        .saturating_sub(usize::from(short_hit.area.height).max(1));
+    let short_step = usize::from(short_hit.area.height).saturating_sub(1).max(1);
+    split_app
+        .handle_key(
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            &split_tx,
+            &split_logs,
+        )
+        .unwrap();
+    assert_eq!(
+        codex_session_tab_ref(&split_app, short_tab).scroll,
+        short_max - short_step
+    );
+    assert_eq!(codex_session_tab_ref(&split_app, tall_tab).scroll, tall_max);
+
+    split_app.active_pane_id = first_pane;
+    split_app.sync_active_tab_index_from_pane();
+    let tall_step = usize::from(tall_hit.area.height).saturating_sub(1).max(1);
+    assert_ne!(tall_step, short_step);
+    split_app
+        .handle_key(
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            &split_tx,
+            &split_logs,
+        )
+        .unwrap();
+    assert_eq!(
+        codex_session_tab_ref(&split_app, tall_tab).scroll,
+        tall_max - tall_step
+    );
+    assert_eq!(
+        codex_session_tab_ref(&split_app, short_tab).scroll,
+        short_max - short_step
+    );
+}
+
+#[test]
+fn interactive_session_page_scrolling_covers_ask_transcript_only_proposal_pinned_call_and_sections()
+{
+    let (_temp, root) = temp_git_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+
+    // 1. Ask tab + Plan proposal bar + transcript-only tab.
+    let ask_tab_id = push_multiline_chat_tab(&mut app, &root, InteractiveHarness::Codex, 120);
+    {
+        let tab = app.codex_session_tab_mut_by_id(ask_tab_id).unwrap();
+        tab.ask = Some(super::super::ask_chat::AskKey {
+            task: uuid::Uuid::new_v4(),
+            sequence: 1,
+        });
+    }
+
+    let _guard = crate::tui::guarded_fs::forbid_io();
+
+    app.focus_pane = FocusPane::Main;
+    let _ = render_to_buffer(&mut app, 100, 30);
+    let ask_hit = transcript_body_hit(&app, ask_tab_id);
+    let ask_step = usize::from(ask_hit.area.height).saturating_sub(1).max(1);
+    let ask_max = ask_hit
+        .row_count
+        .saturating_sub(usize::from(ask_hit.area.height).max(1));
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        codex_session_tab_ref(&app, ask_tab_id).scroll,
+        ask_max - ask_step
+    );
+
+    // Activate Plan proposal review bar on the same session and confirm PageUp/PageDown
+    // through plan_key use the shrunk proposal-bar viewport height minus 1.
+    app.follow_chat_tail(ask_tab_id);
+    app.composer.interactive_preset = InteractivePreset::Plan;
+    app.composer.clear_prompt();
+    let generation = codex_session_tab_ref(&app, ask_tab_id).turn_generation;
+    app.codex_session_tab_mut_by_id(ask_tab_id)
+        .unwrap()
+        .proposal = Some(crate::tui::shell::PlanProposal::new(
+        generation,
+        "# Plan\n\n1. Step one".to_owned(),
+    ));
+    let _ = render_to_buffer(&mut app, 100, 30);
+    assert!(app.plan_visible());
+    let proposal_hit = transcript_body_hit(&app, ask_tab_id);
+    let proposal_step = usize::from(proposal_hit.area.height)
+        .saturating_sub(1)
+        .max(1);
+    let proposal_max = proposal_hit
+        .row_count
+        .saturating_sub(usize::from(proposal_hit.area.height).max(1));
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        codex_session_tab_ref(&app, ask_tab_id).scroll,
+        proposal_max - proposal_step
+    );
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(codex_session_tab_ref(&app, ask_tab_id).scroll, proposal_max);
+    assert!(codex_session_tab_ref(&app, ask_tab_id).follow_tail);
+
+    // Transcript-only tab pages by its full inner height minus 1.
+    let ro_tab_id = push_multiline_chat_tab(&mut app, &root, InteractiveHarness::Antigravity, 120);
+    app.codex_session_tab_mut_by_id(ro_tab_id)
+        .unwrap()
+        .transcript_only = true;
+    app.focus_pane = FocusPane::Main;
+    let _ = render_to_buffer(&mut app, 100, 30);
+    let ro_hit = transcript_body_hit(&app, ro_tab_id);
+    let ro_step = usize::from(ro_hit.area.height).saturating_sub(1).max(1);
+    let ro_max = ro_hit
+        .row_count
+        .saturating_sub(usize::from(ro_hit.area.height).max(1));
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        codex_session_tab_ref(&app, ro_tab_id).scroll,
+        ro_max - ro_step
+    );
+
+    // 2. Expanded tool call with pinned call header: consecutive PageDown presses
+    // display every detail row beneath row 0 without skipping a row.
+    let tool_tab_id = app.next_tab_id;
+    app.next_tab_id += 1;
+    let mut tool_tab = app.new_chat_draft(tool_tab_id, InteractiveHarness::Codex, root.clone());
+    tool_tab.is_draft = false;
+    tool_tab.title = "pinned call chat".to_owned();
+    let detail_lines = (1..=40)
+        .map(|i| format!("detail-row-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    tool_tab.semantic_transcript.append(
+        TranscriptEvent::agent("Intro before tool call"),
+        &mut tool_tab.semantic_overflow,
+        tool_tab.markdown_log_path.as_str(),
+    );
+    tool_tab.semantic_transcript.append(
+        TranscriptEvent::tool_output(
+            Some("item/commandExecution/outputDelta".to_owned()),
+            Some("command".to_owned()),
+            detail_lines,
+        )
+        .with_command(Some("cargo test".to_owned()))
+        .with_status(Some("completed".to_owned())),
+        &mut tool_tab.semantic_overflow,
+        tool_tab.markdown_log_path.as_str(),
+    );
+    tool_tab.semantic_transcript.append(
+        TranscriptEvent::agent("Outro after tool call"),
+        &mut tool_tab.semantic_overflow,
+        tool_tab.markdown_log_path.as_str(),
+    );
+    tool_tab.semantic_transcript_version = 1;
+    app.push_tab_with_id_dashboard_pane(tool_tab_id, MainTabKind::CodexSession(Box::new(tool_tab)));
+    app.activate_tab_by_id(tool_tab_id);
+    app.focus_pane = FocusPane::Main;
+
+    // Render once to discover fold IDs, expand group + call, then render again.
+    let _ = render_to_buffer(&mut app, 100, 24);
+    let group_id = codex_session_tab_ref(&app, tool_tab_id)
+        .render_cache
+        .as_ref()
+        .unwrap()
+        .header_lines
+        .iter()
+        .find_map(|(_, id)| matches!(id, FoldId::Group(_)).then_some(*id))
+        .expect("activity group fold");
+    app.toggle_transcript_fold(tool_tab_id, group_id);
+    let _ = render_to_buffer(&mut app, 100, 24);
+    let call_id = codex_session_tab_ref(&app, tool_tab_id)
+        .render_cache
+        .as_ref()
+        .unwrap()
+        .header_lines
+        .iter()
+        .find_map(|(_, id)| matches!(id, FoldId::Call(_)).then_some(*id))
+        .expect("tool call fold");
+    app.toggle_transcript_fold(tool_tab_id, call_id);
+    let _ = render_to_buffer(&mut app, 100, 24);
+
+    let call_range = codex_session_tab_ref(&app, tool_tab_id)
+        .render_cache
+        .as_ref()
+        .unwrap()
+        .body
+        .call_rows
+        .first()
+        .cloned()
+        .expect("expanded call row range");
+    {
+        let tab = app.codex_session_tab_mut_by_id(tool_tab_id).unwrap();
+        tab.follow_tail = false;
+        tab.scroll = call_range.start;
+    }
+
+    let mut seen_details = BTreeSet::new();
+    let mut saw_pinned_header = false;
+    for _ in 0..15 {
+        let buffer = render_to_buffer(&mut app, 100, 24);
+        let hit = transcript_body_hit(&app, tool_tab_id);
+        let scroll = codex_session_tab_ref(&app, tool_tab_id).scroll;
+        if codex_session_tab_ref(&app, tool_tab_id)
+            .render_cache
+            .as_ref()
+            .unwrap()
+            .body
+            .pinned_call_row(scroll)
+            == Some(call_range.start)
+        {
+            saw_pinned_header = true;
+        }
+        let mut viewport_text = String::new();
+        for y in hit.area.y..hit.area.bottom() {
+            for x in hit.area.x..hit.area.right() {
+                viewport_text.push_str(buffer[(x, y)].symbol());
+            }
+            viewport_text.push('\n');
+        }
+        for i in 1..=40 {
+            if viewport_text.contains(&format!("detail-row-{i:02}")) {
+                seen_details.insert(i);
+            }
+        }
+        if codex_session_tab_ref(&app, tool_tab_id).follow_tail {
+            break;
+        }
+        app.handle_key(
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+    }
+    assert!(
+        saw_pinned_header,
+        "expected pinned call header to activate while paging through tall tool call"
+    );
+    let missing: Vec<usize> = (1..=40).filter(|i| !seen_details.contains(i)).collect();
+    assert!(
+        missing.is_empty(),
+        "pinned call header must not hide unread detail rows across PageDown: missing {missing:?}"
+    );
+
+    // 3. Multi-section indexed history: PageUp / PageDown stops at the section edge first,
+    // then crosses to the adjacent section on the next press.
+    let hist_tab_id = app.next_tab_id;
+    app.next_tab_id += 1;
+    let mut hist_tab = app.new_chat_draft(hist_tab_id, InteractiveHarness::Codex, root.clone());
+    hist_tab.is_draft = false;
+    hist_tab.title = "multi-section history".to_owned();
+    let hist_body = (1..=60)
+        .map(|i| format!("- section-row-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut source = SemanticTranscriptSource::from_replay(vec![TranscriptEvent::agent(hist_body)]);
+    source.page_counts = BTreeMap::from([(usize::MAX, 2)]);
+    hist_tab.history = Some((1, source));
+    hist_tab.semantic_transcript_version = 1;
+    app.push_tab_with_id_dashboard_pane(hist_tab_id, MainTabKind::CodexSession(Box::new(hist_tab)));
+    app.activate_tab_by_id(hist_tab_id);
+    app.focus_pane = FocusPane::Main;
+
+    let _ = render_to_buffer(&mut app, 100, 24);
+    let hist_hit = transcript_body_hit(&app, hist_tab_id);
+    let hist_max = hist_hit
+        .row_count
+        .saturating_sub(usize::from(hist_hit.area.height).max(1));
+    assert!(hist_max > 6, "{hist_max}");
+
+    // Near top of section 1: first PageUp stops at row 0 without switching sections;
+    // second PageUp at row 0 crosses into section 0.
+    {
+        let tab = app.codex_session_tab_mut_by_id(hist_tab_id).unwrap();
+        tab.follow_tail = false;
+        tab.scroll = 4;
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(codex_session_tab_ref(&app, hist_tab_id).scroll, 0);
+    assert_eq!(app.transcript_fold_states[&hist_tab_id].section, Some(1));
+    assert_eq!(app.transcript_fold_states[&hist_tab_id].page_jump, None);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.transcript_fold_states[&hist_tab_id].section, Some(0));
+    assert_eq!(
+        app.transcript_fold_states[&hist_tab_id].page_jump,
+        Some((usize::MAX, false))
+    );
+
+    // Near bottom of section 0: first PageDown clamps to max_scroll without switching sections;
+    // second PageDown at max_scroll crosses into section 1.
+    app.transcript_fold_states
+        .entry(hist_tab_id)
+        .or_default()
+        .page_jump = None;
+    {
+        let tab = app.codex_session_tab_mut_by_id(hist_tab_id).unwrap();
+        tab.follow_tail = false;
+        tab.scroll = hist_max - 3;
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(codex_session_tab_ref(&app, hist_tab_id).scroll, hist_max);
+    assert_eq!(app.transcript_fold_states[&hist_tab_id].section, Some(0));
+    assert_eq!(app.transcript_fold_states[&hist_tab_id].page_jump, None);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.transcript_fold_states[&hist_tab_id].section, Some(1));
+    assert_eq!(
+        app.transcript_fold_states[&hist_tab_id].page_jump,
+        Some((usize::MAX, true))
+    );
+}
+
+#[test]
+fn embedded_composer_forwards_unmodified_page_keys_and_respects_popups_modifiers_and_global_composer()
+ {
+    let (_temp, root) = temp_git_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    let tab_id = push_multiline_chat_tab(&mut app, &root, InteractiveHarness::Codex, 120);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.set_prompt("draft prompt text".to_owned());
+    app.composer.cursor = "draft prompt".len();
+    for _ in 0..4 {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+    }
+    let expected_prompt = app.composer.prompt.clone();
+    let expected_cursor = app.composer.cursor;
+    let expected_selection = app.composer.selection;
+    assert!(expected_selection.is_some());
+
+    let _guard = crate::tui::guarded_fs::forbid_io();
+
+    let _ = render_to_buffer(&mut app, 100, 30);
+    let hit = transcript_body_hit(&app, tab_id);
+    let step = usize::from(hit.area.height).saturating_sub(1).max(1);
+    let max_scroll = hit
+        .row_count
+        .saturating_sub(usize::from(hit.area.height).max(1));
+    assert!(app.focused_codex_session_embeds_composer());
+    assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, max_scroll);
+
+    // Unmodified PageUp/PageDown from Prompt focus scrolls transcript while preserving
+    // composer focus, draft, cursor, and text selection.
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        codex_session_tab_ref(&app, tab_id).scroll,
+        max_scroll - step
+    );
+    assert!(!codex_session_tab_ref(&app, tab_id).follow_tail);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+    assert_eq!(app.composer.prompt, expected_prompt);
+    assert_eq!(app.composer.cursor, expected_cursor);
+    assert_eq!(app.composer.selection, expected_selection);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, max_scroll);
+    assert!(codex_session_tab_ref(&app, tab_id).follow_tail);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+    assert_eq!(app.composer.prompt, expected_prompt);
+    assert_eq!(app.composer.cursor, expected_cursor);
+    assert_eq!(app.composer.selection, expected_selection);
+
+    // Non-prompt embedded composer chip (e.g. Model) also forwards PageUp/PageDown
+    // without moving focus away from the chip.
+    app.composer.focus = ComposerFocus::Model;
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        codex_session_tab_ref(&app, tab_id).scroll,
+        max_scroll - step
+    );
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(app.composer.focus, ComposerFocus::Model);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, max_scroll);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(app.composer.focus, ComposerFocus::Model);
+
+    // Move transcript to middle so both PageUp and PageDown would visibly change scroll.
+    app.composer.focus = ComposerFocus::Prompt;
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let mid_scroll = max_scroll - step;
+    assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, mid_scroll);
+
+    // Blocked when a composer popover is open.
+    app.composer.popover = Some(ComposerPopover::Mode { selected: 0 });
+    for code in [KeyCode::PageUp, KeyCode::PageDown] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+        assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, mid_scroll);
+    }
+    app.composer.popover = None;
+
+    // Blocked when '/' slash completion is open.
+    app.composer.slash_completion = Some(SlashCommandCompletion { selected: 0 });
+    for code in [KeyCode::PageUp, KeyCode::PageDown] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+        assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, mid_scroll);
+    }
+    app.composer.slash_completion = None;
+
+    // Blocked when '@' file completion is open.
+    app.composer.file_completion = Some(FileMentionCompletion {
+        selected: 0,
+        token_start: 0,
+        token_end: 1,
+        matches: vec![FileMentionCandidate {
+            path: "src/main.rs".to_owned(),
+            changed: false,
+        }],
+    });
+    for code in [KeyCode::PageUp, KeyCode::PageDown] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+        assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, mid_scroll);
+    }
+    app.composer.file_completion = None;
+
+    // Blocked when Shift, Ctrl, or Alt modifiers are held.
+    for modifiers in [
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+    ] {
+        for code in [KeyCode::PageUp, KeyCode::PageDown] {
+            app.handle_key(KeyEvent::new(code, modifiers), &app_tx, &log_tx)
+                .unwrap();
+            assert_eq!(
+                codex_session_tab_ref(&app, tab_id).scroll,
+                mid_scroll,
+                "modifier {modifiers:?} + {code:?} must not scroll transcript"
+            );
+        }
+    }
+
+    // Blocked in the non-embedded global composer (e.g. on Dashboard).
+    app.open_core_tab(MainView::Dashboard);
+    app.set_shared_composer_expanded(true);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert!(!app.focused_codex_session_embeds_composer());
+    for code in [KeyCode::PageUp, KeyCode::PageDown] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+        assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, mid_scroll);
+    }
+}

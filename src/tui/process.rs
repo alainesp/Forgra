@@ -211,11 +211,11 @@ impl TuiApp {
     }
 
     pub(super) fn handle_process_tab_key_by_id(&mut self, tab_id: u64, key: KeyEvent) {
-        let is_running = {
+        let (is_running, viewport_rows) = {
             let Some(tab) = self.process_tab_mut_by_id(tab_id) else {
                 return;
             };
-            tab.is_running()
+            (tab.is_running(), usize::from(tab.size.rows))
         };
         if !is_running {
             if key
@@ -224,11 +224,12 @@ impl TuiApp {
             {
                 return;
             }
+            let page = viewport_rows.saturating_sub(1).max(1) as isize;
             match key.code {
                 KeyCode::Up => self.scroll_process_by_id(tab_id, -1),
                 KeyCode::Down => self.scroll_process_by_id(tab_id, 1),
-                KeyCode::PageUp => self.scroll_process_by_id(tab_id, -10),
-                KeyCode::PageDown => self.scroll_process_by_id(tab_id, 10),
+                KeyCode::PageUp => self.scroll_process_by_id(tab_id, -page),
+                KeyCode::PageDown => self.scroll_process_by_id(tab_id, page),
                 KeyCode::Home => self.scroll_process_to_top_by_id(tab_id),
                 KeyCode::End => self.scroll_process_to_bottom_by_id(tab_id),
                 _ => {}

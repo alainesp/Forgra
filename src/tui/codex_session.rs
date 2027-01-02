@@ -37,6 +37,7 @@ use live_tools::LiveTools;
 
 const CODEX_SESSION_METHOD_TIMEOUT: Duration = Duration::from_secs(20);
 const CODEX_SESSION_STOP_BUTTON_ROWS: u16 = 3;
+const CODEX_SESSION_FALLBACK_PAGE_STEP: usize = 10;
 pub(super) const CODEX_SESSION_LOG_DIR: &str = "codex-sessions";
 
 #[derive(Debug, Clone)]
@@ -3271,6 +3272,18 @@ impl TuiApp {
         }
     }
 
+    fn codex_session_page_step(&self, tab_id: u64) -> isize {
+        let step = self
+            .layout
+            .codex_session_transcript_body_hits
+            .iter()
+            .find(|hit| hit.tab_id == tab_id)
+            .map_or(CODEX_SESSION_FALLBACK_PAGE_STEP, |hit| {
+                usize::from(hit.area.height).saturating_sub(1).max(1)
+            });
+        step as isize
+    }
+
     pub(super) fn scroll_codex_session_by_id(&mut self, tab_id: u64, delta: isize) {
         self.cancel_chat_fold_reveal(tab_id);
         if delta == isize::MIN {
@@ -3281,11 +3294,13 @@ impl TuiApp {
         } else if delta < 0 {
             self.pin_chat_section(tab_id);
         }
-        if let Some(hit) = self
+        let hit = self
             .layout
             .codex_session_transcript_body_hits
             .iter()
             .find(|h| h.tab_id == tab_id)
+            .copied();
+        if let Some(hit) = hit
             && let Some(MainTabKind::CodexSession(tab)) =
                 self.tabs.iter().find(|t| t.id == tab_id).map(|t| &t.kind)
             && let Some((_, history)) = &tab.history
@@ -3319,15 +3334,13 @@ impl TuiApp {
             return;
         };
         if delta > 0 {
-            tab.scroll = tab.scroll.saturating_add(delta as usize);
-            let scroll = tab.scroll;
-            if self
-                .layout
-                .codex_session_transcript_body_hits
-                .iter()
-                .any(|h| h.tab_id == tab_id && scroll + usize::from(h.area.height) >= h.row_count)
-                && let Some(tab) = self.codex_session_tab_mut_by_id(tab_id)
-            {
+            let max_scroll = hit.map(|h| {
+                h.row_count
+                    .saturating_sub(usize::from(h.area.height).max(1))
+            });
+            let next = tab.scroll.saturating_add(delta as usize);
+            tab.scroll = max_scroll.map_or(next, |max| next.min(max));
+            if max_scroll.is_some_and(|max| tab.scroll >= max) {
                 tab.follow_tail = true;
             }
         } else {
@@ -3412,8 +3425,14 @@ impl TuiApp {
             KeyCode::End => self.follow_chat_tail(tab_id),
             KeyCode::Down => self.scroll_codex_session_by_id(tab_id, 1),
             KeyCode::Up => self.scroll_codex_session_by_id(tab_id, -1),
-            KeyCode::PageDown => self.scroll_codex_session_by_id(tab_id, 10),
-            KeyCode::PageUp => self.scroll_codex_session_by_id(tab_id, -10),
+            KeyCode::PageDown => {
+                let step = self.codex_session_page_step(tab_id);
+                self.scroll_codex_session_by_id(tab_id, step);
+            }
+            KeyCode::PageUp => {
+                let step = self.codex_session_page_step(tab_id);
+                self.scroll_codex_session_by_id(tab_id, -step);
+            }
             _ => {}
         }
     }

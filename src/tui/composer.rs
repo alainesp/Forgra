@@ -4917,6 +4917,14 @@ impl TuiApp {
                     self.composer.reset_caret_blink();
                 }
             }
+            KeyCode::PageUp | KeyCode::PageDown
+                if key.modifiers.is_empty()
+                    && self.focused_codex_session_embeds_composer()
+                    && self.composer.slash_completion.is_none()
+                    && self.composer.file_completion.is_none() =>
+            {
+                self.handle_codex_session_tab_key(key);
+            }
             KeyCode::Char(ch)
                 if self.composer.focus == ComposerFocus::Prompt
                     && composer_text_char(key).is_some() =>

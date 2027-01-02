@@ -10363,7 +10363,7 @@ impl TuiApp {
     fn add_feature_suggestion_to_backlog(
         &mut self,
         index: usize,
-        _app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         let Some(dialog_index) = self.active_feature_suggestions_dialog_index() else {
             return Ok(());
@@ -10404,6 +10404,7 @@ impl TuiApp {
             self.backlog_selected_line = backlog_index;
             self.backlog_scroll = backlog_index;
         }
+        self.spawn_local_tracker_issue_create(added.id, &added.workflow_id, Some(app_tx));
         self.status_message = Some("added feature suggestion to backlog".to_owned());
         Ok(())
     }
@@ -10935,7 +10936,7 @@ impl TuiApp {
         &mut self,
         summary_task_id: Uuid,
         finding_index: usize,
-        _app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         let Some((_, workflow_id, _, finding, created)) =
             self.audit_finding_context(summary_task_id, finding_index)
@@ -10973,6 +10974,7 @@ impl TuiApp {
             self.backlog_selected_line = backlog_index;
             self.backlog_scroll = backlog_index;
         }
+        self.spawn_local_tracker_issue_create(added.id, &added.workflow_id, Some(app_tx));
         self.status_message = Some("added audit finding to backlog".to_owned());
         Ok(())
     }
@@ -11045,13 +11047,14 @@ impl TuiApp {
                 finding_index,
                 AuditFindingCreatedTask::Queued(task_id),
             );
+            self.spawn_local_tracker_issue_create(task_id, &workflow_id, Some(app_tx));
             self.status_message = Some(format!("audit finding fix task {task_id} blocked"));
             return Ok(());
         }
         let manifest = TuiLaunchManifest::start_workflow(workflow_id.clone(), input, 1, options);
         self.enqueue_prepared_task(
             outcome,
-            workflow_id,
+            workflow_id.clone(),
             Some(prompt),
             None,
             visibility.should_open_output,
@@ -11064,6 +11067,7 @@ impl TuiApp {
             finding_index,
             AuditFindingCreatedTask::Queued(task_id),
         );
+        self.spawn_local_tracker_issue_create(task_id, &workflow_id, Some(app_tx));
         self.status_message = Some(format!("queued audit finding fix task {task_id}"));
         Ok(())
     }

@@ -12084,6 +12084,7 @@ mod tests {
             label_colors: colors,
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         }
     }
 

@@ -508,6 +508,9 @@ impl TuiApp {
                 self.open_github_settings_popover(GitHubSettingsField::CreateLabels);
             }
             SettingsAction::GitHubClaimOnStart => self.toggle_github_claim_on_start(),
+            SettingsAction::GitHubCreateForLocalTasks => {
+                self.toggle_github_create_for_local_tasks()
+            }
             SettingsAction::GitHubBacklogLabel => {
                 self.open_github_settings_popover(GitHubSettingsField::BacklogLabel);
             }
@@ -1341,6 +1344,7 @@ fn settings_owner_action(
         }
         SettingsAction::GitHubEnabled
         | SettingsAction::GitHubClaimOnStart
+        | SettingsAction::GitHubCreateForLocalTasks
         | SettingsAction::GitHubPrMode => Some("update GitHub settings"),
         SettingsAction::GitHubSyncNow => Some("sync trackers"),
         _ => None,

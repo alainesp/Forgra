@@ -227,6 +227,7 @@ mod tests {
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
             claim_on_start: true,
+            create_for_local_tasks: true,
             backlog_statuses: Vec::new(),
             in_progress_status: None,
             backlog_label: None,
@@ -691,6 +692,10 @@ mod tests {
         }
 
         fn create_issue(&self, _request: &CreateJiraIssueRequest) -> Result<JiraIssue> {
+            bail!("not used")
+        }
+
+        fn add_issue_labels(&self, _issue_id_or_key: &str, _labels: &[String]) -> Result<()> {
             bail!("not used")
         }
     }

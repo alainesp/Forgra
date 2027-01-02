@@ -31,6 +31,8 @@ pub struct TrackerItemSource {
     pub remote_status: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_assignees: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locally_created: bool,
 }
 
 impl TrackerItemSource {
@@ -49,6 +51,7 @@ impl TrackerItemSource {
             label_colors: source.label_colors.clone(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         }
     }
 
@@ -72,6 +75,7 @@ impl TrackerItemSource {
             label_colors: BTreeMap::new(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         }
     }
 
@@ -453,5 +457,28 @@ mod tests {
             sanitize_tracker_labels(&labels, "github-label").unwrap(),
             vec!["Needs-Review", "bug"]
         );
+    }
+
+    #[test]
+    fn tracker_source_locally_created_defaults_false_omits_when_false_and_round_trips() {
+        let mut legacy: TrackerItemSource = serde_json::from_value(serde_json::json!({
+            "provider": "linear",
+            "remote_id": "lin-1",
+            "remote_key": "ENG-1",
+            "url": "https://linear.app/acme/issue/ENG-1"
+        }))
+        .unwrap();
+        assert!(!legacy.locally_created);
+        let serialized_false = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            serialized_false.get("locally_created").is_none(),
+            "{serialized_false}"
+        );
+
+        legacy.locally_created = true;
+        let serialized_true = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(serialized_true["locally_created"], serde_json::json!(true));
+        let round_tripped: TrackerItemSource = serde_json::from_value(serialized_true).unwrap();
+        assert!(round_tripped.locally_created);
     }
 }

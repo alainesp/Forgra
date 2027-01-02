@@ -279,6 +279,8 @@ mod tests {
         transition_error: Option<String>,
         assigned: Mutex<Vec<(String, String)>>,
         assign_error: Option<String>,
+        added_labels: Mutex<Vec<(String, Vec<String>)>>,
+        add_labels_error: Option<String>,
         get_issue_error: Option<String>,
         created: Mutex<Vec<CreateJiraIssueRequest>>,
         search_error: Option<String>,
@@ -387,6 +389,17 @@ mod tests {
                 request.fields.get("description").cloned(),
                 labels,
             ))
+        }
+
+        fn add_issue_labels(&self, issue_id_or_key: &str, labels: &[String]) -> Result<()> {
+            if let Some(error) = &self.add_labels_error {
+                anyhow::bail!("{error}");
+            }
+            self.added_labels
+                .lock()
+                .unwrap()
+                .push((issue_id_or_key.to_owned(), labels.to_vec()));
+            Ok(())
         }
     }
 
@@ -554,6 +567,7 @@ mod tests {
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
             claim_on_start: true,
+            create_for_local_tasks: true,
             backlog_statuses: Vec::new(),
             in_progress_status: None,
             backlog_label: None,
@@ -605,6 +619,7 @@ mod tests {
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
             claim_on_start: true,
+            create_for_local_tasks: true,
             backlog_statuses: Vec::new(),
             in_progress_status: None,
             backlog_label: None,
@@ -1089,6 +1104,7 @@ mod tests {
             label_colors: Default::default(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         });
         seed_backlog(&root, vec![existing]).unwrap();
 
@@ -1737,6 +1753,7 @@ mod tests {
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
             claim_on_start: true,
+            create_for_local_tasks: true,
             backlog_statuses: Vec::new(),
             in_progress_status: None,
             backlog_label: None,
@@ -1787,6 +1804,7 @@ mod tests {
             label_colors: Default::default(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         };
         assert_eq!(
             tracker_branch_name_for_task(task_id, Some(&source), "Fix the UI bug!"),
@@ -1866,6 +1884,7 @@ mod tests {
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
             claim_on_start: true,
+            create_for_local_tasks: true,
             backlog_statuses: Vec::new(),
             in_progress_status: None,
             backlog_label: None,
@@ -2562,6 +2581,7 @@ mod tests {
                 default_workflow_id: "ask".to_owned(),
                 auto_start_label: None,
                 claim_on_start: true,
+                create_for_local_tasks: true,
                 backlog_statuses: Vec::new(),
                 in_progress_status: None,
                 backlog_label: None,
@@ -2619,6 +2639,7 @@ mod tests {
             label_colors: Default::default(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         });
         seed_backlog(&root, vec![item]).unwrap();
         let mut config = linear_tracker_config();
@@ -2791,6 +2812,7 @@ mod tests {
             label_colors: Default::default(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         });
         seed_backlog(&root, vec![item]).unwrap();
         let tracker = ResolvedTrackerConnector {
@@ -3043,6 +3065,7 @@ mod tests {
                 issue_id: "i-1".to_owned(),
                 state_id: Some("s-2".to_owned()),
                 assignee_id: None,
+                added_label_ids: Vec::new(),
             })
             .unwrap();
         assert_eq!(updated.state.as_ref().unwrap().name, "In Progress");
@@ -3069,6 +3092,7 @@ mod tests {
                     issue_id: "i-1".to_owned(),
                     state_id: Some("s-2".to_owned()),
                     assignee_id: Some("u-1".to_owned()),
+                    added_label_ids: Vec::new(),
                 })
                 .is_err()
         );
@@ -3270,5 +3294,855 @@ mod tests {
         }))
         .unwrap();
         assert!(legacy_state.claimed_item_links.is_empty());
+    }
+
+    #[derive(Default)]
+    struct LocalCreateMockGitHub {
+        created: Mutex<Vec<crate::github::CreateGitHubIssueRequest>>,
+        assigned: Mutex<Vec<(crate::github::GitHubRepo, u64, Vec<String>)>>,
+        added_labels: Mutex<Vec<(crate::github::GitHubRepo, u64, Vec<String>)>>,
+        removed_labels: Mutex<Vec<(crate::github::GitHubRepo, u64, String)>>,
+        create_error: Option<String>,
+        add_labels_error: Option<String>,
+        on_create: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        next_number: std::sync::atomic::AtomicU64,
+    }
+
+    impl crate::github::GitHubApi for LocalCreateMockGitHub {
+        fn authenticated_user(&self) -> Result<crate::github::GitHubUser> {
+            Ok(crate::github::GitHubUser {
+                login: "octocat".to_owned(),
+            })
+        }
+
+        fn get_issue(
+            &self,
+            repo: &crate::github::GitHubRepo,
+            issue_number: u64,
+        ) -> Result<crate::github::GitHubIssue> {
+            Ok(crate::github::GitHubIssue {
+                id: 9000 + issue_number,
+                number: issue_number,
+                title: "Created".to_owned(),
+                body: Some("Body".to_owned()),
+                html_url: format!("https://github.com/{}/issues/{issue_number}", repo.slug()),
+                labels: Vec::new(),
+                pull_request: None,
+                state: Some("open".to_owned()),
+                assignee: None,
+                assignees: Vec::new(),
+            })
+        }
+
+        fn add_issue_assignees(
+            &self,
+            repo: &crate::github::GitHubRepo,
+            issue_number: u64,
+            assignees: &[String],
+        ) -> Result<crate::github::GitHubIssue> {
+            self.assigned
+                .lock()
+                .unwrap()
+                .push((repo.clone(), issue_number, assignees.to_vec()));
+            self.get_issue(repo, issue_number)
+        }
+
+        fn add_issue_labels(
+            &self,
+            repo: &crate::github::GitHubRepo,
+            issue_number: u64,
+            labels: &[String],
+        ) -> Result<Vec<crate::github::GitHubLabel>> {
+            if let Some(err) = &self.add_labels_error {
+                anyhow::bail!("{err}");
+            }
+            self.added_labels
+                .lock()
+                .unwrap()
+                .push((repo.clone(), issue_number, labels.to_vec()));
+            Ok(labels
+                .iter()
+                .cloned()
+                .map(|name| crate::github::GitHubLabel {
+                    name,
+                    color: Some("0075ca".to_owned()),
+                })
+                .collect())
+        }
+
+        fn remove_issue_label(
+            &self,
+            repo: &crate::github::GitHubRepo,
+            issue_number: u64,
+            label: &str,
+        ) -> Result<()> {
+            self.removed_labels.lock().unwrap().push((
+                repo.clone(),
+                issue_number,
+                label.to_owned(),
+            ));
+            Ok(())
+        }
+
+        fn list_open_issues(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+        ) -> Result<Vec<crate::github::GitHubIssue>> {
+            Ok(Vec::new())
+        }
+
+        fn create_issue(
+            &self,
+            repo: &crate::github::GitHubRepo,
+            request: &crate::github::CreateGitHubIssueRequest,
+        ) -> Result<crate::github::GitHubIssue> {
+            if let Some(err) = &self.create_error {
+                anyhow::bail!("{err}");
+            }
+            self.created.lock().unwrap().push(request.clone());
+            if let Some(hook) = self.on_create.lock().unwrap().take() {
+                hook();
+            }
+            let number = self
+                .next_number
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 10;
+            Ok(crate::github::GitHubIssue {
+                id: 9000 + number,
+                number,
+                title: request.title.clone(),
+                body: Some(request.body.clone()),
+                html_url: format!("https://github.com/{}/issues/{number}", repo.slug()),
+                labels: request
+                    .labels
+                    .iter()
+                    .cloned()
+                    .map(|name| crate::github::GitHubLabel { name, color: None })
+                    .collect(),
+                pull_request: None,
+                state: Some("open".to_owned()),
+                assignee: None,
+                assignees: Vec::new(),
+            })
+        }
+
+        fn repository(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+        ) -> Result<crate::github::GitHubRepository> {
+            anyhow::bail!("unused")
+        }
+        fn list_open_pull_requests_for_branch(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+            _branch: &str,
+        ) -> Result<Vec<crate::github::GitHubPullRequest>> {
+            anyhow::bail!("unused")
+        }
+        fn create_pull_request(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+            _request: &crate::github::CreateGitHubPullRequestRequest,
+        ) -> Result<crate::github::GitHubPullRequest> {
+            anyhow::bail!("unused")
+        }
+        fn update_pull_request(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+            _number: u64,
+            _request: &crate::github::CreateGitHubPullRequestRequest,
+        ) -> Result<crate::github::GitHubPullRequest> {
+            anyhow::bail!("unused")
+        }
+        fn close_issue(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+            _issue_number: u64,
+        ) -> Result<crate::github::GitHubIssue> {
+            anyhow::bail!("unused")
+        }
+        fn create_issue_comment(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+            _issue_number: u64,
+            _body: &str,
+        ) -> Result<crate::github::GitHubIssueComment> {
+            anyhow::bail!("unused")
+        }
+        fn get_pull_request_body(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+            _number: u64,
+        ) -> Result<Option<String>> {
+            anyhow::bail!("unused")
+        }
+        fn create_pull_request_with_attachments(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+            _request: &crate::github::GitHubPullRequestWithAttachmentsRequest,
+        ) -> Result<crate::github::GitHubPullRequestAttachmentOutcome> {
+            anyhow::bail!("unused")
+        }
+        fn update_pull_request_with_attachments(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+            _number: u64,
+            _request: &crate::github::GitHubPullRequestWithAttachmentsRequest,
+        ) -> Result<crate::github::GitHubPullRequestAttachmentOutcome> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    #[test]
+    fn auto_create_tracker_config_respects_explicit_default_and_flag() {
+        // Explicit disabled default does not fall back to another enabled tracker.
+        let mut config = ConnectorConfig {
+            default_tracker: Some("github".to_owned()),
+            ..Default::default()
+        };
+        let mut gh = TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+            enabled: false,
+            repo: Some(crate::github::GitHubRepo::parse("owner/repo").unwrap()),
+            ..Default::default()
+        });
+        gh.create_for_local_tasks = true;
+        config.trackers.insert("github".to_owned(), gh);
+        config
+            .trackers
+            .insert("linear".to_owned(), linear_tracker_config());
+        let normalized = config.normalized().unwrap();
+        assert!(normalized.auto_create_tracker_config().is_none());
+
+        // Missing explicit default returns None without fallback.
+        let mut missing = normalized.clone();
+        missing.default_tracker = Some("missing".to_owned());
+        assert!(
+            missing
+                .normalized()
+                .unwrap()
+                .auto_create_tracker_config()
+                .is_none()
+        );
+
+        // Absent default picks first enabled tracker in deterministic ID order.
+        let mut implicit = ConnectorConfig::default();
+        implicit
+            .trackers
+            .insert("z-linear".to_owned(), linear_tracker_config());
+        implicit
+            .trackers
+            .insert("a-jira".to_owned(), jira_tracker_config());
+        let resolved = implicit
+            .normalized()
+            .unwrap()
+            .auto_create_tracker_config()
+            .unwrap();
+        assert_eq!(resolved.id, "a-jira");
+
+        // create_for_local_tasks = false disables auto-creation even when enabled.
+        let mut disabled_create = ConnectorConfig::default();
+        let mut lin = linear_tracker_config();
+        lin.create_for_local_tasks = false;
+        disabled_create.trackers.insert("linear".to_owned(), lin);
+        assert!(
+            disabled_create
+                .normalized()
+                .unwrap()
+                .auto_create_tracker_config()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn create_tracker_issue_for_local_task_covers_github_linear_jira_eligibility_and_errors() {
+        use crate::artifacts::{TaskKind, TaskMetadata, TaskParentSubtask};
+        use crate::task_options::TaskOptions;
+        use crate::workflows::types::WorkflowInput;
+
+        let make_task = |root: &camino::Utf8Path,
+                         workflow_id: &str,
+                         status: TaskStatus,
+                         labels: Vec<String>,
+                         options: TaskOptions| {
+            let input = WorkflowInput {
+                user_prompt: "Fix the auth bug\n\nDetails here.".to_owned(),
+                target: root.to_path_buf(),
+                input: None,
+                image_attachments: Vec::new(),
+            };
+            let mut meta = TaskMetadata::new(
+                workflow_id,
+                root.to_path_buf(),
+                Some(input),
+                TaskKind::Workflow,
+                1,
+            );
+            options.apply_to_fresh_metadata(&mut meta).unwrap();
+            meta.labels = labels;
+            meta.status = status;
+            ArtifactStore::create(root, &meta).unwrap();
+            meta.id
+        };
+
+        // 1. GitHub: Backlog task (unclaimed + backlog_label) vs Queued task (no backlog_label + immediate claim).
+        let (_temp, root) = temp_utf8_dir();
+        let mut gh_config = ConnectorConfig::default();
+        let mut gh_tracker =
+            TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+                enabled: true,
+                repo: Some(crate::github::GitHubRepo::parse("owner/repo").unwrap()),
+                claim_on_start: true,
+                backlog_label: Some("backlog".to_owned()),
+                in_progress_label: Some("in-progress".to_owned()),
+                default_issue_create_labels: vec!["forgra".to_owned()],
+                ..Default::default()
+            });
+        gh_tracker.create_for_local_tasks = true;
+        gh_config.trackers.insert("github".to_owned(), gh_tracker);
+        save_connector_config(&root, &gh_config).unwrap();
+
+        let gh_api = Arc::new(LocalCreateMockGitHub::default());
+        let clients = TrackerClaimClients::default().with_github(gh_api.clone());
+
+        let backlog_id = make_task(
+            &root,
+            "plan_implement_review",
+            TaskStatus::Backlog,
+            vec!["urgent".to_owned(), "FORGRA".to_owned()],
+            TaskOptions::default(),
+        );
+        let outcome = create_tracker_issue_for_local_task(&root, backlog_id, &clients).unwrap();
+        let LocalTrackerCreateOutcome::Created { source, claim, .. } = outcome else {
+            panic!("expected Created, got {outcome:?}");
+        };
+        assert!(source.locally_created);
+        assert!(claim.is_none(), "Backlog task must be created unclaimed");
+        assert_eq!(
+            gh_api.created.lock().unwrap()[0].labels,
+            vec!["forgra", "urgent", "backlog"]
+        );
+        assert!(gh_api.assigned.lock().unwrap().is_empty());
+
+        let queued_id = make_task(
+            &root,
+            "plan_implement_review",
+            TaskStatus::Queued,
+            vec!["urgent".to_owned()],
+            TaskOptions::default(),
+        );
+        let outcome = create_tracker_issue_for_local_task(&root, queued_id, &clients).unwrap();
+        let LocalTrackerCreateOutcome::Created { source, claim, .. } = outcome else {
+            panic!("expected Created, got {outcome:?}");
+        };
+        assert!(source.locally_created);
+        let claim = claim.expect("Queued task must be claimed immediately");
+        assert_eq!(claim.assigned_to.as_deref(), Some("octocat"));
+        assert_eq!(claim.status_set.as_deref(), Some("in-progress"));
+        assert_eq!(
+            gh_api.created.lock().unwrap()[1].labels,
+            vec!["forgra", "urgent"]
+        );
+        let queued_meta = ArtifactStore::open(&root, queued_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert!(queued_meta.tracker_claim.is_some());
+        assert_eq!(
+            queued_meta
+                .runtime_options
+                .as_ref()
+                .and_then(|o| o.tracker_source())
+                .map(|s| s.remote_key.as_str()),
+            Some(source.remote_key.as_str())
+        );
+        let state = load_connector_state(&root, "github").unwrap();
+        assert!(state.created_item_links.contains_key(&queued_id));
+        assert!(state.claimed_item_links.contains_key(&queued_id));
+        assert!(state.started_item_links.contains_key(&source.remote_id));
+
+        // 2. Exclusions: ask, __*, diagnostic, parent_subtask, skip_tracker_creation.
+        let ask_id = make_task(
+            &root,
+            "ask",
+            TaskStatus::Queued,
+            vec![],
+            TaskOptions::default(),
+        );
+        assert_eq!(
+            create_tracker_issue_for_local_task(&root, ask_id, &clients).unwrap(),
+            LocalTrackerCreateOutcome::Skipped
+        );
+        let internal_id = make_task(
+            &root,
+            "__for_each_items",
+            TaskStatus::Queued,
+            vec![],
+            TaskOptions::default(),
+        );
+        assert_eq!(
+            create_tracker_issue_for_local_task(&root, internal_id, &clients).unwrap(),
+            LocalTrackerCreateOutcome::Skipped
+        );
+        let diag_origin: crate::diagnostic::Origin = serde_json::from_value(json!({
+            "source": Uuid::new_v4(),
+            "attempt_at": OffsetDateTime::now_utc()
+        }))
+        .unwrap();
+        let diag_id = make_task(
+            &root,
+            "plan_implement_review",
+            TaskStatus::Queued,
+            vec![],
+            TaskOptions::for_diagnostic(diag_origin),
+        );
+        assert_eq!(
+            create_tracker_issue_for_local_task(&root, diag_id, &clients).unwrap(),
+            LocalTrackerCreateOutcome::Skipped
+        );
+        let skipped_id = make_task(
+            &root,
+            "plan_implement_review",
+            TaskStatus::Queued,
+            vec![],
+            TaskOptions::default().with_skip_tracker_creation(true),
+        );
+        assert_eq!(
+            create_tracker_issue_for_local_task(&root, skipped_id, &clients).unwrap(),
+            LocalTrackerCreateOutcome::Skipped
+        );
+        let subtask_id = make_task(
+            &root,
+            "plan_implement_review",
+            TaskStatus::Queued,
+            vec![],
+            TaskOptions::default(),
+        );
+        let subtask_store = ArtifactStore::open(&root, subtask_id).unwrap();
+        let mut subtask_meta = subtask_store.read_metadata().unwrap();
+        subtask_meta.parent_subtask = Some(TaskParentSubtask {
+            workflow: None,
+            parent_task_id: Uuid::new_v4(),
+            index: 1,
+            total: 2,
+            title: "Subtask 1".to_owned(),
+            previous_sibling_id: None,
+        });
+        subtask_store.replace_metadata(&subtask_meta).unwrap();
+        assert_eq!(
+            create_tracker_issue_for_local_task(&root, subtask_id, &clients).unwrap(),
+            LocalTrackerCreateOutcome::Skipped
+        );
+
+        // 3. Imported interactive plan uses plan heading title & redacted prompt + ## Plan body.
+        let imported_id = make_task(
+            &root,
+            "plan_implement_review",
+            TaskStatus::Queued,
+            vec![],
+            TaskOptions::default(),
+        );
+        let imported_store = ArtifactStore::open(&root, imported_id).unwrap();
+        let mut imported_meta = imported_store.read_metadata().unwrap();
+        imported_meta.prompt = "Fix token ghp_123456789012345678901234567890123456 leak".to_owned();
+        let seq = imported_meta.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+        imported_meta.step_executions[0].interactive_import = true;
+        let dir = imported_meta.execution(seq).unwrap().execution_dir.clone();
+        fs::create_dir_all(imported_store.root().join(&dir)).unwrap();
+        fs::write(
+            imported_store.root().join(&dir).join("plan.md"),
+            "# Harden Token Redaction\n\nRotate ghp_abcdefabcdefabcdefabcdefabcdefabcdef.",
+        )
+        .unwrap();
+        imported_store.replace_metadata(&imported_meta).unwrap();
+        let _ = create_tracker_issue_for_local_task(&root, imported_id, &clients).unwrap();
+        let last_created = gh_api.created.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last_created.title, "Harden Token Redaction");
+        assert!(
+            last_created
+                .body
+                .contains("## Plan\n\n# Harden Token Redaction")
+        );
+        assert!(
+            !last_created
+                .body
+                .contains("ghp_123456789012345678901234567890123456")
+        );
+        assert!(
+            !last_created
+                .body
+                .contains("ghp_abcdefabcdefabcdefabcdefabcdefabcdef")
+        );
+
+        // 4. API failure records redacted history event and connector state warning without deleting task.
+        let err_api = Arc::new(LocalCreateMockGitHub {
+            create_error: Some("bad token ghp_secret123456789012345678901234567890".to_owned()),
+            ..Default::default()
+        });
+        let err_clients = TrackerClaimClients::default().with_github(err_api);
+        let fail_id = make_task(
+            &root,
+            "plan_implement_review",
+            TaskStatus::Queued,
+            vec![],
+            TaskOptions::default(),
+        );
+        let err = create_tracker_issue_for_local_task(&root, fail_id, &err_clients).unwrap_err();
+        let err_text = format!("{err:#}");
+        assert!(!err_text.contains("ghp_secret123456789012345678901234567890"));
+        assert!(ArtifactStore::open(&root, fail_id).is_ok());
+        let state = load_connector_state(&root, "github").unwrap();
+        assert!(
+            state
+                .warnings
+                .iter()
+                .any(|w| w.contains("Failed to create remote tracker issue")
+                    && !w.contains("ghp_secret123456789012345678901234567890"))
+        );
+
+        // 5. Linear active task creates & claims immediately without backlog status check.
+        let (_temp_lin, lin_root) = temp_utf8_dir();
+        let mut lin_config = ConnectorConfig::default();
+        lin_config
+            .trackers
+            .insert("linear".to_owned(), linear_tracker_config());
+        save_connector_config(&lin_root, &lin_config).unwrap();
+        let lin_api = Arc::new(FakeLinearApi::default());
+        let lin_clients = TrackerClaimClients::default().with_linear(lin_api.clone());
+        let lin_task = make_task(
+            &lin_root,
+            "plan_implement_review",
+            TaskStatus::Queued,
+            vec![],
+            TaskOptions::default(),
+        );
+        let lin_outcome =
+            create_tracker_issue_for_local_task(&lin_root, lin_task, &lin_clients).unwrap();
+        assert!(matches!(
+            lin_outcome,
+            LocalTrackerCreateOutcome::Created { claim: Some(_), .. }
+        ));
+        assert_eq!(lin_api.created.lock().unwrap().len(), 1);
+        assert_eq!(lin_api.updated.lock().unwrap().len(), 1);
+
+        // 6. Jira active task creates & claims immediately without backlog status check.
+        let (_temp_jira, jira_root) = temp_utf8_dir();
+        let mut jira_config = ConnectorConfig::default();
+        jira_config
+            .trackers
+            .insert("jira".to_owned(), jira_tracker_config());
+        save_connector_config(&jira_root, &jira_config).unwrap();
+        let jira_api = Arc::new(FakeJiraApi::default());
+        let jira_clients = TrackerClaimClients::default().with_jira(jira_api.clone());
+        let jira_task = make_task(
+            &jira_root,
+            "plan_implement_review",
+            TaskStatus::Queued,
+            vec![],
+            TaskOptions::default(),
+        );
+        let jira_outcome =
+            create_tracker_issue_for_local_task(&jira_root, jira_task, &jira_clients).unwrap();
+        assert!(matches!(
+            jira_outcome,
+            LocalTrackerCreateOutcome::Created { claim: Some(_), .. }
+        ));
+        assert_eq!(jira_api.created.lock().unwrap().len(), 1);
+        assert_eq!(jira_api.transitioned.lock().unwrap().len(), 1);
+        assert_eq!(jira_api.assigned.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sync_deduplicates_open_remote_issues_owned_by_active_local_tasks() {
+        let (_temp, root) = temp_utf8_dir();
+        let mut config = ConnectorConfig::default();
+        let mut lin = linear_tracker_config();
+        lin.auto_start_label = Some("auto".to_owned());
+        config
+            .trackers
+            .insert("linear-main".to_owned(), lin.clone());
+        save_connector_config(&root, &config).unwrap();
+
+        // Create a non-Backlog local task already linked to Linear issue "lin-active-1".
+        let mut meta = crate::artifacts::TaskMetadata::new(
+            "plan_implement_review",
+            root.clone(),
+            None,
+            crate::artifacts::TaskKind::Workflow,
+            1,
+        );
+        meta.status = TaskStatus::Running;
+        meta.tracker_source = Some(TrackerItemSource {
+            connector_id: Some("linear-main".to_owned()),
+            provider: TrackerProvider::Linear,
+            remote_id: "lin-active-1".to_owned(),
+            remote_key: "ENG-99".to_owned(),
+            url: "https://linear.app/acme/issue/ENG-99".to_owned(),
+            original_labels: vec!["auto".to_owned()],
+            labels: vec!["auto".to_owned()],
+            label_colors: BTreeMap::new(),
+            remote_status: Some("In Progress".to_owned()),
+            remote_assignees: vec!["Alice".to_owned()],
+            locally_created: true,
+        });
+        ArtifactStore::create(&root, &meta).unwrap();
+
+        let api = FakeLinearApi {
+            issues_pages: Mutex::new(vec![vec![linear_issue(
+                "lin-active-1",
+                "ENG-99",
+                "Already active locally",
+                "Body",
+                &["auto"],
+            )]]),
+            ..FakeLinearApi::default()
+        };
+        let report = sync_linear_tracker(&root, "linear-main", &lin, &api).unwrap();
+        assert_eq!(
+            report.imported, 0,
+            "must not re-import active local task into Backlog"
+        );
+        assert_eq!(
+            report.auto_started, 0,
+            "must not auto-start duplicate for active local task"
+        );
+        assert!(load_backlog_for_sync(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn linear_and_jira_label_add_http_apis_send_expected_payloads_without_mutation_retries() {
+        // Linear addedLabelIds serialized when non-empty.
+        let (endpoint, requests) = spawn_json_responses_recording_requests(vec![json!({
+            "data": {
+                "issueUpdate": {
+                    "success": true,
+                    "issue": {
+                        "id": "i-1",
+                        "identifier": "ENG-1",
+                        "title": "Issue",
+                        "labels": { "nodes": [{ "id": "lbl-1", "name": "bug" }] }
+                    }
+                }
+            }
+        })]);
+        let lin_client = test_linear_client(endpoint);
+        let updated = lin_client
+            .update_issue(&UpdateLinearIssueRequest {
+                issue_id: "i-1".to_owned(),
+                state_id: None,
+                assignee_id: None,
+                added_label_ids: vec!["lbl-1".to_owned()],
+            })
+            .unwrap();
+        assert_eq!(updated.labels.len(), 1);
+        let recorded = requests.lock().unwrap();
+        assert_eq!(
+            recorded[0]["variables"]["input"],
+            json!({ "addedLabelIds": ["lbl-1"] })
+        );
+
+        // Jira PUT /rest/api/3/issue/{key} adds labels and does not retry HTTP 500.
+        let (site_url, jira_requests) =
+            spawn_raw_http_responses(vec![(204, "No Content", String::new())]);
+        let jira_client = test_jira_client(site_url);
+        jira_client
+            .add_issue_labels("FGR-9", &["bug".to_owned(), "docs".to_owned()])
+            .unwrap();
+        let jira_recorded = jira_requests.lock().unwrap();
+        assert_eq!(jira_recorded.len(), 1);
+        assert!(
+            jira_recorded[0]
+                .0
+                .starts_with("PUT /rest/api/3/issue/FGR-9 "),
+            "{}",
+            jira_recorded[0].0
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&jira_recorded[0].1).unwrap(),
+            json!({
+                "update": {
+                    "labels": [{ "add": "bug" }, { "add": "docs" }]
+                }
+            })
+        );
+
+        let (err_site, err_requests) =
+            spawn_raw_http_responses(vec![(500, "Internal Server Error", "boom".to_owned())]);
+        let err_jira = test_jira_client(err_site);
+        assert!(
+            err_jira
+                .add_issue_labels("FGR-9", &["bug".to_owned()])
+                .is_err()
+        );
+        assert_eq!(err_requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn create_tracker_issue_for_local_task_handles_terminal_status_and_mid_create_races() {
+        use crate::artifacts::{PlanLabeling, TaskKind, TaskMetadata};
+        use crate::task_options::TaskOptions;
+        use crate::workflows::types::WorkflowInput;
+
+        let (_temp, root) = temp_utf8_dir();
+        let mut gh_config = ConnectorConfig::default();
+        let mut gh_tracker =
+            TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+                enabled: true,
+                repo: Some(crate::github::GitHubRepo::parse("owner/repo").unwrap()),
+                claim_on_start: true,
+                in_progress_label: Some("in-progress".to_owned()),
+                default_issue_create_labels: vec!["forgra".to_owned()],
+                ..Default::default()
+            });
+        gh_tracker.create_for_local_tasks = true;
+        gh_config.trackers.insert("github".to_owned(), gh_tracker);
+        save_connector_config(&root, &gh_config).unwrap();
+
+        let make_task = |status: TaskStatus| {
+            let input = WorkflowInput {
+                user_prompt: "Race edge case".to_owned(),
+                target: root.clone(),
+                input: None,
+                image_attachments: Vec::new(),
+            };
+            let mut meta = TaskMetadata::new(
+                "plan_implement_review",
+                root.clone(),
+                Some(input),
+                TaskKind::Workflow,
+                1,
+            );
+            TaskOptions::default()
+                .apply_to_fresh_metadata(&mut meta)
+                .unwrap();
+            meta.status = status;
+            ArtifactStore::create(&root, &meta).unwrap();
+            meta.id
+        };
+
+        // 1. Terminal statuses (Stopped/Failed/Completed) must NOT be claimed as In Progress.
+        for terminal in [
+            TaskStatus::Stopped,
+            TaskStatus::Failed,
+            TaskStatus::Completed,
+        ] {
+            let gh_api = Arc::new(LocalCreateMockGitHub::default());
+            let clients = TrackerClaimClients::default().with_github(gh_api.clone());
+            let id = make_task(terminal);
+            let outcome = create_tracker_issue_for_local_task(&root, id, &clients).unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    LocalTrackerCreateOutcome::Created { claim: None, .. }
+                ),
+                "terminal status {terminal:?} must not claim: {outcome:?}"
+            );
+            assert!(gh_api.assigned.lock().unwrap().is_empty());
+        }
+
+        // 2. Concurrent link mid-create returns AlreadyLinked with existing source & warning.
+        {
+            let id = make_task(TaskStatus::Backlog);
+            let existing = TrackerItemSource {
+                connector_id: Some("github".to_owned()),
+                provider: TrackerProvider::GitHub,
+                remote_id: "777".to_owned(),
+                remote_key: "77".to_owned(),
+                url: "https://github.com/owner/repo/issues/77".to_owned(),
+                original_labels: vec!["existing".to_owned()],
+                labels: vec!["existing".to_owned()],
+                label_colors: BTreeMap::new(),
+                remote_status: Some("open".to_owned()),
+                remote_assignees: Vec::new(),
+                locally_created: true,
+            };
+            let hook_root = root.clone();
+            let hook_existing = existing.clone();
+            let gh_api = Arc::new(LocalCreateMockGitHub {
+                on_create: Mutex::new(Some(Box::new(move || {
+                    let store = ArtifactStore::open(&hook_root, id).unwrap();
+                    store
+                        .mutate_current_metadata(|meta| {
+                            meta.tracker_source = Some(hook_existing.clone());
+                            Ok(true)
+                        })
+                        .unwrap();
+                }))),
+                ..Default::default()
+            });
+            let clients = TrackerClaimClients::default().with_github(gh_api);
+            let outcome = create_tracker_issue_for_local_task(&root, id, &clients).unwrap();
+            match outcome {
+                LocalTrackerCreateOutcome::AlreadyLinked { source, warnings } => {
+                    assert_eq!(source, existing);
+                    assert!(
+                        warnings
+                            .iter()
+                            .any(|w| w.contains("already linked concurrently")
+                                && w.contains("https://github.com/owner/repo/issues/10")),
+                        "{warnings:?}"
+                    );
+                }
+                other => panic!("expected AlreadyLinked, got {other:?}"),
+            }
+            let meta = ArtifactStore::open(&root, id)
+                .unwrap()
+                .read_metadata()
+                .unwrap();
+            assert_eq!(meta.tracker_source.as_ref(), Some(&existing));
+        }
+
+        // 3. Task removed mid-create records remote_id in ignored_remote_ids so sync won't resurrect it.
+        {
+            let id = make_task(TaskStatus::Backlog);
+            let hook_root = root.clone();
+            let gh_api = Arc::new(LocalCreateMockGitHub {
+                on_create: Mutex::new(Some(Box::new(move || {
+                    fs::remove_dir_all(crate::artifacts::task_root(&hook_root, id)).unwrap();
+                }))),
+                ..Default::default()
+            });
+            let clients = TrackerClaimClients::default().with_github(gh_api);
+            let err = create_tracker_issue_for_local_task(&root, id, &clients).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("removed before linking"),
+                "{err:#}"
+            );
+            let state = load_connector_state(&root, "github").unwrap();
+            assert!(state.ignored_remote_ids.contains("9010"));
+        }
+
+        // 4. Mid-create PlanLabeling::Labeled catch-up pushes delta labels to the newly created issue.
+        {
+            let id = make_task(TaskStatus::Queued);
+            let hook_root = root.clone();
+            let gh_api = Arc::new(LocalCreateMockGitHub {
+                on_create: Mutex::new(Some(Box::new(move || {
+                    let store = ArtifactStore::open(&hook_root, id).unwrap();
+                    store
+                        .mutate_current_metadata(|meta| {
+                            meta.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+                            meta.step_executions[0].labeling = Some(PlanLabeling::Labeled {
+                                labels: vec!["bug".to_owned()],
+                            });
+                            meta.labels = vec!["bug".to_owned()];
+                            Ok(true)
+                        })
+                        .unwrap();
+                }))),
+                ..Default::default()
+            });
+            let clients = TrackerClaimClients::default().with_github(gh_api.clone());
+            let outcome = create_tracker_issue_for_local_task(&root, id, &clients).unwrap();
+            assert!(matches!(outcome, LocalTrackerCreateOutcome::Created { .. }));
+            // create_issue only saw ["forgra"], so late_plan_labels must push ["bug"] via add_issue_labels.
+            assert_eq!(gh_api.created.lock().unwrap()[0].labels, vec!["forgra"]);
+            let added = gh_api.added_labels.lock().unwrap();
+            assert!(
+                added
+                    .iter()
+                    .any(|(_, _, labels)| labels == &vec!["bug".to_owned()]),
+                "expected late Plan labeling catch-up to push [\"bug\"], got {added:?}"
+            );
+        }
     }
 }

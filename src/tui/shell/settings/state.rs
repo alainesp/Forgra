@@ -41,6 +41,7 @@ pub(in crate::tui) enum SettingsAction {
     GitHubDefaultWorkflow,
     GitHubCreateLabels,
     GitHubClaimOnStart,
+    GitHubCreateForLocalTasks,
     GitHubBacklogLabel,
     GitHubInProgressLabel,
     GitHubPrMode,

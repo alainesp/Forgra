@@ -2499,6 +2499,14 @@ impl TuiApp {
         push_panel_warning(
             &mut warnings,
             panel_warning(
+                Source::TrackerCreate,
+                self.tracker_create_warning.as_deref(),
+                Plain,
+            ),
+        );
+        push_panel_warning(
+            &mut warnings,
+            panel_warning(
                 Source::QueueNotice,
                 self.queue_notice_warning.as_deref(),
                 Plain,

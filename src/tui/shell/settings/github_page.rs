@@ -2,8 +2,8 @@ use crate::tui::app::TrackerSyncFeedback;
 
 use super::*;
 use SettingsAction::{
-    GitHubAutoStartLabel, GitHubBacklogLabel, GitHubClaimOnStart, GitHubCreateLabels,
-    GitHubDefaultWorkflow, GitHubEnabled, GitHubInProgressLabel, GitHubPrBase,
+    GitHubAutoStartLabel, GitHubBacklogLabel, GitHubClaimOnStart, GitHubCreateForLocalTasks,
+    GitHubCreateLabels, GitHubDefaultWorkflow, GitHubEnabled, GitHubInProgressLabel, GitHubPrBase,
     GitHubPrMode as Destination, GitHubRepo, GitHubSyncNow, GitPrUiPreview,
     GitRemotePushAfterTaskDelivery,
 };
@@ -81,6 +81,12 @@ const CONTROLS: &[Control] = &[
         heading: None,
         label: "Claim issues on start",
         help: "Verify open/unassigned status before starting and assign GitHub issues to you on start.",
+    },
+    Control {
+        action: GitHubCreateForLocalTasks,
+        heading: None,
+        label: "Create issues for local tasks",
+        help: "Automatically create and track issues in the enabled default tracker for locally created plan_implement_review tasks.",
     },
     Control {
         action: GitHubBacklogLabel,
@@ -263,6 +269,7 @@ impl TuiApp {
             GitHubDefaultWorkflow => settings.default_workflow_id.clone(),
             GitHubCreateLabels => github_create_labels_label(settings),
             GitHubClaimOnStart => toggle(settings.claim_on_start),
+            GitHubCreateForLocalTasks => toggle(settings.create_for_local_tasks),
             GitHubBacklogLabel => settings
                 .backlog_label
                 .clone()
@@ -432,6 +439,7 @@ impl TuiApp {
                 GitHubSyncNow => "↑↓ Select   Enter Sync   g General   p Prompts",
                 GitHubEnabled
                 | GitHubClaimOnStart
+                | GitHubCreateForLocalTasks
                 | GitRemotePushAfterTaskDelivery
                 | GitPrUiPreview => "↑↓ Select   Space Toggle   g General   p Prompts",
                 _ => "↑↓ Select   Enter Edit   g General   p Prompts",

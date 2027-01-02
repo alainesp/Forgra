@@ -104,7 +104,7 @@ enum WorkflowCommand {
 enum TaskCommand {
     Create(TaskRunArgs),
     Run(TaskRunArgs),
-    Start(TaskIdJsonArgs),
+    Start(TaskStartArgs),
     Stop(TaskIdJsonArgs),
     ReleaseOrphan(TaskIdJsonArgs),
     Status(TaskIdJsonArgs),
@@ -206,6 +206,8 @@ struct TaskRunArgs {
     #[arg(long = "label")]
     labels: Vec<String>,
     #[arg(long)]
+    no_tracker: bool,
+    #[arg(long)]
     json: bool,
 }
 
@@ -237,6 +239,7 @@ impl PreparedLaunch {
         jobs: usize,
         depends_on: Vec<Uuid>,
         labels: Vec<String>,
+        no_tracker: bool,
         json: bool,
     ) -> Result<Self> {
         let labels = normalize_labels(labels.iter().map(String::as_str))?;
@@ -247,7 +250,8 @@ impl PreparedLaunch {
             jobs,
             options: TaskOptions::default()
                 .with_depends_on(depends_on)
-                .with_labels(labels),
+                .with_labels(labels)
+                .with_skip_tracker_creation(no_tracker),
             json,
         })
     }
@@ -278,6 +282,7 @@ impl PreparedLaunch {
             args.jobs,
             args.depends_on,
             args.labels,
+            args.no_tracker,
             args.json,
         )
     }
@@ -298,9 +303,20 @@ impl PreparedLaunch {
             1,
             depends_on,
             labels,
+            false,
             json,
         )
     }
+}
+
+#[derive(Debug, Args)]
+struct TaskStartArgs {
+    #[arg(value_name = "TASK_ID")]
+    task_id: Uuid,
+    #[arg(long)]
+    no_tracker: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -517,7 +533,7 @@ where
 
 async fn run_task_command(command: TaskCommand) -> Result<()> {
     match command {
-        TaskCommand::Create(args) => create_task_command(args),
+        TaskCommand::Create(args) => create_task_command(args).await,
         TaskCommand::Run(args) => run_task_run_command(args).await,
         TaskCommand::Stop(args) => {
             crate::checkout_gate::stop(&current_state_base()?, args.task_id)?;
@@ -531,18 +547,7 @@ async fn run_task_command(command: TaskCommand) -> Result<()> {
                 format!("Released orphan {}", args.task_id)
             })
         }
-        TaskCommand::Start(args) => {
-            let base = current_state_base()?;
-            let runner = real_runner()?;
-            let outcome = runner
-                .start_prepared(
-                    &base,
-                    args.task_id,
-                    crate::task_runner::TaskControl::default(),
-                )
-                .await?;
-            print_outcome(args.json, &outcome)
-        }
+        TaskCommand::Start(args) => start_task_command(args).await,
         TaskCommand::Status(args) => {
             let metadata = read_task_metadata_from_cwd(args.task_id)?;
             print_value_or_text(args.json, &metadata, || {
@@ -617,31 +622,265 @@ async fn run_task_command(command: TaskCommand) -> Result<()> {
     }
 }
 
-fn create_task_command(args: TaskRunArgs) -> Result<()> {
+fn storage_base_from_task_dir(task_dir: &Utf8Path) -> Result<Utf8PathBuf> {
+    let tasks_dir = task_dir
+        .parent()
+        .ok_or_else(|| anyhow!("task directory {task_dir} has no tasks parent"))?;
+    let forgra_dir = tasks_dir
+        .parent()
+        .ok_or_else(|| anyhow!("task directory {task_dir} has no .forgra parent"))?;
+    forgra_dir
+        .parent()
+        .map(Utf8Path::to_path_buf)
+        .ok_or_else(|| anyhow!("task directory {task_dir} has no storage base parent"))
+}
+
+fn print_cli_tracker_warnings(warnings: &[String]) {
+    for warning in warnings {
+        let redacted = crate::log_redaction::redact_secrets(warning);
+        if !redacted.trim().is_empty() {
+            eprintln!("warning: {redacted}");
+        }
+    }
+}
+
+async fn run_local_tracker_create_inline(
+    base: Utf8PathBuf,
+    task_id: Uuid,
+    clients: crate::connectors::TrackerClaimClients,
+) -> Vec<String> {
+    match tokio::task::spawn_blocking(move || {
+        crate::connectors::create_tracker_issue_for_local_task(&base, task_id, &clients)
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => outcome.redacted_warnings(),
+        Ok(Err(error)) => vec![crate::log_redaction::redact_secrets(&format!("{error:#}"))],
+        Err(error) => vec![crate::log_redaction::redact_secrets(&format!("{error:#}"))],
+    }
+}
+
+async fn create_task_with_runner_and_clients(
+    args: TaskRunArgs,
+    runner: &TaskRunner,
+    clients: &crate::connectors::TrackerClaimClients,
+) -> Result<(TaskOutcome, bool, Vec<String>)> {
     let launch = PreparedLaunch::from_task_run_args(args)?;
-    let runner = real_runner()?;
+    let skip_tracker = launch.options.skip_tracker_creation();
+    let json = launch.json;
     let outcome = runner.create_pending_with_options(
         &launch.workflow_id,
         launch.input,
         launch.jobs,
         launch.options,
     )?;
-    print_outcome(launch.json, &outcome)
+    let warnings = if skip_tracker {
+        Vec::new()
+    } else {
+        match storage_base_from_task_dir(&outcome.task_dir) {
+            Ok(repo_root) => {
+                run_local_tracker_create_inline(repo_root, outcome.task_id, clients.clone()).await
+            }
+            Err(error) => vec![crate::log_redaction::redact_secrets(&format!("{error:#}"))],
+        }
+    };
+    Ok((outcome, json, warnings))
+}
+
+async fn create_task_command(args: TaskRunArgs) -> Result<()> {
+    let runner = real_runner()?;
+    let (outcome, json, warnings) = create_task_with_runner_and_clients(
+        args,
+        &runner,
+        &crate::connectors::TrackerClaimClients::default(),
+    )
+    .await?;
+    print_cli_tracker_warnings(&warnings);
+    print_outcome(json, &outcome)
+}
+
+async fn run_task_run_with_runner_and_clients(
+    args: TaskRunArgs,
+    runner: &TaskRunner,
+    clients: &crate::connectors::TrackerClaimClients,
+    warnings: &mut Vec<String>,
+) -> Result<(TaskOutcome, bool)> {
+    let launch = PreparedLaunch::from_task_run_args(args)?;
+    let skip_tracker = launch.options.skip_tracker_creation();
+    let json = launch.json;
+    let prepared = runner.prepare_start_with_storage_base(
+        &launch.workflow_id,
+        launch.input,
+        launch.jobs,
+        launch.options,
+        None,
+    )?;
+    let repo_root = storage_base_from_task_dir(&prepared.task_dir)?;
+    if !skip_tracker {
+        warnings.extend(
+            run_local_tracker_create_inline(repo_root.clone(), prepared.task_id, clients.clone())
+                .await,
+        );
+    }
+    if prepared.status == TaskStatus::Blocked {
+        return Ok((prepared, json));
+    }
+    let control = crate::task_runner::TaskControl {
+        tracker_clients: Some(clients.clone()),
+        ..crate::task_runner::TaskControl::default()
+    };
+    let outcome = Box::pin(runner.start_prepared(&repo_root, prepared.task_id, control)).await?;
+    Ok((outcome, json))
 }
 
 async fn run_task_run_command(args: TaskRunArgs) -> Result<()> {
-    let launch = PreparedLaunch::from_task_run_args(args)?;
     let runner = real_runner()?;
-    let outcome = runner
-        .start_controlled_with_options(
-            &launch.workflow_id,
-            launch.input,
-            launch.jobs,
-            crate::task_runner::TaskControl::default(),
-            launch.options,
-        )
-        .await?;
-    print_outcome(launch.json, &outcome)
+    let mut warnings = Vec::new();
+    let result = run_task_run_with_runner_and_clients(
+        args,
+        &runner,
+        &crate::connectors::TrackerClaimClients::default(),
+        &mut warnings,
+    )
+    .await;
+    print_cli_tracker_warnings(&warnings);
+    let (outcome, json) = result?;
+    print_outcome(json, &outcome)
+}
+
+enum StartTrackerHook {
+    None,
+    Claim(Box<crate::connectors::VerifiedTrackerClaim>),
+    AutoCreate,
+}
+
+async fn start_task_with_runner_and_clients(
+    base: &Utf8Path,
+    args: &TaskStartArgs,
+    runner: &TaskRunner,
+    clients: &crate::connectors::TrackerClaimClients,
+    warnings: &mut Vec<String>,
+) -> Result<TaskOutcome> {
+    let control = crate::task_runner::TaskControl {
+        tracker_clients: Some(clients.clone()),
+        ..crate::task_runner::TaskControl::default()
+    };
+    let hook = if args.no_tracker {
+        StartTrackerHook::None
+    } else {
+        let metadata = ArtifactStore::find_from(base, args.task_id)?.read_metadata()?;
+        if metadata.status == TaskStatus::Backlog
+            && let Some(source) = metadata.tracker_source()
+        {
+            let verify_base = base.to_path_buf();
+            let verify_source = source.clone();
+            let verify_github = metadata.github_source.clone();
+            let verify_clients = clients.clone();
+            let check = tokio::task::spawn_blocking(move || {
+                crate::connectors::verify_tracker_issue_in_backlog(
+                    &verify_base,
+                    &verify_source,
+                    verify_github.as_ref(),
+                    &verify_clients,
+                )
+            })
+            .await
+            .map_err(|error| anyhow!("backlog verification task panicked: {error}"))?;
+            match check {
+                Ok(crate::connectors::BacklogCheckOutcome::Ineligible { reason, snapshot }) => {
+                    let _ = crate::connectors::update_backlog_item_remote_snapshot(
+                        base,
+                        args.task_id,
+                        &snapshot,
+                    );
+                    bail!(
+                        "{reason} Pass --no-tracker to start locally without updating the remote tracker."
+                    );
+                }
+                Err(error) => {
+                    let detail = crate::log_redaction::redact_secrets(&format!("{error:#}"));
+                    bail!(
+                        "Could not verify remote backlog status: {detail}. Pass --no-tracker to start locally without updating the remote tracker."
+                    );
+                }
+                Ok(crate::connectors::BacklogCheckOutcome::Eligible(verified)) => {
+                    StartTrackerHook::Claim(verified)
+                }
+                Ok(crate::connectors::BacklogCheckOutcome::Skipped { .. }) => {
+                    StartTrackerHook::None
+                }
+            }
+        } else if metadata.status == TaskStatus::Backlog
+            && crate::connectors::task_eligible_for_auto_tracker_creation(&metadata)
+        {
+            StartTrackerHook::AutoCreate
+        } else {
+            StartTrackerHook::None
+        }
+    };
+
+    match hook {
+        StartTrackerHook::None => {
+            Box::pin(runner.start_prepared(base, args.task_id, control)).await
+        }
+        StartTrackerHook::Claim(verified) => {
+            let claim_base = base.to_path_buf();
+            let claim_clients = clients.clone();
+            let task_id = args.task_id;
+            let verified = *verified;
+            Box::pin(
+                runner.start_prepared_with_after_queued(base, task_id, control, || async {
+                    let claim_warnings = match tokio::task::spawn_blocking(move || {
+                        crate::connectors::claim_verified_remote_issue(
+                            &claim_base,
+                            task_id,
+                            verified,
+                            &claim_clients,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(report) => report.warnings,
+                        Err(error) => vec![crate::log_redaction::redact_secrets(&format!(
+                            "Failed to claim remote issue: {error:#}"
+                        ))],
+                    };
+                    warnings.extend(claim_warnings);
+                }),
+            )
+            .await
+        }
+        StartTrackerHook::AutoCreate => {
+            let create_base = base.to_path_buf();
+            let create_clients = clients.clone();
+            let task_id = args.task_id;
+            Box::pin(
+                runner.start_prepared_with_after_queued(base, task_id, control, || async {
+                    warnings.extend(
+                        run_local_tracker_create_inline(create_base, task_id, create_clients).await,
+                    );
+                }),
+            )
+            .await
+        }
+    }
+}
+
+async fn start_task_command(args: TaskStartArgs) -> Result<()> {
+    let base = current_state_base()?;
+    let runner = real_runner()?;
+    let mut warnings = Vec::new();
+    let result = start_task_with_runner_and_clients(
+        &base,
+        &args,
+        &runner,
+        &crate::connectors::TrackerClaimClients::default(),
+        &mut warnings,
+    )
+    .await;
+    print_cli_tracker_warnings(&warnings);
+    let outcome = result?;
+    print_outcome(args.json, &outcome)
 }
 
 async fn run_automation_command(command: AutomationCommand) -> Result<()> {
@@ -1183,13 +1422,17 @@ fn format_automation_run_report(report: &AutomationRunReport) -> String {
             }
         })
         .unwrap_or_else(|| "queue not run".to_owned());
-    format!(
+    let mut text = format!(
         "automation evaluated: launched {}, skipped {}, errors {}; {}",
         report.launched,
         report.skipped.len(),
         report.errors.len(),
         queue
-    )
+    );
+    for warning in &report.warnings {
+        let _ = write!(text, "\nwarning: {warning}");
+    }
+    text
 }
 
 fn format_automation_status(status: &AutomationStatusReport) -> String {
@@ -1504,6 +1747,7 @@ mod tests {
                 "#Blocked".to_owned(),
                 "REVIEW".to_owned(),
             ],
+            no_tracker: false,
             json: true,
         })
         .unwrap();
@@ -1778,6 +2022,7 @@ mod tests {
             launched_tasks: Vec::new(),
             skipped: Vec::new(),
             errors: Vec::new(),
+            warnings: Vec::new(),
             queue: Some(crate::queue::QueueDrainReport {
                 processed: 0,
                 blocked: None,
@@ -1810,6 +2055,7 @@ mod tests {
             launched_tasks: Vec::new(),
             skipped: Vec::new(),
             errors: Vec::new(),
+            warnings: Vec::new(),
             queue: None,
         };
 
@@ -2049,6 +2295,7 @@ mod tests {
             label_colors: Default::default(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         };
         let cases = [
             (
@@ -2371,5 +2618,607 @@ mod tests {
             error: None,
             confirmed: false,
         }
+    }
+
+    #[test]
+    fn cli_parses_no_tracker_on_create_run_and_start_only() {
+        let id = Uuid::new_v4().to_string();
+        let create = Cli::try_parse_from([
+            "forgra",
+            "task",
+            "create",
+            "plan_implement_review",
+            "--user-prompt",
+            "do work",
+            "--target",
+            ".",
+            "--no-tracker",
+        ])
+        .unwrap();
+        assert!(matches!(
+            create.command,
+            Some(Command::Task {
+                command: TaskCommand::Create(args)
+            }) if args.no_tracker
+        ));
+
+        let run = Cli::try_parse_from([
+            "forgra",
+            "task",
+            "run",
+            "plan_implement_review",
+            "--user-prompt",
+            "do work",
+            "--target",
+            ".",
+            "--no-tracker",
+        ])
+        .unwrap();
+        assert!(matches!(
+            run.command,
+            Some(Command::Task {
+                command: TaskCommand::Run(args)
+            }) if args.no_tracker
+        ));
+
+        let start = Cli::try_parse_from(["forgra", "task", "start", &id, "--no-tracker"]).unwrap();
+        assert!(matches!(
+            start.command,
+            Some(Command::Task {
+                command: TaskCommand::Start(args)
+            }) if args.no_tracker
+        ));
+
+        assert!(Cli::try_parse_from(["forgra", "ask", "question", "--no-tracker"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn cli_task_create_run_and_start_tracker_lifecycle_and_no_tracker_flag() {
+        use crate::connectors::{
+            ConnectorConfig, CreateLinearIssueRequest, LinearApi, LinearIssue, LinearIssueLabel,
+            LinearTeam, LinearTeamWorkflowState, LinearUser, LinearWorkflowState,
+            TrackerClaimClients, TrackerConnectorConfig, UpdateLinearIssueRequest,
+            save_connector_config,
+        };
+        use crate::harness_adapters::{FakeAction, FakeHarnessAdapter};
+        use crate::workflows::types::HarnessKind;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        #[derive(Default)]
+        struct CliMockLinearApi {
+            issue: Mutex<Option<LinearIssue>>,
+            viewer_err: Mutex<Option<String>>,
+            created: Mutex<Vec<CreateLinearIssueRequest>>,
+            updated: Mutex<Vec<UpdateLinearIssueRequest>>,
+            next_num: std::sync::atomic::AtomicU64,
+        }
+
+        impl LinearApi for CliMockLinearApi {
+            fn viewer(&self) -> Result<LinearUser> {
+                if let Some(err) = self.viewer_err.lock().unwrap().clone() {
+                    bail!("{err}");
+                }
+                Ok(LinearUser {
+                    id: "u-cli".to_owned(),
+                    name: Some("CliUser".to_owned()),
+                    email: None,
+                })
+            }
+            fn get_issue(&self, issue_id: &str) -> Result<LinearIssue> {
+                if let Some(issue) = self.issue.lock().unwrap().clone() {
+                    return Ok(issue);
+                }
+                Ok(LinearIssue {
+                    id: issue_id.to_owned(),
+                    identifier: "ENG-10".to_owned(),
+                    title: "CLI issue".to_owned(),
+                    description: None,
+                    url: Some("https://linear.app/acme/issue/ENG-10".to_owned()),
+                    labels: Vec::new(),
+                    state: Some(LinearWorkflowState {
+                        id: "st-backlog".to_owned(),
+                        name: "Backlog".to_owned(),
+                        state_type: "backlog".to_owned(),
+                    }),
+                    assignee: None,
+                    team_id: Some("team-1".to_owned()),
+                })
+            }
+            fn list_team_workflow_states(&self, _: &str) -> Result<Vec<LinearTeamWorkflowState>> {
+                Ok(vec![LinearTeamWorkflowState {
+                    id: "st-prog".to_owned(),
+                    name: "In Progress".to_owned(),
+                    state_type: "started".to_owned(),
+                    position: Some(1.0),
+                }])
+            }
+            fn update_issue(&self, req: &UpdateLinearIssueRequest) -> Result<LinearIssue> {
+                self.updated.lock().unwrap().push(req.clone());
+                Ok(LinearIssue {
+                    id: req.issue_id.clone(),
+                    identifier: "ENG-10".to_owned(),
+                    title: "CLI issue".to_owned(),
+                    description: None,
+                    url: Some("https://linear.app/acme/issue/ENG-10".to_owned()),
+                    labels: Vec::new(),
+                    state: Some(LinearWorkflowState {
+                        id: "st-prog".to_owned(),
+                        name: "In Progress".to_owned(),
+                        state_type: "started".to_owned(),
+                    }),
+                    assignee: Some(self.viewer()?),
+                    team_id: Some("team-1".to_owned()),
+                })
+            }
+            fn team_by_key_or_id(&self, _: &str) -> Result<LinearTeam> {
+                Ok(LinearTeam {
+                    id: "team-1".to_owned(),
+                    key: Some("ENG".to_owned()),
+                })
+            }
+            fn list_open_issues(&self, _: &str) -> Result<Vec<LinearIssue>> {
+                Ok(Vec::new())
+            }
+            fn list_issue_labels(&self, _: &str) -> Result<Vec<LinearIssueLabel>> {
+                Ok(vec![LinearIssueLabel {
+                    id: "lbl-chore".to_owned(),
+                    name: "chore".to_owned(),
+                }])
+            }
+            fn create_issue(&self, req: &CreateLinearIssueRequest) -> Result<LinearIssue> {
+                self.created.lock().unwrap().push(req.clone());
+                let n = self
+                    .next_num
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 10;
+                Ok(LinearIssue {
+                    id: format!("lin-cli-{n}"),
+                    identifier: format!("ENG-{n}"),
+                    title: req.title.clone(),
+                    description: Some(req.description.clone()),
+                    url: Some(format!("https://linear.app/acme/issue/ENG-{n}")),
+                    labels: Vec::new(),
+                    state: Some(LinearWorkflowState {
+                        id: "st-backlog".to_owned(),
+                        name: "Backlog".to_owned(),
+                        state_type: "backlog".to_owned(),
+                    }),
+                    assignee: None,
+                    team_id: Some("team-1".to_owned()),
+                })
+            }
+        }
+
+        let (_temp, root) = temp_git_repo();
+        crate::harness_config::update_classification_enabled(&root, false).unwrap();
+        let mut cfg = ConnectorConfig::default();
+        cfg.trackers.insert(
+            "linear".to_owned(),
+            TrackerConnectorConfig {
+                enabled: true,
+                provider: TrackerProvider::Linear,
+                sync_interval_minutes: 15,
+                default_workflow_id: "plan_implement_review".to_owned(),
+                auto_start_label: None,
+                claim_on_start: true,
+                create_for_local_tasks: true,
+                backlog_statuses: Vec::new(),
+                in_progress_status: None,
+                backlog_label: None,
+                in_progress_label: None,
+                repo: None,
+                team: Some("ENG".to_owned()),
+                team_id: None,
+                default_issue_create_labels: Vec::new(),
+                default_create_labels: Vec::new(),
+                site_url: None,
+                project_key: None,
+                sync_jql: None,
+                issue_type: None,
+                create_fields: BTreeMap::new(),
+            },
+        );
+        save_connector_config(&root, &cfg).unwrap();
+
+        let make_runner = || {
+            let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+                "plan".to_owned(),
+                vec![FakeAction::text("# CLI Plan".to_owned())],
+            )]));
+            let mut adapters = HarnessAdapterMap::new();
+            adapters.insert(HarnessKind::Codex, fake.clone());
+            adapters.insert(HarnessKind::Antigravity, fake);
+            TaskRunner::new(built_in_registry().unwrap(), adapters)
+        };
+
+        let api = Arc::new(CliMockLinearApi::default());
+        let clients = TrackerClaimClients::default().with_linear(api.clone());
+
+        // 1. `forgra task create` creates unclaimed issue; `forgra task start` verifies & claims.
+        let (created, _, warnings) = create_task_with_runner_and_clients(
+            TaskRunArgs {
+                workflow_id: "plan_implement_review".to_owned(),
+                user_prompt: "Create from CLI".to_owned(),
+                target: root.clone(),
+                input_file: None,
+                jobs: 1,
+                depends_on: Vec::new(),
+                labels: vec!["chore".to_owned()],
+                no_tracker: false,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+        )
+        .await
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let meta = ArtifactStore::open(&root, created.task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert_eq!(meta.status, TaskStatus::Backlog);
+        assert!(meta.tracker_source.as_ref().unwrap().locally_created);
+        assert!(meta.tracker_claim.is_none());
+
+        // Make remote issue Ineligible -> `forgra task start` refuses & updates cached snapshot!
+        *api.issue.lock().unwrap() = Some(LinearIssue {
+            id: meta.tracker_source.as_ref().unwrap().remote_id.clone(),
+            identifier: "ENG-10".to_owned(),
+            title: "Taken".to_owned(),
+            description: None,
+            url: Some("https://linear.app/acme/issue/ENG-10".to_owned()),
+            labels: Vec::new(),
+            state: Some(LinearWorkflowState {
+                id: "st-prog".to_owned(),
+                name: "In Progress".to_owned(),
+                state_type: "started".to_owned(),
+            }),
+            assignee: Some(LinearUser {
+                id: "u-other".to_owned(),
+                name: Some("Bob".to_owned()),
+                email: None,
+            }),
+            team_id: Some("team-1".to_owned()),
+        });
+        let mut warnings = Vec::new();
+        let err = start_task_with_runner_and_clients(
+            &root,
+            &TaskStartArgs {
+                task_id: created.task_id,
+                no_tracker: false,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+            &mut warnings,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--no-tracker"), "{err:#}");
+        let refreshed = ArtifactStore::open(&root, created.task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert_eq!(refreshed.status, TaskStatus::Backlog);
+        assert_eq!(
+            refreshed
+                .tracker_source
+                .as_ref()
+                .unwrap()
+                .remote_status
+                .as_deref(),
+            Some("In Progress")
+        );
+
+        // Verification error also refuses unless --no-tracker is passed.
+        *api.viewer_err.lock().unwrap() = Some("network offline".to_owned());
+        warnings.clear();
+        let err = start_task_with_runner_and_clients(
+            &root,
+            &TaskStartArgs {
+                task_id: created.task_id,
+                no_tracker: false,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+            &mut warnings,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--no-tracker"), "{err:#}");
+
+        // Restore eligible issue -> `forgra task start` succeeds and claims!
+        *api.viewer_err.lock().unwrap() = None;
+        *api.issue.lock().unwrap() = None;
+        let mut start_warnings = Vec::new();
+        let started = start_task_with_runner_and_clients(
+            &root,
+            &TaskStartArgs {
+                task_id: created.task_id,
+                no_tracker: false,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+            &mut start_warnings,
+        )
+        .await
+        .unwrap();
+        assert!(start_warnings.is_empty(), "{start_warnings:?}");
+        assert_eq!(started.status, TaskStatus::WaitingForUser);
+        let started_meta = ArtifactStore::open(&root, created.task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert!(started_meta.tracker_claim.is_some());
+
+        // 1b. A tracker-linked Backlog task with a Failed dependency transitions to Blocked on
+        //     `forgra task start` without claiming the remote issue as In Progress.
+        let (failed_dep, _, _) = create_task_with_runner_and_clients(
+            TaskRunArgs {
+                workflow_id: "plan_implement_review".to_owned(),
+                user_prompt: "Failing dependency".to_owned(),
+                target: root.clone(),
+                input_file: None,
+                jobs: 1,
+                depends_on: Vec::new(),
+                labels: vec!["chore".to_owned()],
+                no_tracker: true,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+        )
+        .await
+        .unwrap();
+        {
+            let dep_store = ArtifactStore::open(&root, failed_dep.task_id).unwrap();
+            let mut dep_meta = dep_store.read_metadata().unwrap();
+            dep_meta.set_status(TaskStatus::Failed);
+            dep_store.replace_metadata(&dep_meta).unwrap();
+        }
+        let (blocked_backlog, _, _) = create_task_with_runner_and_clients(
+            TaskRunArgs {
+                workflow_id: "plan_implement_review".to_owned(),
+                user_prompt: "Blocked by failed dep".to_owned(),
+                target: root.clone(),
+                input_file: None,
+                jobs: 1,
+                depends_on: vec![failed_dep.task_id],
+                labels: vec!["chore".to_owned()],
+                no_tracker: false,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+        )
+        .await
+        .unwrap();
+        let updates_before_blocked = api.updated.lock().unwrap().len();
+        let mut blocked_warnings = Vec::new();
+        let blocked_outcome = start_task_with_runner_and_clients(
+            &root,
+            &TaskStartArgs {
+                task_id: blocked_backlog.task_id,
+                no_tracker: false,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+            &mut blocked_warnings,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked_outcome.status, TaskStatus::Blocked);
+        assert_eq!(
+            api.updated.lock().unwrap().len(),
+            updates_before_blocked,
+            "immediately blocked Backlog task must not claim remote issue"
+        );
+        let blocked_meta = ArtifactStore::open(&root, blocked_backlog.task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert!(blocked_meta.tracker_claim.is_none());
+
+        // 2. `forgra task create --no-tracker` persists opt-out so later `forgra task start`
+        //    (without --no-tracker) still starts local-only!
+        let created_before = api.created.lock().unwrap().len();
+        let (opted_out, _, _) = create_task_with_runner_and_clients(
+            TaskRunArgs {
+                workflow_id: "plan_implement_review".to_owned(),
+                user_prompt: "Local only task".to_owned(),
+                target: root.clone(),
+                input_file: None,
+                jobs: 1,
+                depends_on: Vec::new(),
+                labels: vec!["chore".to_owned()],
+                no_tracker: true,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+        )
+        .await
+        .unwrap();
+        assert_eq!(api.created.lock().unwrap().len(), created_before);
+        let started_opt_out = start_task_with_runner_and_clients(
+            &root,
+            &TaskStartArgs {
+                task_id: opted_out.task_id,
+                no_tracker: false,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started_opt_out.status, TaskStatus::WaitingForUser);
+        assert_eq!(api.created.lock().unwrap().len(), created_before);
+
+        // 3. `forgra task start --no-tracker` on ineligible tracker Backlog item starts local-only!
+        let (inelig_task, _, _) = create_task_with_runner_and_clients(
+            TaskRunArgs {
+                workflow_id: "plan_implement_review".to_owned(),
+                user_prompt: "Bypass check".to_owned(),
+                target: root.clone(),
+                input_file: None,
+                jobs: 1,
+                depends_on: Vec::new(),
+                labels: vec!["chore".to_owned()],
+                no_tracker: false,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+        )
+        .await
+        .unwrap();
+        *api.viewer_err.lock().unwrap() = Some("offline".to_owned());
+        let updates_before = api.updated.lock().unwrap().len();
+        let bypassed = start_task_with_runner_and_clients(
+            &root,
+            &TaskStartArgs {
+                task_id: inelig_task.task_id,
+                no_tracker: true,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bypassed.status, TaskStatus::WaitingForUser);
+        assert_eq!(api.updated.lock().unwrap().len(), updates_before);
+
+        // 4. `forgra task run` creates & immediately claims before execution; `--no-tracker` skips.
+        *api.viewer_err.lock().unwrap() = None;
+        let created_before_run = api.created.lock().unwrap().len();
+        let mut run_warnings = Vec::new();
+        let (ran, _) = run_task_run_with_runner_and_clients(
+            TaskRunArgs {
+                workflow_id: "plan_implement_review".to_owned(),
+                user_prompt: "Run from CLI".to_owned(),
+                target: root.clone(),
+                input_file: None,
+                jobs: 1,
+                depends_on: Vec::new(),
+                labels: vec!["chore".to_owned()],
+                no_tracker: false,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+            &mut run_warnings,
+        )
+        .await
+        .unwrap();
+        assert!(run_warnings.is_empty(), "{run_warnings:?}");
+        assert_eq!(ran.status, TaskStatus::WaitingForUser);
+        assert_eq!(api.created.lock().unwrap().len(), created_before_run + 1);
+        let ran_meta = ArtifactStore::open(&root, ran.task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert!(ran_meta.tracker_source.is_some());
+        assert!(ran_meta.tracker_claim.is_some());
+
+        let created_before_no_tracker_run = api.created.lock().unwrap().len();
+        let (ran_local, _) = run_task_run_with_runner_and_clients(
+            TaskRunArgs {
+                workflow_id: "plan_implement_review".to_owned(),
+                user_prompt: "Run local only".to_owned(),
+                target: root.clone(),
+                input_file: None,
+                jobs: 1,
+                depends_on: Vec::new(),
+                labels: vec!["chore".to_owned()],
+                no_tracker: true,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ran_local.status, TaskStatus::WaitingForUser);
+        assert_eq!(
+            api.created.lock().unwrap().len(),
+            created_before_no_tracker_run
+        );
+
+        // 5. Starting an unlinked local Backlog item (created while tracker was disabled, without
+        //    --no-tracker) auto-creates and immediately claims when tracker is later enabled!
+        let mut disabled_cfg = cfg.clone();
+        disabled_cfg.trackers.get_mut("linear").unwrap().enabled = false;
+        save_connector_config(&root, &disabled_cfg).unwrap();
+        let created_before_unlinked = api.created.lock().unwrap().len();
+        let (unlinked, _, _) = create_task_with_runner_and_clients(
+            TaskRunArgs {
+                workflow_id: "plan_implement_review".to_owned(),
+                user_prompt: "Created while tracker disabled".to_owned(),
+                target: root.clone(),
+                input_file: None,
+                jobs: 1,
+                depends_on: Vec::new(),
+                labels: vec!["chore".to_owned()],
+                no_tracker: false,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+        )
+        .await
+        .unwrap();
+        assert_eq!(api.created.lock().unwrap().len(), created_before_unlinked);
+        assert!(
+            ArtifactStore::open(&root, unlinked.task_id)
+                .unwrap()
+                .read_metadata()
+                .unwrap()
+                .tracker_source
+                .is_none()
+        );
+        // Re-enable tracker, then `forgra task start` auto-creates & immediately claims!
+        save_connector_config(&root, &cfg).unwrap();
+        let mut unlinked_warnings = Vec::new();
+        let started_unlinked = start_task_with_runner_and_clients(
+            &root,
+            &TaskStartArgs {
+                task_id: unlinked.task_id,
+                no_tracker: false,
+                json: false,
+            },
+            &make_runner(),
+            &clients,
+            &mut unlinked_warnings,
+        )
+        .await
+        .unwrap();
+        assert!(unlinked_warnings.is_empty(), "{unlinked_warnings:?}");
+        assert_eq!(started_unlinked.status, TaskStatus::WaitingForUser);
+        assert_eq!(
+            api.created.lock().unwrap().len(),
+            created_before_unlinked + 1
+        );
+        let unlinked_meta = ArtifactStore::open(&root, unlinked.task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert!(
+            unlinked_meta
+                .tracker_source
+                .as_ref()
+                .unwrap()
+                .locally_created
+        );
+        assert!(unlinked_meta.tracker_claim.is_some());
     }
 }

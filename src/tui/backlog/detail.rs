@@ -2386,6 +2386,7 @@ mod tests {
             label_colors: Default::default(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         });
         assert!(
             backlog_technical_footer_lines(&gh, false)[0].contains("github (default) #42 · 1001")
@@ -2406,6 +2407,7 @@ mod tests {
             label_colors: Default::default(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         });
         let footer = &backlog_technical_footer_lines(&linear, false)[0];
         assert!(

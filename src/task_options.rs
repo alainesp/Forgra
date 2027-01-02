@@ -161,6 +161,8 @@ pub struct TaskOptions {
     automation_source: Option<AutomationTaskSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_delivery: Option<TaskDeliveryOptions>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) skip_tracker_creation: bool,
 }
 
 impl Default for TaskOptions {
@@ -196,6 +198,7 @@ impl Default for TaskOptions {
             github_source: None,
             automation_source: None,
             git_delivery: None,
+            skip_tracker_creation: false,
         }
     }
 }
@@ -407,6 +410,7 @@ impl TaskOptions {
         options.git_delivery = None;
         options.tracker_source = None;
         options.github_source = None;
+        options.skip_tracker_creation = true;
         options.automation_source = None;
         options.diagnostic = None;
         options.explain_diagnostic = false;
@@ -507,6 +511,11 @@ impl TaskOptions {
 
     pub fn with_git_delivery(mut self, delivery: TaskDeliveryOptions) -> Self {
         self.git_delivery = Some(delivery.normalized());
+        self
+    }
+
+    pub fn with_skip_tracker_creation(mut self, skip: bool) -> Self {
+        self.skip_tracker_creation = skip;
         self
     }
 
@@ -628,6 +637,10 @@ impl TaskOptions {
         self.git_delivery.as_ref()
     }
 
+    pub fn skip_tracker_creation(&self) -> bool {
+        self.skip_tracker_creation
+    }
+
     pub fn resolved_step_automation(&self, step: &Step) -> StepAutomationMode {
         let configured = self
             .step_automation_override(&step.id)
@@ -644,6 +657,14 @@ impl TaskOptions {
         metadata.depends_on = self.depends_on().to_vec();
         metadata.labels = normalize_labels(self.labels().iter().map(String::as_str))?;
         metadata.tracker_source = self.tracker_source_cloned();
+        if let Some(source) = metadata.tracker_source.as_ref()
+            && source.locally_created
+        {
+            crate::connectors::merge_labels_case_insensitively(
+                &mut metadata.labels,
+                &source.labels,
+            );
+        }
         metadata.github_source = self.github_source().cloned();
         metadata.automation_source = self.automation_source().cloned();
         metadata.git_delivery = self.git_delivery().copied();
@@ -800,6 +821,38 @@ mod tests {
     }
 
     #[test]
+    fn skip_tracker_creation_defaults_false_omits_round_trips_and_sets_on_plan_child() {
+        let default = TaskOptions::default();
+        assert!(!default.skip_tracker_creation());
+        let default_json = serde_json::to_value(&default).unwrap();
+        assert!(
+            default_json.get("skip_tracker_creation").is_none(),
+            "{default_json}"
+        );
+        let legacy: TaskOptions = serde_json::from_value(default_json).unwrap();
+        assert!(!legacy.skip_tracker_creation());
+
+        let skipped = TaskOptions::default().with_skip_tracker_creation(true);
+        assert!(skipped.skip_tracker_creation());
+        let skipped_json = serde_json::to_value(&skipped).unwrap();
+        assert_eq!(
+            skipped_json["skip_tracker_creation"],
+            serde_json::json!(true)
+        );
+        let round_tripped: TaskOptions = serde_json::from_value(skipped_json).unwrap();
+        assert!(round_tripped.skip_tracker_creation());
+
+        // Plan children defensively skip tracker creation even when parent does not.
+        assert!(default.plan_child(None).skip_tracker_creation());
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut metadata =
+            TaskMetadata::new("plan_implement_review", root, None, TaskKind::Workflow, 1);
+        skipped.apply_to_fresh_metadata(&mut metadata).unwrap();
+        assert!(restore_task_options(&metadata).skip_tracker_creation());
+    }
+
+    #[test]
     fn github_source_preserves_existing_tracker_source() {
         let tracker_source = TrackerItemSource {
             connector_id: Some("github-secondary".to_owned()),
@@ -812,6 +865,7 @@ mod tests {
             label_colors: Default::default(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         };
         let github_source = GitHubTaskSource {
             repo: GitHubRepo::parse("owner/repo").unwrap(),

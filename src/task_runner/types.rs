@@ -105,6 +105,7 @@ pub struct TaskControl {
     pub(crate) live_automation: Option<tokio::sync::watch::Receiver<super::WorkspaceAutomation>>,
     pub(crate) tui_owned: bool,
     pub(crate) live_acp_usage: Option<crate::acp::live_usage::LiveUsageStore>,
+    pub(crate) tracker_clients: Option<crate::connectors::TrackerClaimClients>,
     pub cancellation_token: CancellationToken,
     pub event_sender: Option<mpsc::UnboundedSender<TaskEvent>>,
     pub live_answer_receiver: Option<Arc<TokioMutex<mpsc::UnboundedReceiver<HarnessLiveAnswer>>>>,

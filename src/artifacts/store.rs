@@ -2561,6 +2561,38 @@ fn preserve_user_owned_metadata_fields(metadata: &mut TaskMetadata, current: Tas
     if metadata.github_issue_closure.is_none() {
         metadata.github_issue_closure = current.github_issue_closure;
     }
+    if metadata.tracker_source.is_none() && current.tracker_source.is_some() {
+        metadata.tracker_source = current.tracker_source.clone();
+        if metadata.github_source.is_none() {
+            metadata.github_source = current.github_source.clone();
+        }
+    } else if let (Some(target_source), Some(current_source)) = (
+        metadata.tracker_source.as_mut(),
+        current.tracker_source.as_ref(),
+    ) && target_source.provider == current_source.provider
+        && target_source.remote_id == current_source.remote_id
+    {
+        target_source
+            .original_labels
+            .clone_from(&current_source.original_labels);
+        target_source.labels.clone_from(&current_source.labels);
+        target_source
+            .label_colors
+            .clone_from(&current_source.label_colors);
+        if metadata.github_source.is_none() && current.github_source.is_some() {
+            metadata.github_source = current.github_source.clone();
+        } else if let (Some(target_gh), Some(current_gh)) = (
+            metadata.github_source.as_mut(),
+            current.github_source.as_ref(),
+        ) && target_gh.issue_id == current_gh.issue_id
+        {
+            target_gh
+                .original_labels
+                .clone_from(&current_gh.original_labels);
+            target_gh.labels.clone_from(&current_gh.labels);
+            target_gh.label_colors.clone_from(&current_gh.label_colors);
+        }
+    }
     if metadata.tracker_claim.is_none() && current.tracker_claim.is_some() {
         metadata.tracker_claim = current.tracker_claim;
         if let (Some(target_source), Some(current_source)) = (
@@ -2575,6 +2607,22 @@ fn preserve_user_owned_metadata_fields(metadata: &mut TaskMetadata, current: Tas
             target_source
                 .remote_assignees
                 .clone_from(&current_source.remote_assignees);
+        }
+    }
+    if let Some(options) = metadata.runtime_options.as_mut() {
+        if let Some(source) = metadata.tracker_source.as_ref()
+            && options.tracker_source().is_none_or(|existing| {
+                existing.provider == source.provider && existing.remote_id == source.remote_id
+            })
+        {
+            *options = options.clone().with_tracker_source(source.clone());
+        }
+        if let Some(github) = metadata.github_source.as_ref()
+            && options
+                .github_source()
+                .is_none_or(|existing| existing.issue_id == github.issue_id)
+        {
+            *options = options.clone().with_github_source(github.clone());
         }
     }
 }

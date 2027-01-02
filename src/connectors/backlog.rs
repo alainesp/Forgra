@@ -109,7 +109,7 @@ fn connector_backlog_item_from_task(metadata: TaskMetadata) -> ConnectorBacklogI
     }
 }
 
-fn for_each_backlog_task(base: &Utf8Path, mut visit: impl FnMut(TaskMetadata)) -> Result<()> {
+pub(super) fn for_each_task(base: &Utf8Path, mut visit: impl FnMut(TaskMetadata)) -> Result<()> {
     let tasks_dir = tasks_root(base);
     if !tasks_dir.try_exists()? {
         return Ok(());
@@ -130,11 +130,42 @@ fn for_each_backlog_task(base: &Utf8Path, mut visit: impl FnMut(TaskMetadata)) -
             task_dir.file_name() == Some(metadata.id.to_string().as_str()),
             "uncertain tracker ownership at {metadata_path}"
         );
+        visit(metadata);
+    }
+    Ok(())
+}
+
+fn for_each_backlog_task(base: &Utf8Path, mut visit: impl FnMut(TaskMetadata)) -> Result<()> {
+    for_each_task(base, |metadata| {
         if metadata.status == TaskStatus::Backlog {
             visit(metadata);
         }
+    })
+}
+
+pub(super) fn task_connector_remote_id(
+    metadata: &TaskMetadata,
+    connector_id: &str,
+    provider: TrackerProvider,
+    repo: Option<&GitHubRepo>,
+) -> Option<String> {
+    let github = metadata.github_source.as_ref();
+    if let Some(github) = github
+        && !repo.is_some_and(|expected| expected.matches(&github.repo))
+    {
+        return None;
     }
-    Ok(())
+    let source = metadata.tracker_source.as_ref()?;
+    if source.provider != provider || source.connector_state_id() != connector_id {
+        return None;
+    }
+    if source.provider == TrackerProvider::GitHub {
+        let id = source.remote_id.parse::<u64>().ok()?;
+        if source.remote_key.is_empty() || github.is_some_and(|source| source.issue_id != id) {
+            return None;
+        }
+    }
+    Some(source.remote_id.clone())
 }
 
 // A provider can list an issue before returning its ID to the creator. Keep imports
@@ -157,11 +188,15 @@ pub(crate) fn link_created_issue(
         if metadata.tracker_source().is_some() {
             return Ok(false);
         }
-        if metadata.labels == item.labels {
-            metadata.labels.clone_from(&source.labels);
-        }
+        super::create::merge_labels_case_insensitively(&mut metadata.labels, &source.labels);
         metadata.tracker_source = Some(source.clone());
-        metadata.github_source = github;
+        metadata.github_source.clone_from(&github);
+        if let Some(options) = metadata.runtime_options.as_mut() {
+            *options = options.clone().with_tracker_source(source.clone());
+            if let Some(github) = github.clone() {
+                *options = options.clone().with_github_source(github);
+            }
+        }
         metadata.touch();
         write_json(task_metadata_path(root), &metadata)?;
         Ok(true)
@@ -332,23 +367,7 @@ impl<'a> TrackerBacklog<'a> {
     }
 
     fn remote_id(&self, metadata: &TaskMetadata) -> Option<String> {
-        let github = metadata.github_source.as_ref();
-        if let Some(github) = github
-            && self.repo != Some(&github.repo)
-        {
-            return None;
-        }
-        let source = metadata.tracker_source.as_ref()?;
-        if source.provider != self.provider || source.connector_state_id() != self.connector_id {
-            return None;
-        }
-        if source.provider == TrackerProvider::GitHub {
-            let id = source.remote_id.parse::<u64>().ok()?;
-            if source.remote_key.is_empty() || github.is_some_and(|source| source.issue_id != id) {
-                return None;
-            }
-        }
-        Some(source.remote_id.clone())
+        task_connector_remote_id(metadata, self.connector_id, self.provider, self.repo)
     }
 
     fn apply_existing(
@@ -434,9 +453,10 @@ impl<'a> TrackerBacklog<'a> {
             }
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
-        // Check for links made during the fetch and serialize this scan with other imports.
+        // Check for links made during the fetch (including non-Backlog active tasks)
+        // and serialize this scan with other imports.
         let mut linked = BTreeSet::new();
-        for_each_backlog_task(self.base, |metadata| {
+        for_each_task(self.base, |metadata| {
             if let Some(remote_id) = self.remote_id(&metadata) {
                 linked.insert(remote_id);
             }
@@ -550,6 +570,7 @@ mod tests {
                 label_colors: Default::default(),
                 remote_status: None,
                 remote_assignees: Vec::new(),
+                locally_created: false,
             });
             item.github = Some(GitHubBacklogSource {
                 repo: repo.clone(),
@@ -659,6 +680,7 @@ mod tests {
             label_colors: Default::default(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         });
         item.github = Some(GitHubBacklogSource {
             repo: crate::github::GitHubRepo::parse("acme/project").unwrap(),
@@ -770,6 +792,7 @@ mod tests {
                 label_colors: Default::default(),
                 remote_status: None,
                 remote_assignees: Vec::new(),
+                locally_created: false,
             });
             ArtifactStore::create(&root, &metadata).unwrap()
         };
@@ -819,6 +842,7 @@ mod tests {
             label_colors: Default::default(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         };
         let mut other = source.clone();
         other.remote_id = "2".to_owned();

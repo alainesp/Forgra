@@ -1267,6 +1267,7 @@ async fn plan_labeling_skips_tracker_github_prelabeled_disabled_empty_settings_a
                     label_colors: Default::default(),
                     remote_status: None,
                     remote_assignees: Vec::new(),
+                    locally_created: false,
                 });
             }
             Case::GitHub => {
@@ -3864,5 +3865,678 @@ async fn plan_auxiliary_end_to_end_rate_limit_aggregation_and_question_event_clo
         );
         assert!(labeling_audit.completed_at.is_some());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_labeling_syncs_locally_created_tracker_labels_across_providers_and_race_orderings()
+-> Result<()> {
+    use crate::connectors::{
+        ConnectorConfig, CreateJiraIssueRequest, CreateLinearIssueRequest, JiraApi, JiraIssue,
+        JiraIssueFields, JiraStatus, JiraStatusCategory, JiraTransition, JiraUser, LinearApi,
+        LinearIssue, LinearIssueLabel, LinearTeam, LinearTeamWorkflowState, LinearUser,
+        LinearWorkflowState, TrackerClaimClients, TrackerConnectorConfig, TrackerProvider,
+        UpdateLinearIssueRequest, create_tracker_issue_for_local_task, load_connector_state,
+        save_connector_config,
+    };
+    use crate::github::{
+        CreateGitHubIssueRequest, CreateGitHubPullRequestRequest, GitHubApi, GitHubIssue,
+        GitHubIssueComment, GitHubLabel, GitHubPullRequest, GitHubPullRequestAttachmentOutcome,
+        GitHubPullRequestWithAttachmentsRequest, GitHubRepo, GitHubRepository, GitHubUser,
+    };
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct LabelSyncGitHubApi {
+        added_labels: Mutex<Vec<(GitHubRepo, u64, Vec<String>)>>,
+        add_err: Option<String>,
+    }
+
+    impl GitHubApi for LabelSyncGitHubApi {
+        fn authenticated_user(&self) -> Result<GitHubUser> {
+            Ok(GitHubUser {
+                login: "octocat".to_owned(),
+            })
+        }
+        fn get_issue(&self, repo: &GitHubRepo, issue_number: u64) -> Result<GitHubIssue> {
+            Ok(GitHubIssue {
+                id: 7000 + issue_number,
+                number: issue_number,
+                title: "Issue".to_owned(),
+                body: Some("Body".to_owned()),
+                html_url: format!("https://github.com/{}/issues/{issue_number}", repo.slug()),
+                labels: vec![GitHubLabel {
+                    name: "forgra".to_owned(),
+                    color: None,
+                }],
+                pull_request: None,
+                state: Some("open".to_owned()),
+                assignee: None,
+                assignees: Vec::new(),
+            })
+        }
+        fn add_issue_assignees(
+            &self,
+            repo: &GitHubRepo,
+            issue_number: u64,
+            _assignees: &[String],
+        ) -> Result<GitHubIssue> {
+            self.get_issue(repo, issue_number)
+        }
+        fn add_issue_labels(
+            &self,
+            repo: &GitHubRepo,
+            issue_number: u64,
+            labels: &[String],
+        ) -> Result<Vec<GitHubLabel>> {
+            if let Some(err) = &self.add_err {
+                bail!("{err}");
+            }
+            self.added_labels
+                .lock()
+                .unwrap()
+                .push((repo.clone(), issue_number, labels.to_vec()));
+            Ok(labels
+                .iter()
+                .cloned()
+                .map(|name| GitHubLabel {
+                    name,
+                    color: Some("d73a4a".to_owned()),
+                })
+                .collect())
+        }
+        fn remove_issue_label(&self, _: &GitHubRepo, _: u64, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn list_open_issues(&self, _: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
+            Ok(Vec::new())
+        }
+        fn create_issue(
+            &self,
+            repo: &GitHubRepo,
+            req: &CreateGitHubIssueRequest,
+        ) -> Result<GitHubIssue> {
+            Ok(GitHubIssue {
+                id: 7042,
+                number: 42,
+                title: req.title.clone(),
+                body: Some(req.body.clone()),
+                html_url: format!("https://github.com/{}/issues/42", repo.slug()),
+                labels: req
+                    .labels
+                    .iter()
+                    .cloned()
+                    .map(|name| GitHubLabel { name, color: None })
+                    .collect(),
+                pull_request: None,
+                state: Some("open".to_owned()),
+                assignee: None,
+                assignees: Vec::new(),
+            })
+        }
+        fn repository(&self, _: &GitHubRepo) -> Result<GitHubRepository> {
+            bail!("unused")
+        }
+        fn list_open_pull_requests_for_branch(
+            &self,
+            _: &GitHubRepo,
+            _: &str,
+        ) -> Result<Vec<GitHubPullRequest>> {
+            bail!("unused")
+        }
+        fn create_pull_request(
+            &self,
+            _: &GitHubRepo,
+            _: &CreateGitHubPullRequestRequest,
+        ) -> Result<GitHubPullRequest> {
+            bail!("unused")
+        }
+        fn update_pull_request(
+            &self,
+            _: &GitHubRepo,
+            _: u64,
+            _: &CreateGitHubPullRequestRequest,
+        ) -> Result<GitHubPullRequest> {
+            bail!("unused")
+        }
+        fn close_issue(&self, _: &GitHubRepo, _: u64) -> Result<GitHubIssue> {
+            bail!("unused")
+        }
+        fn create_issue_comment(
+            &self,
+            _: &GitHubRepo,
+            _: u64,
+            _: &str,
+        ) -> Result<GitHubIssueComment> {
+            bail!("unused")
+        }
+        fn get_pull_request_body(&self, _: &GitHubRepo, _: u64) -> Result<Option<String>> {
+            bail!("unused")
+        }
+        fn create_pull_request_with_attachments(
+            &self,
+            _: &GitHubRepo,
+            _: &GitHubPullRequestWithAttachmentsRequest,
+        ) -> Result<GitHubPullRequestAttachmentOutcome> {
+            bail!("unused")
+        }
+        fn update_pull_request_with_attachments(
+            &self,
+            _: &GitHubRepo,
+            _: u64,
+            _: &GitHubPullRequestWithAttachmentsRequest,
+        ) -> Result<GitHubPullRequestAttachmentOutcome> {
+            bail!("unused")
+        }
+    }
+
+    #[derive(Default)]
+    struct LabelSyncLinearApi {
+        updates: Mutex<Vec<UpdateLinearIssueRequest>>,
+    }
+
+    impl LinearApi for LabelSyncLinearApi {
+        fn viewer(&self) -> Result<LinearUser> {
+            Ok(LinearUser {
+                id: "u-1".to_owned(),
+                name: Some("Alice".to_owned()),
+                email: None,
+            })
+        }
+        fn get_issue(&self, issue_id: &str) -> Result<LinearIssue> {
+            Ok(LinearIssue {
+                id: issue_id.to_owned(),
+                identifier: "ENG-42".to_owned(),
+                title: "Issue".to_owned(),
+                description: None,
+                url: Some("https://linear.app/acme/issue/ENG-42".to_owned()),
+                labels: Vec::new(),
+                state: None,
+                assignee: None,
+                team_id: Some("team-1".to_owned()),
+            })
+        }
+        fn list_team_workflow_states(&self, _: &str) -> Result<Vec<LinearTeamWorkflowState>> {
+            Ok(vec![LinearTeamWorkflowState {
+                id: "st-prog".to_owned(),
+                name: "In Progress".to_owned(),
+                state_type: "started".to_owned(),
+                position: Some(1.0),
+            }])
+        }
+        fn update_issue(&self, request: &UpdateLinearIssueRequest) -> Result<LinearIssue> {
+            self.updates.lock().unwrap().push(request.clone());
+            Ok(LinearIssue {
+                id: request.issue_id.clone(),
+                identifier: "ENG-42".to_owned(),
+                title: "Issue".to_owned(),
+                description: None,
+                url: Some("https://linear.app/acme/issue/ENG-42".to_owned()),
+                labels: request
+                    .added_label_ids
+                    .iter()
+                    .map(|id| LinearIssueLabel {
+                        id: id.clone(),
+                        name: if id == "lbl-bug" {
+                            "bug".to_owned()
+                        } else {
+                            id.clone()
+                        },
+                    })
+                    .collect(),
+                state: Some(LinearWorkflowState {
+                    id: "st-prog".to_owned(),
+                    name: "In Progress".to_owned(),
+                    state_type: "started".to_owned(),
+                }),
+                assignee: Some(self.viewer()?),
+                team_id: Some("team-1".to_owned()),
+            })
+        }
+        fn team_by_key_or_id(&self, _: &str) -> Result<LinearTeam> {
+            Ok(LinearTeam {
+                id: "team-1".to_owned(),
+                key: Some("ENG".to_owned()),
+            })
+        }
+        fn list_open_issues(&self, _: &str) -> Result<Vec<LinearIssue>> {
+            Ok(Vec::new())
+        }
+        fn list_issue_labels(&self, _: &str) -> Result<Vec<LinearIssueLabel>> {
+            Ok(vec![
+                LinearIssueLabel {
+                    id: "lbl-forgra".to_owned(),
+                    name: "forgra".to_owned(),
+                },
+                LinearIssueLabel {
+                    id: "lbl-bug".to_owned(),
+                    name: "bug".to_owned(),
+                },
+            ])
+        }
+        fn create_issue(&self, req: &CreateLinearIssueRequest) -> Result<LinearIssue> {
+            Ok(LinearIssue {
+                id: "lin-42".to_owned(),
+                identifier: "ENG-42".to_owned(),
+                title: req.title.clone(),
+                description: Some(req.description.clone()),
+                url: Some("https://linear.app/acme/issue/ENG-42".to_owned()),
+                labels: vec![LinearIssueLabel {
+                    id: "lbl-forgra".to_owned(),
+                    name: "forgra".to_owned(),
+                }],
+                state: None,
+                assignee: None,
+                team_id: Some("team-1".to_owned()),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct LabelSyncJiraApi {
+        added_labels: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl JiraApi for LabelSyncJiraApi {
+        fn myself(&self) -> Result<JiraUser> {
+            Ok(JiraUser {
+                account_id: "acct-1".to_owned(),
+                display_name: Some("Alice".to_owned()),
+                email_address: None,
+            })
+        }
+        fn get_issue(&self, key: &str) -> Result<JiraIssue> {
+            Ok(JiraIssue {
+                id: "10042".to_owned(),
+                key: key.to_owned(),
+                fields: JiraIssueFields::default(),
+            })
+        }
+        fn list_transitions(&self, _: &str) -> Result<Vec<JiraTransition>> {
+            Ok(vec![JiraTransition {
+                id: "21".to_owned(),
+                name: "Start".to_owned(),
+                to: JiraStatus {
+                    name: "In Progress".to_owned(),
+                    status_category: Some(JiraStatusCategory {
+                        key: "indeterminate".to_owned(),
+                        name: Some("In Progress".to_owned()),
+                    }),
+                },
+            }])
+        }
+        fn transition_issue(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn assign_issue(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn search_issues(&self, _: &str) -> Result<Vec<JiraIssue>> {
+            Ok(Vec::new())
+        }
+        fn create_issue(&self, req: &CreateJiraIssueRequest) -> Result<JiraIssue> {
+            let labels = req
+                .fields
+                .get("labels")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(JiraIssue {
+                id: "10042".to_owned(),
+                key: "FGR-42".to_owned(),
+                fields: JiraIssueFields {
+                    summary: "Issue".to_owned(),
+                    description: None,
+                    labels,
+                    status: None,
+                    assignee: None,
+                },
+            })
+        }
+        fn add_issue_labels(&self, issue_id_or_key: &str, labels: &[String]) -> Result<()> {
+            self.added_labels
+                .lock()
+                .unwrap()
+                .push((issue_id_or_key.to_owned(), labels.to_vec()));
+            Ok(())
+        }
+    }
+
+    // 1. Ordering A (GitHub): Issue created with default_create_labels=["forgra"] BEFORE Plan labeling.
+    //    Plan auto-labeling still runs, merges ["forgra", "bug"], and pushes delta ["bug"] to GitHub.
+    {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_classification_enabled(&target, false)?;
+        let mut cfg = ConnectorConfig::default();
+        let mut gh = TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+            enabled: true,
+            repo: Some(GitHubRepo::parse("owner/repo").unwrap()),
+            claim_on_start: false,
+            default_issue_create_labels: vec!["forgra".to_owned()],
+            ..Default::default()
+        });
+        gh.create_for_local_tasks = true;
+        cfg.trackers.insert("github".to_owned(), gh);
+        save_connector_config(&target, &cfg)?;
+
+        let gh_api = Arc::new(LabelSyncGitHubApi::default());
+        let clients = TrackerClaimClients::default().with_github(gh_api.clone());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("# Plan".into())]),
+            (
+                "plan_labeling".into(),
+                vec![FakeAction::json(json!({"labels": ["bug"]}))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake).with_tracker_clients(clients.clone());
+        let prepared = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "fix bug"),
+            1,
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )?;
+        create_tracker_issue_for_local_task(&target, prepared.task_id, &clients)?;
+
+        let outcome = runner
+            .start_prepared(&target, prepared.task_id, TaskControl::default())
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        let meta = ArtifactStore::open(&target, prepared.task_id)?.read_metadata()?;
+        assert_eq!(meta.labels, vec!["forgra", "bug"]);
+        let added = gh_api.added_labels.lock().unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].1, 42);
+        assert_eq!(added[0].2, vec!["bug"]);
+        assert_eq!(
+            meta.tracker_source
+                .as_ref()
+                .unwrap()
+                .label_colors
+                .get("bug")
+                .map(String::as_str),
+            Some("#d73a4a")
+        );
+    }
+
+    // 2. Ordering B (GitHub): Plan labeling finishes FIRST (unlinked), THEN issue creation runs
+    //    -> converges to same local + remote labels!
+    {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_classification_enabled(&target, false)?;
+        let mut cfg = ConnectorConfig::default();
+        let mut gh = TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+            enabled: true,
+            repo: Some(GitHubRepo::parse("owner/repo").unwrap()),
+            claim_on_start: false,
+            default_issue_create_labels: vec!["forgra".to_owned()],
+            ..Default::default()
+        });
+        gh.create_for_local_tasks = true;
+        cfg.trackers.insert("github".to_owned(), gh);
+        save_connector_config(&target, &cfg)?;
+
+        let gh_api = Arc::new(LabelSyncGitHubApi::default());
+        let clients = TrackerClaimClients::default().with_github(gh_api.clone());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("# Plan".into())]),
+            (
+                "plan_labeling".into(),
+                vec![FakeAction::json(json!({"labels": ["bug"]}))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake).with_tracker_clients(clients.clone());
+        let prepared = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "fix bug"),
+            1,
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )?;
+        let outcome = runner
+            .start_prepared(&target, prepared.task_id, TaskControl::default())
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        create_tracker_issue_for_local_task(&target, prepared.task_id, &clients)?;
+        let meta = ArtifactStore::open(&target, prepared.task_id)?.read_metadata()?;
+        assert_eq!(meta.labels, vec!["bug", "forgra"]);
+        assert!(
+            meta.tracker_source
+                .as_ref()
+                .unwrap()
+                .original_labels
+                .contains(&"bug".to_owned())
+        );
+    }
+
+    // 3. Linear & Jira remote label sync (addedLabelIds / PUT add labels) + non-blocking sync failure.
+    {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_classification_enabled(&target, false)?;
+        let mut cfg = ConnectorConfig::default();
+        cfg.trackers.insert(
+            "linear".to_owned(),
+            TrackerConnectorConfig {
+                enabled: true,
+                provider: TrackerProvider::Linear,
+                sync_interval_minutes: 15,
+                default_workflow_id: "plan_implement_review".to_owned(),
+                auto_start_label: None,
+                claim_on_start: false,
+                create_for_local_tasks: true,
+                backlog_statuses: Vec::new(),
+                in_progress_status: None,
+                backlog_label: None,
+                in_progress_label: None,
+                repo: None,
+                team: Some("ENG".to_owned()),
+                team_id: None,
+                default_issue_create_labels: Vec::new(),
+                default_create_labels: vec!["forgra".to_owned()],
+                site_url: None,
+                project_key: None,
+                sync_jql: None,
+                issue_type: None,
+                create_fields: std::collections::BTreeMap::new(),
+            },
+        );
+        save_connector_config(&target, &cfg)?;
+        let lin_api = Arc::new(LabelSyncLinearApi::default());
+        let clients = TrackerClaimClients::default().with_linear(lin_api.clone());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("# Plan".into())]),
+            (
+                "plan_labeling".into(),
+                vec![FakeAction::json(json!({"labels": ["bug"]}))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake).with_tracker_clients(clients.clone());
+        let prepared = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "fix linear"),
+            1,
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )?;
+        create_tracker_issue_for_local_task(&target, prepared.task_id, &clients)?;
+        let outcome = runner
+            .start_prepared(&target, prepared.task_id, TaskControl::default())
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        let updates = lin_api.updates.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].added_label_ids, vec!["lbl-bug"]);
+    }
+
+    {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_classification_enabled(&target, false)?;
+        let mut cfg = ConnectorConfig::default();
+        cfg.trackers.insert(
+            "jira".to_owned(),
+            TrackerConnectorConfig {
+                enabled: true,
+                provider: TrackerProvider::Jira,
+                sync_interval_minutes: 15,
+                default_workflow_id: "plan_implement_review".to_owned(),
+                auto_start_label: None,
+                claim_on_start: false,
+                create_for_local_tasks: true,
+                backlog_statuses: Vec::new(),
+                in_progress_status: None,
+                backlog_label: None,
+                in_progress_label: None,
+                repo: None,
+                team: None,
+                team_id: None,
+                default_issue_create_labels: Vec::new(),
+                default_create_labels: vec!["forgra".to_owned()],
+                site_url: Some("https://example.atlassian.net".to_owned()),
+                project_key: Some("FGR".to_owned()),
+                sync_jql: None,
+                issue_type: Some("Task".to_owned()),
+                create_fields: std::collections::BTreeMap::new(),
+            },
+        );
+        save_connector_config(&target, &cfg)?;
+        let jira_api = Arc::new(LabelSyncJiraApi::default());
+        let clients = TrackerClaimClients::default().with_jira(jira_api.clone());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("# Plan".into())]),
+            (
+                "plan_labeling".into(),
+                vec![FakeAction::json(json!({"labels": ["bug"]}))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake).with_tracker_clients(clients.clone());
+        let prepared = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "fix jira"),
+            1,
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )?;
+        create_tracker_issue_for_local_task(&target, prepared.task_id, &clients)?;
+        let outcome = runner
+            .start_prepared(&target, prepared.task_id, TaskControl::default())
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        let added = jira_api.added_labels.lock().unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].0, "FGR-42");
+        assert_eq!(added[0].1, vec!["bug"]);
+    }
+
+    // 4. Remote label sync failure emits redacted non-blocking warning without failing Plan.
+    {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_classification_enabled(&target, false)?;
+        let mut cfg = ConnectorConfig::default();
+        let mut gh = TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+            enabled: true,
+            repo: Some(GitHubRepo::parse("owner/repo").unwrap()),
+            claim_on_start: false,
+            default_issue_create_labels: vec!["forgra".to_owned()],
+            ..Default::default()
+        });
+        gh.create_for_local_tasks = true;
+        cfg.trackers.insert("github".to_owned(), gh);
+        save_connector_config(&target, &cfg)?;
+
+        let gh_api = Arc::new(LabelSyncGitHubApi {
+            add_err: Some("forbidden ghp_123456789012345678901234567890123456".to_owned()),
+            ..Default::default()
+        });
+        let clients = TrackerClaimClients::default().with_github(gh_api);
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("# Plan".into())]),
+            (
+                "plan_labeling".into(),
+                vec![FakeAction::json(json!({"labels": ["bug"]}))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake).with_tracker_clients(clients.clone());
+        let prepared = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "fix warn"),
+            1,
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )?;
+        create_tracker_issue_for_local_task(&target, prepared.task_id, &clients)?;
+        let outcome = runner
+            .start_prepared(&target, prepared.task_id, TaskControl::default())
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        let meta = ArtifactStore::open(&target, prepared.task_id)?.read_metadata()?;
+        assert_eq!(meta.labels, vec!["forgra", "bug"]);
+        let plan_warnings = &meta.step("plan").unwrap().warnings;
+        assert!(
+            plan_warnings.iter().any(|w| {
+                w.contains("Failed to sync labels")
+                    && !w.contains("ghp_123456789012345678901234567890123456")
+            }),
+            "{plan_warnings:?}"
+        );
+        let state = load_connector_state(&target, "github")?;
+        assert!(
+            state
+                .warnings
+                .iter()
+                .any(|w| !w.contains("ghp_123456789012345678901234567890123456"))
+        );
+    }
+
+    // 5. Locally created task with explicit user --label still skips Plan auto-labeling.
+    {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_classification_enabled(&target, false)?;
+        let mut cfg = ConnectorConfig::default();
+        let mut gh = TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+            enabled: true,
+            repo: Some(GitHubRepo::parse("owner/repo").unwrap()),
+            claim_on_start: false,
+            default_issue_create_labels: vec!["forgra".to_owned()],
+            ..Default::default()
+        });
+        gh.create_for_local_tasks = true;
+        cfg.trackers.insert("github".to_owned(), gh);
+        save_connector_config(&target, &cfg)?;
+
+        let gh_api = Arc::new(LabelSyncGitHubApi::default());
+        let clients = TrackerClaimClients::default().with_github(gh_api.clone());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("# Plan".into())]),
+            (
+                "plan_labeling".into(),
+                vec![FakeAction::json(json!({"labels": ["bug"]}))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone()).with_tracker_clients(clients.clone());
+        let prepared = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "user labeled"),
+            1,
+            TaskOptions::default()
+                .with_labels(vec!["chore".to_owned()])
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Manual)]),
+        )?;
+        create_tracker_issue_for_local_task(&target, prepared.task_id, &clients)?;
+        let outcome = runner
+            .start_prepared(&target, prepared.task_id, TaskControl::default())
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        assert!(
+            !fake.calls().iter().any(|call| call == "plan_labeling"),
+            "user-labeled local task must skip plan_labeling: {:?}",
+            fake.calls()
+        );
+        assert!(gh_api.added_labels.lock().unwrap().is_empty());
+    }
+
     Ok(())
 }

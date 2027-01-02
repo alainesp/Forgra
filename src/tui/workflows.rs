@@ -275,9 +275,11 @@ impl TuiApp {
         };
         if outcome.status == TaskStatus::Blocked {
             self.refresh_tasks();
+            self.spawn_local_tracker_issue_create(outcome.task_id, &workflow_id, Some(app_tx));
             self.status_message = Some(format!("task {} blocked", outcome.task_id));
             return;
         }
+        let task_id = outcome.task_id;
         let manifest_input = ArtifactStore::find_from(&self.state_dir, outcome.task_id)
             .and_then(|store| store.read_metadata())
             .ok()
@@ -287,7 +289,7 @@ impl TuiApp {
             TuiLaunchManifest::start_workflow(workflow_id.clone(), manifest_input, 1, options);
         if let Err(error) = self.enqueue_prepared_task(
             outcome,
-            workflow_id,
+            workflow_id.clone(),
             Some(prompt),
             tab_id,
             should_open_output,
@@ -298,6 +300,7 @@ impl TuiApp {
             self.error_message = Some(format!("{error:#}"));
             return;
         }
+        self.spawn_local_tracker_issue_create(task_id, &workflow_id, Some(app_tx));
         self.status_message = Some("task queued".to_owned());
         if tab_id.is_none() {
             if !should_open_output {

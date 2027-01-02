@@ -1866,6 +1866,153 @@ fn artifact_store_runtime_metadata_writes_preserve_user_owned_fields() {
 }
 
 #[test]
+fn artifact_store_runtime_metadata_writes_preserve_background_tracker_source_and_claim() {
+    let (_temp, target) = temp_utf8_dir();
+    let mut runtime_metadata = TaskMetadata::new(
+        "plan_implement_review",
+        target.clone(),
+        None,
+        TaskKind::Workflow,
+        1,
+    );
+    crate::task_options::TaskOptions::default()
+        .apply_to_fresh_metadata(&mut runtime_metadata)
+        .unwrap();
+    let store = ArtifactStore::create(&target, &runtime_metadata).unwrap();
+
+    // Simulate background local issue creation + claiming updating disk metadata
+    // while TaskRunner still holds an older unlinked in-memory snapshot.
+    let github = crate::github::GitHubTaskSource {
+        repo: crate::github::GitHubRepo::parse("owner/repo").unwrap(),
+        issue_id: 500,
+        issue_number: 55,
+        issue_url: "https://github.com/owner/repo/issues/55".to_owned(),
+        original_labels: vec!["forgra".to_owned()],
+        labels: vec!["forgra".to_owned()],
+        label_colors: Default::default(),
+    };
+    let mut source = crate::connectors::TrackerItemSource::from_github_task_source(
+        Some("github".to_owned()),
+        &github,
+    );
+    source.locally_created = true;
+    source.remote_status = Some("in-progress".to_owned());
+    source.remote_assignees = vec!["alice".to_owned()];
+    let claim = TaskTrackerClaim {
+        connector_id: "github".to_owned(),
+        provider: crate::connectors::TrackerProvider::GitHub,
+        remote_id: "500".to_owned(),
+        remote_key: "55".to_owned(),
+        url: github.issue_url.clone(),
+        status_set: Some("in-progress".to_owned()),
+        assigned_to: Some("alice".to_owned()),
+        claimed_at: OffsetDateTime::now_utc(),
+        warnings: Vec::new(),
+    };
+    store
+        .mutate_current_metadata(|current| {
+            current.tracker_source = Some(source.clone());
+            current.github_source = Some(github.clone());
+            current.tracker_claim = Some(claim.clone());
+            current.labels = vec!["forgra".to_owned()];
+            if let Some(opts) = current.runtime_options.as_mut() {
+                *opts = opts
+                    .clone()
+                    .with_tracker_source(source.clone())
+                    .with_github_source(github.clone());
+            }
+            Ok(true)
+        })
+        .unwrap();
+
+    // Active TaskRunner writes step progress from its stale unlinked copy.
+    runtime_metadata.set_status(TaskStatus::Running);
+    store
+        .write_runtime_metadata_preserving_user_fields(&mut runtime_metadata)
+        .unwrap();
+
+    let loaded = store.read_metadata().unwrap();
+    assert_eq!(loaded.status, TaskStatus::Running);
+    assert_eq!(loaded.tracker_source.as_ref(), Some(&source));
+    assert_eq!(loaded.github_source.as_ref(), Some(&github));
+    assert_eq!(loaded.tracker_claim.as_ref(), Some(&claim));
+    assert_eq!(
+        loaded
+            .runtime_options
+            .as_ref()
+            .and_then(|o| o.tracker_source()),
+        Some(&source)
+    );
+    assert_eq!(
+        loaded
+            .runtime_options
+            .as_ref()
+            .and_then(|o| o.github_source()),
+        Some(&github)
+    );
+    assert_eq!(runtime_metadata.tracker_source.as_ref(), Some(&source));
+    assert_eq!(runtime_metadata.tracker_claim.as_ref(), Some(&claim));
+
+    // A subsequent remote label sync updates labels/colors on disk while TaskRunner still holds
+    // the pre-sync runtime_options tracker_source/github_source; stale runtime writes must preserve
+    // the synced labels/colors on both top-level metadata and runtime_options.
+    let mut synced_source = source.clone();
+    synced_source.original_labels.push("bug".to_owned());
+    synced_source.labels.push("bug".to_owned());
+    synced_source
+        .label_colors
+        .insert("bug".to_owned(), "#d73a4a".to_owned());
+    let mut synced_github = github.clone();
+    synced_github.original_labels.push("bug".to_owned());
+    synced_github.labels.push("bug".to_owned());
+    synced_github
+        .label_colors
+        .insert("bug".to_owned(), "#d73a4a".to_owned());
+    store
+        .mutate_current_metadata(|current| {
+            current.labels.push("bug".to_owned());
+            current.tracker_source = Some(synced_source.clone());
+            current.github_source = Some(synced_github.clone());
+            if let Some(opts) = current.runtime_options.as_mut() {
+                *opts = opts
+                    .clone()
+                    .with_tracker_source(synced_source.clone())
+                    .with_github_source(synced_github.clone());
+            }
+            Ok(true)
+        })
+        .unwrap();
+
+    runtime_metadata.set_status(TaskStatus::WaitingForUser);
+    store
+        .write_runtime_metadata_preserving_user_fields(&mut runtime_metadata)
+        .unwrap();
+    let loaded_after_sync = store.read_metadata().unwrap();
+    assert_eq!(
+        loaded_after_sync.tracker_source.as_ref(),
+        Some(&synced_source)
+    );
+    assert_eq!(
+        loaded_after_sync.github_source.as_ref(),
+        Some(&synced_github)
+    );
+    assert_eq!(
+        loaded_after_sync
+            .runtime_options
+            .as_ref()
+            .and_then(|o| o.tracker_source()),
+        Some(&synced_source)
+    );
+    assert_eq!(
+        loaded_after_sync
+            .runtime_options
+            .as_ref()
+            .and_then(|o| o.github_source()),
+        Some(&synced_github)
+    );
+}
+
+#[test]
 fn artifact_store_favorite_updates_do_not_touch_updated_at() {
     let (_temp, target) = temp_utf8_dir();
     let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);

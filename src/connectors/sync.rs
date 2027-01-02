@@ -8,7 +8,10 @@ use crate::runtime_config::effective_max_active_tasks;
 use crate::task_runner::TaskOptions;
 use crate::workflows::types::WorkflowInput;
 
-use super::backlog::{BacklogReconcileStats, RemoteTrackerIssue, TrackerBacklog};
+use super::backlog::{
+    BacklogReconcileStats, RemoteTrackerIssue, TrackerBacklog, for_each_task,
+    task_connector_remote_id,
+};
 use super::claim::{
     BacklogCheckOutcome, TrackerClaimApiRefs, claim_verified_remote_issue_with_refs,
     verify_tracker_issue_with_config,
@@ -341,6 +344,7 @@ pub(crate) fn sync_tracker_issues(
             base,
             connector_id,
             settings,
+            repo,
             &issues,
             claim_apis,
             &mut warnings,
@@ -383,6 +387,7 @@ fn auto_start_tracker_issues(
     base: &Utf8Path,
     connector_id: &str,
     settings: &TrackerConnectorConfig,
+    repo: Option<&crate::github::GitHubRepo>,
     issues: &[RemoteTrackerIssue],
     claim_apis: TrackerClaimApiRefs<'_>,
     warnings: &mut Vec<String>,
@@ -393,6 +398,15 @@ fn auto_start_tracker_issues(
     let max_starts = tracker_start_limit(base)?;
     let mut started_tasks = Vec::new();
     let mut failed = 0;
+    let mut owned_non_backlog_remote_ids = BTreeSet::new();
+    for_each_task(base, |metadata| {
+        if metadata.status != crate::artifacts::TaskStatus::Backlog
+            && let Some(remote_id) =
+                task_connector_remote_id(&metadata, connector_id, settings.provider, repo)
+        {
+            owned_non_backlog_remote_ids.insert(remote_id);
+        }
+    })?;
     let state = load_connector_state(base, connector_id)?;
     for issue in issues {
         if started_tasks.len() >= max_starts {
@@ -401,6 +415,7 @@ fn auto_start_tracker_issues(
         let remote_id = &issue.source.remote_id;
         if state.ignored_remote_ids.contains(remote_id)
             || state.started_item_links.contains_key(remote_id)
+            || owned_non_backlog_remote_ids.contains(remote_id)
             || !issue
                 .source
                 .original_labels

@@ -163,6 +163,11 @@ pub struct GitHubSettings {
     pub auto_start_label: Option<String>,
     #[serde(default = "default_claim_on_start")]
     pub claim_on_start: bool,
+    #[serde(
+        default = "default_create_for_local_tasks",
+        skip_serializing_if = "is_default_create_for_local_tasks"
+    )]
+    pub create_for_local_tasks: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlog_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +190,7 @@ impl Default for GitHubSettings {
             sync_interval_minutes: DEFAULT_SYNC_INTERVAL_MINUTES,
             auto_start_label: None,
             claim_on_start: true,
+            create_for_local_tasks: true,
             backlog_label: None,
             in_progress_label: None,
             default_workflow_id: DEFAULT_WORKFLOW_ID.to_owned(),
@@ -214,6 +220,14 @@ fn default_workflow_id() -> String {
 
 fn default_claim_on_start() -> bool {
     true
+}
+
+fn default_create_for_local_tasks() -> bool {
+    true
+}
+
+fn is_default_create_for_local_tasks(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1273,6 +1287,7 @@ pub fn save_github_settings(base: &Utf8Path, settings: &GitHubSettings) -> Resul
     tracker.default_workflow_id = settings.default_workflow_id.clone();
     tracker.auto_start_label = settings.auto_start_label.clone();
     tracker.claim_on_start = settings.claim_on_start;
+    tracker.create_for_local_tasks = settings.create_for_local_tasks;
     tracker.backlog_label = settings.backlog_label.clone();
     tracker.in_progress_label = settings.in_progress_label.clone();
     tracker.repo = settings.repo.clone();
@@ -1335,6 +1350,7 @@ fn github_settings_from_tracker(tracker: &TrackerConnectorConfig) -> GitHubSetti
         sync_interval_minutes: tracker.sync_interval_minutes,
         auto_start_label: tracker.auto_start_label.clone(),
         claim_on_start: tracker.claim_on_start,
+        create_for_local_tasks: tracker.create_for_local_tasks,
         backlog_label: tracker.backlog_label.clone(),
         in_progress_label: tracker.in_progress_label.clone(),
         default_workflow_id: tracker.default_workflow_id.clone(),
@@ -1577,21 +1593,23 @@ pub fn create_issue_from_backlog_item_with_tracker(
         );
     }
     let _creation = begin_issue_creation(base, connector_id)?;
+    let create_labels = crate::connectors::compose_create_labels(tracker, &item.labels, true);
     let issue = api.create_issue(
         &repo,
         &CreateGitHubIssueRequest {
             title: item.title.clone(),
             body: item.prompt.clone(),
-            labels: settings.default_issue_create_labels.clone(),
+            labels: create_labels,
         },
     )?;
     let github = issue_source(&repo, &issue)?;
-    let source = github_tracker_item_source(
+    let mut source = github_tracker_item_source(
         Some(connector_id.to_owned()),
         &github,
         &issue,
         Some(tracker),
     );
+    source.locally_created = true;
     link_created_issue(base, &item, &source, Some(github))?;
 
     let link = GitHubIssueLink {
@@ -3277,6 +3295,7 @@ mod tests {
             default_workflow_id: "ask".to_owned(),
             auto_start_label: auto_start_label.map(str::to_owned),
             claim_on_start: true,
+            create_for_local_tasks: true,
             backlog_statuses: Vec::new(),
             in_progress_status: None,
             backlog_label: None,
@@ -3615,6 +3634,7 @@ mod tests {
                 sync_interval_minutes: 30,
                 auto_start_label: Some("forgra".to_owned()),
                 claim_on_start: true,
+                create_for_local_tasks: true,
                 backlog_label: None,
                 in_progress_label: None,
                 default_workflow_id: "ask".to_owned(),
@@ -3693,6 +3713,7 @@ mod tests {
                 sync_interval_minutes: 30,
                 auto_start_label: Some("forgra".to_owned()),
                 claim_on_start: true,
+                create_for_local_tasks: true,
                 backlog_label: None,
                 in_progress_label: None,
                 default_workflow_id: "ask".to_owned(),
@@ -3784,6 +3805,7 @@ mod tests {
                 sync_interval_minutes: 30,
                 auto_start_label: None,
                 claim_on_start: true,
+                create_for_local_tasks: true,
                 backlog_label: None,
                 in_progress_label: None,
                 default_workflow_id: "plan_implement_review".to_owned(),

@@ -30,6 +30,16 @@ pub struct TrackerClaimClients {
     pub jira: Option<SharedJiraApi>,
 }
 
+impl std::fmt::Debug for TrackerClaimClients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackerClaimClients")
+            .field("github", &self.github.is_some())
+            .field("linear", &self.linear.is_some())
+            .field("jira", &self.jira.is_some())
+            .finish()
+    }
+}
+
 impl TrackerClaimClients {
     pub fn with_github(mut self, api: SharedGitHubApi) -> Self {
         self.github = Some(api);
@@ -62,13 +72,13 @@ pub(crate) struct TrackerClaimApiRefs<'a> {
     pub(crate) jira: Option<&'a dyn JiraApi>,
 }
 
-enum ResolvedApi<'a, T: ?Sized> {
+pub(super) enum ResolvedApi<'a, T: ?Sized> {
     Borrowed(&'a T),
     Owned(Arc<T>),
 }
 
 impl<T: ?Sized> ResolvedApi<'_, T> {
-    fn as_api(&self) -> &T {
+    pub(super) fn as_api(&self) -> &T {
         match self {
             Self::Borrowed(api) => api,
             Self::Owned(api) => api.as_ref(),
@@ -77,21 +87,21 @@ impl<T: ?Sized> ResolvedApi<'_, T> {
 }
 
 impl<'a> TrackerClaimApiRefs<'a> {
-    fn github_api(&self) -> Result<ResolvedApi<'a, dyn GitHubApi + 'a>> {
+    pub(super) fn github_api(&self) -> Result<ResolvedApi<'a, dyn GitHubApi + 'a>> {
         match self.github {
             Some(api) => Ok(ResolvedApi::Borrowed(api)),
             None => Ok(ResolvedApi::Owned(real_github_api()?)),
         }
     }
 
-    fn linear_api(&self) -> Result<ResolvedApi<'a, dyn LinearApi + 'a>> {
+    pub(super) fn linear_api(&self) -> Result<ResolvedApi<'a, dyn LinearApi + 'a>> {
         match self.linear {
             Some(api) => Ok(ResolvedApi::Borrowed(api)),
             None => Ok(ResolvedApi::Owned(real_linear_api()?)),
         }
     }
 
-    fn jira_api(
+    pub(super) fn jira_api(
         &self,
         base: &Utf8Path,
         site_url: &str,
@@ -311,7 +321,7 @@ fn verify_github_issue(
     )))
 }
 
-fn resolve_github_issue_target(
+pub(super) fn resolve_github_issue_target(
     base: &Utf8Path,
     tracker: &TrackerConnectorConfig,
     source: &TrackerItemSource,
@@ -440,14 +450,7 @@ fn verify_linear_issue(
     )))
 }
 
-fn verify_jira_issue(
-    base: &Utf8Path,
-    connector_id: &str,
-    tracker: &TrackerConnectorConfig,
-    source: &TrackerItemSource,
-    clients: TrackerClaimApiRefs<'_>,
-) -> Result<BacklogCheckOutcome> {
-    let site_url = jira_site_url(tracker, connector_id)?;
+pub(super) fn jira_issue_ref(source: &TrackerItemSource) -> Result<String> {
     let issue_ref = if !source.remote_key.trim().is_empty() {
         source.remote_key.trim().to_owned()
     } else {
@@ -456,6 +459,18 @@ fn verify_jira_issue(
     if issue_ref.is_empty() || matches!(issue_ref.as_str(), "." | "..") {
         bail!("Jira tracker source is missing a valid issue key or id");
     }
+    Ok(issue_ref)
+}
+
+fn verify_jira_issue(
+    base: &Utf8Path,
+    connector_id: &str,
+    tracker: &TrackerConnectorConfig,
+    source: &TrackerItemSource,
+    clients: TrackerClaimApiRefs<'_>,
+) -> Result<BacklogCheckOutcome> {
+    let site_url = jira_site_url(tracker, connector_id)?;
+    let issue_ref = jira_issue_ref(source)?;
     let api = clients.jira_api(base, site_url)?;
     let api = api.as_api();
     let myself = api.myself()?;
@@ -548,6 +563,136 @@ fn verify_jira_issue(
                 myself,
             },
         },
+    )))
+}
+
+pub(super) enum CreatedClaimTarget {
+    GitHub {
+        repo: GitHubRepo,
+        issue: GitHubIssue,
+    },
+    Linear {
+        issue: LinearIssue,
+    },
+    Jira {
+        issue_ref: String,
+        issue: JiraIssue,
+    },
+}
+
+pub(super) fn build_verified_claim_for_created_issue(
+    base: &Utf8Path,
+    connector_id: &str,
+    tracker: &TrackerConnectorConfig,
+    source: &TrackerItemSource,
+    created: CreatedClaimTarget,
+    clients: TrackerClaimApiRefs<'_>,
+) -> Result<VerifiedTrackerClaim> {
+    let target = match created {
+        CreatedClaimTarget::GitHub { repo, issue } => {
+            let api = clients.github_api()?;
+            let me = api.as_api().authenticated_user()?;
+            if me.login.trim().is_empty() {
+                bail!("GitHub authenticated user response did not include a login");
+            }
+            let issue_number = issue.number;
+            VerifiedTrackerClaimTarget::GitHub {
+                repo,
+                issue_number,
+                issue,
+                me,
+            }
+        }
+        CreatedClaimTarget::Linear { issue } => {
+            let api = clients.linear_api()?;
+            let viewer = api.as_api().viewer()?;
+            if viewer.id.trim().is_empty() {
+                bail!("Linear viewer response did not include a user id");
+            }
+            VerifiedTrackerClaimTarget::Linear { issue, viewer }
+        }
+        CreatedClaimTarget::Jira { issue_ref, issue } => {
+            let site_url = jira_site_url(tracker, connector_id)?;
+            let api = clients.jira_api(base, site_url)?;
+            let myself = api.as_api().myself()?;
+            if myself.account_id.trim().is_empty() {
+                bail!("Jira myself response did not include an accountId");
+            }
+            VerifiedTrackerClaimTarget::Jira {
+                issue_ref,
+                issue,
+                myself,
+            }
+        }
+    };
+    Ok(VerifiedTrackerClaim {
+        connector_id: connector_id.to_owned(),
+        tracker: tracker.clone(),
+        source: source.clone(),
+        target,
+    })
+}
+
+/// Claim a newly created remote tracker issue for a task without enforcing
+/// backlog-status eligibility (e.g. when the user starts a local Backlog item
+/// right after Forgra created its remote issue).
+pub fn claim_newly_created_tracker_issue(
+    base: &Utf8Path,
+    task_id: Uuid,
+    clients: &TrackerClaimClients,
+) -> Result<Option<TrackerClaimReport>> {
+    let store = ArtifactStore::find_from(base, task_id)?;
+    let metadata = store.read_metadata()?;
+    if metadata.tracker_claim.is_some() {
+        return Ok(None);
+    }
+    let Some(source) = metadata.tracker_source() else {
+        return Ok(None);
+    };
+    let connector_id = source.connector_state_id();
+    let config = load_connector_config(base)?;
+    let Some(tracker) = config.trackers.get(&connector_id) else {
+        return Ok(None);
+    };
+    if !tracker.enabled || !tracker.claim_on_start || tracker.provider != source.provider {
+        return Ok(None);
+    }
+    let refs = clients.as_refs();
+    let created = match source.provider {
+        TrackerProvider::GitHub => {
+            let (repo, issue_number) = resolve_github_issue_target(
+                base,
+                tracker,
+                &source,
+                metadata.github_source.as_ref(),
+            )?;
+            let api = refs.github_api()?;
+            let issue = api.as_api().get_issue(&repo, issue_number)?;
+            CreatedClaimTarget::GitHub { repo, issue }
+        }
+        TrackerProvider::Linear => {
+            let api = refs.linear_api()?;
+            let issue = api.as_api().get_issue(&source.remote_id)?;
+            CreatedClaimTarget::Linear { issue }
+        }
+        TrackerProvider::Jira => {
+            let site_url = jira_site_url(tracker, &connector_id)?;
+            let issue_ref = jira_issue_ref(&source)?;
+            let api = refs.jira_api(base, site_url)?;
+            let issue = api.as_api().get_issue(&issue_ref)?;
+            CreatedClaimTarget::Jira { issue_ref, issue }
+        }
+    };
+    let verified = build_verified_claim_for_created_issue(
+        base,
+        &connector_id,
+        tracker,
+        &source,
+        created,
+        refs,
+    )?;
+    Ok(Some(claim_verified_remote_issue_with_refs(
+        base, task_id, verified, refs,
     )))
 }
 
@@ -883,6 +1028,7 @@ fn claim_linear_issue(
             issue_id: issue.id.clone(),
             state_id: state_id.clone(),
             assignee_id: assignee_id.clone(),
+            added_label_ids: Vec::new(),
         };
         match api.update_issue(&request) {
             Ok(updated) => {
@@ -1464,6 +1610,9 @@ mod tests {
         fn create_issue(&self, _request: &CreateJiraIssueRequest) -> Result<JiraIssue> {
             bail!("unused")
         }
+        fn add_issue_labels(&self, _issue_id_or_key: &str, _labels: &[String]) -> Result<()> {
+            bail!("unused")
+        }
     }
 
     fn base_tracker(provider: TrackerProvider) -> TrackerConnectorConfig {
@@ -1474,6 +1623,7 @@ mod tests {
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
             claim_on_start: true,
+            create_for_local_tasks: true,
             backlog_statuses: Vec::new(),
             in_progress_status: None,
             backlog_label: None,
@@ -1523,6 +1673,7 @@ mod tests {
             label_colors: BTreeMap::new(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         };
         // Missing connector -> Skipped without touching API.
         let outcome =
@@ -1568,6 +1719,7 @@ mod tests {
             label_colors: BTreeMap::new(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         };
 
         let make_issue = |state: &str, labels: &[&str], assignees: &[&str], pr: bool| GitHubIssue {
@@ -1820,6 +1972,7 @@ mod tests {
             label_colors: BTreeMap::new(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         };
 
         let linear = Arc::new(MockLinear {
@@ -1963,6 +2116,7 @@ mod tests {
             label_colors: BTreeMap::new(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         };
 
         let transitions = vec![

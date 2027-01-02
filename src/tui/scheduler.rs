@@ -1241,6 +1241,10 @@ impl TuiApp {
             live_automation: Some(self.live_automation.subscribe()),
             tui_owned: true,
             live_acp_usage: Some(self.live_acp_usage.clone()),
+            #[cfg(test)]
+            tracker_clients: self.tracker_claim_clients.clone(),
+            #[cfg(not(test))]
+            tracker_clients: None,
             cancellation_token: token,
             event_sender: Some(event_tx),
             live_answer_receiver: Some(Arc::new(tokio::sync::Mutex::new(live_answer_receiver))),

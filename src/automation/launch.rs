@@ -212,16 +212,21 @@ pub(super) async fn execute_prepared_automation_launches(
     base: Utf8PathBuf,
     launches: Vec<PreparedAutomationLaunch>,
     adapters: HarnessAdapterMap,
+    tracker_clients: crate::connectors::TrackerClaimClients,
 ) -> Result<Vec<CompletedAutomationLaunch>> {
     execute_prepared_automation_launches_with(
         base,
         launches,
         move |base, task_id, manifest, lock| {
+            let control = TaskControl {
+                tracker_clients: Some(tracker_clients.clone()),
+                ..TaskControl::default()
+            };
             execute_tui_launch_manifest_with_lock(
                 base,
                 task_id,
                 manifest,
-                TaskControl::default(),
+                control,
                 adapters.clone(),
                 lock,
             )

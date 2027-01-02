@@ -289,6 +289,8 @@ pub struct AutomationRunReport {
     pub skipped: Vec<AutomationSkippedRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<AutomationRuleError>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<QueueDrainReport>,
 }
@@ -321,6 +323,7 @@ impl AutomationRunReport {
             launched_tasks: Vec::new(),
             skipped: Vec::new(),
             errors: Vec::new(),
+            warnings: Vec::new(),
             queue: None,
         }
     }

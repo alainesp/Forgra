@@ -282,6 +282,7 @@ fn backlog_detail_unwraps_remote_issue_and_toggles_raw() {
         label_colors: BTreeMap::from([("bug".to_owned(), "d73a4a".to_owned())]),
         remote_status: None,
         remote_assignees: Vec::new(),
+        locally_created: false,
     });
     app.backlog_items = vec![item.clone()];
     let tab_id = open_backlog_detail_tab_for_test(&mut app, &item);
@@ -1046,6 +1047,7 @@ fn backlog_detail_renders_at_narrow_tiny_and_ascii_sizes() {
         label_colors: Default::default(),
         remote_status: None,
         remote_assignees: Vec::new(),
+        locally_created: false,
     });
     app.backlog_items = vec![item.clone()];
     open_backlog_detail_tab_for_test(&mut app, &item);
@@ -1105,6 +1107,7 @@ fn backlog_detail_repaint_and_typing_are_disk_free() {
         label_colors: BTreeMap::from([("bug".to_owned(), "d73a4a".to_owned())]),
         remote_status: None,
         remote_assignees: Vec::new(),
+        locally_created: false,
     });
     item.image_attachments = vec![HarnessImageAttachment {
         name: "shot.png".to_owned(),
@@ -1157,6 +1160,7 @@ fn tracker_connector_for_test(
         default_workflow_id: "plan_implement_review".to_owned(),
         auto_start_label: None,
         claim_on_start: true,
+        create_for_local_tasks: true,
         backlog_statuses: Vec::new(),
         in_progress_status: None,
         backlog_label: None,
@@ -1973,6 +1977,7 @@ fn seed_tracker_backlog_task(
         label_colors: BTreeMap::new(),
         remote_status: Some("Backlog".to_owned()),
         remote_assignees: Vec::new(),
+        locally_created: false,
     });
     store.replace_metadata(&metadata).unwrap();
     crate::tui::load_backlog_items(root)
@@ -2325,6 +2330,7 @@ fn backlog_sidebar_and_detail_render_sanitized_remote_status_assignees_and_check
         label_colors: BTreeMap::new(),
         remote_status: Some("\u{1b}[31mIn Progress\u{1b}[0m".to_owned()),
         remote_assignees: vec!["alice\n\t".to_owned(), "bob".to_owned()],
+        locally_created: false,
     });
     app.backlog_items = vec![item.clone()];
     app.reveal_side_panel(SidePanel::Backlog);
@@ -2465,4 +2471,401 @@ async fn tracker_backlog_async_start_races_guard_deleted_items_active_dialogs_an
     let claim_msg = next_backlog_message(&mut app_rx).await;
     app.handle_tui_message_with_sender(claim_msg, &app_tx);
     assert!(app.tracker_claim_warning.is_none());
+}
+
+#[tokio::test]
+async fn tui_local_task_auto_creates_claims_guards_duplicates_surfaces_warnings_and_stays_disk_free()
+ {
+    use crate::connectors::{
+        ConnectorConfig, CreateLinearIssueRequest, LinearApi, LinearIssue, LinearIssueLabel,
+        LinearTeam, LinearTeamWorkflowState, LinearUser, LinearWorkflowState, TrackerClaimClients,
+        TrackerProvider, UpdateLinearIssueRequest, load_connector_state, save_connector_config,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct MockTuiLocalCreateLinearApi {
+        created: Mutex<Vec<CreateLinearIssueRequest>>,
+        updated: Mutex<Vec<UpdateLinearIssueRequest>>,
+        create_err: Mutex<Option<String>>,
+        next_num: std::sync::atomic::AtomicU64,
+    }
+
+    impl LinearApi for MockTuiLocalCreateLinearApi {
+        fn viewer(&self) -> anyhow::Result<LinearUser> {
+            Ok(LinearUser {
+                id: "u-tui".to_owned(),
+                name: Some("Alice".to_owned()),
+                email: None,
+            })
+        }
+        fn get_issue(&self, issue_id: &str) -> anyhow::Result<LinearIssue> {
+            Ok(LinearIssue {
+                id: issue_id.to_owned(),
+                identifier: "ENG-50".to_owned(),
+                title: "Issue".to_owned(),
+                description: None,
+                url: Some("https://linear.app/acme/issue/ENG-50".to_owned()),
+                labels: Vec::new(),
+                state: Some(LinearWorkflowState {
+                    id: "st-backlog".to_owned(),
+                    name: "Backlog".to_owned(),
+                    state_type: "backlog".to_owned(),
+                }),
+                assignee: None,
+                team_id: Some("team-1".to_owned()),
+            })
+        }
+        fn list_team_workflow_states(
+            &self,
+            _team_id: &str,
+        ) -> anyhow::Result<Vec<LinearTeamWorkflowState>> {
+            Ok(vec![LinearTeamWorkflowState {
+                id: "st-prog".to_owned(),
+                name: "In Progress".to_owned(),
+                state_type: "started".to_owned(),
+                position: Some(1.0),
+            }])
+        }
+        fn update_issue(&self, request: &UpdateLinearIssueRequest) -> anyhow::Result<LinearIssue> {
+            self.updated.lock().unwrap().push(request.clone());
+            Ok(LinearIssue {
+                id: request.issue_id.clone(),
+                identifier: "ENG-50".to_owned(),
+                title: "Issue".to_owned(),
+                description: None,
+                url: Some("https://linear.app/acme/issue/ENG-50".to_owned()),
+                labels: Vec::new(),
+                state: Some(LinearWorkflowState {
+                    id: "st-prog".to_owned(),
+                    name: "In Progress".to_owned(),
+                    state_type: "started".to_owned(),
+                }),
+                assignee: Some(self.viewer()?),
+                team_id: Some("team-1".to_owned()),
+            })
+        }
+        fn team_by_key_or_id(&self, _key_or_id: &str) -> anyhow::Result<LinearTeam> {
+            Ok(LinearTeam {
+                id: "team-1".to_owned(),
+                key: Some("ENG".to_owned()),
+            })
+        }
+        fn list_open_issues(&self, _team_id: &str) -> anyhow::Result<Vec<LinearIssue>> {
+            Ok(Vec::new())
+        }
+        fn list_issue_labels(&self, _team_id: &str) -> anyhow::Result<Vec<LinearIssueLabel>> {
+            Ok(Vec::new())
+        }
+        fn create_issue(&self, request: &CreateLinearIssueRequest) -> anyhow::Result<LinearIssue> {
+            if let Some(err) = self.create_err.lock().unwrap().clone() {
+                anyhow::bail!("{err}");
+            }
+            self.created.lock().unwrap().push(request.clone());
+            let n = self
+                .next_num
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 50;
+            Ok(LinearIssue {
+                id: format!("lin-local-{n}"),
+                identifier: format!("ENG-{n}"),
+                title: request.title.clone(),
+                description: Some(request.description.clone()),
+                url: Some(format!("https://linear.app/acme/issue/ENG-{n}")),
+                labels: Vec::new(),
+                state: Some(LinearWorkflowState {
+                    id: "st-triage".to_owned(),
+                    name: "Triage".to_owned(),
+                    state_type: "triage".to_owned(),
+                }),
+                assignee: None,
+                team_id: Some("team-1".to_owned()),
+            })
+        }
+    }
+
+    let (_temp, root) = temp_git_root();
+    let mut cfg = ConnectorConfig::default();
+    cfg.trackers.insert(
+        "linear".to_owned(),
+        tracker_connector_for_test(TrackerProvider::Linear, true, 15),
+    );
+    save_connector_config(&root, &cfg).unwrap();
+
+    let api = Arc::new(MockTuiLocalCreateLinearApi::default());
+    let mut app = test_app(root.clone());
+    app.max_active_tasks = 0;
+    app.scheduler_adapters = Some(HarnessAdapterMap::new());
+    app.tracker_claim_clients = Some(TrackerClaimClients::default().with_linear(api.clone()));
+    app.composer.workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.to_owned();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+
+    // 1. Composer submission spawns background creation + immediate claim.
+    let input = crate::workflows::types::WorkflowInput {
+        user_prompt: "Implement local tracker lifecycle".to_owned(),
+        target: root.clone(),
+        input: None,
+        image_attachments: Vec::new(),
+    };
+    app.launch_start_run(
+        crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.to_owned(),
+        input,
+        None,
+        crate::task_options::TaskOptions::default(),
+        &app_tx,
+        &log_tx,
+    );
+    assert_eq!(app.pending_tracker_creations.len(), 1);
+    let task_id = *app.pending_tracker_creations.iter().next().unwrap();
+    // Repaint stays strictly disk-free while background creation is in flight.
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let _ = render_to_buffer(&mut app, 120, 30);
+    }
+    let msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(msg, &app_tx);
+    assert!(app.pending_tracker_creations.is_empty());
+    assert!(app.tracker_create_warning.is_none());
+    let meta = ArtifactStore::open(&root, task_id)
+        .unwrap()
+        .read_metadata()
+        .unwrap();
+    let source = meta.tracker_source.expect("composer task must be linked");
+    assert!(source.locally_created);
+    assert_eq!(source.remote_key, "ENG-50");
+    assert!(meta.tracker_claim.is_some());
+
+    // 2. /backlog slash command spawns background unclaimed creation; pressing `g` while in flight
+    //    guards against double-create, and starting while in flight defers until creation finishes,
+    //    then queues + claims without duplicate creation!
+    app.composer.mode = ComposerMode::Workflow;
+    app.composer.workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.to_owned();
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.prompt = "/backlog Fix offline queue handling".to_owned();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.backlog_items.len(), 1);
+    let backlog_id = app.backlog_items[0].id;
+    assert!(app.pending_tracker_creations.contains(&backlog_id));
+
+    // Pressing `g` while creation is in flight must NOT double-create.
+    app.create_tracker_issue_for_backlog_item(backlog_id);
+    assert!(
+        app.status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("already creating tracker issue"))
+    );
+
+    // Starting while creation is in flight defers instead of creating a duplicate.
+    app.queue_backlog_item_by_id(backlog_id, &app_tx);
+    assert!(app.deferred_backlog_starts.contains_key(&backlog_id));
+    assert!(app.active_task_key_for_task_id(backlog_id).is_none());
+
+    let create_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(create_msg, &app_tx);
+    assert!(!app.pending_tracker_creations.contains(&backlog_id));
+    assert!(!app.deferred_backlog_starts.contains_key(&backlog_id));
+    assert!(app.active_task_key_for_task_id(backlog_id).is_some());
+
+    // Deferred start spawns immediate claim (bypassing Triage backlog-status check).
+    let claim_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(claim_msg, &app_tx);
+    assert!(app.tracker_claim_warning.is_none());
+    assert_eq!(api.created.lock().unwrap().len(), 2);
+
+    // 3. Removing a locally created Backlog item after remote creation records ignored_remote_ids.
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.prompt = "/backlog Removable local item".to_owned();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let removable_id = app.backlog_items[0].id;
+    let create_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(create_msg, &app_tx);
+    let removable_remote_id = app
+        .backlog_items
+        .iter()
+        .find(|i| i.id == removable_id)
+        .and_then(|i| i.source.as_ref())
+        .map(|s| s.remote_id.clone())
+        .expect("backlog item linked after LocalIssueCreateFinished");
+    app.remove_backlog_item_by_id(removable_id, None);
+    let state = load_connector_state(&root, "linear").unwrap();
+    assert!(state.ignored_remote_ids.contains(&removable_remote_id));
+
+    // 4. Starting an unlinked local Backlog item (created while offline) auto-creates + claims,
+    //    whereas a CLI-created --no-tracker Backlog item stays opted out!
+    let offline_item = crate::tui::add_backlog_item(
+        &root,
+        "Created offline".to_owned(),
+        crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.to_owned(),
+        Vec::new(),
+        &[],
+    )
+    .unwrap();
+    let opted_out_item = crate::tui::add_backlog_item(
+        &root,
+        "Opted out task".to_owned(),
+        crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.to_owned(),
+        Vec::new(),
+        &[],
+    )
+    .unwrap();
+    {
+        let store = ArtifactStore::open(&root, opted_out_item.id).unwrap();
+        let mut meta = store.read_metadata().unwrap();
+        meta.runtime_options =
+            Some(crate::task_options::TaskOptions::default().with_skip_tracker_creation(true));
+        store.replace_metadata(&meta).unwrap();
+    }
+    app.refresh_backlog();
+
+    app.queue_backlog_item_by_id(offline_item.id, &app_tx);
+    assert!(app.pending_tracker_creations.contains(&offline_item.id));
+    let create_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(create_msg, &app_tx);
+    let offline_meta = ArtifactStore::open(&root, offline_item.id)
+        .unwrap()
+        .read_metadata()
+        .unwrap();
+    assert!(offline_meta.tracker_source.is_some());
+    assert!(offline_meta.tracker_claim.is_some());
+
+    let created_before_opt_out = api.created.lock().unwrap().len();
+    app.queue_backlog_item_by_id(opted_out_item.id, &app_tx);
+    assert!(!app.pending_tracker_creations.contains(&opted_out_item.id));
+    assert_eq!(api.created.lock().unwrap().len(), created_before_opt_out);
+
+    // 5. Remote creation API failure surfaces redacted non-blocking WarningSource::TrackerCreate.
+    *api.create_err.lock().unwrap() =
+        Some("unauthorized lin_api_secret123456789012345678901234567890".to_owned());
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.prompt = "/backlog Failing remote create".to_owned();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let fail_id = app.backlog_items[0].id;
+    let err_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(err_msg, &app_tx);
+    assert!(
+        app.tracker_create_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("Tracker issue create failed")
+                && !w.contains("lin_api_secret123456789012345678901234567890")),
+        "{:?}",
+        app.tracker_create_warning
+    );
+    assert!(ArtifactStore::open(&root, fail_id).is_ok());
+
+    // 6. Imported interactive plan (Send to plan_implement_review) spawns background creation +
+    //    claim using the plan heading title and `## Plan` body.
+    *api.create_err.lock().unwrap() = None;
+    let plan_markdown = "# Billing Migration Plan\n\n1. Update schema\n2. Backfill records";
+    let interactive_dir = crate::tui::interactive::interactive_transcript_dir(&root);
+    std::fs::create_dir_all(&interactive_dir).unwrap();
+    let transcript_path = interactive_dir.join("plan-import-transcript.md");
+    let prompt_event =
+        crate::tui::transcript::codex_session_prompt_marker_event(1, "Plan the billing migration")
+            .unwrap();
+    let reply_event = crate::artifacts::TranscriptEvent::agent(format!(
+        "<proposed_plan>\n{plan_markdown}\n</proposed_plan>"
+    ));
+    let mut transcript_content = String::new();
+    transcript_content.push_str(&crate::artifacts::encode_transcript_event(&prompt_event).unwrap());
+    transcript_content.push_str(&crate::artifacts::encode_transcript_event(&reply_event).unwrap());
+    std::fs::write(&transcript_path, transcript_content).unwrap();
+
+    let anticipated_tab_id = app.next_tab_id;
+    let mut record = crate::tui::interactive_sessions::InteractiveSessionRecord::new(
+        InteractiveHarness::Antigravity,
+        "Billing Migration".to_owned(),
+        root.clone(),
+        Some(transcript_path),
+        Vec::new(),
+        Vec::new(),
+        anticipated_tab_id,
+    );
+    let turn_index = record.push_running_turn(Some("gemini-2.5-pro".to_owned()), None);
+    record.mark_turn_running(Some(turn_index), 1);
+    let mut plan_launch = codex_launch_options("Plan the billing migration");
+    plan_launch.preset = InteractivePreset::Plan;
+    if let Some(turn) = record.turns.last_mut() {
+        turn.acp_launch = Some(plan_launch);
+    }
+    record.mark_turn_terminal(
+        Some(turn_index),
+        crate::tui::interactive_sessions::InteractiveSessionTurnStatus::Completed,
+    );
+    record.mark_terminal(crate::tui::interactive_sessions::InteractiveSessionStatus::Completed);
+    let session_id = record.id;
+    app.interactive_sessions.push(record);
+
+    let mut plan_tab = app.new_chat_draft(
+        anticipated_tab_id,
+        InteractiveHarness::Antigravity,
+        root.clone(),
+    );
+    plan_tab.session_id = session_id;
+    plan_tab.turn_generation = 1;
+    plan_tab.proposal = Some(crate::tui::shell::PlanProposal::new(
+        1,
+        plan_markdown.to_owned(),
+    ));
+    let mut plan_composer = app.composer.clone();
+    plan_composer.interactive_harness = InteractiveHarness::Antigravity;
+    plan_composer.interactive_preset = InteractivePreset::Plan;
+    plan_composer.clear_prompt();
+    app.chat_drafts.insert(session_id, plan_composer);
+    let session_tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(plan_tab)));
+    app.sync_chat_composer();
+
+    let origin = crate::tui::shell::PlanOrigin {
+        tab_id: session_tab_id,
+        session_id,
+        generation: 1,
+    };
+    app.perform_plan_choice(origin, PlanChoice::Destination, true, &app_tx)
+        .unwrap();
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(app.pending_tracker_creations.len(), 1);
+    let imported_task_id = *app.pending_tracker_creations.iter().next().unwrap();
+    let import_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(import_msg, &app_tx);
+    let imported_meta = ArtifactStore::open(&root, imported_task_id)
+        .unwrap()
+        .read_metadata()
+        .unwrap();
+    assert!(
+        imported_meta
+            .tracker_source
+            .as_ref()
+            .is_some_and(|s| s.locally_created)
+    );
+    assert!(imported_meta.tracker_claim.is_some());
+    let last_created = api.created.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last_created.title, "Billing Migration Plan");
+    assert!(
+        last_created
+            .description
+            .contains("Plan the billing migration")
+    );
+    assert!(
+        last_created
+            .description
+            .contains("## Plan\n\n# Billing Migration Plan")
+    );
 }

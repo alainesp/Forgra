@@ -495,6 +495,14 @@ fn is_default_claim_on_start(value: &bool) -> bool {
     *value
 }
 
+fn default_create_for_local_tasks() -> bool {
+    true
+}
+
+fn is_default_create_for_local_tasks(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TrackerConnectorConfigWire {
@@ -512,6 +520,11 @@ pub(crate) struct TrackerConnectorConfigWire {
         skip_serializing_if = "is_default_claim_on_start"
     )]
     pub(crate) claim_on_start: bool,
+    #[serde(
+        default = "default_create_for_local_tasks",
+        skip_serializing_if = "is_default_create_for_local_tasks"
+    )]
+    pub(crate) create_for_local_tasks: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) backlog_statuses: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2203,6 +2216,7 @@ mod tests {
                             "provider": "linear",
                             "team": "ENG",
                             "claim_on_start": false,
+                            "create_for_local_tasks": false,
                             "backlog_statuses": ["Triage", "Backlog"],
                             "in_progress_status": "Started"
                         },
@@ -2223,12 +2237,14 @@ mod tests {
 
         let gh = &parsed.connectors.trackers["github"];
         assert!(gh.claim_on_start);
+        assert!(gh.create_for_local_tasks);
         assert!(gh.backlog_statuses.is_empty());
         assert_eq!(gh.in_progress_status, None);
         assert_eq!(gh.backlog_label, None);
         assert_eq!(gh.in_progress_label, None);
         let gh_wire = serde_json::to_value(gh).unwrap();
         assert!(gh_wire.get("claim_on_start").is_none(), "{gh_wire}");
+        assert!(gh_wire.get("create_for_local_tasks").is_none(), "{gh_wire}");
         assert!(gh_wire.get("backlog_statuses").is_none(), "{gh_wire}");
         assert!(gh_wire.get("in_progress_status").is_none(), "{gh_wire}");
         assert!(gh_wire.get("backlog_label").is_none(), "{gh_wire}");
@@ -2236,13 +2252,16 @@ mod tests {
 
         let lin = &parsed.connectors.trackers["linear"];
         assert!(!lin.claim_on_start);
+        assert!(!lin.create_for_local_tasks);
         assert_eq!(lin.backlog_statuses, vec!["Triage", "Backlog"]);
         assert_eq!(lin.in_progress_status.as_deref(), Some("Started"));
         let lin_wire = serde_json::to_value(lin).unwrap();
         assert_eq!(lin_wire["claim_on_start"], json!(false));
+        assert_eq!(lin_wire["create_for_local_tasks"], json!(false));
 
         let jira = &parsed.connectors.trackers["jira"];
         assert!(jira.claim_on_start);
+        assert!(jira.create_for_local_tasks);
         assert_eq!(
             jira.backlog_statuses,
             vec!["Open", "Selected for Development"]

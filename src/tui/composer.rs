@@ -8411,7 +8411,7 @@ impl TuiApp {
     fn submit_backlog_slash_command(
         &mut self,
         args: &str,
-        _app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         let (depends_on, prompt) = parse_leading_dependencies(args);
         let prompt = if prompt.trim().is_empty() && !self.composer.image_attachments.is_empty() {
@@ -8458,6 +8458,7 @@ impl TuiApp {
         }
         self.clear_submitted_composer_prompt();
         self.reveal_side_panel(SidePanel::Backlog);
+        self.spawn_local_tracker_issue_create(item.id, &item.workflow_id, Some(app_tx));
         self.status_message = Some("added backlog item".to_owned());
         Ok(())
     }
@@ -9257,7 +9258,8 @@ impl TuiApp {
 
         let item_count = batch.items.len();
         for index in 0..item_count {
-            self.enqueue_for_each_item_run(&batch, index)?;
+            let task_id = self.enqueue_for_each_item_run(&batch, index)?;
+            self.spawn_local_tracker_issue_create(task_id, &batch.workflow_id, app_tx);
         }
         if let Some(app_tx) = app_tx {
             self.try_start_queued_tasks(app_tx);

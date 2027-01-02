@@ -59,9 +59,27 @@ pub(super) fn enabled(metadata: &TaskMetadata, step: &Step) -> bool {
 }
 
 pub(crate) fn eligible_origin(metadata: &TaskMetadata) -> bool {
-    metadata.tracker_source.is_none()
-        && metadata.github_source.is_none()
-        && metadata.parent_subtask.is_none()
+    metadata.parent_subtask.is_none()
+        && match (&metadata.tracker_source, &metadata.github_source) {
+            (None, None) => true,
+            (Some(source), _) => source.locally_created,
+            (None, Some(_)) => false,
+        }
+}
+
+pub(crate) fn is_unlabeled_by_user(metadata: &TaskMetadata, options: &TaskOptions) -> bool {
+    match metadata.tracker_source.as_ref() {
+        Some(source) if source.locally_created => {
+            options.labels().is_empty()
+                && metadata.labels.iter().all(|label| {
+                    source
+                        .labels
+                        .iter()
+                        .any(|remote| remote.eq_ignore_ascii_case(label))
+                })
+        }
+        _ => metadata.labels.is_empty(),
+    }
 }
 
 pub(super) fn required(
@@ -77,7 +95,7 @@ pub(super) fn required(
         && options.plan_labeling_enabled
         && eligible_origin(metadata)
         && has_configured_labels
-        && metadata.labels.is_empty()
+        && is_unlabeled_by_user(metadata, options)
 }
 
 fn running_labeling_request(metadata: &TaskMetadata) -> Result<TranscriptRequest> {
@@ -371,6 +389,7 @@ impl TaskRunner {
         store: &ArtifactStore,
         coordinator: &PlanAuxiliaryCoordinator,
         external_control: &TaskControl,
+        options: &GraphExecutionOptions,
         attempt: u32,
         guard: &Option<ReadOnlyWorktreeGuard>,
         request: HarnessRequest,
@@ -516,15 +535,21 @@ impl TaskRunner {
             }
             Ok(value) => match parse_response(&configured_labels, value) {
                 Ok((matched, dropped)) => {
+                    let mut should_sync_remote = false;
                     let result = coordinator.with_metadata(|metadata| {
                         let mut concurrent_skip = false;
                         let matched_for_publish = matched.clone();
                         store.publish_runtime_metadata(metadata, |meta| {
-                            let applied = if meta.labels.is_empty() {
+                            let applied = if is_unlabeled_by_user(meta, &options.run_options) {
                                 if !matched_for_publish.is_empty() {
-                                    meta.labels = matched_for_publish.clone();
+                                    crate::connectors::merge_labels_case_insensitively(
+                                        &mut meta.labels,
+                                        &matched_for_publish,
+                                    );
                                     meta.touch();
                                 }
+                                should_sync_remote = !matched_for_publish.is_empty()
+                                    && meta.tracker_source.is_some();
                                 Some(PlanLabeling::Labeled {
                                     labels: matched_for_publish,
                                 })
@@ -559,7 +584,35 @@ impl TaskRunner {
                         )
                     });
                     match result {
-                        Ok(()) => BranchOutcome::Done { warning: None },
+                        Ok(()) => {
+                            let warning = if should_sync_remote {
+                                let base = options.storage_base.clone();
+                                let task_id = store.task_id();
+                                let labels_to_sync = matched.clone();
+                                let clients = external_control
+                                    .tracker_clients
+                                    .clone()
+                                    .unwrap_or_else(|| self.tracker_clients.clone());
+                                let sync_warnings = tokio::task::spawn_blocking(move || {
+                                    crate::connectors::sync_applied_labels_to_remote_tracker(
+                                        &base,
+                                        task_id,
+                                        &labels_to_sync,
+                                        &clients,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_else(|error| {
+                                    vec![crate::log_redaction::redact_secrets(&format!(
+                                        "Failed to sync applied labels to remote tracker: {error:#}"
+                                    ))]
+                                });
+                                (!sync_warnings.is_empty()).then(|| sync_warnings.join("; "))
+                            } else {
+                                None
+                            };
+                            BranchOutcome::Done { warning }
+                        }
                         Err(error) => {
                             coordinator.trigger_hard_stop();
                             BranchOutcome::Fatal(error)

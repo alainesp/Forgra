@@ -180,6 +180,7 @@ pub(in crate::tui) enum WarningSource {
     ProviderHealth,
     TrackerSync,
     TrackerClaim,
+    TrackerCreate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

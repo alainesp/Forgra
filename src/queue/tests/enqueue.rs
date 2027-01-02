@@ -503,6 +503,7 @@ fn enqueue_task_delivery_from_metadata_legacy_tracker_pr_defers_branch() {
         label_colors: Default::default(),
         remote_status: None,
         remote_assignees: Vec::new(),
+        locally_created: false,
     });
     store.replace_metadata(&metadata).unwrap();
 

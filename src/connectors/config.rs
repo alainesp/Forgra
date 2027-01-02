@@ -35,6 +35,14 @@ fn is_default_claim_on_start(value: &bool) -> bool {
     *value
 }
 
+pub(crate) fn default_create_for_local_tasks() -> bool {
+    true
+}
+
+fn is_default_create_for_local_tasks(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackerProvider {
@@ -86,6 +94,11 @@ pub struct TrackerConnectorConfig {
         skip_serializing_if = "is_default_claim_on_start"
     )]
     pub claim_on_start: bool,
+    #[serde(
+        default = "default_create_for_local_tasks",
+        skip_serializing_if = "is_default_create_for_local_tasks"
+    )]
+    pub create_for_local_tasks: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backlog_statuses: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +142,7 @@ impl TrackerConnectorConfig {
             default_workflow_id: settings.default_workflow_id.clone(),
             auto_start_label: settings.auto_start_label.clone(),
             claim_on_start: settings.claim_on_start,
+            create_for_local_tasks: settings.create_for_local_tasks,
             backlog_statuses: Vec::new(),
             in_progress_status: None,
             backlog_label: settings.backlog_label.clone(),
@@ -287,6 +301,11 @@ impl ConnectorConfig {
         Some(ResolvedTrackerConnector { id, config })
     }
 
+    pub fn auto_create_tracker_config(&self) -> Option<ResolvedTrackerConnector> {
+        self.default_tracker_config()
+            .filter(|tracker| tracker.config.enabled && tracker.config.create_for_local_tasks)
+    }
+
     pub fn default_code_host_config(&self) -> Option<ResolvedCodeHostConnector> {
         let (id, config) = default_connector_config(&self.default_code_host, &self.code_hosts)?;
         Some(ResolvedCodeHostConnector { id, config })
@@ -398,6 +417,7 @@ impl From<TrackerConnectorConfigWire> for TrackerConnectorConfig {
             default_workflow_id: config.default_workflow_id,
             auto_start_label: config.auto_start_label,
             claim_on_start: config.claim_on_start,
+            create_for_local_tasks: config.create_for_local_tasks,
             backlog_statuses: config.backlog_statuses,
             in_progress_status: config.in_progress_status,
             backlog_label: config.backlog_label,
@@ -425,6 +445,7 @@ impl From<TrackerConnectorConfig> for TrackerConnectorConfigWire {
             default_workflow_id: config.default_workflow_id,
             auto_start_label: config.auto_start_label,
             claim_on_start: config.claim_on_start,
+            create_for_local_tasks: config.create_for_local_tasks,
             backlog_statuses: config.backlog_statuses,
             in_progress_status: config.in_progress_status,
             backlog_label: config.backlog_label,

@@ -442,6 +442,15 @@ impl TuiApp {
         self.persist_github_settings("Claim issues on start", &settings);
     }
 
+    pub(in crate::tui) fn toggle_github_create_for_local_tasks(&mut self) {
+        if !self.ensure_workspace_owner("update GitHub settings") {
+            return;
+        }
+        let mut settings = self.github_settings.clone();
+        settings.create_for_local_tasks = !settings.create_for_local_tasks;
+        self.persist_github_settings("Create issues for local tasks", &settings);
+    }
+
     pub(super) fn persist_github_settings(
         &mut self,
         label: &str,

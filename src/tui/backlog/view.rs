@@ -319,6 +319,7 @@ impl TuiApp {
         match remove_backlog_item(&self.state_dir, item_id) {
             Ok(true) => {
                 self.pending_backlog_starts.remove(&item_id);
+                self.deferred_backlog_starts.remove(&item_id);
                 self.backlog_items.retain(|existing| existing.id != item_id);
                 self.status_message = Some("removed backlog item".to_owned());
                 self.backlog_warning = None;
@@ -329,6 +330,7 @@ impl TuiApp {
             }
             Ok(false) => {
                 self.pending_backlog_starts.remove(&item_id);
+                self.deferred_backlog_starts.remove(&item_id);
                 self.status_message = Some("backlog item was already removed".to_owned());
                 self.refresh_backlog();
                 if let Some(tab_id) = close_tab_id {
@@ -375,6 +377,15 @@ impl TuiApp {
 
     pub(in crate::tui) fn create_tracker_issue_for_backlog_item(&mut self, item_id: Uuid) {
         if !self.ensure_workspace_owner("create tracker issues") {
+            return;
+        }
+        if self.pending_tracker_creations.contains(&item_id) {
+            let ellipsis = if self.icon_mode == IconMode::Ascii {
+                "..."
+            } else {
+                "…"
+            };
+            self.status_message = Some(format!("already creating tracker issue{ellipsis}"));
             return;
         }
         match crate::connectors::create_default_tracker_item_from_backlog_item(
@@ -430,7 +441,7 @@ impl TuiApp {
         self.queue_backlog_item_by_id_with_open(item_id, Some(tab_id), app_tx);
     }
 
-    fn queue_backlog_item_by_id_with_open(
+    pub(in crate::tui) fn queue_backlog_item_by_id_with_open(
         &mut self,
         item_id: Uuid,
         open_started_tab: Option<u64>,
@@ -444,6 +455,14 @@ impl TuiApp {
         } else {
             "…"
         };
+        if self.pending_tracker_creations.contains(&item_id) {
+            self.deferred_backlog_starts
+                .entry(item_id)
+                .or_insert(open_started_tab);
+            self.pending_backlog_starts.insert(item_id);
+            self.status_message = Some(format!("waiting for tracker issue creation{ellipsis}"));
+            return;
+        }
         if self.pending_backlog_starts.contains(&item_id) {
             let chip = self
                 .backlog_items
@@ -476,7 +495,7 @@ impl TuiApp {
             return;
         }
         let Some(source) = item.tracker_source() else {
-            let _ = self.queue_backlog_item_local_only(item, open_started_tab, app_tx);
+            let _ = self.queue_backlog_item_local_only(item, open_started_tab, true, app_tx);
             return;
         };
         self.pending_backlog_starts.insert(item.id);
@@ -526,6 +545,21 @@ impl TuiApp {
         open_started_tab: Option<u64>,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Option<Uuid> {
+        self.queue_backlog_item_local_only_by_id_with_auto_create(
+            item_id,
+            open_started_tab,
+            false,
+            app_tx,
+        )
+    }
+
+    pub(in crate::tui) fn queue_backlog_item_local_only_by_id_with_auto_create(
+        &mut self,
+        item_id: Uuid,
+        open_started_tab: Option<u64>,
+        auto_create_if_unlinked: bool,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Option<Uuid> {
         if !self.ensure_workspace_owner("queue backlog items") {
             return None;
         }
@@ -541,7 +575,115 @@ impl TuiApp {
                 return None;
             }
         };
-        self.queue_backlog_item_local_only(item, open_started_tab, app_tx)
+        self.queue_backlog_item_local_only(item, open_started_tab, auto_create_if_unlinked, app_tx)
+    }
+
+    pub(in crate::tui) fn spawn_local_tracker_issue_create(
+        &mut self,
+        task_id: Uuid,
+        workflow_id: &str,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        if workflow_id != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+            || !self.has_auto_create_tracker()
+        {
+            return;
+        }
+        #[cfg(test)]
+        if self.tracker_claim_clients.is_none() {
+            return;
+        }
+        if !self.pending_tracker_creations.insert(task_id) {
+            return;
+        }
+        let base = self.state_dir.clone();
+        let clients = self.tracker_claim_clients();
+        if tokio::runtime::Handle::try_current().is_ok()
+            && let Some(tx) = app_tx.cloned().or_else(|| self.runtime_tx.clone())
+        {
+            let semaphore = Arc::clone(&self.local_tracker_create_semaphore);
+            tokio::spawn(async move {
+                let _permit = semaphore.acquire_owned().await.ok();
+                let result = match tokio::task::spawn_blocking(move || {
+                    crate::connectors::create_tracker_issue_for_local_task(&base, task_id, &clients)
+                        .map(Box::new)
+                        .map_err(|error| format!("{error:#}"))
+                })
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                let _ = tx.send(TuiMessage::Backlog(
+                    TuiBacklogMessage::LocalIssueCreateFinished { task_id, result },
+                ));
+            });
+        } else {
+            let result =
+                crate::connectors::create_tracker_issue_for_local_task(&base, task_id, &clients)
+                    .map(Box::new)
+                    .map_err(|error| format!("{error:#}"));
+            self.handle_backlog_message(
+                TuiBacklogMessage::LocalIssueCreateFinished { task_id, result },
+                app_tx,
+            );
+        }
+    }
+
+    pub(in crate::tui) fn spawn_newly_created_tracker_claim(
+        &mut self,
+        task_id: Uuid,
+        source_chip: String,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        let base = self.state_dir.clone();
+        let clients = self.tracker_claim_clients();
+        if tokio::runtime::Handle::try_current().is_ok()
+            && let Some(tx) = app_tx.cloned().or_else(|| self.runtime_tx.clone())
+        {
+            tokio::spawn(async move {
+                let outcome = tokio::task::spawn_blocking(move || {
+                    crate::connectors::claim_newly_created_tracker_issue(&base, task_id, &clients)
+                        .map_err(|error| format!("{error:#}"))
+                })
+                .await
+                .map_err(|error| format!("{error:#}"))
+                .and_then(|res| res);
+                match outcome {
+                    Ok(Some(report)) => {
+                        let _ = tx.send(TuiMessage::Backlog(TuiBacklogMessage::ClaimFinished {
+                            source_chip,
+                            result: Ok(report),
+                        }));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = tx.send(TuiMessage::Backlog(TuiBacklogMessage::ClaimFinished {
+                            source_chip,
+                            result: Err(error),
+                        }));
+                    }
+                }
+            });
+        } else {
+            match crate::connectors::claim_newly_created_tracker_issue(&base, task_id, &clients) {
+                Ok(Some(report)) => self.handle_backlog_message(
+                    TuiBacklogMessage::ClaimFinished {
+                        source_chip,
+                        result: Ok(report),
+                    },
+                    app_tx,
+                ),
+                Ok(None) => {}
+                Err(error) => self.handle_backlog_message(
+                    TuiBacklogMessage::ClaimFinished {
+                        source_chip,
+                        result: Err(format!("{error:#}")),
+                    },
+                    app_tx,
+                ),
+            }
+        }
     }
 
     pub(in crate::tui) fn spawn_tracker_claim(
@@ -582,7 +724,7 @@ impl TuiApp {
         }
     }
 
-    fn tracker_claim_clients(&self) -> crate::connectors::TrackerClaimClients {
+    pub(in crate::tui) fn tracker_claim_clients(&self) -> crate::connectors::TrackerClaimClients {
         #[cfg(test)]
         if let Some(clients) = &self.tracker_claim_clients {
             return clients.clone();
@@ -603,6 +745,7 @@ impl TuiApp {
         &mut self,
         item: BacklogItem,
         open_started_tab: Option<u64>,
+        auto_create_if_unlinked: bool,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Option<Uuid> {
         if !self.ensure_workspace_owner("queue backlog items") {
@@ -632,11 +775,25 @@ impl TuiApp {
             input: None,
             image_attachments: item.image_attachments.clone(),
         };
+        let user_labels = match item.source.as_ref() {
+            Some(source) if source.locally_created => item
+                .labels
+                .iter()
+                .filter(|label| {
+                    !source
+                        .labels
+                        .iter()
+                        .any(|remote| remote.eq_ignore_ascii_case(label))
+                })
+                .cloned()
+                .collect(),
+            _ => item.labels.clone(),
+        };
         let mut options = self
             .workflow_options(&workflow_id)
             .without_composer_role_selections(&workflow_id)
             .with_depends_on(item.depends_on.clone())
-            .with_labels(item.labels.clone());
+            .with_labels(user_labels);
         if let Some(source) = item.tracker_source() {
             options = options.with_tracker_source(source);
         }
@@ -668,11 +825,19 @@ impl TuiApp {
                 return None;
             }
         };
+        let skip_tracker_creation = manifest_options.skip_tracker_creation();
         if outcome.status == TaskStatus::Blocked {
             self.pending_backlog_starts.remove(&item.id);
             self.refresh_tasks();
             self.backlog_items.retain(|existing| existing.id != item.id);
             self.clamp_backlog_selection();
+            if auto_create_if_unlinked
+                && item.tracker_source().is_none()
+                && item.github.is_none()
+                && !skip_tracker_creation
+            {
+                self.spawn_local_tracker_issue_create(outcome.task_id, &workflow_id, Some(app_tx));
+            }
             self.status_message = Some(format!("task {} blocked", outcome.task_id));
             if let Some(tab_id) = open_started_tab
                 && self.close_backlog_detail_tab_for_item(tab_id, item.id)
@@ -715,6 +880,13 @@ impl TuiApp {
             .map(|error| format!("Backlog attachment cleanup failed: {error:#}"));
         self.clamp_backlog_selection();
         self.status_message = Some(format!("queued backlog task {task_id}"));
+        if auto_create_if_unlinked
+            && item.tracker_source().is_none()
+            && item.github.is_none()
+            && !skip_tracker_creation
+        {
+            self.spawn_local_tracker_issue_create(task_id, &workflow_id, Some(app_tx));
+        }
         if let Some(tab_id) = open_started_tab
             && self.close_backlog_detail_tab_for_item(tab_id, item.id)
         {

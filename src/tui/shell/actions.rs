@@ -851,6 +851,14 @@ impl TuiApp {
             .any(|tracker| tracker.enabled)
     }
 
+    pub(in crate::tui) fn has_auto_create_tracker(&self) -> bool {
+        self.connector_config_projection
+            .snapshot()
+            .config
+            .auto_create_tracker_config()
+            .is_some()
+    }
+
     fn start_tracker_sync_worker(
         &mut self,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,

@@ -1108,6 +1108,7 @@ pub struct TaskRunner {
     registry: WorkflowRegistry,
     adapters: HarnessAdapterMap,
     rate_limit_reader: Arc<dyn ProviderRateLimitReader>,
+    tracker_clients: crate::connectors::TrackerClaimClients,
 }
 
 #[derive(Clone)]
@@ -3166,7 +3167,17 @@ impl TaskRunner {
             registry,
             adapters,
             rate_limit_reader: Arc::new(DefaultProviderRateLimitReader),
+            tracker_clients: crate::connectors::TrackerClaimClients::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tracker_clients(
+        mut self,
+        tracker_clients: crate::connectors::TrackerClaimClients,
+    ) -> Self {
+        self.tracker_clients = tracker_clients;
+        self
     }
 
     #[cfg(test)]
@@ -3683,25 +3694,6 @@ impl TaskRunner {
         Ok(outcome)
     }
 
-    pub(crate) async fn start_prepared_with_options_locked(
-        &self,
-        base: &Utf8Path,
-        task_id: Uuid,
-        control: TaskControl,
-        run_options: TaskOptions,
-        execution_lock: &TaskExecutionLock,
-    ) -> Result<TaskOutcome> {
-        self.start_prepared_with_options_locked_inner(
-            base,
-            task_id,
-            control,
-            run_options,
-            execution_lock,
-            None,
-        )
-        .await
-    }
-
     pub(crate) async fn start_prepared_with_options_locked_with_prerequisites(
         &self,
         base: &Utf8Path,
@@ -3731,6 +3723,33 @@ impl TaskRunner {
         _execution_lock: &TaskExecutionLock,
         prerequisites: Option<&EffectivePrerequisites>,
     ) -> Result<TaskOutcome> {
+        self.start_prepared_with_options_locked_inner_hook(
+            base,
+            task_id,
+            control,
+            run_options,
+            _execution_lock,
+            prerequisites,
+            None::<fn() -> std::future::Ready<()>>,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_prepared_with_options_locked_inner_hook<F, Fut>(
+        &self,
+        base: &Utf8Path,
+        task_id: Uuid,
+        control: TaskControl,
+        run_options: TaskOptions,
+        _execution_lock: &TaskExecutionLock,
+        prerequisites: Option<&EffectivePrerequisites>,
+        after_queued: Option<F>,
+    ) -> Result<TaskOutcome>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let (store, mut metadata, graph, repo) =
             self.load_existing_workflow(base, task_id, &control)?;
         let mut run_options = run_options;
@@ -3762,6 +3781,15 @@ impl TaskRunner {
         let settings = load_graph_execution_settings(&repo.root, &store.storage_base()?)?;
         if metadata.status == TaskStatus::Backlog {
             store.set_task_status(&mut metadata, TaskStatus::Queued)?;
+            set_initial_dependency_status(base, &store, &mut metadata)?;
+            if metadata.status == TaskStatus::Blocked {
+                return run_outcome_from_base(base, &metadata);
+            }
+        }
+        if let Some(after_queued) = after_queued {
+            after_queued().await;
+            metadata = store.read_metadata()?;
+            restore_saved_run_settings(&mut run_options, &metadata);
         }
         let mut metadata =
             wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control).await?;
@@ -3834,13 +3862,41 @@ impl TaskRunner {
         let execution_lock = store.acquire_execution_lock()?;
         let metadata = store.read_metadata()?;
         let run_options = restore_task_options(&metadata);
-        self.start_prepared_with_options_locked(
+        Box::pin(self.start_prepared_with_options_locked_inner(
             base,
             task_id,
             control,
             run_options,
             &execution_lock,
-        )
+            None,
+        ))
+        .await
+    }
+
+    pub(crate) async fn start_prepared_with_after_queued<F, Fut>(
+        &self,
+        base: &Utf8Path,
+        task_id: Uuid,
+        control: TaskControl,
+        after_queued: F,
+    ) -> Result<TaskOutcome>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let store = ArtifactStore::find_from(base, task_id)?;
+        let execution_lock = store.acquire_execution_lock()?;
+        let metadata = store.read_metadata()?;
+        let run_options = restore_task_options(&metadata);
+        Box::pin(self.start_prepared_with_options_locked_inner_hook(
+            base,
+            task_id,
+            control,
+            run_options,
+            &execution_lock,
+            None,
+            Some(after_queued),
+        ))
         .await
     }
 
@@ -10684,7 +10740,40 @@ fn options_with_existing_workflow_metadata(
         options = options.with_depends_on(metadata.depends_on.clone());
     }
     if options.labels().is_empty() && !metadata.labels.is_empty() {
-        options = options.with_labels(metadata.labels.clone());
+        if let Some(source) = metadata.tracker_source.as_ref()
+            && source.locally_created
+        {
+            if let Some(saved) = metadata.runtime_options.as_ref() {
+                if !saved.labels().is_empty() {
+                    options = options.with_labels(saved.labels().to_vec());
+                }
+            } else {
+                let user_only: Vec<String> = metadata
+                    .labels
+                    .iter()
+                    .filter(|label| {
+                        !source
+                            .labels
+                            .iter()
+                            .any(|remote| remote.eq_ignore_ascii_case(label))
+                    })
+                    .cloned()
+                    .collect();
+                if !user_only.is_empty() {
+                    options = options.with_labels(user_only);
+                }
+            }
+        } else {
+            options = options.with_labels(metadata.labels.clone());
+        }
+    }
+    if !options.skip_tracker_creation()
+        && metadata
+            .runtime_options
+            .as_ref()
+            .is_some_and(TaskOptions::skip_tracker_creation)
+    {
+        options = options.with_skip_tracker_creation(true);
     }
     if options.tracker_source().is_none()
         && let Some(source) = metadata.tracker_source.clone()

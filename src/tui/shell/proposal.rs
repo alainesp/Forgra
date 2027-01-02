@@ -725,6 +725,11 @@ impl TuiApp {
                         let had_confirmation = self.confirmation.is_some();
                         self.refresh_tasks();
                         self.try_start_queued_tasks(tx);
+                        self.spawn_local_tracker_issue_create(
+                            id,
+                            crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
+                            Some(tx),
+                        );
                         if !foreground {
                             self.selected_task_card = selection;
                             if !had_confirmation {

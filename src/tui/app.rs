@@ -123,7 +123,11 @@ pub struct TuiApp {
     pub(super) github_sync_warning: Option<String>,
     pub(super) github_sync_feedback: Option<TrackerSyncFeedback>,
     pub(super) tracker_claim_warning: Option<String>,
+    pub(super) tracker_create_warning: Option<String>,
     pub(super) pending_backlog_starts: BTreeSet<Uuid>,
+    pub(super) pending_tracker_creations: BTreeSet<Uuid>,
+    pub(super) deferred_backlog_starts: BTreeMap<Uuid, Option<u64>>,
+    pub(super) local_tracker_create_semaphore: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     pub(super) tracker_claim_clients: Option<crate::connectors::TrackerClaimClients>,
     pub(super) last_tracker_sync_error: Option<String>,
@@ -739,7 +743,11 @@ impl TuiApp {
             github_sync_warning: None,
             github_sync_feedback: None,
             tracker_claim_warning: None,
+            tracker_create_warning: None,
             pending_backlog_starts: BTreeSet::new(),
+            pending_tracker_creations: BTreeSet::new(),
+            deferred_backlog_starts: BTreeMap::new(),
+            local_tracker_create_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
             #[cfg(test)]
             tracker_claim_clients: None,
             last_tracker_sync_error: None,
@@ -1035,6 +1043,7 @@ impl TuiApp {
             WarningSource::Worktree => self.worktree_warning.as_deref(),
             WarningSource::TrackerSync => self.github_sync_warning.as_deref(),
             WarningSource::TrackerClaim => self.tracker_claim_warning.as_deref(),
+            WarningSource::TrackerCreate => self.tracker_create_warning.as_deref(),
         }
     }
 

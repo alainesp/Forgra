@@ -26,6 +26,7 @@ pub trait JiraApi: Send + Sync {
     fn assign_issue(&self, issue_id_or_key: &str, account_id: &str) -> Result<()>;
     fn search_issues(&self, jql: &str) -> Result<Vec<JiraIssue>>;
     fn create_issue(&self, request: &CreateJiraIssueRequest) -> Result<JiraIssue>;
+    fn add_issue_labels(&self, issue_id_or_key: &str, labels: &[String]) -> Result<()>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +329,29 @@ impl JiraApi for RestJiraClient {
             },
         })
     }
+
+    fn add_issue_labels(&self, issue_id_or_key: &str, labels: &[String]) -> Result<()> {
+        if labels.is_empty() {
+            return Ok(());
+        }
+        let encoded = encode_path_segment(issue_id_or_key);
+        let path = format!("/rest/api/3/issue/{encoded}");
+        let label_ops = labels
+            .iter()
+            .map(|label| json!({ "add": label }))
+            .collect::<Vec<_>>();
+        let body = json!({
+            "update": {
+                "labels": label_ops,
+            }
+        });
+        let _ = bounded_http::send_text(
+            || self.put(&path).json(&body),
+            "Jira add issue labels API",
+            HttpRetryPolicy::Mutation,
+        )?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,6 +410,7 @@ pub(crate) fn jira_issue_source(
         label_colors: std::collections::BTreeMap::new(),
         remote_status,
         remote_assignees,
+        locally_created: false,
     })
 }
 
@@ -430,8 +455,10 @@ pub(super) fn jira_issue_prompt(
     )
 }
 
-pub(super) fn jira_create_issue_request(
-    item: &ConnectorBacklogItem,
+pub(super) fn jira_create_issue_request_with_content(
+    title: &str,
+    body: &str,
+    labels: &[String],
     tracker: &TrackerConnectorConfig,
     connector_id: &str,
 ) -> Result<CreateJiraIssueRequest> {
@@ -447,13 +474,25 @@ pub(super) fn jira_create_issue_request(
         "issuetype".to_owned(),
         json!({ "name": jira_issue_type(tracker, connector_id)? }),
     );
-    fields.insert("summary".to_owned(), json!(item.title));
-    fields.insert(
-        "description".to_owned(),
-        jira_adf_from_plain_text(&item.prompt),
-    );
-    fields.insert("labels".to_owned(), json!(tracker.create_labels()));
+    fields.insert("summary".to_owned(), json!(title));
+    fields.insert("description".to_owned(), jira_adf_from_plain_text(body));
+    fields.insert("labels".to_owned(), json!(labels));
     Ok(CreateJiraIssueRequest { fields })
+}
+
+pub(super) fn jira_create_issue_request(
+    item: &ConnectorBacklogItem,
+    tracker: &TrackerConnectorConfig,
+    connector_id: &str,
+) -> Result<CreateJiraIssueRequest> {
+    let labels = super::create::compose_create_labels(tracker, &item.labels, false);
+    jira_create_issue_request_with_content(
+        &item.title,
+        &item.prompt,
+        &labels,
+        tracker,
+        connector_id,
+    )
 }
 
 pub(super) fn default_jira_issue_type() -> String {

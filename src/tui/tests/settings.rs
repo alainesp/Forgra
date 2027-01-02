@@ -3597,6 +3597,32 @@ fn settings_github_claim_controls_toggle_edit_persist_and_render_without_io() {
         .unwrap();
     assert!(doc.connectors.trackers["github"].claim_on_start);
 
+    // 1b. Toggle Create issues for local tasks (row 11) Off -> persisted as false, then On -> omitted/true.
+    let _ = render_to_buffer(&mut app, 180, 44);
+    let create_hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::GitHubCreateForLocalTasks)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        create_hit.area.x,
+        create_hit.area.y,
+    ));
+    assert!(!app.github_settings.create_for_local_tasks);
+    let doc = crate::runtime_config::tui_document::read_strict(&root)
+        .unwrap()
+        .unwrap();
+    assert!(!doc.connectors.trackers["github"].create_for_local_tasks);
+
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.github_settings.create_for_local_tasks);
+    let doc = crate::runtime_config::tui_document::read_strict(&root)
+        .unwrap()
+        .unwrap();
+    assert!(doc.connectors.trackers["github"].create_for_local_tasks);
+
     // 2. Edit Backlog label and In-progress label via anchored text popovers.
     for (action, expected_field, typed, saved_value) in [
         (
@@ -3655,21 +3681,24 @@ fn settings_github_claim_controls_toggle_edit_persist_and_render_without_io() {
     // 3. Repainting and typing inside Backlog label / In-progress label popovers stay disk-free.
     {
         let _guard = super::super::guarded_fs::forbid_io();
-        for row_index in [10usize, 11, 12] {
+        for row_index in [10usize, 11, 12, 13] {
             app.select_github_index(row_index);
             let _cold = render_to_buffer(&mut app, 180, 44);
             let _warm = render_to_buffer(&mut app, 180, 44);
         }
-        app.select_github_index(11);
+        app.select_github_index(12);
         app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         app.handle_settings_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         let _ = render_to_buffer(&mut app, 180, 44);
         app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     }
 
-    // 4. Passive TUI refuses toggling Claim issues on start.
+    // 4. Passive TUI refuses toggling Claim issues on start and Create issues for local tasks.
     let _saved_owner = app.workspace_owner.take();
     app.select_github_index(10);
     app.handle_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
     assert!(app.github_settings.claim_on_start);
+    app.select_github_index(11);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.github_settings.create_for_local_tasks);
 }

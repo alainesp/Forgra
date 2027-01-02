@@ -2412,6 +2412,7 @@ mod redraw_scheduler_tests {
                     default_workflow_id: "plan_implement_review".to_owned(),
                     auto_start_label: None,
                     claim_on_start: true,
+                    create_for_local_tasks: true,
                     backlog_statuses: Vec::new(),
                     in_progress_status: None,
                     backlog_label: None,

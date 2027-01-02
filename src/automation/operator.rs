@@ -255,15 +255,27 @@ impl AutomationOperator {
                     });
                     break;
                 }
+                let is_schedule_candidate =
+                    matches!(&candidate, AutomationCandidate::Schedule { .. });
                 let verified_claim = match &candidate {
                     AutomationCandidate::Schedule { .. } => None,
                     AutomationCandidate::TrackerIssue { source, github, .. } => {
-                        match crate::connectors::verify_tracker_issue_in_backlog(
-                            &self.base,
-                            source,
-                            github.as_ref(),
-                            &claim_clients,
-                        ) {
+                        let verify_base = self.base.clone();
+                        let verify_source = source.clone();
+                        let verify_github = github.clone();
+                        let verify_clients = claim_clients.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            crate::connectors::verify_tracker_issue_in_backlog(
+                                &verify_base,
+                                &verify_source,
+                                verify_github.as_ref(),
+                                &verify_clients,
+                            )
+                        })
+                        .await
+                        .map_err(|error| anyhow::anyhow!("backlog verification panicked: {error}"))
+                        .and_then(|res| res)
+                        {
                             Ok(crate::connectors::BacklogCheckOutcome::Eligible(verified)) => {
                                 Some(*verified)
                             }
@@ -299,12 +311,45 @@ impl AutomationOperator {
                 {
                     Ok(launch) => {
                         if let Some(verified) = verified_claim {
-                            let _ = crate::connectors::claim_verified_remote_issue(
-                                &self.base,
-                                launch.task_id,
-                                verified,
-                                &claim_clients,
-                            );
+                            let claim_base = self.base.clone();
+                            let claim_clients_owned = claim_clients.clone();
+                            let task_id = launch.task_id;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                crate::connectors::claim_verified_remote_issue(
+                                    &claim_base,
+                                    task_id,
+                                    verified,
+                                    &claim_clients_owned,
+                                )
+                            })
+                            .await;
+                        } else if is_schedule_candidate {
+                            let create_base = self.base.clone();
+                            let create_clients = claim_clients.clone();
+                            let task_id = launch.task_id;
+                            match tokio::task::spawn_blocking(move || {
+                                crate::connectors::create_tracker_issue_for_local_task(
+                                    &create_base,
+                                    task_id,
+                                    &create_clients,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(outcome)) => {
+                                    report.warnings.extend(outcome.redacted_warnings());
+                                }
+                                Ok(Err(error)) => {
+                                    report.warnings.push(crate::log_redaction::redact_secrets(
+                                        &format!("{error:#}"),
+                                    ));
+                                }
+                                Err(error) => {
+                                    report.warnings.push(crate::log_redaction::redact_secrets(
+                                        &format!("{error:#}"),
+                                    ));
+                                }
+                            }
                         }
                         launches.push(launch);
                     }
@@ -335,8 +380,13 @@ impl AutomationOperator {
         record_launch_outcomes(
             &mut state,
             &mut report,
-            execute_prepared_automation_launches(self.base.clone(), launches, adapters.clone())
-                .await?,
+            execute_prepared_automation_launches(
+                self.base.clone(),
+                launches,
+                adapters.clone(),
+                self.tracker_clients.claim_clients(),
+            )
+            .await?,
         );
         save_automation_state(&self.base, &state)?;
 
@@ -844,6 +894,7 @@ mod tests {
                 label_colors: Default::default(),
                 remote_status: None,
                 remote_assignees: Vec::new(),
+                locally_created: false,
             },
             github: None,
             title: "Fix tracker issue".to_owned(),
@@ -1128,6 +1179,7 @@ mod tests {
                 default_workflow_id: "ask".to_owned(),
                 auto_start_label: None,
                 claim_on_start: true,
+                create_for_local_tasks: true,
                 backlog_statuses: Vec::new(),
                 in_progress_status: None,
                 backlog_label: None,
@@ -1646,6 +1698,7 @@ mod tests {
                 default_workflow_id: "ask".to_owned(),
                 auto_start_label: None,
                 claim_on_start: true,
+                create_for_local_tasks: true,
                 backlog_statuses: Vec::new(),
                 in_progress_status: None,
                 backlog_label: None,
@@ -1787,6 +1840,216 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|w| w.contains("linear write forbidden"))
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_plan_implement_review_auto_creates_and_claims_tracker_issue() {
+        use crate::connectors::{
+            ConnectorConfig, CreateLinearIssueRequest, LinearApi, LinearIssue, LinearIssueLabel,
+            LinearTeam, LinearTeamWorkflowState, LinearUser, LinearWorkflowState,
+            TrackerConnectorConfig, UpdateLinearIssueRequest, save_connector_config,
+        };
+        use crate::harness_adapters::{FakeAction, FakeHarnessAdapter};
+        use crate::workflows::types::HarnessKind;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct ScheduleLinearApi {
+            created: Mutex<Vec<CreateLinearIssueRequest>>,
+            updated: Mutex<Vec<UpdateLinearIssueRequest>>,
+            create_err: Mutex<Option<String>>,
+        }
+
+        impl LinearApi for ScheduleLinearApi {
+            fn viewer(&self) -> Result<LinearUser> {
+                Ok(LinearUser {
+                    id: "u-sched".to_owned(),
+                    name: Some("SchedBot".to_owned()),
+                    email: None,
+                })
+            }
+            fn get_issue(&self, issue_id: &str) -> Result<LinearIssue> {
+                Ok(LinearIssue {
+                    id: issue_id.to_owned(),
+                    identifier: "ENG-88".to_owned(),
+                    title: "Nightly audit".to_owned(),
+                    description: None,
+                    url: Some("https://linear.app/acme/issue/ENG-88".to_owned()),
+                    labels: Vec::new(),
+                    state: None,
+                    assignee: None,
+                    team_id: Some("team-1".to_owned()),
+                })
+            }
+            fn list_team_workflow_states(
+                &self,
+                _team_id: &str,
+            ) -> Result<Vec<LinearTeamWorkflowState>> {
+                Ok(vec![LinearTeamWorkflowState {
+                    id: "st-progress".to_owned(),
+                    name: "In Progress".to_owned(),
+                    state_type: "started".to_owned(),
+                    position: Some(1.0),
+                }])
+            }
+            fn update_issue(&self, request: &UpdateLinearIssueRequest) -> Result<LinearIssue> {
+                self.updated.lock().unwrap().push(request.clone());
+                Ok(LinearIssue {
+                    id: request.issue_id.clone(),
+                    identifier: "ENG-88".to_owned(),
+                    title: "Nightly audit".to_owned(),
+                    description: None,
+                    url: Some("https://linear.app/acme/issue/ENG-88".to_owned()),
+                    labels: Vec::new(),
+                    state: Some(LinearWorkflowState {
+                        id: "st-progress".to_owned(),
+                        name: "In Progress".to_owned(),
+                        state_type: "started".to_owned(),
+                    }),
+                    assignee: Some(self.viewer()?),
+                    team_id: Some("team-1".to_owned()),
+                })
+            }
+            fn team_by_key_or_id(&self, _key_or_id: &str) -> Result<LinearTeam> {
+                Ok(LinearTeam {
+                    id: "team-1".to_owned(),
+                    key: Some("ENG".to_owned()),
+                })
+            }
+            fn list_open_issues(&self, _team_id: &str) -> Result<Vec<LinearIssue>> {
+                Ok(Vec::new())
+            }
+            fn list_issue_labels(&self, _team_id: &str) -> Result<Vec<LinearIssueLabel>> {
+                Ok(vec![LinearIssueLabel {
+                    id: "lbl-nightly".to_owned(),
+                    name: "nightly".to_owned(),
+                }])
+            }
+            fn create_issue(&self, request: &CreateLinearIssueRequest) -> Result<LinearIssue> {
+                if let Some(err) = self.create_err.lock().unwrap().clone() {
+                    anyhow::bail!("{err}");
+                }
+                self.created.lock().unwrap().push(request.clone());
+                Ok(LinearIssue {
+                    id: "lin-created-88".to_owned(),
+                    identifier: "ENG-88".to_owned(),
+                    title: request.title.clone(),
+                    description: Some(request.description.clone()),
+                    url: Some("https://linear.app/acme/issue/ENG-88".to_owned()),
+                    labels: vec![LinearIssueLabel {
+                        id: "lbl-nightly".to_owned(),
+                        name: "nightly".to_owned(),
+                    }],
+                    state: None,
+                    assignee: None,
+                    team_id: Some("team-1".to_owned()),
+                })
+            }
+        }
+
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        crate::harness_config::update_classification_enabled(&root, false).unwrap();
+        let mut connector_config = ConnectorConfig::default();
+        connector_config.trackers.insert(
+            "linear-main".to_owned(),
+            TrackerConnectorConfig {
+                enabled: true,
+                provider: TrackerProvider::Linear,
+                sync_interval_minutes: 15,
+                default_workflow_id: "plan_implement_review".to_owned(),
+                auto_start_label: None,
+                claim_on_start: true,
+                create_for_local_tasks: true,
+                backlog_statuses: Vec::new(),
+                in_progress_status: None,
+                backlog_label: None,
+                in_progress_label: None,
+                repo: None,
+                team: Some("ENG".to_owned()),
+                team_id: None,
+                default_issue_create_labels: Vec::new(),
+                default_create_labels: Vec::new(),
+                site_url: None,
+                project_key: None,
+                sync_jql: None,
+                issue_type: None,
+                create_fields: BTreeMap::new(),
+            },
+        );
+        save_connector_config(&root, &connector_config).unwrap();
+
+        let mut rule = interval_rule("nightly-pir");
+        rule.action.workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.to_owned();
+        rule.action.labels = vec!["nightly".to_owned()];
+        rule.action.automation = crate::workflows::types::TaskAutomationMode::Manual;
+        configure(&root, 1, &[rule]);
+
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "plan".to_owned(),
+            vec![FakeAction::text("# Nightly Plan".to_owned())],
+        )]));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::Codex, fake.clone());
+        adapters.insert(HarnessKind::Antigravity, fake.clone());
+
+        let api = Arc::new(ScheduleLinearApi::default());
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        let report = AutomationOperator::new(root.clone())
+            .with_linear_api(api.clone())
+            .run_cycle_with(now, adapters.clone(), prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 1, "{report:?}");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(api.created.lock().unwrap().len(), 1);
+        assert_eq!(api.updated.lock().unwrap().len(), 1);
+
+        let task_id = report.launched_tasks[0].task_id;
+        let meta = ArtifactStore::open(&root, task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        let source = meta.tracker_source.expect("scheduled task must be linked");
+        assert!(source.locally_created);
+        assert_eq!(source.remote_key, "ENG-88");
+        assert_eq!(
+            meta.tracker_claim
+                .as_ref()
+                .and_then(|c| c.status_set.as_deref()),
+            Some("In Progress")
+        );
+
+        // Remote create error records a redacted non-blocking warning without failing the launch.
+        let (_temp2, root2) = crate::test_support::temp_git_repo();
+        crate::harness_config::update_classification_enabled(&root2, false).unwrap();
+        save_connector_config(&root2, &connector_config).unwrap();
+        let mut rule2 = interval_rule("nightly-pir-err");
+        rule2.action.workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.to_owned();
+        rule2.action.labels = vec!["nightly".to_owned()];
+        rule2.action.automation = crate::workflows::types::TaskAutomationMode::Manual;
+        configure(&root2, 1, &[rule2]);
+        let api_err = Arc::new(ScheduleLinearApi {
+            create_err: Mutex::new(Some(
+                "linear failed lin_api_secret123456789012345678901234567890".to_owned(),
+            )),
+            ..Default::default()
+        });
+        let report2 = AutomationOperator::new(root2)
+            .with_linear_api(api_err)
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report2.launched, 1, "{report2:?}");
+        assert!(report2.errors.is_empty(), "{:?}", report2.errors);
+        assert!(
+            report2.warnings.iter().any(|w| {
+                w.contains("Failed to create remote tracker issue")
+                    && !w.contains("lin_api_secret123456789012345678901234567890")
+            }),
+            "{:?}",
+            report2.warnings
         );
     }
 }

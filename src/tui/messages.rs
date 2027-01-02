@@ -257,6 +257,10 @@ pub(super) enum TuiBacklogMessage {
         source_chip: String,
         result: Result<crate::connectors::TrackerClaimReport, String>,
     },
+    LocalIssueCreateFinished {
+        task_id: Uuid,
+        result: Result<Box<crate::connectors::LocalTrackerCreateOutcome>, String>,
+    },
 }
 
 fn normalize_sync_message(text: &str) -> String {
@@ -509,7 +513,9 @@ impl TuiSessionMessage {
 impl TuiBacklogMessage {
     fn effects(&self) -> TuiMessageEffects {
         match self {
-            Self::GitHubSync { .. } | Self::StartCheckFinished { .. } => {
+            Self::GitHubSync { .. }
+            | Self::StartCheckFinished { .. }
+            | Self::LocalIssueCreateFinished { .. } => {
                 TuiMessageEffects::redraw_and_check_work_queues()
             }
             Self::ClaimFinished { .. } => TuiMessageEffects::redraw(),
@@ -1713,6 +1719,127 @@ impl TuiApp {
                         Some(format!("Tracker claim failed ({source_chip}): {detail}"));
                 }
             },
+            TuiBacklogMessage::LocalIssueCreateFinished { task_id, result } => {
+                self.pending_tracker_creations.remove(&task_id);
+                let deferred_start = self.deferred_backlog_starts.remove(&task_id);
+                if deferred_start.is_some() {
+                    self.pending_backlog_starts.remove(&task_id);
+                }
+                match result.map(|outcome| *outcome) {
+                    Ok(crate::connectors::LocalTrackerCreateOutcome::Skipped) => {
+                        if let Some(open_started_tab) = deferred_start
+                            && let Some(tx) = app_tx.cloned().or_else(|| self.runtime_tx.clone())
+                        {
+                            let _ = self.queue_backlog_item_local_only_by_id_with_auto_create(
+                                task_id,
+                                open_started_tab,
+                                false,
+                                &tx,
+                            );
+                        }
+                    }
+                    Ok(
+                        ref
+                        outcome @ (crate::connectors::LocalTrackerCreateOutcome::AlreadyLinked {
+                            ref source,
+                            ..
+                        }
+                        | crate::connectors::LocalTrackerCreateOutcome::Created {
+                            ref source,
+                            ..
+                        }),
+                    ) => {
+                        self.request_workflow_refresh(true);
+                        let chip = sanitize_plain_text(&source.source_chip());
+                        if let Some(item) = self
+                            .backlog_items
+                            .iter_mut()
+                            .find(|item| item.id == task_id)
+                        {
+                            item.source = Some(source.clone());
+                            crate::connectors::merge_labels_case_insensitively(
+                                &mut item.labels,
+                                &source.labels,
+                            );
+                        }
+                        let all_warnings = outcome.redacted_warnings();
+                        if !all_warnings.is_empty() {
+                            let joined = all_warnings
+                                .iter()
+                                .map(|warning| sanitize_plain_text(warning))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            self.dismissed_warnings
+                                .remove(&WarningSource::TrackerCreate);
+                            self.tracker_create_warning =
+                                Some(format!("Tracker issue warning ({chip}): {joined}"));
+                        }
+                        if let Some(open_started_tab) = deferred_start
+                            && let Some(tx) = app_tx.cloned().or_else(|| self.runtime_tx.clone())
+                        {
+                            match outcome {
+                                crate::connectors::LocalTrackerCreateOutcome::Created {
+                                    claim,
+                                    ..
+                                } => {
+                                    if let Some(queued_task_id) = self
+                                        .queue_backlog_item_local_only_by_id_with_auto_create(
+                                            task_id,
+                                            open_started_tab,
+                                            false,
+                                            &tx,
+                                        )
+                                        && claim.is_none()
+                                        && self
+                                            .connector_config_projection
+                                            .snapshot()
+                                            .config
+                                            .trackers
+                                            .get(&source.connector_state_id())
+                                            .is_some_and(|tracker| {
+                                                tracker.enabled && tracker.claim_on_start
+                                            })
+                                    {
+                                        self.spawn_newly_created_tracker_claim(
+                                            queued_task_id,
+                                            chip,
+                                            Some(&tx),
+                                        );
+                                    }
+                                }
+                                crate::connectors::LocalTrackerCreateOutcome::AlreadyLinked {
+                                    ..
+                                } => {
+                                    self.queue_backlog_item_by_id_with_open(
+                                        task_id,
+                                        open_started_tab,
+                                        &tx,
+                                    );
+                                }
+                                crate::connectors::LocalTrackerCreateOutcome::Skipped => {}
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let detail =
+                            sanitize_plain_text(&crate::log_redaction::redact_secrets(&error));
+                        self.dismissed_warnings
+                            .remove(&WarningSource::TrackerCreate);
+                        self.tracker_create_warning =
+                            Some(format!("Tracker issue create failed: {detail}"));
+                        if let Some(open_started_tab) = deferred_start
+                            && let Some(tx) = app_tx.cloned().or_else(|| self.runtime_tx.clone())
+                        {
+                            let _ = self.queue_backlog_item_local_only_by_id_with_auto_create(
+                                task_id,
+                                open_started_tab,
+                                false,
+                                &tx,
+                            );
+                        }
+                    }
+                }
+            }
             TuiBacklogMessage::GitHubSync { manual, result } => {
                 self.github_sync_pending = false;
                 if manual {

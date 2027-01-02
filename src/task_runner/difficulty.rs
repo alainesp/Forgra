@@ -1445,6 +1445,7 @@ impl TaskRunner {
                             store,
                             coordinator_ref,
                             control,
+                            options,
                             attempt,
                             guard_ref,
                             request,

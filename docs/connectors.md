@@ -35,11 +35,11 @@ Configure providers under `connectors`:
 }
 ```
 
-`default_tracker` is used when a local Backlog item is published with `g`. `default_code_host` selects GitHub publication even when a task originated in Linear or Jira.
+`default_tracker` is used when a local Backlog item is published with `g` and when locally created `plan_implement_review` tasks automatically create remote tracker issues. `default_code_host` selects GitHub publication even when a task originated in Linear or Jira.
 
-Connector IDs are case-sensitive. Forgra trims surrounding whitespace and accepts only nonempty IDs made from ASCII letters, digits, `.`, `_`, and `-`; `..` is not allowed. Configuration is rejected when an ID is unsafe or when two map keys trim to the same ID. Defaults use the same grammar. An absent or whitespace-only default selects the first enabled connector in deterministic ID order, while a valid explicit default remains selected even when that connector is missing or disabled.
+Connector IDs are case-sensitive. Forgra trims surrounding whitespace and accepts only nonempty IDs made from ASCII letters, digits, `.`, `_`, and `-`; `..` is not allowed. Configuration is rejected when an ID is unsafe or when two map keys trim to the same ID. Defaults use the same grammar. An absent or whitespace-only default selects the first enabled connector in deterministic ID order, while a valid explicit default remains selected even when that connector is missing or disabled (so an explicit disabled `default_tracker` does not fall back to another tracker).
 
-Common tracker fields are `enabled`, `provider`, `sync_interval_minutes`, `default_workflow_id`, `auto_start_label`, `claim_on_start` (defaults to `true`, omitted when default), and provider-specific create/claim fields. A zero sync interval normalizes to 15 minutes; a blank workflow ID normalizes to `plan_implement_review`.
+Common tracker fields are `enabled`, `provider`, `sync_interval_minutes`, `default_workflow_id`, `auto_start_label`, `claim_on_start` (defaults to `true`, omitted when default), `create_for_local_tasks` (defaults to `true`, omitted when default), and provider-specific create/claim fields. A zero sync interval normalizes to 15 minutes; a blank workflow ID normalizes to `plan_implement_review`.
 
 | Provider | Locator and provider fields | Authentication |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ Open [Settings → Git & GitHub](tui.md#git--github-settings) with `h` from Gene
 
 - **Delivery defaults** sets Destination, Push current branch and PR base branch. Pull requests always push a separate branch. A blank base uses the repository default. Saved workflow delivery choices override the destination.
 - **GitHub issues** sets Repository (`owner/repo`, blank to infer from origin) and GitHub integration. The switch controls the GitHub issue tracker and code host together. **Sync all trackers now** runs asynchronously across all enabled trackers, even when only Linear or Jira is enabled. While a sync is pending or no trackers are enabled, the action shows its status instead of a button. TUI sync failures and warnings surface in the dismissible Warnings banner, the footer, and inline on this page regardless of the selected row; see [Git & GitHub settings](tui.md#git--github-settings).
-- **Issue automation** sets Auto-start label, Default workflow, Labels for new issues, Claim issues on start, Backlog label, and In-progress label. Choose a label only trusted people can apply, or leave it blank to disable automatic launches. The workflow picker uses the composer’s public list. Opening it preserves unlisted IDs. Enter comma-separated issue labels. Forgra trims them, skips empty entries and removes case-insensitive duplicates. **Claim issues on start** defaults to On; **Backlog label** and **In-progress label** default to Off (unset) so GitHub checks open/unassigned status and self-assigns without requiring or creating labels until configured.
+- **Issue automation** sets Auto-start label, Default workflow, Labels for new issues, Claim issues on start, Create issues for local tasks, Backlog label, and In-progress label. Choose a label only trusted people can apply, or leave it blank to disable automatic launches. The workflow picker uses the composer’s public list. Opening it preserves unlisted IDs. Enter comma-separated issue labels. Forgra trims them, skips empty entries and removes case-insensitive duplicates. **Claim issues on start** and **Create issues for local tasks** both default to On; **Backlog label** and **In-progress label** default to Off (unset) so GitHub checks open/unassigned status and self-assigns without requiring or creating labels until configured.
 
 GitHub fields remain editable with integration off. Configure Linear and Jira directly in `.forgra/tui.json`.
 
@@ -84,10 +84,10 @@ GitHub instead uses bounded, non-interactive GitHub CLI (`gh api`) subprocesses:
 
 Each connector fetches open work in provider pages, then:
 
-- imports new remote issues as pending Backlog task records;
+- imports new remote issues as pending Backlog task records (skipping open remote issues already linked to any non-Backlog local task for that connector);
 - updates existing source-backed items with current title, prompt, workflow, labels, and source metadata;
 - removes source-backed pending items no longer returned by the provider;
-- skips IDs recorded in `ignored_remote_ids`; and
+- skips IDs recorded in `ignored_remote_ids` (and skips auto-starting any remote ID already owned by a non-Backlog local task); and
 - persists counts, timestamps, warnings, and failure details in connector state.
 
 Linear imports core text, labels, URL, key and ID. Remote assets stay with the provider.
@@ -130,9 +130,20 @@ Backlog is a filtered view of pending task records under `.forgra/tasks/`; attac
 
 Automatic start never grants remote text authority: prepared prompts retain the untrusted issue framing. Ignored and already-started remote IDs are skipped; preparation failures are recorded in connector state. Before creating a local auto-start task, Forgra verifies live remote backlog eligibility outside `state.lock`; ineligible issues or API failures are skipped without consuming `started_item_links`, and eligible auto-starts claim the remote issue immediately after local preparation succeeds.
 
+## Automatic issue creation for local tasks
+
+When the resolved `default_tracker` is enabled and has `create_for_local_tasks: true` (the default; omitted in `.forgra/tui.json` when default), Forgra automatically creates a remote issue for locally created `plan_implement_review` tasks and runs the same remote tracker lifecycle as tracker-originated tasks:
+
+- **Scope**: Applies only to `plan_implement_review` workflow tasks created locally across TUI Composer submission, `/serial`, imported interactive plans (**Send to plan_implement_review**), `/for-each` batch items, Audit Codebase finding tasks, `/backlog`, Feature Suggestions → Backlog, CLI `forgra task create` / `forgra task run`, scheduled automation rules (`AutomationCandidate::Schedule`), and starting a previously unlinked local Backlog item from TUI Backlog or `forgra task start`. Excluded: `ask`, hidden internal `__*` workflows, diagnostic Fix/Explain tasks, Plan subtasks, already-linked tasks, and tasks opted out with CLI `--no-tracker` (persisted as `skip_tracker_creation: true`).
+- **Execution and failure handling**: Local tasks are always written and queued immediately. In the TUI, remote creation, linking, and claiming run asynchronously in the background (with per-task deduplication and bounded concurrency) without blocking UI repainting; in CLI commands and scheduled automation, creation runs inline before proceeding. Remote API errors never fail or delete the local task; Forgra appends a redacted `tracker_issue_create_failed` task history event, records warnings in connector state, and surfaces non-blocking warnings in the TUI Warnings banner/footer or CLI stderr.
+- **Unstarted vs. active lifecycle**: Unstarted `Backlog` (or immediately `Blocked`) tasks create an unclaimed issue and include the configured GitHub `backlog_label` so later pre-start verification passes. Immediately active tasks (`Queued`, `WaitingForDependencies`, or `Running`) omit `backlog_label`, skip pre-start backlog status verification, and immediately claim the new issue when `claim_on_start: true` (assigning the authenticated user, moving to `in_progress_status` / adding `in_progress_label`, and recording `tracker_claim`, `claimed_item_links`, and `started_item_links`).
+- **Title, body, and labels**: Normal tasks use the derived task title and user prompt with no Forgra footer (matching Backlog publish `g`). Imported interactive plans derive the title from the plan Markdown heading (falling back to the prompt title) and send the redacted prompt followed by `\n\n## Plan\n\n` and the redacted imported plan. Creation merges connector default create labels, user-provided task labels, and (for unstarted GitHub Backlog creation) `backlog_label`, deduplicated case-insensitively.
+- **Plan auto-labeling sync**: Linked locally created tasks carry `locally_created: true` on `tracker_source`. When the user supplied no task labels, Plan auto-labeling still runs (ignoring connector default create labels), merges newly applied canonical labels locally, and pushes delta labels best-effort back to the remote issue via GitHub `add_issue_labels`, Linear `issueUpdate` (`addedLabelIds`), or Jira `PUT /rest/api/3/issue/{key}` label additions—converging regardless of whether Plan auto-labeling or background issue creation finishes first.
+- **Downstream parity**: Linked local tasks inherit tracker branch naming (`forgra/<provider>-<key>-<slug>`), PR delivery defaults when `git_delivery` is unset and `pr_mode == "pull_request"`, PR body `Tracker:` / `Closes #<n>` linking, GitHub direct-push issue closure and closing comments, sync deduplication against active tasks, and Backlog deletion recording `ignored_remote_ids` while leaving the remote issue untouched.
+
 ## Backlog verification and claim-on-start
 
-When starting a tracker-linked workflow task (from TUI Backlog, tracker sync `auto_start_label`, or `automation` `tracker_issue` rules) whose originating connector is enabled and has `claim_on_start: true` (the default), Forgra performs a live pre-start check and claims eligible issues on start:
+When starting a tracker-linked workflow task (from TUI Backlog, CLI `forgra task start`, tracker sync `auto_start_label`, or `automation` `tracker_issue` rules) whose originating connector is enabled and has `claim_on_start: true` (the default), Forgra performs a live pre-start check and claims eligible issues on start:
 
 1. **Pre-start verification** fetches the authenticated user identity and current remote issue state before creating or queueing a local task:
    - **GitHub** (`gh api` `GET user`, `GET repos/{owner}/{name}/issues/{n}`): requires `state == "open"`, not a pull request, assignees empty or containing only the authenticated user's login (case-insensitive), `in_progress_label` absent when configured, and `backlog_label` present when configured.
@@ -143,7 +154,7 @@ When starting a tracker-linked workflow task (from TUI Backlog, tracker sync `au
    - **Linear**: lists the issue team's workflow states (`team.states`, paginated, idempotent), picks `in_progress_status` (exact case-insensitive name) or a `started` state preferring `"In Progress"` then lowest `position`, and sends one `issueUpdate` setting `stateId` and `assigneeId`. If state lookup fails, Forgra records a warning and still assigns `viewer.id`.
    - **Jira**: lists available transitions (`GET .../transitions`, idempotent), picks `in_progress_status` (matching `to.name` then transition `name`) or defaults to `to.name == "In Progress"` then first `indeterminate` category then transition `name == "In Progress"`, runs `POST .../transitions` (`204 No Content`), and independently runs `PUT .../assignee` (`204 No Content`) if not already assigned to `myself.accountId`.
 3. **Non-blocking warnings and persistence**: claim failures (missing transition, permissions, partial failure, or network errors) never fail the prepared local task. Forgra persists `TaskTrackerClaim` in `task.json` (`tracker_claim`), updates `tracker_source` status/assignees, appends a `tracker_claim` history event, records `claimed_item_links` (and redacted warnings) in connector state, and surfaces warnings in the TUI Warnings banner, footer, and sync reports.
-4. **Lifecycle rules**: disabled originating connectors and connectors with `claim_on_start: false` skip verification and claiming. Resuming or retrying an already-started task never re-runs verification or claiming. Stopping, canceling, blocking, or failing a claimed task leaves the remote issue In Progress and assigned to the user without reverting it.
+4. **Lifecycle rules**: disabled originating connectors and connectors with `claim_on_start: false` skip verification and claiming. Resuming or retrying an already-started task never re-runs verification or claiming. Stopping, canceling, blocking, or failing a claimed task leaves the remote issue In Progress and assigned to the user without reverting it. In the CLI, `forgra task start <task_id>` refuses to start a tracker-linked Backlog item when verification reports `Ineligible` (updating the cached snapshot first) or errors, unless `--no-tracker` is passed to start locally without updating the remote tracker.
 
 ## Connector state
 

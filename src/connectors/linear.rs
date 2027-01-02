@@ -73,11 +73,12 @@ pub struct LinearTeamWorkflowState {
     pub position: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateLinearIssueRequest {
     pub issue_id: String,
     pub state_id: Option<String>,
     pub assignee_id: Option<String>,
+    pub added_label_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +306,9 @@ impl LinearApi for RestLinearClient {
         }
         if let Some(assignee_id) = &request.assignee_id {
             input.insert("assigneeId".to_owned(), json!(assignee_id));
+        }
+        if !request.added_label_ids.is_empty() {
+            input.insert("addedLabelIds".to_owned(), json!(request.added_label_ids));
         }
         let data: UpdateIssueData = self.graphql(
             r#"
@@ -645,6 +649,7 @@ pub(crate) fn linear_issue_source(
         label_colors: std::collections::BTreeMap::new(),
         remote_status,
         remote_assignees,
+        locally_created: false,
     })
 }
 
@@ -682,16 +687,17 @@ pub(super) fn linear_issue_prompt(owner_root: &Utf8Path, issue: &LinearIssue) ->
     )
 }
 
-pub(super) fn resolve_linear_create_label_ids(
+pub(super) fn resolve_linear_labels(
     api: &dyn LinearApi,
     team_id: &str,
     names: &[String],
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
     if names.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let labels = api.list_issue_labels(team_id)?;
     let mut ids = Vec::new();
+    let mut resolved_names = Vec::new();
     let mut warnings = Vec::new();
     for name in names {
         if let Some(label) = labels
@@ -699,9 +705,19 @@ pub(super) fn resolve_linear_create_label_ids(
             .find(|label| label.name.eq_ignore_ascii_case(name))
         {
             ids.push(label.id.clone());
+            resolved_names.push(label.name.clone());
         } else {
             warnings.push(format!("Linear label '{name}' was not found"));
         }
     }
+    Ok((ids, resolved_names, warnings))
+}
+
+pub(super) fn resolve_linear_create_label_ids(
+    api: &dyn LinearApi,
+    team_id: &str,
+    names: &[String],
+) -> Result<(Vec<String>, Vec<String>)> {
+    let (ids, _, warnings) = resolve_linear_labels(api, team_id, names)?;
     Ok((ids, warnings))
 }

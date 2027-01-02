@@ -144,6 +144,7 @@ fn task_pr_body_only_closes_github_issue_from_same_target_repo() {
         label_colors: Default::default(),
         remote_status: None,
         remote_assignees: Vec::new(),
+        locally_created: false,
     };
     let linear_body = tracker_pr_body_with_github_closing_issue(
         task_id,
@@ -169,6 +170,7 @@ fn task_pr_body_only_closes_github_issue_from_same_target_repo() {
         label_colors: Default::default(),
         remote_status: None,
         remote_assignees: Vec::new(),
+        locally_created: false,
     };
     let jira_body = tracker_pr_body_with_github_closing_issue(
         task_id,
@@ -195,6 +197,7 @@ fn save_github_tracker_config_for_push(root: &Utf8Path, connector_id: &str, enab
             default_workflow_id: "ask".to_owned(),
             auto_start_label: None,
             claim_on_start: true,
+            create_for_local_tasks: true,
             backlog_statuses: Vec::new(),
             in_progress_status: None,
             backlog_label: None,
@@ -581,6 +584,7 @@ async fn remote_push_for_non_github_and_plain_tasks_makes_no_github_calls() {
             label_colors: Default::default(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         }),
         Some(TrackerItemSource {
             connector_id: Some("jira-main".to_owned()),
@@ -593,6 +597,7 @@ async fn remote_push_for_non_github_and_plain_tasks_makes_no_github_calls() {
             label_colors: Default::default(),
             remote_status: None,
             remote_assignees: Vec::new(),
+            locally_created: false,
         }),
         None,
     ];
@@ -751,6 +756,7 @@ fn linear_tracker_source() -> TrackerItemSource {
         label_colors: Default::default(),
         remote_status: None,
         remote_assignees: Vec::new(),
+        locally_created: false,
     }
 }
 
@@ -2124,4 +2130,111 @@ async fn task_pr_delivery_over_fifty_images_caps_attachments() {
         "{:?}",
         report.warnings
     );
+}
+
+#[tokio::test]
+async fn locally_created_tracker_tasks_inherit_branch_pr_body_and_github_direct_push_closure() {
+    // 1. Locally created GitHub task: branch naming, PR body Tracker: + Closes #, and direct-push closure.
+    let (_temp, root) = temp_git_repo();
+    save_github_tracker_config_for_push(&root, "github", true);
+    let (store, mut metadata, sha, branch) = direct_push_setup(&root);
+    let github = GitHubTaskSource {
+        repo: repo_slug("owner/repo"),
+        issue_id: 2020,
+        issue_number: 77,
+        issue_url: "https://github.com/owner/repo/issues/77".to_owned(),
+        original_labels: vec!["forgra".to_owned()],
+        labels: vec!["forgra".to_owned()],
+        label_colors: Default::default(),
+    };
+    let mut gh_source =
+        TrackerItemSource::from_github_task_source(Some("github".to_owned()), &github);
+    gh_source.locally_created = true;
+    metadata.tracker_source = Some(gh_source.clone());
+    metadata.github_source = Some(github);
+    store.replace_metadata(&metadata).unwrap();
+
+    assert_eq!(
+        generated_task_branch(&metadata, "Fix login retry"),
+        "forgra/github-77-fix-login-retry"
+    );
+    let pr_body = tracker_pr_body_with_github_closing_issue(
+        metadata.id,
+        Some("Details"),
+        Some(&gh_source),
+        Some("77"),
+    );
+    assert!(pr_body.contains("Tracker: https://github.com/owner/repo/issues/77"));
+    assert!(pr_body.contains("Closes #77"));
+
+    let api = Arc::new(ReusingGitHubApiForQueue::default());
+    enqueue_remote_push_for_test(&root, metadata.id, &sha, &branch);
+    let report = direct_push_executor(&root, api.clone())
+        .drain()
+        .await
+        .unwrap();
+    assert!(report.blocked.is_none(), "{report:?}");
+    assert_eq!(api.closed_issues.lock().unwrap().len(), 1);
+    assert_eq!(api.closed_issues.lock().unwrap()[0].1, 77);
+    assert_eq!(api.issue_comments.lock().unwrap().len(), 1);
+
+    // 2. Locally created Linear & Jira tasks: tracker branch name + PR Tracker: link, no GitHub close.
+    for (provider, connector_id, remote_id, remote_key, url, expected_branch) in [
+        (
+            TrackerProvider::Linear,
+            "linear-main",
+            "lin-77",
+            "ENG-77",
+            "https://linear.app/acme/issue/ENG-77",
+            "forgra/linear-eng-77-fix-login-retry",
+        ),
+        (
+            TrackerProvider::Jira,
+            "jira-main",
+            "10077",
+            "FGR-77",
+            "https://example.atlassian.net/browse/FGR-77",
+            "forgra/jira-fgr-77-fix-login-retry",
+        ),
+    ] {
+        let (_temp, root) = temp_git_repo();
+        let (store, mut metadata, sha, branch) = direct_push_setup(&root);
+        let source = TrackerItemSource {
+            connector_id: Some(connector_id.to_owned()),
+            provider,
+            remote_id: remote_id.to_owned(),
+            remote_key: remote_key.to_owned(),
+            url: url.to_owned(),
+            original_labels: Vec::new(),
+            labels: Vec::new(),
+            label_colors: Default::default(),
+            remote_status: None,
+            remote_assignees: Vec::new(),
+            locally_created: true,
+        };
+        metadata.tracker_source = Some(source.clone());
+        metadata.github_source = None;
+        store.replace_metadata(&metadata).unwrap();
+        assert_eq!(
+            generated_task_branch(&metadata, "Fix login retry"),
+            expected_branch
+        );
+        let body = tracker_pr_body_with_github_closing_issue(
+            metadata.id,
+            Some("Details"),
+            Some(&source),
+            None,
+        );
+        assert!(body.contains(&format!("Tracker: {url}")));
+        assert!(!body.contains("Closes #"));
+
+        let api = Arc::new(ReusingGitHubApiForQueue::default());
+        enqueue_remote_push_for_test(&root, metadata.id, &sha, &branch);
+        let report = direct_push_executor(&root, api.clone())
+            .drain()
+            .await
+            .unwrap();
+        assert!(report.blocked.is_none(), "{report:?}");
+        assert!(api.closed_issues.lock().unwrap().is_empty());
+    }
 }

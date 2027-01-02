@@ -1112,8 +1112,12 @@ impl TuiApp {
             return;
         }
         let tx = tx.clone();
+        let temp_context = crate::repo_temp::ProbeTempContext::for_owner(
+            self.state_dir.clone(),
+            self.owns_workspace(),
+        );
         tokio::task::spawn_blocking(move || {
-            let capability = crate::doctor::check_muse_harness();
+            let capability = crate::doctor::check_muse_harness_with_context(&temp_context);
             let _ = tx.send(TuiMessage::MuseRecheckFinished { id, capability });
         });
     }
@@ -1168,8 +1172,19 @@ impl TuiApp {
             return;
         }
         let tx = tx.clone();
+        let temp_context = crate::repo_temp::ProbeTempContext::for_owner(
+            self.state_dir.clone(),
+            self.owns_workspace(),
+        );
         tokio::spawn(async move {
-            if let Ok(report) = tokio::task::spawn_blocking(run_doctor).await {
+            if let Ok(report) = tokio::task::spawn_blocking(move || {
+                crate::doctor::run_doctor_with_options(crate::doctor::DoctorOptions {
+                    verbose_identity: false,
+                    temp_context: Some(temp_context),
+                })
+            })
+            .await
+            {
                 let _ = tx.send(TuiMessage::DoctorFinished(report));
             }
         });

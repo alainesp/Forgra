@@ -78,8 +78,10 @@ async fn probe(
     args: &[&str],
     dir: &Path,
     cancel: &CancellationToken,
+    temp_context: &crate::repo_temp::ProbeTempContext,
 ) -> Result<String> {
     let mut command = background_harness_command(HarnessKind::Claude, program);
+    temp_context.apply_tokio(&mut command);
     command.current_dir(dir).args(args);
     let timeout = Duration::from_secs(8);
     let output = run_async_command(
@@ -128,18 +130,28 @@ fn compatible(version: &str, help: &str) -> bool {
         })
 }
 
-pub(crate) async fn validate(program: &Path, cancel: &CancellationToken) -> Result<String> {
+pub(crate) async fn validate(
+    program: &Path,
+    cancel: &CancellationToken,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> Result<String> {
     let temp = tempfile::tempdir()?;
-    let version = probe(program, &["--version"], temp.path(), cancel).await?;
-    let help = probe(program, &["--help"], temp.path(), cancel).await?;
+    let version = probe(program, &["--version"], temp.path(), cancel, temp_context).await?;
+    let help = probe(program, &["--help"], temp.path(), cancel, temp_context).await?;
     ensure!(
         compatible(&version, &help),
         "Claude Code 2.1.248+ with --restricted, --tools, --strict-mcp-config and permission controls is required before submission"
     );
     let login = "Claude Code authentication required. Run `claude auth login`";
-    let auth = probe(program, &["auth", "status", "--json"], temp.path(), cancel)
-        .await
-        .context(login)?;
+    let auth = probe(
+        program,
+        &["auth", "status", "--json"],
+        temp.path(),
+        cancel,
+        temp_context,
+    )
+    .await
+    .context(login)?;
     ensure!(
         serde_json::from_str::<serde_json::Value>(&auth)
             .ok()
@@ -153,7 +165,9 @@ pub(crate) async fn validate(program: &Path, cancel: &CancellationToken) -> Resu
         .to_owned())
 }
 
-pub(crate) fn diagnose() -> crate::doctor::HarnessCapability {
+pub(crate) fn diagnose(
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> crate::doctor::HarnessCapability {
     let program = resolve_command("claude").ok();
     let mut report = crate::doctor::HarnessCapability {
         name: "claude".into(),
@@ -164,12 +178,13 @@ pub(crate) fn diagnose() -> crate::doctor::HarnessCapability {
         adapter: "Claude Code not found on PATH".into(),
     };
     let Some(path) = program else { return report };
+    let temp_context = temp_context.clone();
     let check = std::thread::spawn(move || -> Result<_> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let version = rt.block_on(validate(&path, &CancellationToken::new()))?;
-        let ready = rt.block_on(crate::acp::claude::discover(&path, false));
+        let version = rt.block_on(validate(&path, &CancellationToken::new(), &temp_context))?;
+        let ready = rt.block_on(crate::acp::claude::discover(&path, false, &temp_context));
         Ok((version, ready))
     })
     .join()

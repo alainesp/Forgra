@@ -178,6 +178,11 @@ async fn collect_until(
     check_probe(shutdown, deadline)?;
     let agy = resolve_command("agy").context("Could not find agy.")?;
     let mut command = background_harness_command(HarnessKind::Antigravity, &agy);
+    crate::repo_temp::apply_repo_temp_env_tokio(
+        &mut command,
+        Some(launch_dir),
+        crate::repo_temp::RepoTempMode::CreateIfRepo,
+    );
     command.args(["usage", "--json"]).current_dir(launch_dir);
     let options = ProcessOptions {
         deadline,

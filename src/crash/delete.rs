@@ -68,7 +68,9 @@ fn validated_crash_report_delete_path(
 mod tests {
     use super::*;
     use camino::Utf8PathBuf;
-    use tempfile::tempdir;
+    fn tempdir() -> std::io::Result<crate::test_support::TestTempDir> {
+        crate::test_support::TestTempDir::new()
+    }
 
     #[cfg(unix)]
     fn create_test_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {

@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn buffered_log_writer_flushes_and_closes_handle_on_drop() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::TestTempDir::new().unwrap();
         let path = Utf8PathBuf::from_path_buf(dir.path().join("logs").join("stdout.log")).unwrap();
         {
             let mut tail = BoundedTextTail::new(64);

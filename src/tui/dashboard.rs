@@ -8234,7 +8234,7 @@ mod tests {
     #[test]
     fn difficulty_badge_narrow_and_progress_fit() {
         use crate::artifacts::Difficulty;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.recent_tasks = vec![dashboard_test_task(&root, "plan", TaskStatus::Running)];
@@ -8386,7 +8386,7 @@ mod tests {
     fn dashboard_progress_prioritizes_complete_readings_and_preserves_colors() {
         use crate::agent_progress::Context;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.recent_tasks = vec![dashboard_test_task(&root, "plan", TaskStatus::Running)];
@@ -8495,7 +8495,7 @@ mod tests {
     fn dashboard_progress_label_checklist_span_offsets_and_underline() {
         use crate::agent_progress::Context;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.recent_tasks = vec![dashboard_test_task(&root, "plan", TaskStatus::Running)];
@@ -8816,7 +8816,7 @@ mod tests {
     fn dashboard_progress_label_hides_counts_when_inline_panel_placed() {
         use crate::agent_progress::Context;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.recent_tasks = vec![dashboard_test_task(&root, "plan", TaskStatus::Running)];
@@ -10040,7 +10040,7 @@ mod tests {
 
     #[test]
     fn dashboard_cards_include_interactive_sessions_by_lifecycle() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
@@ -10191,7 +10191,7 @@ mod tests {
     fn interactive_chat_live_usage_precedes_recorded_and_prefers_provider_usd() {
         use crate::acp::live_usage::LiveSegment;
         use crate::acp::provider::Provider as AcpProvider;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
@@ -10302,7 +10302,7 @@ mod tests {
 
     #[test]
     fn interactive_chat_confirmed_zero_opencode_turn_keeps_base_label_and_hides_price_source() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
@@ -10356,7 +10356,7 @@ mod tests {
 
     #[test]
     fn acp_chat_snapshots_replace_live_prices_and_survive_restart() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
         let mut record = dashboard_test_interactive_session(
             &root,
@@ -10433,7 +10433,7 @@ mod tests {
 
     #[test]
     fn interactive_session_first_rendered_turn_uses_harness_label_regardless_of_index() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut record = dashboard_test_interactive_session(
             &root,
@@ -10478,7 +10478,7 @@ mod tests {
 
     #[test]
     fn interactive_codex_turn_labels_ignore_requested_and_effective_speed() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut record = dashboard_test_interactive_session(
             &root,
@@ -10512,7 +10512,7 @@ mod tests {
 
     #[test]
     fn dashboard_session_actions_route_to_session_confirmations() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
@@ -10613,7 +10613,7 @@ mod tests {
 
     #[test]
     fn dashboard_stress_layout_keeps_visible_hits_and_dialog_owner_coherent() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.set_side_panel_visible(false);
@@ -12892,7 +12892,7 @@ mod tests {
 
     #[test]
     fn dashboard_rate_limit_preserves_warning_timer_and_status_at_each_width() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         let run = dashboard_test_task(&root, "plan", TaskStatus::Running);
@@ -12968,7 +12968,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn worker_startup_dashboard() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
@@ -13037,7 +13037,7 @@ mod tests {
 
     #[test]
     fn dashboard_rate_limit_ticks_in_memory_and_suppresses_idle_until_recovery() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
@@ -13830,7 +13830,7 @@ mod tests {
     #[test]
     fn dashboard_resumed_blocked_worktree_restore_stays_starting_without_io() {
         use crate::artifacts::{BlockedWorktreeRecovery, StepStatus};
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
@@ -13943,7 +13943,7 @@ mod tests {
     #[test]
     fn dashboard_restoring_subtask_stays_folded_and_shows_starting_details() {
         use crate::artifacts::BlockedWorktreeRecovery;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
@@ -14529,7 +14529,7 @@ mod tests {
     fn dashboard_inline_progress_grid_wraps_paired_items_atomically() {
         use crate::agent_progress::{Entry, Progress, Status};
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
@@ -16979,7 +16979,7 @@ mod tests {
         );
 
         // OpenCode background_usage turns reconcile reported_turn_usd and Go/Console $0.00.
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut session = dashboard_test_interactive_session(
             &root,

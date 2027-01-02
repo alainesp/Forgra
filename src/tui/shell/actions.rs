@@ -769,13 +769,14 @@ impl TuiApp {
             )
             .collect();
         tokio::spawn(async move {
+            let partial_tx = tx.clone();
             let refresh = crate::harness_catalog::refresh_progressively(
                 base,
                 cached,
                 priority,
                 unchanged,
-                |partial| {
-                    let _ = tx.send(TuiMessage::CatalogPartial(
+                move |partial| {
+                    let _ = partial_tx.send(TuiMessage::CatalogPartial(
                         partial.catalog.clone(),
                         partial.fresh.clone(),
                         partial.discoveries.clone(),

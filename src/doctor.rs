@@ -82,9 +82,18 @@ pub struct DoctorReport {
     pub recent_crashes: Vec<CrashSummary>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct DoctorOptions {
     pub verbose_identity: bool,
+    pub(crate) temp_context: Option<crate::repo_temp::ProbeTempContext>,
+}
+
+impl DoctorOptions {
+    fn effective_temp_context(&self) -> crate::repo_temp::ProbeTempContext {
+        self.temp_context
+            .clone()
+            .unwrap_or_else(crate::repo_temp::ProbeTempContext::for_current_dir_existing_only)
+    }
 }
 
 struct CommandSpec<'a> {
@@ -121,23 +130,33 @@ const GIT_SPEC: CommandSpec<'static> = CommandSpec {
 };
 
 pub(crate) fn git_available() -> bool {
-    check_tool(&GIT_SPEC).available
+    let temp_context = crate::repo_temp::ProbeTempContext::for_current_dir_existing_only();
+    check_tool(&GIT_SPEC, &temp_context).available
 }
 
+#[cfg(test)]
 pub fn run_doctor() -> DoctorReport {
     run_doctor_with_options(DoctorOptions::default())
 }
 
 pub fn run_doctor_with_options(options: DoctorOptions) -> DoctorReport {
+    let temp_context = options.effective_temp_context();
     let (tools, harnesses, recent_crashes) = std::thread::scope(|scope| {
         let tool_handles = TOOL_SPECS
             .iter()
-            .map(|spec| scope.spawn(move || check_tool(spec)))
+            .map(|spec| {
+                let temp_context = &temp_context;
+                scope.spawn(move || check_tool(spec, temp_context))
+            })
             .collect::<Vec<_>>();
         let harness_handles = HarnessKind::REAL_HARNESSES
             .iter()
             .copied()
-            .map(|harness| scope.spawn(move || check_harness(harness, options)))
+            .map(|harness| {
+                let options = &options;
+                let temp_context = &temp_context;
+                scope.spawn(move || check_harness(harness, options, temp_context))
+            })
             .collect::<Vec<_>>();
         let crash_handle = scope.spawn(recent_crashes_for_current_dir);
         let tools = tool_handles
@@ -223,8 +242,11 @@ fn push_command_status(
     }
 }
 
-fn check_tool(spec: &CommandSpec<'_>) -> ToolCheck {
-    let status = command_status(spec.name, spec.args);
+fn check_tool(
+    spec: &CommandSpec<'_>,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> ToolCheck {
+    let status = command_status_with_context(spec.name, spec.args, temp_context);
     ToolCheck {
         name: spec.name.to_owned(),
         available: status.version.is_some(),
@@ -241,17 +263,24 @@ const MUSE_VERSION_MAX_CHARS: usize = 80;
 /// succeeded with a non-empty version. That confirmation sets `available`
 /// and readiness `Ready`; it claims nothing about authentication, trust,
 /// MSP compatibility, or whether a turn will succeed.
-pub(crate) fn check_muse_harness() -> HarnessCapability {
-    check_muse_harness_for_path(crate::commands::resolve_muse().ok(), DOCTOR_PROBE_TIMEOUT)
+pub(crate) fn check_muse_harness_with_context(
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> HarnessCapability {
+    check_muse_harness_for_path(
+        crate::commands::resolve_muse().ok(),
+        DOCTOR_PROBE_TIMEOUT,
+        temp_context,
+    )
 }
 
 fn check_muse_harness_for_path(
     path: Option<std::path::PathBuf>,
     timeout: Duration,
+    temp_context: &crate::repo_temp::ProbeTempContext,
 ) -> HarnessCapability {
     let version = path
         .as_deref()
-        .and_then(|executable| muse_version_probe(executable, timeout));
+        .and_then(|executable| muse_version_probe(executable, timeout, temp_context));
     muse_capability(path, version)
 }
 
@@ -277,11 +306,16 @@ fn muse_capability(path: Option<std::path::PathBuf>, version: Option<String>) ->
 // The upstream launcher prints a `Muse Code ...` version prefix. Preserve it
 // verbatim; it belongs to the external product and is intentionally
 // independent of Forgra's `Muse` provider label.
-fn muse_version_probe(executable: &Path, timeout: Duration) -> Option<String> {
+fn muse_version_probe(
+    executable: &Path,
+    timeout: Duration,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> Option<String> {
     // A temporary directory keeps the probe out of the repository whether it
     // runs in the CLI or on a background TUI thread.
     let neutral_dir = tempfile::tempdir().ok();
     let mut command = crate::commands::muse_std_command(executable);
+    temp_context.apply_std(&mut command);
     command.arg("--version");
     match &neutral_dir {
         Some(dir) => {
@@ -321,25 +355,30 @@ fn normalize_version_line(bytes: &[u8]) -> Option<String> {
     (!bounded.is_empty()).then_some(bounded)
 }
 
-fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapability {
+fn check_harness(
+    harness: HarnessKind,
+    options: &DoctorOptions,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> HarnessCapability {
     if harness.real_kind() == HarnessKind::Codex {
-        return check_codex_harness(options);
+        return check_codex_harness(options, temp_context);
     }
     let name = harness.harness_id();
     if harness.real_kind() == HarnessKind::Muse {
-        return check_muse_harness();
+        return check_muse_harness_with_context(temp_context);
     }
     if harness.real_kind() == HarnessKind::Claude {
-        return crate::claude::diagnose();
+        return crate::claude::diagnose(temp_context);
     }
-    let status = command_status(harness.command_name(), VERSION_ARGS);
+    let status = command_status_with_context(harness.command_name(), VERSION_ARGS, temp_context);
     if harness.real_kind() == HarnessKind::Copilot {
         let probe = if status.version.is_some() {
-            std::thread::spawn(|| -> anyhow::Result<_> {
+            let temp_context = temp_context.clone();
+            std::thread::spawn(move || -> anyhow::Result<_> {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
-                    .block_on(crate::acp::copilot::discover(false))
+                    .block_on(crate::acp::copilot::discover(false, &temp_context))
             })
             .join()
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Copilot probe interrupted")))
@@ -362,7 +401,7 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
         };
     }
     let acp_available = status.version.is_some()
-        && command_status(harness.command_name(), &["acp", "--help"])
+        && command_status_with_context(harness.command_name(), &["acp", "--help"], temp_context)
             .version
             .is_some();
     let mut auth = match harness.real_kind() {
@@ -372,7 +411,7 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
         _ => "managed by the harness CLI; Forgra only checks command availability",
     };
     let adapter = if harness.real_kind() == HarnessKind::OpenCode {
-        opencode_diagnostics(acp_available, &mut auth)
+        opencode_diagnostics(acp_available, &mut auth, temp_context)
     } else {
         harness_adapter_detail(harness)
             .expect("real harnesses have adapter metadata")
@@ -388,7 +427,11 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
     }
 }
 
-fn opencode_diagnostics(acp_available: bool, auth: &mut &str) -> String {
+fn opencode_diagnostics(
+    acp_available: bool,
+    auth: &mut &str,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> String {
     let mut details = format!(
         "OpenCode ACP command {} · ACP v1 required",
         if acp_available {
@@ -405,11 +448,12 @@ fn opencode_diagnostics(acp_available: bool, auth: &mut &str) -> String {
             .unwrap_or(cwd);
         if acp_available {
             let path = root.clone();
+            let temp_context = temp_context.clone();
             let compatible = std::thread::spawn(move || -> anyhow::Result<bool> {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
-                    .block_on(crate::acp::sessions::compatible(&path))
+                    .block_on(crate::acp::sessions::compatible(&path, &temp_context))
             })
             .join();
             details.push_str(match compatible {
@@ -448,13 +492,15 @@ fn opencode_diagnostics(acp_available: bool, auth: &mut &str) -> String {
     details
 }
 
-fn check_codex_harness(options: DoctorOptions) -> HarnessCapability {
+fn check_codex_harness(
+    options: &DoctorOptions,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> HarnessCapability {
     let name = HarnessKind::Codex.harness_id();
-    let status = command_status(name, VERSION_ARGS);
-    let probe = status
-        .path
-        .as_ref()
-        .map(|_| run_codex_app_server_probe(options).map_err(|error| format!("{error:#}")));
+    let status = command_status_with_context(name, VERSION_ARGS, temp_context);
+    let probe = status.path.as_ref().map(|_| {
+        run_codex_app_server_probe(options, temp_context).map_err(|error| format!("{error:#}"))
+    });
     codex_harness_capability_from_probe(name, status, probe)
 }
 
@@ -512,27 +558,51 @@ struct CommandStatus {
     version: Option<String>,
 }
 
+#[cfg(test)]
 fn command_status(name: &str, args: &[&str]) -> CommandStatus {
+    command_status_with_context(name, args, &crate::repo_temp::ProbeTempContext::none())
+}
+
+fn command_status_with_context(
+    name: &str,
+    args: &[&str],
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> CommandStatus {
     let path = resolve_command(name).ok();
     let version = path
         .as_deref()
-        .and_then(|executable| command_version(executable, args));
+        .and_then(|executable| command_version_with_context(executable, args, temp_context));
     CommandStatus {
         path: path.map(|path| path.to_string_lossy().into_owned()),
         version,
     }
 }
 
+#[cfg(test)]
 fn command_version(executable: &Path, args: &[&str]) -> Option<String> {
-    command_version_with_timeout(executable, args, DOCTOR_PROBE_TIMEOUT)
+    command_version_with_context(
+        executable,
+        args,
+        &crate::repo_temp::ProbeTempContext::none(),
+    )
+}
+
+fn command_version_with_context(
+    executable: &Path,
+    args: &[&str],
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> Option<String> {
+    command_version_with_timeout(executable, args, DOCTOR_PROBE_TIMEOUT, temp_context)
 }
 
 fn command_version_with_timeout(
     executable: &Path,
     args: &[&str],
     timeout: Duration,
+    temp_context: &crate::repo_temp::ProbeTempContext,
 ) -> Option<String> {
     let mut command = Command::new(executable);
+    temp_context.apply_std(&mut command);
     command.args(args);
     #[cfg(windows)]
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
@@ -560,19 +630,28 @@ fn command_version_with_timeout(
     Some(line.to_owned())
 }
 
-fn run_codex_app_server_probe(options: DoctorOptions) -> Result<String, anyhow::Error> {
+fn run_codex_app_server_probe(
+    options: &DoctorOptions,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> Result<String, anyhow::Error> {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(run_codex_app_server_probe_async(options)))
+        tokio::task::block_in_place(|| {
+            handle.block_on(run_codex_app_server_probe_async(options, temp_context))
+        })
     } else {
-        tokio::runtime::Runtime::new()?.block_on(run_codex_app_server_probe_async(options))
+        tokio::runtime::Runtime::new()?
+            .block_on(run_codex_app_server_probe_async(options, temp_context))
     }
 }
 
-async fn run_codex_app_server_probe_async(options: DoctorOptions) -> Result<String, anyhow::Error> {
+async fn run_codex_app_server_probe_async(
+    options: &DoctorOptions,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> Result<String, anyhow::Error> {
     let cwd = crate::artifacts::current_utf8_dir()?;
     let mut client = tokio::time::timeout(
         DOCTOR_PROBE_TIMEOUT,
-        CodexProcessPool::global().borrow(&cwd),
+        CodexProcessPool::global().borrow_with_temp_context(&cwd, temp_context),
     )
     .await??;
     client.initialize().await?;
@@ -582,7 +661,7 @@ async fn run_codex_app_server_probe_async(options: DoctorOptions) -> Result<Stri
     Ok(codex_account_auth_summary(&account, options))
 }
 
-fn codex_account_auth_summary(value: &serde_json::Value, options: DoctorOptions) -> String {
+fn codex_account_auth_summary(value: &serde_json::Value, options: &DoctorOptions) -> String {
     let account = &value["account"];
     if !account.is_object() {
         return match value["requiresOpenaiAuth"].as_bool() {
@@ -634,11 +713,13 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    use tempfile::tempdir;
-
-    use crate::test_support::ENV_LOCK;
+    use crate::test_support::{ENV_LOCK, TestTempDir};
 
     use super::*;
+
+    fn tempdir() -> std::io::Result<TestTempDir> {
+        TestTempDir::new()
+    }
 
     #[test]
     fn check_tool_reports_resolved_path_for_available_command() {
@@ -647,7 +728,7 @@ mod tests {
             name: "cargo",
             args: &["--version"],
         };
-        let tool = check_tool(&spec);
+        let tool = check_tool(&spec, &crate::repo_temp::ProbeTempContext::none());
 
         assert!(tool.available);
         assert!(
@@ -735,7 +816,7 @@ mod tests {
         assert_eq!(
             codex_account_auth_summary(
                 &serde_json::json!({"account":{"type":"gcp"}}),
-                DoctorOptions::default()
+                &DoctorOptions::default()
             ),
             "signed in (GCP)"
         );
@@ -746,7 +827,7 @@ mod tests {
         ] {
             let account = serde_json::json!({"account":null,"requiresOpenaiAuth":required});
             assert!(
-                codex_account_auth_summary(&account, DoctorOptions::default()).contains(expected)
+                codex_account_auth_summary(&account, &DoctorOptions::default()).contains(expected)
             );
         }
     }
@@ -784,7 +865,7 @@ mod tests {
             }
         });
 
-        let summary = codex_account_auth_summary(&account, DoctorOptions::default());
+        let summary = codex_account_auth_summary(&account, &DoctorOptions::default());
 
         assert_eq!(summary, "signed in (ChatGPT)");
         assert!(!summary.contains("user@example.com"));
@@ -803,8 +884,9 @@ mod tests {
 
         let summary = codex_account_auth_summary(
             &account,
-            DoctorOptions {
+            &DoctorOptions {
                 verbose_identity: true,
+                temp_context: None,
             },
         );
 
@@ -821,14 +903,14 @@ mod tests {
             }
         });
 
-        let summary = codex_account_auth_summary(&account, DoctorOptions::default());
+        let summary = codex_account_auth_summary(&account, &DoctorOptions::default());
 
         assert_eq!(summary, "account unknown");
         for malformed in [serde_json::json!({}), serde_json::json!({"type": 4})] {
             assert_eq!(
                 codex_account_auth_summary(
                     &serde_json::json!({"account": malformed}),
-                    DoctorOptions::default()
+                    &DoctorOptions::default()
                 ),
                 "account unknown"
             );
@@ -900,7 +982,11 @@ mod tests {
     fn muse_doctor_probe_exposes_version_and_reports_ready() {
         let temp = tempdir().unwrap();
         let script = write_muse_script(temp.path(), MuseScriptMode::Success);
-        let capability = check_muse_harness_for_path(Some(script.clone()), DOCTOR_PROBE_TIMEOUT);
+        let capability = check_muse_harness_for_path(
+            Some(script.clone()),
+            DOCTOR_PROBE_TIMEOUT,
+            &crate::repo_temp::ProbeTempContext::none(),
+        );
 
         assert_eq!(
             capability.path.as_deref(),
@@ -915,7 +1001,11 @@ mod tests {
         // The upstream launcher's `Muse Code ...` version prefix is preserved
         // verbatim, independent of Forgra's `Muse` provider label.
         let upstream_script = write_muse_script(temp.path(), MuseScriptMode::UpstreamVersion);
-        let upstream = check_muse_harness_for_path(Some(upstream_script), DOCTOR_PROBE_TIMEOUT);
+        let upstream = check_muse_harness_for_path(
+            Some(upstream_script),
+            DOCTOR_PROBE_TIMEOUT,
+            &crate::repo_temp::ProbeTempContext::none(),
+        );
         assert_eq!(
             upstream.version.as_deref(),
             Some("Muse Code 1.5.4 (1.5.4-R11531.1)")
@@ -927,8 +1017,11 @@ mod tests {
         let temp = tempdir().unwrap();
         for mode in [MuseScriptMode::Empty, MuseScriptMode::Failure] {
             let script = write_muse_script(temp.path(), mode);
-            let capability =
-                check_muse_harness_for_path(Some(script.clone()), DOCTOR_PROBE_TIMEOUT);
+            let capability = check_muse_harness_for_path(
+                Some(script.clone()),
+                DOCTOR_PROBE_TIMEOUT,
+                &crate::repo_temp::ProbeTempContext::none(),
+            );
             assert_eq!(
                 capability.path.as_deref(),
                 Some(script.display().to_string().as_str())
@@ -940,7 +1033,11 @@ mod tests {
         }
 
         let missing = temp.path().join("missing-muse.cmd");
-        let capability = check_muse_harness_for_path(Some(missing.clone()), Duration::from_secs(1));
+        let capability = check_muse_harness_for_path(
+            Some(missing.clone()),
+            Duration::from_secs(1),
+            &crate::repo_temp::ProbeTempContext::none(),
+        );
         assert_eq!(
             capability.path.as_deref(),
             Some(missing.display().to_string().as_str())
@@ -956,7 +1053,11 @@ mod tests {
         let timeout = Duration::from_secs(2);
         let started = Instant::now();
 
-        let capability = check_muse_harness_for_path(Some(script), timeout);
+        let capability = check_muse_harness_for_path(
+            Some(script),
+            timeout,
+            &crate::repo_temp::ProbeTempContext::none(),
+        );
         assert_eq!(capability.version, None);
         assert!(capability.path.is_some());
         let elapsed = started.elapsed();
@@ -976,7 +1077,11 @@ mod tests {
         let temp = tempdir().unwrap();
         let script = write_muse_record_script(temp.path());
         let repo = std::env::current_dir().unwrap();
-        let capability = check_muse_harness_for_path(Some(script), DOCTOR_PROBE_TIMEOUT);
+        let capability = check_muse_harness_for_path(
+            Some(script),
+            DOCTOR_PROBE_TIMEOUT,
+            &crate::repo_temp::ProbeTempContext::none(),
+        );
 
         assert_eq!(capability.version.as_deref(), Some("Muse Code 9.9.9-test"));
         let record = fs::read_to_string(temp.path().join("probe-record.txt")).unwrap();
@@ -992,7 +1097,11 @@ mod tests {
 
     #[test]
     fn muse_doctor_probe_is_not_started_without_a_launcher() {
-        let capability = check_muse_harness_for_path(None, Duration::from_millis(1));
+        let capability = check_muse_harness_for_path(
+            None,
+            Duration::from_millis(1),
+            &crate::repo_temp::ProbeTempContext::none(),
+        );
         assert_eq!(capability.path, None);
         assert_eq!(capability.version, None);
         assert!(!capability.executable_available());
@@ -1014,7 +1123,11 @@ mod tests {
     fn muse_doctor_text_and_json_share_the_probe_capability() {
         let temp = tempdir().unwrap();
         let script = write_muse_script(temp.path(), MuseScriptMode::Success);
-        let capability = check_muse_harness_for_path(Some(script), DOCTOR_PROBE_TIMEOUT);
+        let capability = check_muse_harness_for_path(
+            Some(script),
+            DOCTOR_PROBE_TIMEOUT,
+            &crate::repo_temp::ProbeTempContext::none(),
+        );
         let report = DoctorReport {
             tools: vec![],
             harnesses: vec![capability],

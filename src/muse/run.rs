@@ -176,6 +176,11 @@ pub(crate) async fn execute(
     #[cfg(test)]
     let (_fixture, exe) = crate::test_support::muse_fixture()?;
     let mut cmd = serve_command(&exe, HostKind::Execution(&policy));
+    crate::repo_temp::apply_repo_temp_env_tokio(
+        &mut cmd,
+        ws.catalog_root.as_deref().or(Some(req.cwd.as_path())),
+        crate::repo_temp::RepoTempMode::CreateIfRepo,
+    );
     ws.project_environment.apply_to_tokio_command(&mut cmd);
     cmd.env("MUSE_NO_AUTO_UPDATE", "1")
         .env("MUSE_LOGIN", "0")
@@ -1899,6 +1904,11 @@ pub(crate) async fn fork(
     #[cfg(test)]
     let (_fixture, exe) = crate::test_support::muse_fixture()?;
     let mut cmd = serve_command(&exe, HostKind::Fork);
+    crate::repo_temp::apply_repo_temp_env_tokio(
+        &mut cmd,
+        Some(root),
+        crate::repo_temp::RepoTempMode::CreateIfRepo,
+    );
     cmd.current_dir(root).stderr(Stdio::null());
     let mut child = cmd.spawn()?;
     let mut tree = AsyncProcessTree::attach(&child, "Muse fork", ProcessTermination::ProcessTree);

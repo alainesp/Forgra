@@ -260,6 +260,13 @@ fn git_command_for_platform(cwd: &Utf8Path, windows: bool) -> Command {
         command.args(["-c", "core.longPaths=true"]);
     }
     command.arg("-C").arg(cwd.as_str());
+    #[cfg(test)]
+    {
+        command.env(
+            "GIT_CEILING_DIRECTORIES",
+            crate::test_support::git_ceiling_directories_value(),
+        );
+    }
     let background = super::context::active_git_intent()
         == Some(super::context::GitInvocationIntent::BackgroundInspection);
     if background {

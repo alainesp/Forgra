@@ -255,6 +255,9 @@ pub(crate) trait ChatHostSink: Send {
 /// The worker builds borrowed [`Turn`] views from these accessors.
 pub(crate) trait ChatPromptRequest: Send + 'static {
     fn cwd(&self) -> &Utf8Path;
+    fn repo_temp_root(&self) -> Option<&Utf8Path> {
+        None
+    }
     fn environment(&self) -> &ProjectCommandEnvironment;
     fn options(&self) -> &HarnessOptions;
     fn read_only(&self) -> bool;
@@ -480,6 +483,7 @@ fn set_state(state: &Arc<Mutex<HostSnapshot>>, update: impl FnOnce(&mut HostSnap
 /// build borrowed [`Turn`] views in the worker.
 struct TurnView {
     cwd: Utf8PathBuf,
+    repo_temp_root: Option<Utf8PathBuf>,
     environment: ProjectCommandEnvironment,
     options: HarnessOptions,
     read_only: bool,
@@ -494,6 +498,7 @@ impl TurnView {
     fn from_request<R: ChatPromptRequest>(request: &R) -> Self {
         Self {
             cwd: request.cwd().to_owned(),
+            repo_temp_root: request.repo_temp_root().map(ToOwned::to_owned),
             environment: request.environment().clone(),
             options: request.options().clone(),
             read_only: request.read_only(),
@@ -516,6 +521,7 @@ impl TurnView {
         Turn {
             approval: self.approval.clone(),
             cwd: &self.cwd,
+            repo_temp_root: self.repo_temp_root.as_deref(),
             environment: &self.environment,
             options: &self.options,
             read_only: self.read_only,
@@ -2310,6 +2316,7 @@ where
         let turn = Turn {
             approval: request.approval().clone(),
             cwd: request.cwd(),
+            repo_temp_root: request.repo_temp_root(),
             environment: request.environment(),
             options: request.options(),
             read_only: request.read_only(),
@@ -3068,6 +3075,7 @@ pub(super) async fn serve_chat_host<W, Rd, H, S, Rq, F>(
         Some((request, _, _)) => TurnView::from_request(request),
         None => TurnView {
             cwd: session.cwd.clone(),
+            repo_temp_root: None,
             environment: ProjectCommandEnvironment::default(),
             options: HarnessOptions::default(),
             read_only: false,

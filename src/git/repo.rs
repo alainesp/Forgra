@@ -242,6 +242,8 @@ pub(crate) struct ForgraManagedWorktreeAncestry {
 }
 
 fn forgra_managed_worktree_ancestry(path: &Utf8Path) -> Option<ForgraManagedWorktreeAncestry> {
+    #[cfg(test)]
+    let test_ceiling = crate::repo_temp::active_test_temp_ceiling(path.as_std_path());
     path.ancestors().find_map(|ancestor| {
         if ancestor == path || ancestor.file_name() != Some("worktrees") {
             return None;
@@ -250,11 +252,18 @@ fn forgra_managed_worktree_ancestry(path: &Utf8Path) -> Option<ForgraManagedWork
         if forgra_dir.file_name() != Some(crate::artifacts::FORGRA_DIR) {
             return None;
         }
+        let owner = forgra_dir.parent()?;
+        #[cfg(test)]
+        if let Some(ceiling) = &test_ceiling
+            && !crate::repo_temp::is_strictly_under_ceiling(owner.as_std_path(), ceiling)
+        {
+            return None;
+        }
         let mut components = path.strip_prefix(ancestor).ok()?.components();
         let first = components.next()?;
         let second = components.next()?;
         Some(ForgraManagedWorktreeAncestry {
-            owner: forgra_dir.parent()?.to_path_buf(),
+            owner: owner.to_path_buf(),
             worktree_root: ancestor.join(first.as_str()).join(second.as_str()),
         })
     })

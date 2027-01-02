@@ -402,6 +402,11 @@ async fn collect_until(
     check_probe(shutdown, deadline)?;
     let executable = resolve_command("opencode").context("Could not find OpenCode.")?;
     let mut command = background_harness_command(HarnessKind::OpenCode, &executable);
+    crate::repo_temp::apply_repo_temp_env_tokio(
+        &mut command,
+        Some(launch_dir),
+        crate::repo_temp::RepoTempMode::ExistingForgraOnly,
+    );
     let location_param = format!("location[directory]={launch_dir}");
     let directory_header = format!("x-opencode-directory: {launch_dir}");
     command

@@ -146,7 +146,9 @@ async fn muse_usage_changed_during_turn_feeds_live_observer() -> Result<()> {
         response.output,
         Some(HarnessOutput::Json(json!({"ok": true})))
     );
-    let observed = live.borrow().clone().expect("observed live usage");
+    let broadcast = live.borrow().clone().expect("observed live usage");
+    assert!(broadcast.from_live_msp);
+    let observed = broadcast.observed;
     assert_eq!(observed.tier_id.as_deref(), Some("fixture-tier"));
     assert_eq!(observed.allowance.tier(), None);
     assert_eq!(observed.allowance.five_hour().unwrap().used_percent(), 25.0);

@@ -378,7 +378,7 @@ mod execution_layout_tests {
 
     #[test]
     fn recent_task_discovery_silently_skips_unmarked_task_directories() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let metadata = TaskMetadata::new("legacy", root.clone(), None, TaskKind::Workflow, 1);
         let task_dir = task_root(&root, metadata.id);

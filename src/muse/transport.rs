@@ -1014,9 +1014,21 @@ mod tests {
             rpc.call("initialize", json!({})).await.unwrap(),
             json!({"ok": true})
         );
-        let observed = live.borrow().clone().expect("observed live usage");
-        assert_eq!(observed.tier_id.as_deref(), Some("execution-tier"));
-        assert_eq!(observed.allowance.five_hour().unwrap().used_percent(), 25.0);
+        let broadcast = live.borrow().clone().expect("observed live usage");
+        assert!(broadcast.from_live_msp);
+        assert_eq!(
+            broadcast.observed.tier_id.as_deref(),
+            Some("execution-tier")
+        );
+        assert_eq!(
+            broadcast
+                .observed
+                .allowance
+                .five_hour()
+                .unwrap()
+                .used_percent(),
+            25.0
+        );
 
         let ignored_params = usage_changed_params(now, 75.0, "ignored-tier");
         let ignored = format!(
@@ -1029,8 +1041,12 @@ mod tests {
             probe.call("initialize", json!({})).await.unwrap(),
             json!({"ok": true})
         );
-        let observed = live.borrow().clone().expect("observed live usage");
-        assert_eq!(observed.tier_id.as_deref(), Some("execution-tier"));
+        let broadcast = live.borrow().clone().expect("observed live usage");
+        assert!(broadcast.from_live_msp);
+        assert_eq!(
+            broadcast.observed.tier_id.as_deref(),
+            Some("execution-tier")
+        );
     }
 
     #[tokio::test]
@@ -1062,9 +1078,18 @@ mod tests {
         });
         let result = client.call("initialize", json!({})).await.unwrap();
         assert_eq!(result, json!({"ok": true}));
-        let observed = live.borrow().clone().expect("observed live usage");
-        assert_eq!(observed.tier_id.as_deref(), Some("chat-tier"));
-        assert_eq!(observed.allowance.five_hour().unwrap().used_percent(), 42.0);
+        let broadcast = live.borrow().clone().expect("observed live usage");
+        assert!(broadcast.from_live_msp);
+        assert_eq!(broadcast.observed.tier_id.as_deref(), Some("chat-tier"));
+        assert_eq!(
+            broadcast
+                .observed
+                .allowance
+                .five_hour()
+                .unwrap()
+                .used_percent(),
+            42.0
+        );
         let routed = client.event().await.unwrap();
         assert_eq!(routed["method"], "usage/changed");
         host.await.unwrap();

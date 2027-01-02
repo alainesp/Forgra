@@ -148,8 +148,8 @@ mod tests {
         anyhow::Error::from(io::Error::from_raw_os_error(1450)).context("draw test frame")
     }
 
-    fn test_app() -> (tempfile::TempDir, TuiApp) {
-        let dir = tempfile::tempdir().unwrap();
+    fn test_app() -> (crate::test_support::TestTempDir, TuiApp) {
+        let dir = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
         (dir, TuiApp::new(root).unwrap())
     }

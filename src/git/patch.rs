@@ -75,7 +75,7 @@ impl GitRepo {
         worktree: &Utf8Path,
         baseline: &Utf8Path,
     ) -> Result<PreparedRefactorIndex> {
-        let temp = tempfile::tempdir()?;
+        let temp = crate::repo_temp::tempdir_for_git_worktree(worktree, "forgra-git-refactor-")?;
         let index = utf8_path_buf(temp.path().join("index"), "baseline index")?;
         run_git_at_with_index(worktree, ["read-tree", "HEAD"], &index)?;
         run_git_at_with_index(worktree, ["apply", "--cached", baseline.as_str()], &index)?;
@@ -144,14 +144,8 @@ impl GitRepo {
         worktree: &Utf8Path,
         read: impl FnOnce(&Utf8Path) -> Result<T>,
     ) -> Result<T> {
-        let mut temp_dir_builder = tempfile::Builder::new();
-        temp_dir_builder.prefix("forgra-git-index-");
-        let temp_dir = if let Some(parent) = worktree.parent() {
-            temp_dir_builder.tempdir_in(parent)
-        } else {
-            temp_dir_builder.tempdir()
-        }
-        .with_context(|| "creating temporary git index directory outside worktree")?;
+        let temp_dir = crate::repo_temp::tempdir_for_git_worktree(worktree, "forgra-git-index-")
+            .with_context(|| "creating temporary git index directory outside worktree")?;
         let temp_index = utf8_path_buf(temp_dir.path().join("index"), "temporary git index path")?;
         let index = git_index_path_at(worktree)?;
         fs::copy(&index, &temp_index)
@@ -619,9 +613,7 @@ fn reconstruct_merge(
         );
     }
 
-    let temp = tempfile::Builder::new()
-        .prefix("forgra-replay-")
-        .tempdir()?;
+    let temp = crate::repo_temp::tempdir_for_git_worktree(worktree, "forgra-replay-")?;
     let dir = utf8_path_buf(temp.path().to_owned(), "temporary replay directory")?;
     let index = dir.join("index");
     let input = dir.join("original.patch");

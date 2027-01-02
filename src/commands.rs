@@ -85,7 +85,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn muse_uses_windows_fallback_only_when_missing_on_path() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let path = temp.path().join("Programs/muse/muse.cmd");
         let resolve =
             || super::resolve_muse_with(Err(anyhow::anyhow!("missing")), Some(temp.path().into()));
@@ -103,7 +103,9 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use tempfile::tempdir;
+    fn tempdir() -> std::io::Result<crate::test_support::TestTempDir> {
+        crate::test_support::TestTempDir::new()
+    }
 
     use super::*;
 

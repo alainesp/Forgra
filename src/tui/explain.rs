@@ -1304,7 +1304,7 @@ mod tests {
 
     #[test]
     fn explain_codex_free_text_has_no_recommended_choice() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::TestTempDir::new().unwrap();
         let base = Utf8Path::from_path(dir.path()).unwrap();
         for free in [true, false] {
             let mut q = question();

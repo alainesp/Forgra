@@ -1,8 +1,11 @@
 //! OpenCode lifecycle RPCs. No prompts, MCP servers or additional grants.
 use super::*;
 
-pub(crate) async fn compatible(root: &Utf8Path) -> Result<bool> {
-    let mut c = Connection::spawn_discovery(root, Provider::OpenCode)?;
+pub(crate) async fn compatible(
+    root: &Utf8Path,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> Result<bool> {
+    let mut c = Connection::spawn_discovery(root, Provider::OpenCode, temp_context)?;
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         c.call(
@@ -15,7 +18,8 @@ pub(crate) async fn compatible(root: &Utf8Path) -> Result<bool> {
     Ok(result??["protocolVersion"] == 1)
 }
 async fn connect(root: &Utf8Path) -> Result<(Connection, Value)> {
-    let mut c = Connection::spawn_discovery(root, Provider::OpenCode)?;
+    let temp_context = crate::repo_temp::ProbeTempContext::owning(root);
+    let mut c = Connection::spawn_discovery(root, Provider::OpenCode, &temp_context)?;
     let init = c
         .call(
             "initialize",

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+mod delayed_codex;
 #[cfg(forgra_fixture_integration)]
 mod integration;
 #[cfg(windows)]
@@ -2574,6 +2575,21 @@ fn fs_line_count(path: &Path) -> usize {
 
 fn main() {
     let harness = harness_name();
+    if let Some(marker) = env::var_os("FORGRA_FAKE_CMD_MARKER") {
+        let _ = std::fs::write(marker, "fake cmd invoked");
+        std::process::exit(117);
+    }
+    if env::var_os("FORGRA_FAKE_AGENT_MODE").is_none() && harness.eq_ignore_ascii_case("vswhere") {
+        println!("fake vswhere");
+        return;
+    }
+    if env::var_os("FORGRA_FAKE_AGENT_MODE").is_none()
+        && env::var_os("FORGRA_FIXTURE_CHILD_MODE").is_none()
+        && env::var_os("FORGRA_CODEX_PROCESS_POOL_RECORD").is_some()
+    {
+        delayed_codex::run();
+        return;
+    }
     if harness == "fake-gh" || harness == "gh" {
         run_fake_gh();
         return;
@@ -2584,6 +2600,29 @@ fn main() {
     if let Ok(child_mode) = env::var("FORGRA_FIXTURE_CHILD_MODE") {
         run_fixture_child(&child_mode);
         return;
+    }
+    if let Some(env_record_path) = env::var_os("FORGRA_FAKE_AGENT_ENV_RECORD") {
+        let cwd = env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let temp = env::var("TEMP").unwrap_or_default();
+        let tmp = env::var("TMP").unwrap_or_default();
+        let tmpdir = env::var("TMPDIR").unwrap_or_default();
+        let line = format!(
+            "{{\"harness\":{},\"cwd\":{},\"TEMP\":{},\"TMP\":{},\"TMPDIR\":{}}}\n",
+            json_string(&harness),
+            json_string(&cwd),
+            json_string(&temp),
+            json_string(&tmp),
+            json_string(&tmpdir),
+        );
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(env_record_path)
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
     }
     let record_path =
         env::var_os("FORGRA_FAKE_AGENT_RECORD").expect("FORGRA_FAKE_AGENT_RECORD is required");

@@ -352,8 +352,9 @@ async fn probe(
     exe: &Path,
     root: &Path,
     stage: &mut Stage,
+    temp_context: &crate::repo_temp::ProbeTempContext,
 ) -> Result<(HarnessCatalogEntry, Compatibility)> {
-    let (entry, compatibility) = restricted_probe(exe, root, stage, discover).await?;
+    let (entry, compatibility) = restricted_probe(exe, root, stage, temp_context, discover).await?;
     if entry.is_none() {
         *stage = Stage::Listing;
     }
@@ -400,9 +401,11 @@ async fn restricted_probe<T>(
     exe: &Path,
     root: &Path,
     stage: &mut Stage,
+    temp_context: &crate::repo_temp::ProbeTempContext,
     operation: impl AsyncFnOnce(ProbeConnection, &Path, &mut Stage) -> Result<T>,
 ) -> Result<T> {
     let mut cmd = serve_command(exe, HostKind::Probe);
+    temp_context.apply_tokio(&mut cmd);
     cmd.current_dir(root);
     let mut child = cmd.spawn().context("Muse launcher failed")?;
     let mut tree =
@@ -496,17 +499,24 @@ async fn retry_catalog(
     }
 }
 
-pub(crate) async fn catalog() -> Result<HarnessCatalogEntry> {
-    retry_catalog(async |stage, root| {
+pub(crate) async fn catalog(
+    temp_context: crate::repo_temp::ProbeTempContext,
+) -> Result<HarnessCatalogEntry> {
+    retry_catalog(async move |stage, root| {
         *stage = Stage::Launcher;
         let exe = resolve_muse()?;
         *stage = Stage::Startup;
-        probe(&exe, root, stage).await.map(|(entry, _)| entry)
+        probe(&exe, root, stage, &temp_context)
+            .await
+            .map(|(entry, _)| entry)
     })
     .await
 }
 
-pub(crate) async fn diagnose(detected: HarnessCapability) -> HarnessCapability {
+pub(crate) async fn diagnose(
+    detected: HarnessCapability,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> HarnessCapability {
     let mut report = HarnessCapability {
         name: "muse".into(),
         path: detected.path,
@@ -536,10 +546,10 @@ pub(crate) async fn diagnose(detected: HarnessCapability) -> HarnessCapability {
     let root = dir.path();
     let mut stage = Stage::Startup;
     let started = tokio::time::Instant::now();
-    match probe(&exe, root, &mut stage).await {
+    match probe(&exe, root, &mut stage, temp_context).await {
         Ok((entry, compatibility)) => {
             let n = entry.models.len();
-            let allowance = usage::reading(&exe, root).await;
+            let allowance = usage::reading(&exe, root, temp_context).await;
             report.auth = if allowance.is_some() {
                 "Current subscription verified, inference access unverified"
             } else {
@@ -598,7 +608,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn muse_diagnostics_only_log_safe_attempt_fields() {
-        let output = tempfile::NamedTempFile::new().unwrap();
+        let output =
+            tempfile::NamedTempFile::new_in(crate::test_support::test_temp_root()).unwrap();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)

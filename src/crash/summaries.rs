@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn canonical_crash_report_round_trips_summary_fields() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap();
         fs::create_dir_all(root.join("subdir")).unwrap();
         let state = test_state(&root);
@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn crash_summary_parser_handles_tui_owner_lost_kind() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap();
         fs::create_dir_all(root.join("subdir")).unwrap();
         let state = test_state(&root);
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn recent_crash_scanning_reads_five_newest_summaries() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let crashes = crashes_dir(&root);
         fs::create_dir_all(&crashes).unwrap();
@@ -388,7 +388,7 @@ mod tests {
 
     #[test]
     fn tui_recent_crash_warning_counts_only_reports_from_last_seven_days() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let crashes = crashes_dir(&root);
         fs::create_dir_all(&crashes).unwrap();

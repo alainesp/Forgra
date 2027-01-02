@@ -1440,6 +1440,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
     let result = acp::run(
         acp::Turn {
             cwd: &request.cwd,
+            repo_temp_root: request.execution.workspace.catalog_root.as_deref(),
             environment: &request.execution.workspace.project_environment,
             options: &options,
             read_only: request.permission == PermissionPosture::ReadOnly

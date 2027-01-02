@@ -219,9 +219,10 @@ async fn start_codex_app_server_turn(
 ) -> Result<CodexStartedTurn> {
     let pool_owner = match request.execution.workspace.codex_process_owner.clone() {
         Some(owner) => owner,
-        None => CodexProcessPool::global().acquire_owner_with_environment(
+        None => CodexProcessPool::global().acquire_owner_with_environment_and_temp_root(
             &request.cwd,
             request.execution.workspace.project_environment.clone(),
+            request.execution.workspace.catalog_root.clone(),
         )?,
     };
     let mut client = pool_owner.checkout().await?;

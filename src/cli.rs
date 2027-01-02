@@ -473,12 +473,14 @@ where
         }
         Some(Command::Tui) => run_tui_with_crash_report(tui_launcher).await,
         Some(Command::Doctor(args)) => {
+            let temp_context = crate::repo_temp::ProbeTempContext::for_current_dir_existing_only();
             let mut report = run_doctor_with_options(DoctorOptions {
                 verbose_identity: args.verbose,
+                temp_context: Some(temp_context.clone()),
             });
             if let Some(entry) = report.harnesses.iter_mut().find(|h| h.name == "muse") {
                 let detected = entry.clone();
-                *entry = crate::muse::diagnose(detected).await;
+                *entry = crate::muse::diagnose(detected, &temp_context).await;
             }
             print_value_or_text(args.json, &report, || format_report(&report))
         }

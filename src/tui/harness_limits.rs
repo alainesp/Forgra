@@ -37,6 +37,7 @@ impl CopilotLimits {
         &mut self,
         tx: &mpsc::UnboundedSender<TuiMessage>,
         shutdown: &tokio_util::sync::CancellationToken,
+        temp_context: crate::repo_temp::ProbeTempContext,
     ) {
         if !std::mem::take(&mut self.due) {
             return;
@@ -47,7 +48,7 @@ impl CopilotLimits {
         let tx = tx.clone();
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
-            let result = tokio::select! {_=shutdown.cancelled()=>return, result=crate::acp::copilot::limits()=>result};
+            let result = tokio::select! {_=shutdown.cancelled()=>return, result=crate::acp::copilot::limits(&temp_context)=>result};
             let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::CopilotLimits(
                 generation, result,
             )));
@@ -1298,6 +1299,8 @@ pub(super) struct MuseLimits {
     outcome: MuseLimitsOutcome,
     snapshot: Option<crate::muse::usage::Allowance>,
     pub(super) next: Option<Instant>,
+    last_live_observed: Option<Instant>,
+    explicit_refresh_requested: bool,
 }
 impl MuseLimits {
     pub(super) fn from_cached(snapshot: Option<Allowance>) -> Self {
@@ -1318,6 +1321,19 @@ impl MuseLimits {
     pub(super) fn shows_in(&self, view: LimitsView) -> bool {
         matches!(view, LimitsView::Overview | LimitsView::Muse)
     }
+    fn has_fresh_live_reading(&self, now: Instant, now_ms: i64) -> bool {
+        self.outcome == MuseLimitsOutcome::Reading
+            && self
+                .last_live_observed
+                .is_some_and(|at| now.saturating_duration_since(at) < MUSE_LIMITS_REFRESH_INTERVAL)
+            && self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.tier().is_some()
+                    && !snapshot.stale(now_ms)
+                    && snapshot.has_active_window(now_ms)
+                    && muse_usage_windows(snapshot)
+                        .all(|window| window.active_at(snapshot.as_of_ms(), now_ms))
+            })
+    }
     pub(super) fn on_open(&mut self, now_ms: i64) {
         if self.pending {
             return;
@@ -1325,22 +1341,57 @@ impl MuseLimits {
         let needs_refresh = self.is_stale(now_ms)
             || self.outcome != MuseLimitsOutcome::Reading
             || self.snapshot.as_ref().is_none_or(|snapshot| {
-                muse_usage_windows(snapshot)
-                    .any(|window| !window.active_at(snapshot.as_of_ms(), now_ms))
+                (self.last_live_observed.is_some() && snapshot.tier().is_none())
+                    || !snapshot.has_active_window(now_ms)
+                    || muse_usage_windows(snapshot)
+                        .any(|window| !window.active_at(snapshot.as_of_ms(), now_ms))
             });
         if needs_refresh {
+            self.explicit_refresh_requested = true;
             self.next = None;
         }
     }
+    #[cfg(test)]
     pub(super) fn service(
         &mut self,
         tx: &mpsc::UnboundedSender<TuiMessage>,
         now: Instant,
         shutdown: &tokio_util::sync::CancellationToken,
     ) -> bool {
+        self.service_with_temp_context(
+            tx,
+            now,
+            shutdown,
+            crate::repo_temp::ProbeTempContext::none(),
+        )
+    }
+    pub(super) fn service_with_temp_context(
+        &mut self,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+        now: Instant,
+        shutdown: &tokio_util::sync::CancellationToken,
+        temp_context: crate::repo_temp::ProbeTempContext,
+    ) -> bool {
+        self.service_at(tx, now, crate::muse::usage::now(), shutdown, temp_context)
+    }
+    fn service_at(
+        &mut self,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+        now: Instant,
+        now_ms: i64,
+        shutdown: &tokio_util::sync::CancellationToken,
+        temp_context: crate::repo_temp::ProbeTempContext,
+    ) -> bool {
         if self.pending || self.next.is_some_and(|t| now < t) {
             return false;
         }
+        if !self.explicit_refresh_requested && self.has_fresh_live_reading(now, now_ms) {
+            if let Some(last_live_at) = self.last_live_observed {
+                self.next = Some(last_live_at + MUSE_LIMITS_REFRESH_INTERVAL);
+            }
+            return false;
+        }
+        self.explicit_refresh_requested = false;
         self.pending = true;
         self.next = None;
         self.generation = self.generation.wrapping_add(1);
@@ -1350,7 +1401,7 @@ impl MuseLimits {
         tokio::spawn(async move {
             let result = tokio::select! {
                 _ = shutdown.cancelled() => return,
-                result = crate::muse::usage::refresh() => result,
+                result = crate::muse::usage::refresh(&temp_context) => result,
             };
             let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::MuseLimits(
                 generation, result,
@@ -1358,24 +1409,36 @@ impl MuseLimits {
         });
         true
     }
-    pub(super) fn observe(&mut self, allowance: Allowance) -> bool {
+    pub(super) fn observe(&mut self, allowance: Allowance, live_msp: bool) -> bool {
+        self.observe_at(allowance, live_msp, Instant::now())
+    }
+    fn observe_at(&mut self, allowance: Allowance, live_msp: bool, now: Instant) -> bool {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|current| allowance.as_of_ms() < current.as_of_ms())
+        {
+            return false;
+        }
+        if live_msp {
+            self.last_live_observed = Some(now);
+        }
         let unchanged = self.outcome == MuseLimitsOutcome::Reading
             && self.snapshot.as_ref() == Some(&allowance);
         // An identical echo of an accepted reading (for example the live
         // broadcast of this poll's own result) must not cancel a newer poll.
-        if unchanged
-            || self
-                .snapshot
-                .as_ref()
-                .is_some_and(|current| allowance.as_of_ms() < current.as_of_ms())
-        {
+        if unchanged {
             return false;
         }
+        let has_tier = allowance.tier().is_some();
         self.snapshot = Some(allowance);
         self.outcome = MuseLimitsOutcome::Reading;
-        self.generation = self.generation.wrapping_add(1);
-        self.pending = false;
-        self.next = Some(Instant::now() + MUSE_LIMITS_REFRESH_INTERVAL);
+        if !live_msp || has_tier {
+            self.generation = self.generation.wrapping_add(1);
+            self.pending = false;
+            self.explicit_refresh_requested = false;
+            self.next = Some(now + MUSE_LIMITS_REFRESH_INTERVAL);
+        }
         true
     }
     pub(super) fn finish(&mut self, generation: u64, refresh: RefreshOutcome) -> bool {
@@ -2942,7 +3005,7 @@ mod refresh_tests {
             Some((30.0, now_ms + 3_600_000)),
             Some((42.0, now_ms + 604_800_000)),
         );
-        assert!(limits.observe(live.clone()));
+        assert!(limits.observe(live.clone(), true));
         assert!(!limits.pending);
         assert!(limits.next.is_some());
         assert_eq!(limits.snapshot, Some(live.clone()));
@@ -2965,7 +3028,7 @@ mod refresh_tests {
             Some((90.0, now_ms + 3_600_000)),
             None,
         );
-        assert!(!limits.observe(older));
+        assert!(!limits.observe(older, true));
         assert_eq!(limits.snapshot, Some(live.clone()));
 
         let superseded =
@@ -2983,7 +3046,7 @@ mod refresh_tests {
             Some((50.0, now_ms + 3_600_000)),
             None,
         );
-        assert!(limits.observe(newer));
+        assert!(limits.observe(newer, true));
         assert_eq!(muse_footer_text(&limits, now_ms + 1), "Muse 5h 50%");
         assert!(
             muse_detail_lines(&limits, now_ms + 1)
@@ -2999,13 +3062,13 @@ mod refresh_tests {
         let mut limits = MuseLimits::from_cached(Some(reading.clone()));
         limits.pending = true;
         limits.generation = 7;
-        assert!(!limits.observe(reading.clone()));
+        assert!(!limits.observe(reading.clone(), false));
         assert!(limits.pending);
         assert!(limits.finish(7, muse_refresh(UsageOutcome::NoUsage)));
 
         // After a missing-usage poll the same reading is accepted again so the
         // outcome returns to a clean live reading.
-        assert!(limits.observe(reading.clone()));
+        assert!(limits.observe(reading.clone(), false));
         assert_eq!(limits.outcome, MuseLimitsOutcome::Reading);
         assert_eq!(limits.snapshot, Some(reading));
     }
@@ -3520,5 +3583,132 @@ mod refresh_tests {
             "{:?}",
             line.spans
         );
+    }
+
+    #[tokio::test]
+    async fn muse_limits_skips_cli_poll_for_fresh_live_msp_reading_and_polls_when_needed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let t0 = Instant::now();
+        let now_ms = 1_700_000_000_000;
+        let known_tier = Allowance::fixture(
+            Some("Pro"),
+            now_ms,
+            Some((25.0, now_ms + 3_600_000)),
+            Some((40.0, now_ms + 604_800_000)),
+        );
+
+        let mut limits = MuseLimits::default();
+        assert!(limits.observe_at(known_tier.clone(), true, t0));
+
+        // Relevance switch clears `next`, yet fresh live MSP reading with known
+        // tier and active windows skips spawning `muse usage --json`.
+        limits.invalidate();
+        assert!(limits.next.is_none());
+        let t1 = t0 + Duration::from_secs(30);
+        assert!(!limits.service_at(
+            &tx,
+            t1,
+            now_ms + 30_000,
+            &shutdown,
+            crate::repo_temp::ProbeTempContext::none(),
+        ));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(limits.next, Some(t0 + MUSE_LIMITS_REFRESH_INTERVAL));
+
+        // Opening the limits overlay while still fresh also skips forcing a poll.
+        limits.on_open(now_ms + 30_000);
+        assert!(!limits.service_at(
+            &tx,
+            t1,
+            now_ms + 30_000,
+            &shutdown,
+            crate::repo_temp::ProbeTempContext::none(),
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Once the live reading ages past MUSE_LIMITS_REFRESH_INTERVAL, CLI poll runs.
+        let t_expired = t0 + MUSE_LIMITS_REFRESH_INTERVAL;
+        assert!(limits.service_at(
+            &tx,
+            t_expired,
+            now_ms + MUSE_LIMITS_REFRESH_INTERVAL.as_millis() as i64,
+            &shutdown,
+            crate::repo_temp::ProbeTempContext::none(),
+        ));
+        let TuiMessage::Refresh(TuiRefreshMessage::MuseLimits(gen_id, _)) =
+            rx.recv().await.unwrap()
+        else {
+            panic!("expected Muse CLI poll after live interval elapsed");
+        };
+        assert!(limits.finish(gen_id, muse_refresh(UsageOutcome::Reading(known_tier))));
+
+        // A tierless live MSP notification leaves `next` eligible so one CLI poll
+        // can resolve the friendly display tier, and a second tierless live
+        // notification arriving mid-poll does not cancel or duplicate that poll.
+        let mut tierless = MuseLimits::default();
+        let no_tier = Allowance::fixture(
+            None,
+            now_ms,
+            Some((20.0, now_ms + 3_600_000)),
+            Some((35.0, now_ms + 604_800_000)),
+        );
+        assert!(tierless.observe_at(no_tier, true, t0));
+        assert!(tierless.next.is_none());
+        assert!(tierless.service_at(
+            &tx,
+            t0,
+            now_ms,
+            &shutdown,
+            crate::repo_temp::ProbeTempContext::none(),
+        ));
+        let TuiMessage::Refresh(TuiRefreshMessage::MuseLimits(tier_poll_gen, _)) =
+            rx.recv().await.unwrap()
+        else {
+            panic!("expected tier-resolution Muse CLI poll");
+        };
+        let no_tier_newer = Allowance::fixture(
+            None,
+            now_ms + 5_000,
+            Some((24.0, now_ms + 3_600_000)),
+            Some((35.0, now_ms + 604_800_000)),
+        );
+        assert!(tierless.observe_at(no_tier_newer.clone(), true, t0 + Duration::from_secs(5)));
+        assert_eq!(tierless.snapshot, Some(no_tier_newer));
+        assert!(tierless.pending);
+        assert!(!tierless.service_at(
+            &tx,
+            t0 + Duration::from_secs(5),
+            now_ms + 5_000,
+            &shutdown,
+            crate::repo_temp::ProbeTempContext::none(),
+        ));
+        assert!(rx.try_recv().is_err());
+        let resolved_tier = Allowance::fixture(
+            Some("Pro"),
+            now_ms + 5_000,
+            Some((24.0, now_ms + 3_600_000)),
+            Some((35.0, now_ms + 604_800_000)),
+        );
+        assert!(tierless.finish(
+            tier_poll_gen,
+            muse_refresh(UsageOutcome::Reading(resolved_tier.clone()))
+        ));
+        assert_eq!(tierless.snapshot, Some(resolved_tier));
+
+        // A disk-cached reading (not observed via live MSP) still polls after
+        // relevance invalidation.
+        let cached =
+            Allowance::fixture(Some("Pro"), now_ms, Some((25.0, now_ms + 3_600_000)), None);
+        let mut from_disk = MuseLimits::from_cached(Some(cached));
+        from_disk.invalidate();
+        assert!(from_disk.service_at(
+            &tx,
+            t0,
+            now_ms,
+            &shutdown,
+            crate::repo_temp::ProbeTempContext::none(),
+        ));
+        let _ = rx.recv().await.unwrap();
     }
 }

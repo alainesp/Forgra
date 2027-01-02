@@ -332,9 +332,10 @@ fn muse_hydrated_and_live_limits_render_and_type_without_ui_thread_io() -> anyho
     );
     {
         let _guard = crate::tui::guarded_fs::forbid_io();
-        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::MuseLimitsObserved(
-            live,
-        )));
+        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::MuseLimitsObserved {
+            allowance: live,
+            live_msp: true,
+        }));
         let text = render_to_text(&mut app, 160, 24);
         assert!(text.contains("Muse 5h 50% wk 90%"), "{text}");
         app.handle_key(

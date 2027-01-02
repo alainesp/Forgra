@@ -6,6 +6,7 @@ pub(super) const TASKS_DIR: &str = "tasks";
 pub(super) const WORKTREES_DIR: &str = "worktrees";
 pub(super) const ATTACHMENTS_DIR: &str = "attachments";
 pub(super) const HISTORY_DIR: &str = "history";
+pub(super) const TMP_DIR: &str = "tmp";
 pub const UI_PREVIEWS_DIR: &str = "ui-previews";
 pub(super) const TASK_METADATA_FILE: &str = "task.json";
 pub(super) const FINAL_PATCH_FILE: &str = "final.patch";
@@ -36,6 +37,10 @@ pub fn task_root(base: &Utf8Path, task_id: Uuid) -> Utf8PathBuf {
 
 pub fn forgra_root(base: &Utf8Path) -> Utf8PathBuf {
     base.join(FORGRA_DIR)
+}
+
+pub fn tmp_root(base: &Utf8Path) -> Utf8PathBuf {
+    forgra_root(base).join(TMP_DIR)
 }
 
 pub fn task_metadata_path(task_dir: &Utf8Path) -> Utf8PathBuf {

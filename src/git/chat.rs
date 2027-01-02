@@ -36,7 +36,7 @@ impl Snapshot {
             result => result?,
         };
         let unmerged = index.starts_with("unmerged:");
-        let dir = tempfile::tempdir()?;
+        let dir = crate::repo_temp::tempdir_for_git_worktree(root, "forgra-git-chat-")?;
         let alternate = dir.path().join("index");
         let run = |args: &[&str]| -> Result<String> {
             let result = run_git_raw_with_env_at(root, args, [("GIT_INDEX_FILE", &alternate)])?;
@@ -93,7 +93,7 @@ impl Snapshot {
                 ["diff", "--binary", &initial.head, &self.files, "--"],
             );
         };
-        let dir = tempfile::tempdir()?;
+        let dir = crate::repo_temp::tempdir_for_git_worktree(root, "forgra-git-chat-patch-")?;
         let index = crate::artifacts::utf8_path_buf(dir.path().join("index"), "chat patch index")?;
         let run = |args: &[&str]| super::commands::run_git_at_with_index(root, args, &index);
         run(&["read-tree", &initial.head])?;
@@ -491,6 +491,40 @@ mod tests {
             "first\ntwo\nthree\nfour\nlast\n"
         );
         assert!(!root.join("other").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn internal_git_temp_operations_use_repo_tmp_without_mutating_worktree() -> Result<()> {
+        let (_tmp, repo) = super::super::test_support::temp_git_repo();
+        let root = &repo.root;
+        fs::write(root.join("demo.txt"), "hello\n")?;
+        git(root, ["add", "demo.txt"])?;
+        git(root, ["commit", "-m", "base"])?;
+        let slot = repo.acquire_pooled_worktree(uuid::Uuid::new_v4(), "temp-test")?;
+        let expected_tmp = crate::artifacts::tmp_root(root);
+
+        // `with_isolated_index` places its temporary index inside `<owner>/.forgra/tmp`.
+        super::super::GitRepo::with_isolated_index(&slot, |index_path| {
+            assert!(
+                index_path
+                    .as_std_path()
+                    .starts_with(expected_tmp.as_std_path()),
+                "expected index {index_path} under {expected_tmp}"
+            );
+            Ok(())
+        })?;
+        assert!(expected_tmp.is_dir());
+
+        // `Snapshot::inspect` and `Snapshot::task_patch` run cleanly without mutating the slot.
+        let initial = Snapshot::read(&slot)?;
+        fs::write(slot.join("demo.txt"), "hello\nworld\n")?;
+        let changed = Snapshot::read(&slot)?;
+        let inspected = Snapshot::inspect(&slot, false)?;
+        assert_eq!(inspected.files, changed.files);
+        let patch = changed.task_patch(&slot, &initial, None)?;
+        assert!(String::from_utf8_lossy(&patch).contains("+world"));
+        assert!(!slot.join(".forgra").exists());
         Ok(())
     }
 }

@@ -351,7 +351,18 @@ fn working_patch(dir: &Utf8Path) -> Result<Vec<u8>> {
 }
 
 fn git_stdout_bytes(dir: &Utf8Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    crate::repo_temp::apply_repo_temp_env_std(
+        &mut command,
+        Some(dir),
+        crate::repo_temp::RepoTempMode::ExistingForgraOnly,
+    );
+    #[cfg(test)]
+    command.env(
+        "GIT_CEILING_DIRECTORIES",
+        crate::test_support::git_ceiling_directories_value(),
+    );
+    let output = command
         .args(args)
         .current_dir(dir.as_std_path())
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -368,7 +379,18 @@ fn git_stdout_bytes(dir: &Utf8Path, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 fn git_diff_no_index(before_dir: &Utf8Path, after_dir: &Utf8Path) -> Result<Vec<u8>> {
-    let output = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    crate::repo_temp::apply_repo_temp_env_std(
+        &mut command,
+        Some(after_dir),
+        crate::repo_temp::RepoTempMode::ExistingForgraOnly,
+    );
+    #[cfg(test)]
+    command.env(
+        "GIT_CEILING_DIRECTORIES",
+        crate::test_support::git_ceiling_directories_value(),
+    );
+    let output = command
         .args([
             "diff",
             "--no-index",

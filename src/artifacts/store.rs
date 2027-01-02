@@ -2623,7 +2623,9 @@ fn append_text_file(path: &Utf8Path, text: &str) -> Result<()> {
 
 #[cfg(test)]
 mod execution_path_tests {
-    use tempfile::tempdir;
+    fn tempdir() -> std::io::Result<crate::test_support::TestTempDir> {
+        crate::test_support::TestTempDir::new()
+    }
 
     use super::*;
 

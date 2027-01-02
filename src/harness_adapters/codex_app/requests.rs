@@ -448,7 +448,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_only_auto_denies_contained_writes_at_resolution() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
         let mut request = auto_request(root);
         for (method, params) in [

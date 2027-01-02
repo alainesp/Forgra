@@ -3178,7 +3178,9 @@ mod tests {
             acknowledged_warnings: warning_acknowledgments(template, &warnings),
         }
     }
-    use tempfile::tempdir;
+    fn tempdir() -> std::io::Result<crate::test_support::TestTempDir> {
+        crate::test_support::TestTempDir::new()
+    }
 
     #[test]
     fn review_rework_orders_feedback_before_the_intact_request() {

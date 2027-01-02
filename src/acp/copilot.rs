@@ -356,15 +356,21 @@ async fn catalog(
     Ok(entry)
 }
 
-pub(crate) async fn discover(efforts: bool) -> Result<HarnessCatalogEntry> {
-    Ok(probe(Some(efforts)).await?.0)
+pub(crate) async fn discover(
+    efforts: bool,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> Result<HarnessCatalogEntry> {
+    Ok(probe(Some(efforts), temp_context).await?.0)
 }
-async fn probe(efforts: Option<bool>) -> Result<(HarnessCatalogEntry, Option<String>)> {
+async fn probe(
+    efforts: Option<bool>,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> Result<(HarnessCatalogEntry, Option<String>)> {
     let dir = tempfile::Builder::new()
         .prefix("forgra-copilot-")
         .tempdir()?;
     let base = Utf8Path::from_path(dir.path()).context("Invalid discovery path")?;
-    let mut client = Connection::spawn_discovery(base, Provider::Copilot)?;
+    let mut client = Connection::spawn_discovery(base, Provider::Copilot, temp_context)?;
     let result = tokio::time::timeout(Duration::from_secs(20), async {
         let init = client.call("initialize", init_params(false)).await?;
         handshake(&init)?;
@@ -656,8 +662,8 @@ async fn read_limits<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead +
     }
 }
 
-pub(crate) async fn limits() -> Option<String> {
-    probe(None).await.ok()?.1
+pub(crate) async fn limits(temp_context: &crate::repo_temp::ProbeTempContext) -> Option<String> {
+    probe(None, temp_context).await.ok()?.1
 }
 
 #[cfg(test)]
@@ -789,6 +795,7 @@ mod tests {
                 false,
             ),
             cwd: &root,
+            repo_temp_root: None,
             environment: &env,
             options: &opts,
             read_only: true,

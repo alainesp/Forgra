@@ -12,7 +12,15 @@ use crate::git::run_git_status_at;
 #[path = "../tests/support/temp_dir.rs"]
 mod temp_dir;
 
-pub(crate) use temp_dir::TestTempDir;
+pub(crate) use temp_dir::{TestTempDir, git_ceiling_directories_value, test_temp_root};
+
+pub(crate) fn stage_fake_harness_base() -> std::io::Result<PathBuf> {
+    temp_dir::stage_fake_harness_base(fixtures::FAKE_HARNESS)
+}
+
+pub(crate) fn link_fake_harness(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    temp_dir::link_fake_harness(dir, name, fixtures::FAKE_HARNESS)
+}
 
 pub(crate) static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
@@ -90,15 +98,7 @@ pub(crate) fn fake_harness_record(test: &str, name: &str, mode: &str) -> Option<
         return Some(record);
     }
     let temp = TestTempDir::new().unwrap();
-    let executable = temp
-        .path()
-        .join(format!("{name}{}", env::consts::EXE_SUFFIX));
-    fs::write(&executable, fixtures::FAKE_HARNESS).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    link_fake_harness(temp.path(), name).unwrap();
     let mut paths = vec![temp.path().to_owned()];
     paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
     let mut child = std::process::Command::new(env::current_exe().unwrap());
@@ -189,14 +189,7 @@ fn trim_git_template(root: &Utf8Path) {
 }
 
 pub(crate) fn fixture_exe(dir: &Path) -> PathBuf {
-    let exe = dir.join(format!("fake-harness{}", env::consts::EXE_SUFFIX));
-    fs::write(&exe, fixtures::FAKE_HARNESS).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    exe
+    link_fake_harness(dir, "fake-harness").unwrap()
 }
 
 /// Deterministic fake `gh` executable for GitHub client tests. The script
@@ -204,15 +197,7 @@ pub(crate) fn fixture_exe(dir: &Path) -> PathBuf {
 /// is appended to `fake-gh-requests.jsonl` in the same directory.
 pub(crate) fn gh_fixture() -> std::io::Result<(TestTempDir, PathBuf)> {
     let tmp = TestTempDir::new()?;
-    let exe = tmp
-        .path()
-        .join(format!("fake-gh{}", env::consts::EXE_SUFFIX));
-    fs::write(&exe, fixtures::FAKE_HARNESS)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
-    }
+    let exe = link_fake_harness(tmp.path(), "fake-gh")?;
     Ok((tmp, exe))
 }
 
@@ -227,15 +212,7 @@ pub(crate) fn gh_requests_path(exe: &Path) -> PathBuf {
 // Never fall through to the installed launcher in unit or TUI tests.
 pub(crate) fn muse_fixture() -> std::io::Result<(TestTempDir, PathBuf)> {
     let tmp = TestTempDir::new()?;
-    let exe = tmp
-        .path()
-        .join(format!("muse-chat{}", env::consts::EXE_SUFFIX));
-    fs::write(&exe, fixtures::FAKE_HARNESS)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
-    }
+    let exe = link_fake_harness(tmp.path(), "muse-chat")?;
     Ok((tmp, exe))
 }
 
@@ -378,5 +355,98 @@ mod tests {
                 .readonly()
         );
         drop(outside);
+    }
+
+    #[test]
+    fn test_temp_dir_lives_in_repo_temp_root_and_cleans_readonly_git_objects() {
+        let root = test_temp_root();
+        let temp = TestTempDir::new().unwrap();
+        let path = temp.path().to_path_buf();
+        assert_eq!(
+            path.parent(),
+            Some(root.as_path()),
+            "expected TestTempDir inside test_temp_root ({root:?}), got {path:?}"
+        );
+        // When running from Cargo/nextest, test_temp_root stays inside the repo
+        // or hoisted .forgra/tmp/tests rather than OS temp_dir().
+        if option_env!("OUT_DIR").is_some() {
+            assert_ne!(root, std::env::temp_dir());
+        }
+
+        // Verify git-like read-only object files are removed cleanly on Drop.
+        let obj_dir = path.join(".git/objects/ab");
+        fs::create_dir_all(&obj_dir).unwrap();
+        let obj = obj_dir.join("cdef0123456789");
+        fs::write(&obj, b"readonly-object").unwrap();
+        let mut perms = fs::metadata(&obj).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&obj, perms).unwrap();
+
+        drop(temp);
+        assert!(!path.exists(), "TestTempDir leaked after drop: {path:?}");
+    }
+
+    #[test]
+    fn link_fake_harness_shares_base_binary_identity_with_isolated_dirs() {
+        fn file_identity(path: &Path) -> (u64, u64) {
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+                };
+                let file = fs::File::open(path).unwrap();
+                let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+                // SAFETY: Valid file handle and aligned output struct.
+                let ok =
+                    unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+                assert_ne!(ok, 0, "GetFileInformationByHandle failed for {path:?}");
+                // SAFETY: Initialized by GetFileInformationByHandle on success.
+                let info = unsafe { info.assume_init() };
+                let file_index =
+                    (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+                (u64::from(info.dwVolumeSerialNumber), file_index)
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = fs::metadata(path).unwrap();
+                (meta.dev(), meta.ino())
+            }
+        }
+
+        let base = stage_fake_harness_base().unwrap();
+        let base_id = file_identity(&base);
+        let base_len = fs::metadata(&base).unwrap().len();
+
+        let dir_a = TestTempDir::new().unwrap();
+        let dir_b = TestTempDir::new().unwrap();
+        let codex = link_fake_harness(dir_a.path(), "codex").unwrap();
+        let gh = link_fake_harness(dir_a.path(), "gh").unwrap();
+        let muse = link_fake_harness(dir_b.path(), "muse").unwrap();
+
+        assert_eq!(file_identity(&codex), base_id);
+        assert_eq!(file_identity(&gh), base_id);
+        assert_eq!(file_identity(&muse), base_id);
+
+        // Re-linking into the same destination must unlink rather than
+        // copying over the shared base inode.
+        let codex_again = link_fake_harness(dir_a.path(), "codex").unwrap();
+        assert_eq!(codex_again, codex);
+        assert_eq!(file_identity(&codex_again), base_id);
+        assert_eq!(fs::metadata(&base).unwrap().len(), base_len);
+        assert!(base_len > 0);
+
+        // Per-test directories stay completely independent.
+        fs::write(dir_a.path().join("records.jsonl"), "a\n").unwrap();
+        fs::write(dir_b.path().join("records.jsonl"), "b\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir_a.path().join("records.jsonl")).unwrap(),
+            "a\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir_b.path().join("records.jsonl")).unwrap(),
+            "b\n"
+        );
     }
 }

@@ -328,6 +328,7 @@ pub(super) async fn run_acp_chat(
     let build_turn = |resume, steer, prompt| acp::Turn {
         approval: approval.clone(),
         cwd: &launch.cwd,
+        repo_temp_root: Some(launch.state_dir.as_path()),
         environment: &launch.project_environment,
         options: &launch.options.harness_options,
         read_only,
@@ -1383,7 +1384,7 @@ mod permission_tests {
 
     #[test]
     fn ask_undecided_permission_is_not_cancelled() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let options = launch_options(ApprovalPolicy::Auto);
         let dialog = permission_dialog(
@@ -1405,7 +1406,7 @@ mod permission_tests {
 
     #[tokio::test]
     async fn ask_undecided_permission_uses_interactive_question() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let options = launch_options(ApprovalPolicy::Auto);
         let (app_tx, mut app_rx) = mpsc::unbounded_channel();
@@ -1468,7 +1469,7 @@ mod permission_tests {
 
     #[test]
     fn ask_automatic_permissions_pass_through_unchanged() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let cancelled = Some(json!({"outcome": {"outcome": "cancelled"}}));
         let always_and_reject = json!([
@@ -1563,7 +1564,7 @@ mod permission_tests {
 
     #[test]
     fn ask_unusable_permission_stays_automatically_cancelled() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let options = launch_options(ApprovalPolicy::Auto);
         let (app_tx, mut app_rx) = mpsc::unbounded_channel();
@@ -1589,7 +1590,7 @@ mod permission_tests {
 
     #[test]
     fn ask_chat_host_maps_mode_role_like_standalone_chat() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         for (preset, expected) in [
             (InteractivePreset::Default, HarnessRole::ImplementMedium),

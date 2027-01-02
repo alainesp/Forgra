@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn usage_limit_estimate_cache_tracks_pending_spend_across_restarts() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8Path::from_path(temp.path()).unwrap();
         let mut snapshot = UsageLimitEstimateSnapshot::empty();
         snapshot.observe(weekly(80.0, 0), &[], &[], &[]);
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn usage_limit_estimate_cache_rejects_corrupt_and_legacy_records() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8Path::from_path(temp.path()).unwrap();
         let path = usage_limit_estimates_path(root);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

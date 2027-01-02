@@ -28,8 +28,8 @@ pub(crate) fn execution(root: &Utf8Path, step: &str) -> (ImageStore, String) {
     (images, format!("![chart](data:image/png;base64,{data})"))
 }
 
-pub(crate) fn session() -> (tempfile::TempDir, ImageStore) {
-    let temp = tempfile::tempdir().unwrap();
+pub(crate) fn session() -> (crate::test_support::TestTempDir, ImageStore) {
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let base = Utf8Path::from_path(temp.path()).unwrap();
     let mut record = InteractiveSessionRecord::new(
         super::super::InteractiveHarness::Codex,
@@ -96,7 +96,7 @@ fn redirected_sources_and_manifest_directories_are_rejected() {
     };
     link(&store.base.join("redirect"));
     assert!(store.legacy("redirect/image".into()).is_err());
-    let outside = tempfile::tempdir().unwrap();
+    let outside = crate::test_support::TestTempDir::new().unwrap();
     let redirected = Utf8Path::from_path(outside.path())
         .unwrap()
         .join("redirect");
@@ -1022,7 +1022,7 @@ fn failed_data_url_keeps_following_placements_in_retained_text() {
 #[test]
 fn codex_summary_binds_late_path_only_for_the_same_inline_result() {
     let (_temp, store) = session();
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::test_support::TestTempDir::new().unwrap();
     let home = Utf8Path::from_path(home.path()).unwrap();
     let thread = Uuid::new_v4();
     let dir = home.join("generated_images").join(thread.to_string());
@@ -1060,7 +1060,7 @@ fn codex_summary_binds_late_path_only_for_the_same_inline_result() {
 #[test]
 fn codex_summary_repair_keeps_provider_order_and_verified_markdown_path() {
     let (_temp, store) = session();
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::test_support::TestTempDir::new().unwrap();
     let home_path = Utf8Path::from_path(home.path()).unwrap();
     let thread = Uuid::new_v4();
     let dir = home_path.join("generated_images").join(thread.to_string());
@@ -1322,7 +1322,7 @@ fn nested_linked_worktree_is_not_a_source_for_links_or_embeds() {
 #[test]
 fn current_external_images_require_local_regular_files_and_matching_formats() {
     let (_temp, store) = session();
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8Path::from_path(root.path()).unwrap();
     let record = store.session().unwrap();
     let catalog = display::Scope::Session(record.id, None)
@@ -1446,7 +1446,7 @@ fn rooted_windows_drive_table_images_capture_and_resolve() {
 #[test]
 fn rooted_windows_drive_current_images_resolve_and_reject_unsafe_forms() {
     let (_temp, store) = session();
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8Path::from_path(root.path()).unwrap();
     let record = store.session().unwrap();
     let catalog = display::Scope::Session(record.id, None)
@@ -1504,7 +1504,7 @@ fn rooted_windows_drive_current_images_resolve_and_reject_unsafe_forms() {
 #[test]
 fn rooted_windows_drive_generation_path_matches_verified_codex_path() {
     let (_temp, store) = session();
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::test_support::TestTempDir::new().unwrap();
     let home = Utf8Path::from_path(home.path()).unwrap();
     let thread = Uuid::new_v4();
     let dir = home.join("generated_images").join(thread.to_string());

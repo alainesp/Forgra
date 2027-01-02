@@ -490,7 +490,9 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use tempfile::tempdir;
+    fn tempdir() -> std::io::Result<crate::test_support::TestTempDir> {
+        crate::test_support::TestTempDir::new()
+    }
 
     use crate::test_support::temp_git_repo;
 

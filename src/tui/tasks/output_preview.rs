@@ -444,7 +444,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
 #[cfg(test)]
 #[test]
 fn legacy_prompt_replacement_preserves_preview_offsets() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::TestTempDir::new().unwrap();
     let mut record = InteractiveSessionRecord::new(
         InteractiveHarness::Codex,
         "test".into(),
@@ -871,7 +871,7 @@ pub(super) fn prepare_artifact(
 #[cfg(test)]
 #[test]
 fn preview_limit_artifact_and_replay_boundaries() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::TestTempDir::new().unwrap();
     let path = Utf8Path::from_path(dir.path())
         .unwrap()
         .join("transcript.md");

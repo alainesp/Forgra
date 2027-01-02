@@ -1316,7 +1316,7 @@ mod tests {
     }
 
     async fn assert_async_tree_lock_released(cancel: bool) {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let lock_path = temp.path().join("descendant.lock");
         let ready_path = temp.path().join("ready.txt");
         let mut command = TokioCommand::new(crate::test_support::fixture_exe(temp.path()));
@@ -1389,7 +1389,7 @@ mod tests {
 
     #[test]
     fn blocking_process_tree_termination_kills_descendants() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = crate::test_support::TestTempDir::new().expect("temp dir");
         let ready_path = temp.path().join("ready.txt");
         let marker_path = temp.path().join("descendant-alive.txt");
         let mut command = fixture_parent_command(temp.path());
@@ -1427,7 +1427,7 @@ mod tests {
 
     #[tokio::test]
     async fn async_process_tree_cancellation_kills_descendants() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = crate::test_support::TestTempDir::new().expect("temp dir");
         let ready_path = temp.path().join("ready.txt");
         let marker_path = temp.path().join("descendant-alive.txt");
         let mut command = TokioCommand::new(crate::test_support::fixture_exe(temp.path()));
@@ -1475,7 +1475,7 @@ mod tests {
 
     #[test]
     fn normal_root_exit_terminates_surviving_descendants() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = crate::test_support::TestTempDir::new().expect("temp dir");
         let ready_path = temp.path().join("ready.txt");
         let marker_path = temp.path().join("descendant-alive.txt");
         let timeout = Duration::from_secs(5);
@@ -1511,7 +1511,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dropping_process_tree_owner_terminates_group() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = crate::test_support::TestTempDir::new().expect("temp dir");
         let ready_path = temp.path().join("ready.txt");
         let marker_path = temp.path().join("descendant-alive.txt");
         let mut command = fixture_parent_command(temp.path());

@@ -725,6 +725,9 @@ impl crate::acp::chat_host::ChatPromptRequest for OpenCodePromptRequest {
     fn cwd(&self) -> &Utf8Path {
         &self.cwd
     }
+    fn repo_temp_root(&self) -> Option<&Utf8Path> {
+        Some(self.state_dir.as_path())
+    }
     fn environment(&self) -> &crate::project_environment::ProjectCommandEnvironment {
         &self.environment
     }
@@ -1172,6 +1175,7 @@ pub(super) async fn run_acp_chat_persistent(
     let build_turn = |resume, steer| acp::Turn {
         approval: approval.clone(),
         cwd: &launch.cwd,
+        repo_temp_root: Some(launch.state_dir.as_path()),
         environment: &launch.project_environment,
         options: &launch.options.harness_options,
         read_only,

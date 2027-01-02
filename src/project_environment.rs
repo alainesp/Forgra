@@ -164,6 +164,7 @@ trait ProjectEnvironmentProvider {
     fn supported(&self, setup: &ProjectEnvironmentSetup) -> bool;
     fn capture_environment(
         &self,
+        base: &Utf8Path,
         setup: &ProjectEnvironmentSetup,
     ) -> Result<Vec<(String, OsString)>>;
 }
@@ -205,7 +206,7 @@ fn resolve_project_environment_with_cache(
         }
     };
 
-    let resolution = resolve_project_environment_uncached(setup, provider);
+    let resolution = resolve_project_environment_uncached(base, setup, provider);
     let resolution = complete_project_environment_in_flight(&key, in_flight, resolution, cache);
     if let Some(warning) = &resolution.warning {
         tracing::warn!("{warning}");
@@ -247,6 +248,7 @@ fn project_environment_resolution_is_cacheable(resolution: &ProjectEnvironmentRe
 }
 
 fn resolve_project_environment_uncached(
+    base: &Utf8Path,
     setup: &ProjectEnvironmentSetup,
     provider: &dyn ProjectEnvironmentProvider,
 ) -> ProjectEnvironmentResolution {
@@ -259,7 +261,7 @@ fn resolve_project_environment_uncached(
             )),
         };
     }
-    match provider.capture_environment(setup) {
+    match provider.capture_environment(base, setup) {
         Ok(captured) => {
             let delta = environment_delta(current_process_environment(), captured);
             ProjectEnvironmentResolution {
@@ -288,17 +290,19 @@ impl ProjectEnvironmentProvider for RealProjectEnvironmentProvider {
 
     fn capture_environment(
         &self,
+        base: &Utf8Path,
         setup: &ProjectEnvironmentSetup,
     ) -> Result<Vec<(String, OsString)>> {
         match setup.kind {
             ProjectEnvironmentSetupKind::VisualStudioDevShell => {
-                capture_visual_studio_dev_shell_environment(setup)
+                capture_visual_studio_dev_shell_environment(base, setup)
             }
         }
     }
 }
 
 fn capture_visual_studio_dev_shell_environment(
+    base: &Utf8Path,
     setup: &ProjectEnvironmentSetup,
 ) -> Result<Vec<(String, OsString)>> {
     if !setup.installation.eq_ignore_ascii_case("latest") {
@@ -307,7 +311,7 @@ fn capture_visual_studio_dev_shell_environment(
             setup.installation
         );
     }
-    let installation_path = latest_visual_studio_installation_path()?;
+    let installation_path = latest_visual_studio_installation_path(base)?;
     let vsdevcmd = installation_path
         .join("Common7")
         .join("Tools")
@@ -317,7 +321,7 @@ fn capture_visual_studio_dev_shell_environment(
     }
     validate_visual_studio_arch("host_arch", &setup.host_arch)?;
     validate_visual_studio_arch("target_arch", &setup.target_arch)?;
-    capture_cmd_environment(&vsdevcmd, &setup.host_arch, &setup.target_arch)
+    capture_cmd_environment(base, &vsdevcmd, &setup.host_arch, &setup.target_arch)
 }
 
 fn validate_visual_studio_arch(field: &str, value: &str) -> Result<()> {
@@ -328,9 +332,14 @@ fn validate_visual_studio_arch(field: &str, value: &str) -> Result<()> {
     }
 }
 
-fn latest_visual_studio_installation_path() -> Result<PathBuf> {
+fn latest_visual_studio_installation_path(base: &Utf8Path) -> Result<PathBuf> {
     let vswhere = vswhere_path()?;
     let mut command = StdCommand::new(&vswhere);
+    crate::repo_temp::apply_repo_temp_env_std(
+        &mut command,
+        Some(base),
+        crate::repo_temp::RepoTempMode::CreateIfRepo,
+    );
     command.args([
         "-latest",
         "-products",
@@ -450,6 +459,7 @@ fn absolute_existing_dir_from_env(name: &str) -> Option<PathBuf> {
 }
 
 fn capture_cmd_environment(
+    base: &Utf8Path,
     vsdevcmd: &Path,
     host_arch: &str,
     target_arch: &str,
@@ -462,6 +472,13 @@ fn capture_cmd_environment(
     );
     let cmd = trusted_cmd_exe_path()?;
     let mut command = StdCommand::new(&cmd);
+    let injected_temp = crate::repo_temp::resolve_repo_temp_dir_override(
+        Some(base),
+        crate::repo_temp::RepoTempMode::CreateIfRepo,
+    );
+    if let Some(dir) = &injected_temp {
+        crate::repo_temp::apply_temp_env_std(&mut command, dir);
+    }
     configure_cmd_capture_args(&mut command, &script);
     let output = run_blocking_command(
         command,
@@ -482,7 +499,19 @@ fn capture_cmd_environment(
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(parse_set_output(&String::from_utf8_lossy(&output.stdout)))
+    let mut captured = parse_set_output(&String::from_utf8_lossy(&output.stdout));
+    // Strip our own repo-temp injection when VsDevCmd.bat left TEMP/TMP
+    // unchanged so it does not leak into the captured project environment delta.
+    if let Some(injected) = &injected_temp {
+        let injected_os = injected.as_os_str();
+        captured.retain(|(key, value)| {
+            let is_temp = key.eq_ignore_ascii_case("TEMP")
+                || key.eq_ignore_ascii_case("TMP")
+                || (cfg!(unix) && key == "TMPDIR");
+            !(is_temp && value.as_os_str() == injected_os)
+        });
+    }
+    Ok(captured)
 }
 
 #[cfg(windows)]
@@ -735,6 +764,7 @@ mod tests {
 
         fn capture_environment(
             &self,
+            _base: &Utf8Path,
             _setup: &ProjectEnvironmentSetup,
         ) -> Result<Vec<(String, OsString)>> {
             *self.calls.lock().unwrap() += 1;
@@ -765,6 +795,7 @@ mod tests {
 
         fn capture_environment(
             &self,
+            _base: &Utf8Path,
             _setup: &ProjectEnvironmentSetup,
         ) -> Result<Vec<(String, OsString)>> {
             *self.calls.lock().unwrap() += 1;
@@ -802,6 +833,7 @@ mod tests {
 
         fn capture_environment(
             &self,
+            _base: &Utf8Path,
             _setup: &ProjectEnvironmentSetup,
         ) -> Result<Vec<(String, OsString)>> {
             let call = {
@@ -869,26 +901,6 @@ mod tests {
             thread::yield_now();
         }
     }
-
-    #[cfg(windows)]
-    const FAKE_CMD_SOURCE: &str = r#"
-use std::env;
-use std::fs;
-
-fn main() {
-    if let Some(marker) = env::var_os("FORGRA_FAKE_CMD_MARKER") {
-        let _ = fs::write(marker, "fake cmd invoked");
-    }
-    std::process::exit(117);
-}
-"#;
-
-    #[cfg(windows)]
-    const FAKE_VSWHERE_SOURCE: &str = r#"
-fn main() {
-    println!("fake vswhere");
-}
-"#;
 
     #[cfg(windows)]
     struct WindowsProcessStateGuard {
@@ -986,33 +998,6 @@ fn main() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-    }
-
-    #[cfg(windows)]
-    fn build_fake_executable(dir: &Path, file_name: &str, source: &str) -> PathBuf {
-        use std::fs;
-
-        let source_path = dir.join(format!("{file_name}.rs"));
-        let executable = dir.join(file_name);
-        fs::write(&source_path, source).unwrap();
-
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
-        let output = StdCommand::new(rustc)
-            .arg("--edition=2021")
-            .arg("--crate-name")
-            .arg("fake_project_environment_shim")
-            .arg(&source_path)
-            .arg("-o")
-            .arg(&executable)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "rustc failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        executable
     }
 
     #[test]
@@ -1336,8 +1321,8 @@ fn main() {
         let fake_cwd = root.join("fake-cwd").into_std_path_buf();
         fs::create_dir_all(&fake_path_dir).unwrap();
         fs::create_dir_all(&fake_cwd).unwrap();
-        let fake_cmd = build_fake_executable(&fake_path_dir, "cmd.exe", FAKE_CMD_SOURCE);
-        fs::copy(&fake_cmd, fake_cwd.join("cmd.exe")).unwrap();
+        let _fake_cmd = crate::test_support::link_fake_harness(&fake_path_dir, "cmd").unwrap();
+        let _fake_cwd_cmd = crate::test_support::link_fake_harness(&fake_cwd, "cmd").unwrap();
         let marker = root.join("fake-cmd-marker.txt").into_std_path_buf();
         let vsdevcmd = root.join("VsDevCmd.bat").into_std_path_buf();
         fs::write(
@@ -1383,7 +1368,8 @@ fn main() {
             &fake_path_dir,
             &[("FORGRA_FAKE_CMD_MARKER", marker.as_os_str().to_os_string())],
         );
-        let captured = capture_cmd_environment(&vsdevcmd, "x64", "x64")
+        let fake_cwd_utf8 = Utf8Path::from_path(&fake_cwd).expect("UTF-8 fake cwd");
+        let captured = capture_cmd_environment(fake_cwd_utf8, &vsdevcmd, "x64", "x64")
             .expect("capture fake VsDevCmd environment");
 
         assert!(
@@ -1419,9 +1405,9 @@ fn main() {
             fs::create_dir_all(dir).unwrap();
         }
         let fake_vswhere =
-            build_fake_executable(&fake_path_dir, "vswhere.exe", FAKE_VSWHERE_SOURCE);
-        let fake_cwd_vswhere = fake_cwd.join("vswhere.exe");
-        fs::copy(&fake_vswhere, &fake_cwd_vswhere).unwrap();
+            crate::test_support::link_fake_harness(&fake_path_dir, "vswhere").unwrap();
+        let fake_cwd_vswhere =
+            crate::test_support::link_fake_harness(&fake_cwd, "vswhere").unwrap();
 
         run_windows_child_test(
             "project_environment::tests::vswhere_path_ignores_cwd_and_path_vswhere_exe_child",

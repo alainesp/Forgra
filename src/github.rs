@@ -3119,7 +3119,7 @@ mod tests {
 
     #[test]
     fn gh_missing_executable_reports_install_and_auth_action() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let client = GhGitHubClient::with_executable(
             temp.path()
                 .join(format!("gh{}", std::env::consts::EXE_SUFFIX)),
@@ -3345,7 +3345,7 @@ mod tests {
 
         // With no `gh` resolvable on PATH, absent and disabled connectors
         // must still return a disabled report without invoking `gh`.
-        let empty_path = tempfile::tempdir().unwrap();
+        let empty_path = crate::test_support::TestTempDir::new().unwrap();
         let _restore_path = PathRestoreGuard(env::var_os("PATH"));
         // SAFETY: ENV_LOCK serializes process environment mutations in tests.
         unsafe {
@@ -3402,7 +3402,7 @@ mod tests {
             assignees: Vec::new(),
         };
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = camino::Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let prompt = issue_prompt(&root, &issue).unwrap();
 
@@ -3460,7 +3460,7 @@ mod tests {
             assignees: Vec::new(),
         };
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = camino::Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let prompt = issue_prompt(&root, &issue).unwrap();
 

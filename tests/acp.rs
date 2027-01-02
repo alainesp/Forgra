@@ -68,6 +68,10 @@ impl Workspace {
         ] {
             assert!(
                 Command::new("git")
+                    .env(
+                        "GIT_CEILING_DIRECTORIES",
+                        support::git_ceiling_directories_value(),
+                    )
                     .current_dir(&root)
                     .args(args)
                     .status()
@@ -87,6 +91,10 @@ impl Workspace {
     fn command(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgra"));
         cmd.current_dir(&self.root)
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                support::git_ceiling_directories_value(),
+            )
             .env("PATH", &self.paths)
             .env("LOCALAPPDATA", self._temp.path())
             .env("CLAUDE_CONFIG_DIR", self._temp.path().join("claude-home"))

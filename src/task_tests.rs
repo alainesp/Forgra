@@ -87,6 +87,11 @@ pub(crate) fn project_tokio_command(
 ) -> tokio::process::Command {
     let mut builder = tokio::process::Command::new(&command[0]);
     builder.args(&command[1..]).current_dir(cwd);
+    crate::repo_temp::apply_repo_temp_env_tokio(
+        &mut builder,
+        Some(cwd),
+        crate::repo_temp::RepoTempMode::CreateIfRepo,
+    );
     environment.apply_to_tokio_command(&mut builder);
     builder
 }
@@ -759,7 +764,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_test_commands_respects_fail_fast_and_failure_policy() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let environment = ProjectCommandEnvironment::default();
         let cancel = CancellationToken::new();
@@ -888,7 +893,7 @@ mod tests {
 
     #[test]
     fn classify_failed_test_distinguishes_failed_from_passed_without_mutation() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let implement = Step::tool::<CollectPatchResult>(
             "implement",
@@ -939,6 +944,88 @@ mod tests {
                 tests_step: "tests".to_owned(),
                 implement_step: "implement".to_owned(),
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn run_test_commands_sets_repo_temp_and_honors_project_env_override() {
+        let (_temp, repo_root) = crate::test_support::temp_git_repo();
+        let expected_tmp = crate::artifacts::tmp_root(&repo_root);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let options = TestRunOptions {
+            label_prefix: "test",
+            timeout: Duration::from_secs(30),
+            fail_fast: true,
+            git_non_interactive: false,
+            failure_policy: TestFailurePolicy::RecordFailedCommand,
+        };
+
+        #[cfg(windows)]
+        let echo_cmd: Vec<String> = vec![
+            "cmd".into(),
+            "/c".into(),
+            "echo TEMP=%TEMP% TMP=%TMP%".into(),
+        ];
+        #[cfg(not(windows))]
+        let echo_cmd: Vec<String> = vec![
+            "sh".into(),
+            "-c".into(),
+            "printf 'TEMP=%s TMP=%s TMPDIR=%s\\n' \"$TEMP\" \"$TMP\" \"$TMPDIR\"".into(),
+        ];
+
+        let default_res = run_test_commands(
+            &repo_root,
+            std::slice::from_ref(&echo_cmd),
+            &cancel,
+            &ProjectCommandEnvironment::default(),
+            options,
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert!(default_res.passed, "{default_res:?}");
+        let stdout = &default_res.commands[0].stdout;
+        assert!(
+            stdout.contains(&format!("TEMP={expected_tmp}")),
+            "expected repo TEMP in stdout, got: {stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("TMP={expected_tmp}")),
+            "expected repo TMP in stdout, got: {stdout}"
+        );
+        #[cfg(unix)]
+        assert!(
+            stdout.contains(&format!("TMPDIR={expected_tmp}")),
+            "expected repo TMPDIR in stdout, got: {stdout}"
+        );
+
+        let override_dir = repo_root.join("custom-override-tmp");
+        std::fs::create_dir_all(&override_dir).unwrap();
+        let project_env = ProjectCommandEnvironment::for_test_vars(&[
+            ("TEMP", override_dir.as_str()),
+            ("TMP", override_dir.as_str()),
+            #[cfg(unix)]
+            ("TMPDIR", override_dir.as_str()),
+        ]);
+        let override_res = run_test_commands(
+            &repo_root,
+            std::slice::from_ref(&echo_cmd),
+            &cancel,
+            &project_env,
+            options,
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert!(override_res.passed, "{override_res:?}");
+        let override_stdout = &override_res.commands[0].stdout;
+        assert!(
+            override_stdout.contains(&format!("TEMP={override_dir}")),
+            "explicit project env TEMP must win: {override_stdout}"
+        );
+        assert!(
+            override_stdout.contains(&format!("TMP={override_dir}")),
+            "explicit project env TMP must win: {override_stdout}"
         );
     }
 }

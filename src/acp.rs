@@ -637,6 +637,7 @@ pub(crate) type PendingAnswer = Pin<Box<dyn Future<Output = Result<DialogAnswer>
 pub(crate) struct Turn<'a> {
     pub approval: Resolution,
     pub cwd: &'a Utf8Path,
+    pub repo_temp_root: Option<&'a Utf8Path>,
     pub environment: &'a ProjectCommandEnvironment,
     pub options: &'a HarnessOptions,
     pub read_only: bool,
@@ -892,8 +893,18 @@ impl Connection {
         if provider == Provider::Claude {
             let scope = claude::scope(turn, host);
             let program = crate::commands::resolve_command("claude")?;
-            crate::claude::validate(&program, &turn.cancellation).await?;
+            let temp_root = turn.repo_temp_root.or(Some(turn.cwd));
+            let temp_context = crate::repo_temp::ProbeTempContext {
+                state_root: temp_root.map(Utf8Path::to_path_buf),
+                mode: crate::repo_temp::RepoTempMode::CreateIfRepo,
+            };
+            crate::claude::validate(&program, &turn.cancellation, &temp_context).await?;
             let mut command = claude::command(&program, scope)?;
+            crate::repo_temp::apply_repo_temp_env_tokio(
+                &mut command,
+                temp_root,
+                crate::repo_temp::RepoTempMode::CreateIfRepo,
+            );
             if scope == "write" {
                 turn.environment.apply_to_tokio_command(&mut command);
                 command.env("FORGRA_CLAUDE_PROGRAM", &program);
@@ -902,10 +913,22 @@ impl Connection {
             return Self::start_process(provider, command, Some(scope));
         }
         let spec = provider::launch_spec(provider, turn)?;
-        Self::spawn_spec(provider, spec, turn.cwd, turn.environment, None)
+        Self::spawn_spec(
+            provider,
+            spec,
+            turn.cwd,
+            turn.repo_temp_root,
+            crate::repo_temp::RepoTempMode::CreateIfRepo,
+            turn.environment,
+            None,
+        )
     }
 
-    fn spawn_discovery(base: &Utf8Path, provider: Provider) -> Result<Self> {
+    fn spawn_discovery(
+        base: &Utf8Path,
+        provider: Provider,
+        temp_context: &crate::repo_temp::ProbeTempContext,
+    ) -> Result<Self> {
         let spec = match provider {
             Provider::Copilot => copilot::discovery_spec()?,
             Provider::OpenCode => provider::LaunchSpec {
@@ -920,6 +943,8 @@ impl Connection {
             provider,
             spec,
             base,
+            temp_context.state_root.as_deref(),
+            temp_context.mode,
             &ProjectCommandEnvironment::default(),
             None,
         )
@@ -929,11 +954,18 @@ impl Connection {
         provider: Provider,
         spec: provider::LaunchSpec,
         cwd: &Utf8Path,
+        temp_root: Option<&Utf8Path>,
+        temp_mode: crate::repo_temp::RepoTempMode,
         environment: &ProjectCommandEnvironment,
         claude_scope: Option<&'static str>,
     ) -> Result<Self> {
         let mut command =
             crate::commands::background_harness_command(provider.harness_kind(), spec.executable);
+        crate::repo_temp::apply_repo_temp_env_tokio(
+            &mut command,
+            temp_root.or(Some(cwd)),
+            temp_mode,
+        );
         // Provider safeguards always take precedence over project settings.
         environment.apply_to_tokio_command(&mut command);
         command.args(spec.args).envs(spec.env).current_dir(cwd);
@@ -1263,7 +1295,8 @@ pub(crate) async fn discover_opencode_model_efforts_report(
     base: &Utf8Path,
     models: &[String],
 ) -> Result<OpenCodeEffortDiscovery> {
-    let mut client = Connection::spawn_discovery(base, Provider::OpenCode)?;
+    let temp_context = crate::repo_temp::ProbeTempContext::owning(base);
+    let mut client = Connection::spawn_discovery(base, Provider::OpenCode, &temp_context)?;
     let result = probe_opencode_model_efforts_outcome(&mut client, base, models).await;
     shutdown_discovery(&mut client).await;
     result.map(|probe| probe.discovery)
@@ -1274,7 +1307,8 @@ pub(crate) async fn discover_opencode_model_efforts(
     base: &Utf8Path,
     models: &[String],
 ) -> Result<BTreeMap<String, Vec<String>>> {
-    let mut client = Connection::spawn_discovery(base, Provider::OpenCode)?;
+    let temp_context = crate::repo_temp::ProbeTempContext::owning(base);
+    let mut client = Connection::spawn_discovery(base, Provider::OpenCode, &temp_context)?;
     let result = probe_opencode_model_efforts_outcome(&mut client, base, models).await;
     shutdown_discovery(&mut client).await;
     let probe = result?;

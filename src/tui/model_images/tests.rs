@@ -5,12 +5,12 @@ use image_history::tests::sample;
 use ratatui::backend::TestBackend;
 
 fn setup() -> (
-    tempfile::TempDir,
+    crate::test_support::TestTempDir,
     Utf8PathBuf,
     Scope,
     image_history::ImageStore,
 ) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::TestTempDir::new().unwrap();
     let base = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
     let (store, _) = image_history::tests::execution(&base, "plan");
     let task = fs::read_dir(tasks_root(&base))
@@ -557,7 +557,7 @@ fn late_generation_replaces_the_error_on_an_image_only_reply() {
     let root = Utf8Path::from_path(temp.path()).unwrap();
     let record = load_interactive_sessions(root).unwrap().remove(0);
     let scope = Scope::Session(record.id, None);
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::test_support::TestTempDir::new().unwrap();
     let home = Utf8Path::from_path(home.path()).unwrap();
     let thread = Uuid::new_v4();
     let dir = home.join("generated_images").join(thread.to_string());
@@ -1321,7 +1321,7 @@ fn local_image_links_match_saved_embeds_and_verified_generations() {
     let root = Utf8Path::from_path(temp.path()).unwrap();
     let record = load_interactive_sessions(root).unwrap().remove(0);
     let scope = Scope::Session(record.id, None);
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::test_support::TestTempDir::new().unwrap();
     let home = Utf8Path::from_path(home.path()).unwrap();
     let picture = home.join("test screenshot.png");
     fs::write(&picture, sample(ImageFormat::Png)).unwrap();
@@ -1411,7 +1411,7 @@ fn linked_image_uses_checked_full_size_destination() {
     let root = Utf8Path::from_path(temp.path()).unwrap();
     let record = load_interactive_sessions(root).unwrap().remove(0);
     let scope = Scope::Session(record.id, None);
-    let external = tempfile::tempdir().unwrap();
+    let external = crate::test_support::TestTempDir::new().unwrap();
     let dir = Utf8Path::from_path(external.path()).unwrap();
     let thumb = dir.join("thumb.png");
     let full = dir.join("full.png");
@@ -1544,7 +1544,7 @@ fn rooted_windows_drive_table_embeds_project_and_deduplicate_links() {
 
     // External unsupported formats using `/C:/...` report unsupported image format,
     // while in-workspace unsupported formats stay ordinary navigation links.
-    let external = tempfile::tempdir().unwrap();
+    let external = crate::test_support::TestTempDir::new().unwrap();
     let ext_svg = Utf8Path::from_path(external.path())
         .unwrap()
         .join("icon.svg");

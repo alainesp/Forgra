@@ -459,6 +459,7 @@ pub(super) fn spawn_process_tab(
         command_path: spec.command,
         args: spec.args,
         cwd: cwd.to_path_buf(),
+        repo_temp_root: Some(cwd.to_path_buf()),
         transcript_header_command: spec.transcript_header_command,
         project_environment,
         openpty_context: "opening terminal pty",

@@ -41,7 +41,7 @@ pub use self::json::{insert_patch_output_fields, read_json, validate_json, write
 pub use self::metadata::*;
 pub use self::paths::{
     FINAL_PATCH_SELECTOR, FORGRA_DIR, UI_PREVIEWS_DIR, current_utf8_dir, forgra_root,
-    normalize_existing_dir, task_metadata_path, task_root, tasks_root, ui_preview_dir,
+    normalize_existing_dir, task_metadata_path, task_root, tasks_root, tmp_root, ui_preview_dir,
     ui_previews_root, utf8_path_buf, worktree_pool_root, worktree_root, worktrees_root,
 };
 use self::paths::{relative_to_task, task_attachments_dir, task_execution_path, task_history_dir};

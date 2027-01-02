@@ -215,6 +215,7 @@ fn test_turn<'a>(
             false,
         ),
         cwd,
+        repo_temp_root: None,
         environment,
         options,
         read_only: true,

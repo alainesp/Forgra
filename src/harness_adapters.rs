@@ -79,7 +79,6 @@ mod tests {
 
     use serde::Deserialize;
     use serde_json::json;
-    use tempfile::{TempDir, tempdir};
     use tokio::sync::mpsc;
 
     use crate::artifacts::{
@@ -89,7 +88,7 @@ mod tests {
     use crate::codex_process_pool::CodexProcessPool;
     use crate::harness_output::HARNESS_OUTPUT_TAIL_CAP;
     use crate::skills::PinnedSkillSource;
-    use crate::test_support::{ENV_LOCK, temp_utf8_dir};
+    use crate::test_support::{ENV_LOCK, TestTempDir, link_fake_harness, temp_utf8_dir};
 
     use super::deps::*;
     use super::*;
@@ -286,13 +285,13 @@ mod tests {
 
     struct HarnessCliShim {
         _env_guard: PathEnvGuard,
-        _temp: TempDir,
+        _temp: TestTempDir,
         record_path: PathBuf,
     }
 
     impl HarnessCliShim {
         fn new(mode: ShimMode) -> Self {
-            let temp = tempdir().unwrap();
+            let temp = TestTempDir::new().unwrap();
             for name in ["codex", "agy"] {
                 expose_fake_harness(temp.path(), name);
             }
@@ -322,16 +321,7 @@ mod tests {
     }
 
     fn expose_fake_harness(dir: &Path, name: &str) {
-        let shim = dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
-        fs::write(&shim, crate::test_support::fixtures::FAKE_HARNESS).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut permissions = fs::metadata(&shim).unwrap().permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(&shim, permissions).unwrap();
-        }
+        link_fake_harness(dir, name).unwrap();
     }
 
     #[test]

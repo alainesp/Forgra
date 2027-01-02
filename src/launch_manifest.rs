@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn launch_manifest_rejects_obsolete_automation_mode() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let task_dir = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let manifest = TuiLaunchManifest::resume_workflow(
             TaskOptions::default()

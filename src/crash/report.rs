@@ -249,7 +249,9 @@ mod tests {
     use super::*;
     use crate::crash::types::{CrashInput, CrashKind, CrashState, test_state};
     use camino::Utf8PathBuf;
-    use tempfile::tempdir;
+    fn tempdir() -> std::io::Result<crate::test_support::TestTempDir> {
+        crate::test_support::TestTempDir::new()
+    }
 
     #[test]
     fn report_rendering_includes_stable_redacted_fields() {

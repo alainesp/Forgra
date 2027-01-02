@@ -974,7 +974,9 @@ impl TuiApp {
         if !(self.limit_relevance.muse || self.muse_overlay_direct()) || !self.owns_workspace() {
             return false;
         }
-        self.muse_limits.service(tx, now, shutdown)
+        let temp_context = crate::repo_temp::ProbeTempContext::owning(self.state_dir.clone());
+        self.muse_limits
+            .service_with_temp_context(tx, now, shutdown, temp_context)
     }
 }
 
@@ -1326,10 +1328,13 @@ fn forward_live_muse_usage(
                     return;
                 },
             }
-            let Some(observed) = live.borrow_and_update().clone() else {
+            let Some(broadcast) = live.borrow_and_update().clone() else {
                 continue;
             };
-            let message = TuiRefreshMessage::MuseLimitsObserved(observed.allowance);
+            let message = TuiRefreshMessage::MuseLimitsObserved {
+                allowance: broadcast.observed.allowance,
+                live_msp: broadcast.from_live_msp,
+            };
             if tx.send(TuiMessage::Refresh(message)).is_err() {
                 return;
             }
@@ -1376,6 +1381,15 @@ async fn run_loop(
     app.runtime_tx = Some(app_tx.clone());
     app.start_restored_histories();
     app.start_restored_ui_previews(&app_tx);
+    if app.owns_workspace() {
+        let cleanup_base = app.state_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = crate::repo_temp::cleanup_stale_repo_temp(
+                &cleanup_base,
+                crate::repo_temp::STALE_TMP_GRACE_PERIOD,
+            );
+        });
+    }
     app.start_project_registration(&app_tx);
     app.start_onboarding_git_check(&app_tx);
     if app.owns_workspace() {
@@ -1599,7 +1613,12 @@ async fn run_loop(
             // in live demand). Closing the view clears the due flag in
             // `sync_limit_relevance`, removing the inspection request.
             if app.limit_relevance.copilot || app.copilot_overlay_direct() {
-                app.copilot_limits.service(&app_tx, &probe_shutdown);
+                let temp_context = crate::repo_temp::ProbeTempContext::for_owner(
+                    app.state_dir.clone(),
+                    app.owns_workspace(),
+                );
+                app.copilot_limits
+                    .service(&app_tx, &probe_shutdown, temp_context);
             }
             if app.service_opencode_limits(&app_tx, now, &probe_shutdown) {
                 redraw.request(RedrawRequest::StateRefresh);
@@ -1872,7 +1891,7 @@ mod redraw_scheduler_tests {
 
     #[test]
     fn available_terminal_input_is_handled_before_background_work() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         let (app_tx, _app_rx) = mpsc::unbounded_channel();
@@ -1913,7 +1932,7 @@ mod redraw_scheduler_tests {
 
     #[test]
     fn available_terminal_input_noops_when_input_is_not_ready() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root).unwrap();
         let (app_tx, _app_rx) = mpsc::unbounded_channel();
@@ -2190,7 +2209,7 @@ mod redraw_scheduler_tests {
 
     #[test]
     fn message_draining_is_bounded() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2237,7 +2256,7 @@ mod redraw_scheduler_tests {
 
     #[test]
     fn pending_harness_limits_refresh_does_not_request_redraw_or_spin_deadline() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root).unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -2259,7 +2278,7 @@ mod redraw_scheduler_tests {
 
     #[test]
     fn signal_shutdown_exits_immediately_when_idle_and_sets_bounded_deadline_when_busy() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         let now = Instant::now();
@@ -2334,7 +2353,7 @@ mod redraw_scheduler_tests {
         );
         assert!(terminal_event_is_debounced_state_change(&scroll));
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root).unwrap();
         let now = Instant::now();
@@ -2416,7 +2435,7 @@ mod redraw_scheduler_tests {
 
     #[test]
     fn backlog_sync_animation_redraw_only_ticks_when_backlog_visible_and_pending() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root).unwrap();
         app.onboarding = None;
@@ -2455,7 +2474,7 @@ mod redraw_scheduler_tests {
 
     #[test]
     fn backlog_sync_manual_reset_delays_periodic_connector_sync_schedule() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root).unwrap();
         publish_test_trackers(

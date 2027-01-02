@@ -41,6 +41,7 @@ pub mod queue;
 pub(crate) mod rate_limits;
 pub mod registry;
 pub(crate) mod remote_tracker_prompt;
+pub(crate) mod repo_temp;
 pub(crate) mod runtime_config;
 pub(crate) mod skills;
 pub(crate) mod structured_output;

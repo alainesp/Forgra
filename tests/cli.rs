@@ -669,7 +669,12 @@ fn task_commands_reach_missing_workflow_and_task_errors() {
 }
 
 fn forgra() -> Command {
-    Command::cargo_bin("forgra").unwrap()
+    let mut command = Command::cargo_bin("forgra").unwrap();
+    command.env(
+        "GIT_CEILING_DIRECTORIES",
+        support::git_ceiling_directories_value(),
+    );
+    command
 }
 
 struct CliWorkspace {
@@ -786,6 +791,10 @@ fn run_git_status_at<const N: usize>(
 ) -> Result<(), String> {
     let label = args.join(" ");
     let output = std::process::Command::new("git")
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            support::git_ceiling_directories_value(),
+        )
         .arg("-C")
         .arg(root.as_str())
         .args(args)
@@ -867,6 +876,10 @@ fn check_unix_tui_shutdown_case(signal: libc::c_int, args: &[&str]) {
     command.env("COLORTERM", "truecolor");
     command.env("HOME", home.path());
     command.env("PATH", home.path());
+    command.env(
+        "GIT_CEILING_DIRECTORIES",
+        support::git_ceiling_directories_value(),
+    );
 
     let mut child = pair.slave.spawn_command(command).unwrap();
     let pid = child.process_id().expect("Unix PTY child PID") as libc::pid_t;

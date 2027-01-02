@@ -1391,20 +1391,32 @@ async fn discover_harness_catalog(
     harness: HarnessKind,
 ) -> Result<(HarnessCatalogEntry, Vec<String>)> {
     let harness = harness.real_kind();
+    let temp_context = crate::repo_temp::ProbeTempContext::owning(base);
     match harness {
         HarnessKind::Codex => Ok((discover_codex_catalog(base).await?, Vec::new())),
         HarnessKind::Antigravity => Ok((
-            discover_command_catalog(harness, ANTIGRAVITY_CATALOG_ARGS, parse_antigravity_models)
-                .await?,
+            discover_command_catalog(
+                base.to_owned(),
+                harness,
+                ANTIGRAVITY_CATALOG_ARGS,
+                parse_antigravity_models,
+            )
+            .await?,
             Vec::new(),
         )),
         HarnessKind::Claude => {
             let program = crate::commands::resolve_command("claude")?;
-            crate::claude::validate(&program, &Default::default()).await?;
-            Ok((crate::acp::claude::discover(&program, true).await?, vec![]))
+            crate::claude::validate(&program, &Default::default(), &temp_context).await?;
+            Ok((
+                crate::acp::claude::discover(&program, true, &temp_context).await?,
+                vec![],
+            ))
         }
-        HarnessKind::Copilot => Ok((crate::acp::copilot::discover(true).await?, vec![])),
-        HarnessKind::Muse => Ok((crate::muse::catalog().await?, vec![])),
+        HarnessKind::Copilot => Ok((
+            crate::acp::copilot::discover(true, &temp_context).await?,
+            vec![],
+        )),
+        HarnessKind::Muse => Ok((crate::muse::catalog(temp_context).await?, vec![])),
         HarnessKind::OpenCode => discover_opencode_catalog(base, vec![], None, |_| {}).await,
         _ => unreachable!("real_kind normalizes fake harness variants"),
     }
@@ -1420,9 +1432,10 @@ async fn discover_opencode_catalog(
     let mut attempt = 1;
     loop {
         let env = [("OPENCODE_DISABLE_AUTOUPDATE", "true")];
-        let result = run_catalog_command_with_env(harness, OPENCODE_CATALOG_ARGS, &env)
-            .await
-            .and_then(|output| parse_opencode_models(&output));
+        let result =
+            run_catalog_command_with_env(base.to_owned(), harness, OPENCODE_CATALOG_ARGS, &env)
+                .await
+                .and_then(|output| parse_opencode_models(&output));
         if result.is_ok() || attempt == OPENCODE_DISCOVERY_ATTEMPTS {
             let mut entry = result.with_context(|| {
                 format!(
@@ -1516,11 +1529,12 @@ fn apply_opencode_efforts(
 }
 
 async fn discover_command_catalog(
+    base: Utf8PathBuf,
     harness: HarnessKind,
     args: &[&str],
     parse: fn(&str) -> Result<HarnessCatalogEntry>,
 ) -> Result<HarnessCatalogEntry> {
-    let output = run_catalog_command(harness, args).await?;
+    let output = run_catalog_command(base, harness, args).await?;
     parse(&output).with_context(|| format!("parsing `{}`", catalog_command_label(harness, args)))
 }
 
@@ -1607,11 +1621,16 @@ fn codex_page_has_more(page: &Value) -> bool {
         .any(|key| page.get(*key).and_then(Value::as_bool).unwrap_or(false))
 }
 
-async fn run_catalog_command(harness: HarnessKind, args: &[&str]) -> Result<String> {
-    run_catalog_command_with_env(harness, args, &[]).await
+async fn run_catalog_command(
+    base: Utf8PathBuf,
+    harness: HarnessKind,
+    args: &[&str],
+) -> Result<String> {
+    run_catalog_command_with_env(base, harness, args, &[]).await
 }
 
 async fn run_catalog_command_with_env(
+    base: Utf8PathBuf,
     harness: HarnessKind,
     args: &[&str],
     env: &[(&str, &str)],
@@ -1619,6 +1638,11 @@ async fn run_catalog_command_with_env(
     let command = harness.command_name();
     let executable = resolve_command(command)?;
     let mut child = catalog_command(harness, executable, args);
+    crate::repo_temp::apply_repo_temp_env_tokio(
+        &mut child,
+        Some(&base),
+        crate::repo_temp::RepoTempMode::CreateIfRepo,
+    );
     for (key, value) in env {
         child.env(key, value);
     }
@@ -2119,7 +2143,8 @@ mod tests {
         ) else {
             return;
         };
-        run_catalog_command(HarnessKind::Antigravity, ANTIGRAVITY_CATALOG_ARGS)
+        let (_temp, root) = temp_utf8_dir();
+        run_catalog_command(root, HarnessKind::Antigravity, ANTIGRAVITY_CATALOG_ARGS)
             .await
             .unwrap();
         crate::test_support::assert_hidden_consoles(&record, &["agy"]);
@@ -3267,7 +3292,7 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
         assert!(refresh.local_warnings.is_empty());
         assert!(tui_model_catalog_path(&root).is_file());
 
-        let error = run_catalog_command(HarnessKind::Antigravity, &["bad"])
+        let error = run_catalog_command(root.clone(), HarnessKind::Antigravity, &["bad"])
             .await
             .unwrap_err()
             .to_string();
@@ -3716,7 +3741,7 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
     #[test]
     #[should_panic]
     fn windows_catalog_shim_helper_rejects_unknown_harness_names() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let _ = write_catalog_shim(temp.path(), "unknown", true);
     }
 

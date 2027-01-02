@@ -7676,7 +7676,7 @@ mod tests {
 
     #[test]
     fn codex_logs_survive_visible_overflow() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let paths = CodexSessionLogPaths {
             markdown: root.join("session.md"),
@@ -7719,7 +7719,7 @@ mod tests {
 
     #[test]
     fn codex_session_log_writer_preserves_full_markdown_and_jsonl() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let paths = CodexSessionLogPaths {
             markdown: root.join("session.md"),
@@ -7948,7 +7948,7 @@ mod tests {
     }
     #[tokio::test]
     async fn conversation_events_live_and_saved() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let session_id = Uuid::new_v4();
         let paths = CodexSessionLogPaths {
@@ -8048,7 +8048,7 @@ mod tests {
 
     #[test]
     fn codex_async_sensitive_input_is_redacted_in_echoed_items() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8Path::from_path(temp.path()).unwrap();
         let paths = CodexSessionLogPaths {
             markdown: root.join("session.md"),
@@ -8074,7 +8074,7 @@ mod tests {
 
     #[test]
     fn terminal_success_flushes_logs_and_persists_checkpoint_before_returning_event() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let session_id = Uuid::new_v4();
         let paths = CodexSessionLogPaths {
@@ -8158,7 +8158,7 @@ mod tests {
 
     #[test]
     fn terminal_checkpoint_failure_prevents_success_event_after_flushing_logs() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let session_id = Uuid::new_v4();
         let paths = CodexSessionLogPaths {

@@ -714,7 +714,7 @@ mod tests {
     use super::*;
     #[test]
     fn markdown_worker_rechecks_destination_before_launch() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
         let scope = Scope {
             workspace: root.clone(),

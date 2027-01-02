@@ -8,7 +8,7 @@ async fn chat_transfer_recovers_dead_queue_worker_before_drain() {
 #[test]
 fn checkout_gate_deleted_unrelated_checkout_does_not_block_migration() {
     let (_temp, root) = temp_git_repo();
-    let other = tempfile::tempdir().unwrap();
+    let other = crate::test_support::TestTempDir::new().unwrap();
     let (store, mut metadata) =
         completed_delivery_reconciliation_fixture(&root, TaskStatus::CompletedPendingDelivery);
     metadata.target = Utf8PathBuf::from_path_buf(other.path().join("deleted")).unwrap();

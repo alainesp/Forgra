@@ -217,7 +217,7 @@ fn cost_histogram_uses_nice_linear_buckets_and_sums_totals() {
 
 #[test]
 fn cost_histogram_counts_zero_and_unknown_cost_tasks_separately() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let known = recent_task(
         &root,
@@ -357,7 +357,7 @@ fn source_loc_skips_nul_containing_candidate_files() {
 
 #[test]
 fn source_loc_is_unavailable_when_git_listing_fails() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
 
     assert_eq!(count_source_loc(&root, &CancellationToken::new()), None);
@@ -386,7 +386,7 @@ fn charts_state_caches_source_loc_for_session() {
 
 #[test]
 fn unchanged_task_is_repriced_at_the_ultrafast_boundary() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
     let boundary = time::macros::datetime!(2027-03-01 08:00 UTC);
     let usage = StepUsageMetrics {
@@ -431,7 +431,7 @@ fn unchanged_task_is_repriced_at_the_ultrafast_boundary() {
 
 #[test]
 fn chart_loc_cache_invalidates_on_patch_signature_change() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let run = recent_task(
         &root,
@@ -475,7 +475,7 @@ fn chart_loc_cache_invalidates_on_patch_signature_change() {
 
 #[test]
 fn chart_loc_cache_invalidates_on_artifact_fallback_signature_change() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let mut run = recent_task(
         &root,
@@ -510,7 +510,7 @@ fn chart_loc_cache_invalidates_on_artifact_fallback_signature_change() {
 
 #[test]
 fn chart_filter_changes_recompute_aggregate_without_reloading_loc() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let run = recent_task(
         &root,
@@ -549,7 +549,7 @@ fn chart_filter_changes_recompute_aggregate_without_reloading_loc() {
 
 #[test]
 fn step_cost_time_sort_orders_by_cost_time_then_step_id() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let priced_usage = |tokens_read| StepUsageMetrics {
         tokens_read,
@@ -626,7 +626,7 @@ fn step_cost_time_sort_orders_by_cost_time_then_step_id() {
 
 #[test]
 fn step_cost_time_elapsed_uses_completed_step_timestamps() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let mut plan = step_with_role(
         "plan",
@@ -718,7 +718,7 @@ fn non_utf8_final_patch_loc_stats_use_raw_bytes() {
             deleted: 0,
         })
     );
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let run = recent_task(
         &root,
@@ -748,7 +748,7 @@ fn binary_or_unavailable_patch_has_no_loc_stats() {
 
 #[test]
 fn implementation_artifact_stats_are_fallback_loc_source() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let mut run = recent_task(
         &root,
@@ -794,7 +794,7 @@ fn implementation_artifact_stats_are_fallback_loc_source() {
 
 #[test]
 fn charts_exclude_refactor_and_use_active_implementation_fallback() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let mut run = recent_task(
         &root,
@@ -927,7 +927,7 @@ fn charts_exclude_refactor_and_use_active_implementation_fallback() {
 
 #[test]
 fn aggregation_reports_cost_per_1k_changed_loc() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let run = recent_task(
         &root,
@@ -963,7 +963,7 @@ fn aggregation_reports_cost_per_1k_changed_loc() {
 
 #[test]
 fn aggregation_respects_rolling_window_and_run_filters() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(100);
     let recent = recent_task(
@@ -1008,7 +1008,7 @@ fn aggregation_respects_rolling_window_and_run_filters() {
 
 #[test]
 fn defect_labels_match_exact_case_insensitive_across_run_and_github_sources() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let mut task_labels = recent_task(
         &root,
@@ -1105,7 +1105,7 @@ fn defect_labels_match_exact_case_insensitive_across_run_and_github_sources() {
 
 #[test]
 fn defects_require_matching_activity() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(100);
     let mut matching = recent_task(
@@ -1169,7 +1169,7 @@ fn defects_require_matching_activity() {
 
 #[test]
 fn harness_and_model_filters_apply_to_step_contributions_not_tasks() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let run = recent_task(
         &root,
@@ -1511,7 +1511,7 @@ fn local_tests_add_time_without_making_priced_work_partial() {
 
 #[test]
 fn unknown_price_usage_is_separated_and_no_loc_cost_is_unattributed() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let run = recent_task(
         &root,

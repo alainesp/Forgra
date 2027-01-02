@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn terminal_transcript_survives_visible_overflow() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let path = Utf8PathBuf::from_path_buf(temp.path().join("terminal.log")).unwrap();
         let mut writer = BatchedTranscriptWriter::new(fs::File::create(&path).unwrap());
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -700,7 +700,7 @@ mod tests {
 
     #[test]
     fn batched_transcript_writer_preserves_exact_bytes() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let path = Utf8PathBuf::from_path_buf(temp.path().join("transcript.log")).unwrap();
         let file = fs::File::create(&path).unwrap();
         let mut writer = BatchedTranscriptWriter::new(file);

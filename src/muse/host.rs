@@ -99,6 +99,11 @@ impl PersistentHost {
         let runtime = background_runtime();
         let _entered = runtime.enter();
         let mut cmd = serve_command(&exe, HostKind::Execution(&spec.policy));
+        crate::repo_temp::apply_repo_temp_env_tokio(
+            &mut cmd,
+            spec.target.as_deref().or(Some(spec.root.as_path())),
+            crate::repo_temp::RepoTempMode::CreateIfRepo,
+        );
         spec.project_environment.apply_to_tokio_command(&mut cmd);
         cmd.env("MUSE_NO_AUTO_UPDATE", "1")
             .env("MUSE_LOGIN", "0")

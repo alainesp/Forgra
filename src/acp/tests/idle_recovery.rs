@@ -74,6 +74,7 @@ async fn acp_idle_recovers_once_after_user_answer_then_reports_stall() {
             true,
         ),
         cwd: &root,
+        repo_temp_root: None,
         environment: &ProjectCommandEnvironment::default(),
         options: &HarnessOptions::default(),
         read_only: false,

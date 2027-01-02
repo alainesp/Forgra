@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -656,29 +656,61 @@ pub(crate) struct CodexAppServerClient {
 }
 
 impl CodexAppServerClient {
+    #[cfg(test)]
     pub(crate) async fn spawn_in_with_environment(
         cwd: &Path,
         environment: &ProjectCommandEnvironment,
     ) -> Result<Self> {
-        Self::spawn_with_cwd_and_environment(Some(cwd), environment).await
+        Self::spawn_in_with_environment_and_temp(
+            cwd,
+            environment,
+            None,
+            crate::repo_temp::RepoTempMode::CreateIfRepo,
+        )
+        .await
+    }
+
+    pub(crate) async fn spawn_in_with_environment_and_temp(
+        cwd: &Path,
+        environment: &ProjectCommandEnvironment,
+        temp_root: Option<&Utf8Path>,
+        temp_mode: crate::repo_temp::RepoTempMode,
+    ) -> Result<Self> {
+        Self::spawn_with_cwd_and_environment(Some(cwd), environment, temp_root, temp_mode).await
     }
 
     async fn spawn_with_cwd_and_environment(
         cwd: Option<&Path>,
         environment: &ProjectCommandEnvironment,
+        temp_root: Option<&Utf8Path>,
+        temp_mode: crate::repo_temp::RepoTempMode,
     ) -> Result<Self> {
-        Self::spawn_command_with_cwd_and_environment(codex_app_server_command()?, cwd, environment)
-            .await
+        Self::spawn_command_with_cwd_and_environment(
+            codex_app_server_command()?,
+            cwd,
+            environment,
+            temp_root,
+            temp_mode,
+        )
+        .await
     }
 
     async fn spawn_command_with_cwd_and_environment(
         mut command: Command,
         cwd: Option<&Path>,
         environment: &ProjectCommandEnvironment,
+        temp_root: Option<&Utf8Path>,
+        temp_mode: crate::repo_temp::RepoTempMode,
     ) -> Result<Self> {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
+        let cwd_utf8 = cwd.and_then(Utf8Path::from_path);
+        crate::repo_temp::apply_repo_temp_env_tokio(
+            &mut command,
+            temp_root.or(cwd_utf8),
+            temp_mode,
+        );
         environment.apply_to_tokio_command(&mut command);
         command.stdin(Stdio::piped());
         command.stdout(Stdio::piped());
@@ -1525,6 +1557,8 @@ mod tests {
             command,
             None,
             &ProjectCommandEnvironment::default(),
+            None,
+            crate::repo_temp::RepoTempMode::CreateIfRepo,
         )
         .await
         .unwrap();
@@ -1538,7 +1572,7 @@ mod tests {
     async fn explicit_shutdown_releases_descendant_file_lock_before_returning() {
         use std::os::windows::fs::OpenOptionsExt;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let lock_path = temp.path().join("descendant.lock");
         let ready_path = temp.path().join("ready.txt");
         let mut command = Command::new(crate::test_support::fixture_exe(temp.path()));
@@ -1549,6 +1583,8 @@ mod tests {
             command,
             Some(temp.path()),
             &ProjectCommandEnvironment::default(),
+            None,
+            crate::repo_temp::RepoTempMode::CreateIfRepo,
         )
         .await
         .unwrap();
@@ -1623,7 +1659,7 @@ mod tests {
 
     #[test]
     fn codex_invocation_uses_node_direct_for_npm_shim() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let shim = temp.path().join("codex.cmd");
         let node = temp
             .path()

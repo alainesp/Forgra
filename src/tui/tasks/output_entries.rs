@@ -1,7 +1,7 @@
 use super::*;
 use crate::path_containment::ContainmentRoots;
 
-const CANONICAL_VISIBLE_FILES: &[&str] = &[
+pub(in crate::tui) const CANONICAL_VISIBLE_FILES: &[&str] = &[
     "prompt.md",
     "transcript.md",
     "replan.md",
@@ -425,7 +425,7 @@ fn execution_visible_files(
     files
 }
 
-fn is_hidden_execution_file(file_name: &str) -> bool {
+pub(in crate::tui) fn is_hidden_execution_file(file_name: &str) -> bool {
     matches!(
         file_name,
         "stdout.log" | "stderr.log" | "harness-invocations.json"

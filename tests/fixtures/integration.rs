@@ -1016,9 +1016,10 @@ fn fake_json_value_for_schema(schema_title: Option<&str>) -> Value {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
     #[test]
     fn only_explicit_implementation_schema_mutates() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp_dir::TestTempDir::new().unwrap();
         let root = temp.path();
         let file = root.join(IMPLEMENTATION_FILE);
         for prompt in [
@@ -1061,7 +1062,7 @@ mod tests {
 
     #[test]
     fn clean_difficulty_contract_is_recognized_without_weakening_schema_mutations() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp_dir::TestTempDir::new().unwrap();
         let root = temp.path();
         let prompt = r#"Assess the difficulty of the saved plan.
 
@@ -1120,7 +1121,8 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. Inc
 
     #[test]
     fn records_launch_and_prompt() {
-        let mut record = tempfile::NamedTempFile::new().unwrap();
+        let mut record =
+            tempfile::NamedTempFile::new_in(crate::temp_dir::test_temp_root()).unwrap();
         super::super::record_invocation(
             record.as_file_mut(),
             "agy",

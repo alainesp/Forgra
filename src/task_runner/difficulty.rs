@@ -1403,9 +1403,10 @@ impl TaskRunner {
                     .cwd
                     .clone();
                 let owner = crate::codex_process_pool::CodexProcessPool::global()
-                    .acquire_owner_with_environment(
+                    .acquire_owner_with_environment_and_temp_root(
                         &labeling_cwd,
                         options.project_environment.clone(),
+                        Some(options.catalog_root.clone()),
                     )?;
                 if let Some(request) = label_request.as_mut() {
                     request.execution.workspace.codex_process_owner = Some(owner.clone());
@@ -1899,5 +1900,197 @@ mod tests {
         let tool = classify_response(DifficultyContract::Legacy, response).unwrap_err();
         assert_eq!(tool.cause, "unexpected tool use");
         assert!(tool.rejected_evidence().contains("\"difficulty\""));
+    }
+
+    #[test]
+    fn isolated_auxiliary_request_keeps_cwd_outside_repo_and_routes_temp_into_repo() {
+        use std::ffi::OsString;
+        struct EnvGuard {
+            _lock: std::sync::MutexGuard<'static, ()>,
+            saved: Vec<(&'static str, Option<OsString>)>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (name, value) in &self.saved {
+                    // SAFETY: Serialized by ENV_LOCK.
+                    unsafe {
+                        if let Some(value) = value {
+                            std::env::set_var(name, value);
+                        } else {
+                            std::env::remove_var(name);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (_repo_temp, repo_root) = crate::test_support::temp_git_repo();
+        let shim_dir = crate::test_support::TestTempDir::new().unwrap();
+        crate::test_support::link_fake_harness(shim_dir.path(), "agy").unwrap();
+        let record_path = shim_dir.path().join("records.jsonl");
+        let env_record_path = shim_dir.path().join("env-records.jsonl");
+
+        let lock = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let original_path = std::env::var_os("PATH");
+        let mut paths = vec![shim_dir.path().to_path_buf()];
+        if let Some(orig) = &original_path {
+            paths.extend(std::env::split_paths(orig));
+        }
+        let joined_path = std::env::join_paths(paths).unwrap();
+        let _guard = EnvGuard {
+            _lock: lock,
+            saved: vec![
+                #[cfg(windows)]
+                ("PATHEXT", std::env::var_os("PATHEXT")),
+                ("PATH", original_path),
+                (
+                    "FORGRA_FAKE_AGENT_MODE",
+                    std::env::var_os("FORGRA_FAKE_AGENT_MODE"),
+                ),
+                (
+                    "FORGRA_FAKE_AGENT_RECORD",
+                    std::env::var_os("FORGRA_FAKE_AGENT_RECORD"),
+                ),
+                (
+                    "FORGRA_FAKE_AGENT_ENV_RECORD",
+                    std::env::var_os("FORGRA_FAKE_AGENT_ENV_RECORD"),
+                ),
+                (
+                    crate::repo_temp::FORGRA_TMPDIR_ENV,
+                    std::env::var_os(crate::repo_temp::FORGRA_TMPDIR_ENV),
+                ),
+            ],
+        };
+        // SAFETY: Serialized by ENV_LOCK and restored in EnvGuard::drop.
+        unsafe {
+            std::env::set_var("PATH", joined_path);
+            #[cfg(windows)]
+            std::env::set_var("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+            std::env::set_var("FORGRA_FAKE_AGENT_MODE", "success-json");
+            std::env::set_var("FORGRA_FAKE_AGENT_RECORD", &record_path);
+            std::env::set_var("FORGRA_FAKE_AGENT_ENV_RECORD", &env_record_path);
+            std::env::remove_var(crate::repo_temp::FORGRA_TMPDIR_ENV);
+        }
+
+        let mut harness_config = crate::harness_config::ForgraConfig::default();
+        harness_config
+            .roles
+            .insert(HarnessRole::Classification, "classification".to_owned());
+        harness_config.harness_profiles.insert(
+            "classification".to_owned(),
+            crate::harness_config::HarnessProfile {
+                opencode_agent: None,
+                harness: HarnessKind::Antigravity,
+                model: None,
+                effort: None,
+                codex_service_tier: None,
+                codex_sandbox: None,
+                approval_policy: None,
+            },
+        );
+        let options = GraphExecutionOptions {
+            storage_base: repo_root.clone(),
+            fix_only: false,
+            catalog_root: repo_root.clone(),
+            retry_step: None,
+            recover_original_patch_step: None,
+            run_options: TaskOptions::default(),
+            harness_config,
+            model_catalog: crate::harness_catalog::HarnessCatalog::default(),
+            worktrees: crate::harness_config::WorktreeConfig::default(),
+            project_environment: crate::project_environment::ProjectCommandEnvironment::default(),
+            codex_process_owner: None,
+            label_definitions: Vec::new(),
+        };
+        let metadata = TaskMetadata::new(
+            "plan_implement_review",
+            repo_root.clone(),
+            None,
+            crate::artifacts::TaskKind::Workflow,
+            1,
+        );
+        let step = Step::harness_markdown(
+            "plan",
+            HarnessKind::Antigravity,
+            "plan.default",
+            Vec::new(),
+            StepMode::ReadOnly,
+            Duration::from_secs(30),
+            PermissionPosture::ReadOnly,
+        )
+        .unwrap();
+        let (request, isolated) = build_isolated_plan_auxiliary_request(
+            &metadata,
+            &step,
+            &options,
+            HarnessRole::Classification,
+            crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION,
+            "Assess difficulty".to_owned(),
+            serde_json::json!({"title": "PlanDifficulty", "type": "object"}),
+            1,
+            CancellationToken::new(),
+            "classification",
+        )
+        .unwrap();
+
+        assert!(
+            !request
+                .cwd
+                .as_std_path()
+                .starts_with(repo_root.as_std_path()),
+            "isolated cwd {:?} must stay outside repo {:?}",
+            request.cwd,
+            repo_root
+        );
+        assert_eq!(
+            request.execution.workspace.catalog_root.as_deref(),
+            Some(repo_root.as_path())
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(crate::harness_adapters::HarnessAdapter::execute(
+            &crate::harness_adapters::AntigravityAdapter,
+            request,
+        ));
+
+        let env_text = std::fs::read_to_string(&env_record_path).unwrap();
+        let record: serde_json::Value =
+            serde_json::from_str(env_text.lines().next().expect("env record line")).unwrap();
+        let expected_tmp = crate::artifacts::tmp_root(&repo_root).into_std_path_buf();
+        let child_cwd = std::path::PathBuf::from(record["cwd"].as_str().unwrap());
+        let child_temp = std::path::PathBuf::from(record["TEMP"].as_str().unwrap());
+        let child_tmp = std::path::PathBuf::from(record["TMP"].as_str().unwrap());
+        assert!(
+            !child_cwd.starts_with(repo_root.as_std_path()),
+            "spawned child cwd {:?} must stay outside repo {:?}",
+            child_cwd,
+            repo_root
+        );
+        assert_eq!(
+            std::fs::canonicalize(&child_cwd).unwrap(),
+            std::fs::canonicalize(isolated.path()).unwrap()
+        );
+        assert_eq!(
+            std::fs::canonicalize(&child_temp).unwrap(),
+            std::fs::canonicalize(&expected_tmp).unwrap()
+        );
+        assert_eq!(
+            std::fs::canonicalize(&child_tmp).unwrap(),
+            std::fs::canonicalize(&expected_tmp).unwrap()
+        );
+        #[cfg(unix)]
+        {
+            let child_tmpdir = std::path::PathBuf::from(record["TMPDIR"].as_str().unwrap());
+            assert_eq!(
+                std::fs::canonicalize(&child_tmpdir).unwrap(),
+                std::fs::canonicalize(&expected_tmp).unwrap()
+            );
+        }
+        drop(isolated);
     }
 }

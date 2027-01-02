@@ -967,6 +967,10 @@ impl GitRepo {
             }
             self.git_status(["worktree", "prune"])
                 .with_context(|| "pruning stale git worktree registry entries after removal")?;
+            let _ = crate::repo_temp::cleanup_stale_repo_temp(
+                &self.root,
+                crate::repo_temp::STALE_TMP_GRACE_PERIOD,
+            );
             (pruned, failures)
         };
 

@@ -51,10 +51,15 @@ pub(super) fn command(program: &Path, scope: &str) -> Result<tokio::process::Com
     Ok(command)
 }
 
-pub(crate) async fn discover(program: &Path, probe_efforts: bool) -> Result<HarnessCatalogEntry> {
+pub(crate) async fn discover(
+    program: &Path,
+    probe_efforts: bool,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> Result<HarnessCatalogEntry> {
     let temp = tempfile::tempdir()?;
     let dir = Utf8Path::from_path(temp.path()).context("Invalid probe directory")?;
     let mut worker = command(program, "inspect")?;
+    temp_context.apply_tokio(&mut worker);
     worker.current_dir(dir);
     let mut client = Connection::start_process(Provider::Claude, worker, Some("inspect"))?;
     let result = tokio::time::timeout(Duration::from_secs(12), async {
@@ -326,6 +331,7 @@ mod scope_tests {
         let turn = |read_only, plan| Turn {
             approval: approval.clone(),
             cwd: Utf8Path::new("."),
+            repo_temp_root: None,
             environment: &env,
             options: &opts,
             read_only,

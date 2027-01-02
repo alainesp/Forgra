@@ -16,13 +16,21 @@ const NO_USAGE_REASON: &str = "server_sent_no_usage";
 pub(crate) const MUSE_LIMITS_TIMEOUT: Duration = Duration::from_secs(15);
 const MUSE_USAGE_CACHE_VERSION: u32 = 1;
 const CACHE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+const TIMESTAMP_ONLY_WRITE_THROTTLE_MS: i64 = 60_000;
 const MAX_NAME_LEN: usize = 80;
 
 // The upstream launcher's `muse --version` prefix ("Muse Code ") is external
 // product text, intentionally independent of Forgra's "Muse" provider label.
 
-async fn output(exe: &Path, root: &Path, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+async fn output(
+    exe: &Path,
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> Option<Vec<u8>> {
     let mut cmd = muse_command(exe);
+    temp_context.apply_tokio(&mut cmd);
     cmd.args(args).current_dir(root);
     let result = run_async_command(
         cmd,
@@ -86,6 +94,12 @@ pub(crate) struct ObservedUsage {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LiveUsageBroadcast {
+    pub(crate) observed: ObservedUsage,
+    pub(crate) from_live_msp: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RefreshOutcome {
     pub(crate) outcome: UsageOutcome,
     pub(crate) cached: Option<Allowance>,
@@ -109,6 +123,7 @@ pub(crate) enum CacheLoad {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SaveOutcome {
     Saved,
+    Unchanged,
     SkippedOlder,
     Untouched,
     Failed,
@@ -260,15 +275,26 @@ pub(crate) fn now() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 
-async fn read(exe: &Path, root: &Path, timeout: Duration) -> UsageOutcome {
-    let Some(bytes) = output(exe, root, &["usage", "--json"], timeout).await else {
+async fn read(
+    exe: &Path,
+    root: &Path,
+    timeout: Duration,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> UsageOutcome {
+    let Some(bytes) = output(exe, root, &["usage", "--json"], timeout, temp_context).await else {
         return UsageOutcome::Unavailable;
     };
     parse(&bytes, now())
 }
 
-pub(super) async fn reading(exe: &Path, root: &Path) -> Option<Allowance> {
-    read(exe, root, DOCTOR_PROBE_TIMEOUT).await.into_reading()
+pub(super) async fn reading(
+    exe: &Path,
+    root: &Path,
+    temp_context: &crate::repo_temp::ProbeTempContext,
+) -> Option<Allowance> {
+    read(exe, root, DOCTOR_PROBE_TIMEOUT, temp_context)
+        .await
+        .into_reading()
 }
 
 fn parse_msp_window(value: &serde_json::Value, duration_required: bool) -> Option<Window> {
@@ -532,13 +558,30 @@ fn save_cached_observed_at(
             return (SaveOutcome::Untouched, None);
         }
     };
-    let merged = match existing {
+    let (merged, existing) = match existing {
         Some(existing) => match merge_observed(Some(&existing), observed) {
-            Some(merged) => merged,
+            Some(merged) => (merged, Some(existing)),
             None => return (SaveOutcome::SkippedOlder, Some(existing)),
         },
-        None => observed,
+        None => (observed, None),
     };
+    if let Some(existing) = &existing {
+        if existing == &merged {
+            return (SaveOutcome::Unchanged, Some(merged));
+        }
+        if existing.tier_id == merged.tier_id
+            && existing.allowance.tier == merged.allowance.tier
+            && existing.allowance.window == merged.allowance.window
+            && existing.allowance.weekly == merged.allowance.weekly
+            && merged
+                .allowance
+                .as_of_ms
+                .saturating_sub(existing.allowance.as_of_ms)
+                < TIMESTAMP_ONLY_WRITE_THROTTLE_MS
+        {
+            return (SaveOutcome::Unchanged, Some(merged));
+        }
+    }
     let persisted = PersistedMuseUsage::from_observed(&merged);
     let result = serde_json::to_string_pretty(&persisted)
         .map_err(anyhow::Error::from)
@@ -582,34 +625,37 @@ pub(crate) fn load_cached_active() -> Option<Allowance> {
         };
         // Seed the live state so later tierless `usage/changed` notifications
         // keep the cached display tier; a newer live reading wins.
-        merge_live_usage(observed)
+        merge_live_usage(observed, false)
             .or_else(current_live_usage)
             .map(|observed| observed.allowance)
     }
 }
 
-fn live_usage_sender() -> &'static Mutex<watch::Sender<Option<ObservedUsage>>> {
-    static LIVE_USAGE: OnceLock<Mutex<watch::Sender<Option<ObservedUsage>>>> = OnceLock::new();
+fn live_usage_sender() -> &'static Mutex<watch::Sender<Option<LiveUsageBroadcast>>> {
+    static LIVE_USAGE: OnceLock<Mutex<watch::Sender<Option<LiveUsageBroadcast>>>> = OnceLock::new();
     LIVE_USAGE.get_or_init(|| {
         let (sender, _receiver) = watch::channel(None);
         Mutex::new(sender)
     })
 }
 
-pub(crate) fn subscribe_live_usage() -> watch::Receiver<Option<ObservedUsage>> {
+pub(crate) fn subscribe_live_usage() -> watch::Receiver<Option<LiveUsageBroadcast>> {
     live_usage_sender()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .subscribe()
 }
 
-fn merge_live_usage(observed: ObservedUsage) -> Option<ObservedUsage> {
+fn merge_live_usage(observed: ObservedUsage, from_live_msp: bool) -> Option<ObservedUsage> {
     let sender = live_usage_sender()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let existing = sender.borrow().clone();
+    let existing = sender.borrow().as_ref().map(|entry| entry.observed.clone());
     let merged = merge_observed(existing.as_ref(), observed)?;
-    sender.send_replace(Some(merged.clone()));
+    sender.send_replace(Some(LiveUsageBroadcast {
+        observed: merged.clone(),
+        from_live_msp,
+    }));
     Some(merged)
 }
 
@@ -619,7 +665,8 @@ fn current_live_usage() -> Option<ObservedUsage> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .borrow()
-        .clone()
+        .as_ref()
+        .map(|entry| entry.observed.clone())
 }
 
 #[cfg(test)]
@@ -683,14 +730,14 @@ pub(crate) fn observe_msp_frame(msg: &serde_json::Value) {
     let Some(observed) = parse_msp_notification(&msg["params"], now()) else {
         return;
     };
-    let Some(merged) = merge_live_usage(observed) else {
+    let Some(merged) = merge_live_usage(observed, true) else {
         return;
     };
     queue_cache_save(merged);
 }
 
 #[cfg(not(test))]
-pub(crate) async fn refresh() -> RefreshOutcome {
+pub(crate) async fn refresh(temp_context: &crate::repo_temp::ProbeTempContext) -> RefreshOutcome {
     let outcome = async {
         let Ok(dir) = tempfile::tempdir() else {
             return UsageOutcome::Unavailable;
@@ -698,7 +745,7 @@ pub(crate) async fn refresh() -> RefreshOutcome {
         let Ok(exe) = crate::commands::resolve_muse() else {
             return UsageOutcome::Unavailable;
         };
-        read(&exe, dir.path(), MUSE_LIMITS_TIMEOUT).await
+        read(&exe, dir.path(), MUSE_LIMITS_TIMEOUT, temp_context).await
     }
     .await;
     match outcome {
@@ -719,7 +766,7 @@ pub(crate) async fn refresh() -> RefreshOutcome {
                 }
                 None => observed,
             };
-            let merged = merge_live_usage(candidate.clone())
+            let merged = merge_live_usage(candidate.clone(), false)
                 .or_else(current_live_usage)
                 .unwrap_or(candidate);
             RefreshOutcome {
@@ -751,7 +798,7 @@ pub(crate) async fn refresh() -> RefreshOutcome {
 }
 
 #[cfg(test)]
-pub(crate) async fn refresh() -> RefreshOutcome {
+pub(crate) async fn refresh(_temp_context: &crate::repo_temp::ProbeTempContext) -> RefreshOutcome {
     RefreshOutcome {
         outcome: UsageOutcome::Unavailable,
         cached: None,
@@ -1237,7 +1284,7 @@ mod tests {
 
     #[test]
     fn muse_usage_cache_round_trips_and_skips_older_readings() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::TestTempDir::new().unwrap();
         let path = dir.path().join(".forgra").join("muse-usage.json");
         let now = 1_700_000_000_000;
         assert_eq!(load_cached_at(&path, now), CacheLoad::Missing);
@@ -1270,7 +1317,7 @@ mod tests {
 
     #[test]
     fn muse_usage_cache_reconciles_display_tier_with_tier_id() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::TestTempDir::new().unwrap();
         let path = dir.path().join(".forgra").join("muse-usage.json");
         let now = 1_700_000_000_000;
         let reset = now + 3_600_000;
@@ -1344,7 +1391,7 @@ mod tests {
 
     #[test]
     fn muse_usage_cache_leaves_corrupt_unknown_and_unsupported_untouched() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::TestTempDir::new().unwrap();
         let now = 1_700_000_000_000;
         let observed = ObservedUsage {
             allowance: Allowance::fixture(Some("Pro"), now, Some((25.0, now + 3_600_000)), None),
@@ -1407,7 +1454,7 @@ mod tests {
 
     #[test]
     fn muse_usage_cache_requires_an_active_window_for_hydration() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::TestTempDir::new().unwrap();
         let path = dir.path().join(".forgra").join("muse-usage.json");
         let now = 1_700_000_000_000;
         let partially_expired = ObservedUsage {
@@ -1443,5 +1490,93 @@ mod tests {
         assert_eq!(save_cached_at(&path, &expired), SaveOutcome::Saved);
         assert_eq!(load_cached_at(&path, now), CacheLoad::Expired);
         assert!(load_cached_active_at(&path, now).is_none());
+    }
+
+    #[test]
+    fn muse_usage_cache_suppresses_identical_and_throttled_timestamp_only_rewrites() {
+        let dir = crate::test_support::TestTempDir::new().unwrap();
+        let path = dir.path().join(".forgra").join("muse-usage.json");
+        let now = 1_700_000_000_000;
+        let reset = now + 3_600_000;
+        let weekly_reset = now + 604_800_000;
+        let initial = ObservedUsage {
+            allowance: Allowance::fixture(
+                Some("Pro"),
+                now,
+                Some((25.0, reset)),
+                Some((42.0, weekly_reset)),
+            ),
+            tier_id: Some("tier-pro".into()),
+        };
+        assert_eq!(save_cached_at(&path, &initial), SaveOutcome::Saved);
+
+        // Pin file mtime to an earlier timestamp so any accidental rewrite changes it.
+        let sentinel = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(sentinel)
+            .unwrap();
+        let before_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        // Exact equal reading -> Unchanged without touching disk.
+        let (outcome, merged) = save_cached_observed_at(&path, initial.clone());
+        assert_eq!(outcome, SaveOutcome::Unchanged);
+        assert_eq!(merged, Some(initial.clone()));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before_mtime
+        );
+
+        // Timestamp-only bump (< 60s) with identical tier/windows -> Unchanged without disk write.
+        let bump_30s = ObservedUsage {
+            allowance: Allowance::fixture(
+                Some("Pro"),
+                now + 30_000,
+                Some((25.0, reset)),
+                Some((42.0, weekly_reset)),
+            ),
+            tier_id: Some("tier-pro".into()),
+        };
+        let (outcome, merged) = save_cached_observed_at(&path, bump_30s.clone());
+        assert_eq!(outcome, SaveOutcome::Unchanged);
+        assert_eq!(merged, Some(bump_30s));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before_mtime
+        );
+
+        // Timestamp-only bump >= 60s -> Saved to keep cached freshness up to date.
+        let bump_60s = ObservedUsage {
+            allowance: Allowance::fixture(
+                Some("Pro"),
+                now + TIMESTAMP_ONLY_WRITE_THROTTLE_MS,
+                Some((25.0, reset)),
+                Some((42.0, weekly_reset)),
+            ),
+            tier_id: Some("tier-pro".into()),
+        };
+        assert_eq!(save_cached_at(&path, &bump_60s), SaveOutcome::Saved);
+        assert_ne!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before_mtime
+        );
+
+        // Any usage percentage change saves immediately even within 1ms.
+        let usage_changed = ObservedUsage {
+            allowance: Allowance::fixture(
+                Some("Pro"),
+                now + TIMESTAMP_ONLY_WRITE_THROTTLE_MS + 1,
+                Some((26.0, reset)),
+                Some((42.0, weekly_reset)),
+            ),
+            tier_id: Some("tier-pro".into()),
+        };
+        assert_eq!(save_cached_at(&path, &usage_changed), SaveOutcome::Saved);
+        assert_eq!(
+            load_cached_at(&path, now + TIMESTAMP_ONLY_WRITE_THROTTLE_MS + 1),
+            CacheLoad::Active(usage_changed)
+        );
     }
 }

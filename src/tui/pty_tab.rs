@@ -182,6 +182,7 @@ pub(super) struct PtySpawnConfig {
     pub(super) command_path: PathBuf,
     pub(super) args: Vec<String>,
     pub(super) cwd: Utf8PathBuf,
+    pub(super) repo_temp_root: Option<Utf8PathBuf>,
     pub(super) transcript_header_command: String,
     pub(super) project_environment: ProjectCommandEnvironment,
     pub(super) openpty_context: &'static str,
@@ -208,6 +209,27 @@ pub(super) struct SpawnedPtyTab {
     pub(super) size: PtySize,
 }
 
+fn build_pty_command(config: &PtySpawnConfig) -> CommandBuilder {
+    let mut command = CommandBuilder::new(config.command_path.as_os_str());
+    command.cwd(config.cwd.as_str());
+    command.env("TERM", "xterm-256color");
+    crate::repo_temp::apply_repo_temp_env_pty(
+        &mut command,
+        config
+            .repo_temp_root
+            .as_deref()
+            .or(Some(config.cwd.as_path())),
+        crate::repo_temp::RepoTempMode::CreateIfRepo,
+    );
+    config
+        .project_environment
+        .apply_to_pty_command(&mut command);
+    for arg in &config.args {
+        command.arg(arg);
+    }
+    command
+}
+
 pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
     fs::create_dir_all(&config.transcript_dir)
         .with_context(|| format!("creating transcript directory {}", config.transcript_dir))?;
@@ -222,15 +244,7 @@ pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
     let pair = pty_system.openpty(size).context(config.openpty_context)?;
     let mut transcript_file = fs::File::create(&transcript_path)
         .with_context(|| format!("creating transcript {transcript_path}"))?;
-    let mut command = CommandBuilder::new(config.command_path.as_os_str());
-    command.cwd(config.cwd.as_str());
-    command.env("TERM", "xterm-256color");
-    config
-        .project_environment
-        .apply_to_pty_command(&mut command);
-    for arg in &config.args {
-        command.arg(arg);
-    }
+    let command = build_pty_command(&config);
 
     let mut child = match pair.slave.spawn_command(command) {
         Ok(child) => child,
@@ -656,6 +670,87 @@ mod tests {
                 "foreground job PID {fg_pid} survived PTY process-group kill"
             );
             thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn pty_command_applies_repo_temp_and_honors_project_override_and_non_git_fallback() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_repo_temp, repo_root) = crate::test_support::temp_git_repo();
+        let expected_tmp = crate::artifacts::tmp_root(&repo_root).into_std_path_buf();
+
+        let repo_config = PtySpawnConfig {
+            tab_id: 1,
+            command_path: PathBuf::from("shell"),
+            args: Vec::new(),
+            cwd: repo_root.clone(),
+            repo_temp_root: Some(repo_root.clone()),
+            project_environment: ProjectCommandEnvironment::default(),
+            transcript_dir: repo_root.join(".forgra/terminals"),
+            transcript_slug: "term".to_owned(),
+            transcript_header_command: "shell".to_owned(),
+            openpty_context: "openpty",
+            spawn_context: "spawn".to_owned(),
+            output_reader_context: "reader",
+            input_writer_context: "writer",
+            read_error_prefix: "read",
+            wait_error_prefix: "wait",
+            scrollback_limit: 100,
+            app_tx: tx.clone(),
+        };
+        let repo_cmd = build_pty_command(&repo_config);
+        assert_eq!(repo_cmd.get_env("TEMP"), Some(expected_tmp.as_os_str()));
+        assert_eq!(repo_cmd.get_env("TMP"), Some(expected_tmp.as_os_str()));
+        #[cfg(unix)]
+        assert_eq!(repo_cmd.get_env("TMPDIR"), Some(expected_tmp.as_os_str()));
+
+        let override_config = PtySpawnConfig {
+            project_environment: ProjectCommandEnvironment::for_test_vars(&[
+                ("TEMP", "override-temp"),
+                ("TMP", "override-tmp"),
+            ]),
+            ..repo_config
+        };
+        let override_cmd = build_pty_command(&override_config);
+        assert_eq!(
+            override_cmd.get_env("TEMP"),
+            Some(std::ffi::OsStr::new("override-temp"))
+        );
+        assert_eq!(
+            override_cmd.get_env("TMP"),
+            Some(std::ffi::OsStr::new("override-tmp"))
+        );
+
+        let (_plain_temp, plain_root) = crate::test_support::temp_utf8_dir();
+        let plain_config = PtySpawnConfig {
+            tab_id: 2,
+            command_path: PathBuf::from("shell"),
+            args: Vec::new(),
+            cwd: plain_root.clone(),
+            repo_temp_root: Some(plain_root.clone()),
+            project_environment: ProjectCommandEnvironment::default(),
+            transcript_dir: plain_root.join("logs"),
+            transcript_slug: "term".to_owned(),
+            transcript_header_command: "shell".to_owned(),
+            openpty_context: "openpty",
+            spawn_context: "spawn".to_owned(),
+            output_reader_context: "reader",
+            input_writer_context: "writer",
+            read_error_prefix: "read",
+            wait_error_prefix: "wait",
+            scrollback_limit: 100,
+            app_tx: tx,
+        };
+        let plain_cmd = build_pty_command(&plain_config);
+        assert!(!plain_root.join(".forgra").exists());
+        // Outside Git, repo temp is not injected unless FORGRA_TMPDIR is set;
+        // CommandBuilder keeps the inherited process environment untouched.
+        if std::env::var_os(crate::repo_temp::FORGRA_TMPDIR_ENV).is_none() {
+            assert_eq!(
+                plain_cmd.get_env("TEMP"),
+                std::env::var_os("TEMP").as_deref()
+            );
+            assert_eq!(plain_cmd.get_env("TMP"), std::env::var_os("TMP").as_deref());
         }
     }
 }

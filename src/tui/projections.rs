@@ -135,7 +135,7 @@ fn file_stamp(path: &Utf8Path, label: &str) -> ProjectionFileStamp {
     match fs::symlink_metadata(path) {
         Ok(metadata) => ProjectionFileStamp {
             path: label.to_owned(),
-            kind: if metadata.is_dir() { 1 } else { 2 },
+            kind: metadata_kind(&metadata),
             len: metadata.len(),
             modified: metadata.modified().ok(),
         },
@@ -148,6 +148,43 @@ fn file_stamp(path: &Utf8Path, label: &str) -> ProjectionFileStamp {
     }
 }
 
+fn existence_stamp(path: &Utf8Path, label: &str) -> ProjectionFileStamp {
+    let kind = fs::symlink_metadata(path)
+        .map(|metadata| metadata_kind(&metadata))
+        .unwrap_or(0);
+    ProjectionFileStamp {
+        path: label.to_owned(),
+        kind,
+        len: 0,
+        modified: None,
+    }
+}
+
+fn dir_entry_kind_stamp(path: &Path, label: String) -> (u8, ProjectionFileStamp) {
+    let kind = fs::symlink_metadata(path)
+        .map(|metadata| metadata_kind(&metadata))
+        .unwrap_or(0);
+    (
+        kind,
+        ProjectionFileStamp {
+            path: label,
+            kind,
+            len: 0,
+            modified: None,
+        },
+    )
+}
+
+fn metadata_kind(metadata: &fs::Metadata) -> u8 {
+    if metadata.file_type().is_symlink() {
+        3
+    } else if metadata.is_dir() {
+        1
+    } else {
+        2
+    }
+}
+
 fn queue_projection_signature(base: &Utf8Path) -> DomainSignature {
     let mut stamps = vec![file_stamp(
         &base.join(".forgra/queue/state.json"),
@@ -156,12 +193,6 @@ fn queue_projection_signature(base: &Utf8Path) -> DomainSignature {
     collect_tree_signature(
         &base.join(".forgra/queue/items"),
         "queue/items",
-        1,
-        &mut stamps,
-    );
-    collect_tree_signature(
-        &base.join(".forgra/queue/logs"),
-        "queue/logs",
         1,
         &mut stamps,
     );
@@ -193,7 +224,7 @@ pub(in crate::tui) fn project_refresh_signature(
     for path in explorer_expanded {
         path.as_str().hash(&mut hasher);
     }
-    // Backlog reads only `.forgra/tasks/<id>/metadata.json` (depth 1).
+    // Backlog reads only `.forgra/tasks/<id>/task.json` (depth 1).
     let tasks_dir = tasks_root(state_dir);
     let mut task_stamps = Vec::new();
     if let Ok(read_dir) = fs::read_dir(&tasks_dir) {
@@ -201,7 +232,7 @@ pub(in crate::tui) fn project_refresh_signature(
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let metadata_path = tasks_dir.join(&name).join("metadata.json");
+            let metadata_path = task_metadata_path(&tasks_dir.join(&name));
             task_stamps.push(file_stamp(&metadata_path, &name));
         }
     }
@@ -238,10 +269,313 @@ pub(in crate::tui) fn project_refresh_signature(
     hasher.finish()
 }
 
-fn task_dashboard_projection_signature(base: &Utf8Path, context: u64) -> DomainSignature {
+fn collect_tasks_dashboard_signature(
+    base: &Utf8Path,
+    recent_cache: &RecentTaskCache,
+    open_output_tasks: &BTreeSet<Uuid>,
+    stamps: &mut Vec<ProjectionFileStamp>,
+) {
+    let tasks_dir = tasks_root(base);
+    let Ok(read_dir) = fs::read_dir(&tasks_dir) else {
+        stamps.push(ProjectionFileStamp {
+            path: "tasks:missing".to_owned(),
+            kind: 0,
+            len: 0,
+            modified: None,
+        });
+        return;
+    };
+    let mut entries = read_dir.flatten().collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let entry_path = entry.path();
+        let (kind, stamp) = dir_entry_kind_stamp(&entry_path, format!("tasks/{name}"));
+        stamps.push(stamp);
+        if kind != 1 {
+            continue;
+        }
+        let Ok(task_dir) = Utf8PathBuf::from_path_buf(entry_path) else {
+            continue;
+        };
+        let metadata_path = task_metadata_path(&task_dir);
+        let task_json_stamp = file_stamp(&metadata_path, &format!("tasks/{name}/task.json"));
+        let cached = recent_cache.entries.get(&metadata_path);
+        let metadata_matches_cache = cached.is_some_and(|entry| {
+            task_json_stamp.kind == 2
+                && entry.signature.len == task_json_stamp.len
+                && entry.signature.modified == task_json_stamp.modified
+        });
+        stamps.push(task_json_stamp);
+        stamps.push(file_stamp(
+            &task_dir.join("final.patch"),
+            &format!("tasks/{name}/final.patch"),
+        ));
+        stamps.push(file_stamp(
+            &task_dir.join("fix-ready.json"),
+            &format!("tasks/{name}/fix-ready.json"),
+        ));
+
+        let is_ask = cached.is_none_or(|entry| entry.task.metadata.is_user_ask());
+        if is_ask {
+            let ask_chat_dir = task_dir.join("ask-chat");
+            if let Ok(ask_entries) = fs::read_dir(&ask_chat_dir) {
+                let mut seq_entries = ask_entries.flatten().collect::<Vec<_>>();
+                seq_entries.sort_by_key(|entry| entry.file_name());
+                for seq_entry in seq_entries {
+                    let seq_name = seq_entry.file_name().to_string_lossy().into_owned();
+                    let seq_path = seq_entry.path();
+                    let (seq_kind, stamp) = dir_entry_kind_stamp(
+                        &seq_path,
+                        format!("tasks/{name}/ask-chat/{seq_name}"),
+                    );
+                    stamps.push(stamp);
+                    if seq_kind == 1
+                        && let Ok(seq_dir) = Utf8PathBuf::from_path_buf(seq_path)
+                    {
+                        stamps.push(file_stamp(
+                            &seq_dir.join("session.json"),
+                            &format!("tasks/{name}/ask-chat/{seq_name}/session.json"),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let is_diagnostic =
+            cached.is_none_or(|entry| crate::diagnostic::origin(&entry.task.metadata).is_some());
+        if is_diagnostic {
+            stamps.push(file_stamp(
+                &task_dir.join("fix-repair.md"),
+                &format!("tasks/{name}/fix-repair.md"),
+            ));
+            stamps.push(file_stamp(
+                &task_dir.join("fix-report.md"),
+                &format!("tasks/{name}/fix-report.md"),
+            ));
+        }
+
+        let is_open_output = cached
+            .is_some_and(|entry| open_output_tasks.contains(&entry.task.metadata.id))
+            || Uuid::parse_str(&name)
+                .ok()
+                .is_some_and(|id| open_output_tasks.contains(&id));
+
+        let is_terminal_unchanged = metadata_matches_cache
+            && !is_open_output
+            && cached.is_some_and(|entry| {
+                matches!(
+                    entry.task.metadata.status,
+                    TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Stopped
+                )
+            });
+        if is_terminal_unchanged {
+            continue;
+        }
+
+        let status = cached.map(|entry| entry.task.metadata.status);
+        if status.is_none()
+            || matches!(
+                status,
+                Some(TaskStatus::Queued | TaskStatus::WaitingForDependencies)
+            )
+        {
+            stamps.push(file_stamp(
+                &tui_launch_manifest_path(&task_dir),
+                &format!("tasks/{name}/tui-launch.json"),
+            ));
+        }
+
+        if status.is_none() || status == Some(TaskStatus::Blocked) {
+            if let Some(recovery) =
+                cached.and_then(|entry| entry.task.metadata.worktree_recovery.as_ref())
+            {
+                stamps.push(existence_stamp(
+                    &recovery.folder,
+                    &format!("tasks/{name}/blocked-recovery/files"),
+                ));
+                if let Some(recovery_dir) = recovery.folder.parent() {
+                    for marker in ["chat.patch", "index", "head", "objects.pack"] {
+                        stamps.push(file_stamp(
+                            &recovery_dir.join(marker),
+                            &format!("tasks/{name}/blocked-recovery/{marker}"),
+                        ));
+                    }
+                }
+            } else if let Ok(task_entries) = fs::read_dir(&task_dir) {
+                let mut blocked_dirs = task_entries
+                    .flatten()
+                    .filter_map(|child| {
+                        let child_name = child.file_name().to_string_lossy().into_owned();
+                        child_name
+                            .starts_with("blocked-worktree-")
+                            .then_some((child_name, child.path()))
+                    })
+                    .collect::<Vec<_>>();
+                blocked_dirs.sort_by(|left, right| left.0.cmp(&right.0));
+                for (child_name, child_path) in blocked_dirs {
+                    let (_, stamp) =
+                        dir_entry_kind_stamp(&child_path, format!("tasks/{name}/{child_name}"));
+                    stamps.push(stamp);
+                }
+            }
+        }
+
+        let Some(entry) = cached else {
+            continue;
+        };
+
+        let waiting_or_blocked = matches!(
+            entry.task.metadata.status,
+            TaskStatus::WaitingForUser | TaskStatus::Blocked
+        );
+        if waiting_or_blocked {
+            for step in &entry.task.metadata.steps {
+                if let Some(question_rel) = &step.pending_question {
+                    stamps.push(file_stamp(
+                        &task_dir.join(question_rel),
+                        &format!("tasks/{name}/{question_rel}"),
+                    ));
+                }
+            }
+        }
+
+        for execution in &entry.task.metadata.step_executions {
+            let exec_dir = task_dir.join(&execution.execution_dir);
+            stamps.push(file_stamp(
+                &crate::artifacts::task_execution_file_path(
+                    &task_dir,
+                    &execution.execution_dir,
+                    "harness-invocations.json",
+                ),
+                &format!(
+                    "tasks/{name}/{}/harness-invocations.json",
+                    execution.execution_dir
+                ),
+            ));
+            if waiting_or_blocked {
+                for artifact in ["plan.md", "replan.md", "output.md", "output.json"] {
+                    stamps.push(file_stamp(
+                        &exec_dir.join(artifact),
+                        &format!("tasks/{name}/{}/{artifact}", execution.execution_dir),
+                    ));
+                }
+            }
+            if is_open_output {
+                for file_name in tasks::CANONICAL_VISIBLE_FILES {
+                    stamps.push(existence_stamp(
+                        &exec_dir.join(file_name),
+                        &format!("tasks/{name}/{}/{file_name}", execution.execution_dir),
+                    ));
+                }
+                for transcript in &execution.transcripts {
+                    let filename = transcript.request.filename();
+                    stamps.push(existence_stamp(
+                        &exec_dir.join(&filename),
+                        &format!("tasks/{name}/{}/{filename}", execution.execution_dir),
+                    ));
+                }
+                let prefix = format!("{}/", execution.execution_dir);
+                for relative in &execution.artifact_paths {
+                    let normalized = relative.replace('\\', "/");
+                    let Some(file_name) = normalized.rsplit('/').next() else {
+                        continue;
+                    };
+                    if tasks::is_hidden_execution_file(file_name)
+                        || !normalized.starts_with(&prefix)
+                    {
+                        continue;
+                    }
+                    stamps.push(existence_stamp(
+                        &task_dir.join(&normalized),
+                        &format!("tasks/{name}/{normalized}"),
+                    ));
+                }
+            }
+        }
+
+        if is_open_output && let Ok(task_entries) = fs::read_dir(&task_dir) {
+            let mut fix_reports = Vec::new();
+            for child in task_entries.flatten() {
+                let child_name = child.file_name().to_string_lossy().into_owned();
+                if child_name
+                    .strip_prefix("fix-")
+                    .and_then(|s| s.strip_suffix(".md"))
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok())
+                    && child.file_type().is_ok_and(|kind| kind.is_file())
+                {
+                    fix_reports.push(child_name);
+                }
+            }
+            fix_reports.sort();
+            for report in fix_reports {
+                stamps.push(ProjectionFileStamp {
+                    path: format!("tasks/{name}/{report}"),
+                    kind: 2,
+                    len: 0,
+                    modified: None,
+                });
+            }
+        }
+    }
+}
+
+fn collect_sessions_dashboard_signature(
+    base: &Utf8Path,
+    previews: &[(u64, Utf8PathBuf)],
+    stamps: &mut Vec<ProjectionFileStamp>,
+) {
+    let sessions_dir = base.join(".forgra/sessions");
+    match fs::read_dir(&sessions_dir) {
+        Ok(read_dir) => {
+            let mut entries = read_dir.flatten().collect::<Vec<_>>();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let entry_path = entry.path();
+                let (kind, stamp) = dir_entry_kind_stamp(&entry_path, format!("sessions/{name}"));
+                stamps.push(stamp);
+                if kind == 1
+                    && let Ok(session_dir) = Utf8PathBuf::from_path_buf(entry_path)
+                {
+                    stamps.push(file_stamp(
+                        &session_dir.join("session.json"),
+                        &format!("sessions/{name}/session.json"),
+                    ));
+                }
+            }
+        }
+        Err(_) => {
+            stamps.push(ProjectionFileStamp {
+                path: "sessions:missing".to_owned(),
+                kind: 0,
+                len: 0,
+                modified: None,
+            });
+        }
+    }
+    for (tab_id, path) in previews {
+        stamps.push(file_stamp(
+            path,
+            &format!("session-preview/{tab_id}/{}", path.as_str()),
+        ));
+    }
+}
+
+fn task_dashboard_projection_signature(
+    base: &Utf8Path,
+    recent_cache: &RecentTaskCache,
+    output_requests: &[TaskOutputProjectionRequest],
+    previews: &[(u64, Utf8PathBuf)],
+    context: u64,
+) -> DomainSignature {
     let mut stamps = Vec::new();
-    collect_tree_signature(&base.join(".forgra/tasks"), "tasks", 4, &mut stamps);
-    collect_tree_signature(&base.join(".forgra/sessions"), "sessions", 2, &mut stamps);
+    let open_output_tasks = output_requests
+        .iter()
+        .map(|request| request.task_id)
+        .collect::<BTreeSet<_>>();
+    collect_tasks_dashboard_signature(base, recent_cache, &open_output_tasks, &mut stamps);
+    collect_sessions_dashboard_signature(base, previews, &mut stamps);
     collect_tree_signature(
         &base.join(".forgra/queue/items"),
         "queue/items",
@@ -2017,8 +2351,15 @@ impl TuiApp {
                     crate::task_runner::plan_subtasks::reconcile(&snapshot_base, id)
                         .map_err(|e| format!("{e:#}"))?;
                 }
-                let signature = groups_empty
-                    .then(|| task_dashboard_projection_signature(&snapshot_base, context));
+                let signature = groups_empty.then(|| {
+                    task_dashboard_projection_signature(
+                        &snapshot_base,
+                        &recent_cache,
+                        &output_requests,
+                        &previews,
+                        context,
+                    )
+                });
                 if let Some(signature) = &signature {
                     let unchanged = {
                         let guard = signatures
@@ -2943,7 +3284,7 @@ mod tests {
 
     #[test]
     fn project_refresh_signature_ignores_unexpanded_subdirectories() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let target_nested = root.join("target").join("debug").join("deps");
         let expanded_dir = root.join("src");
@@ -3148,5 +3489,208 @@ mod tests {
             .expect("labeling.md transcript usage");
         assert_eq!(transcript.tokens.tokens_read, 500);
         assert_eq!(transcript.tokens.tokens_written, 40);
+    }
+
+    #[test]
+    fn task_dashboard_projection_signature_ignores_streaming_logs_and_terminal_subdirs() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let now = OffsetDateTime::UNIX_EPOCH;
+
+        // Create one running task and one completed terminal task.
+        let mut running = TaskMetadata::new(
+            "plan_implement_review",
+            root.clone(),
+            None,
+            TaskKind::Workflow,
+            1,
+        );
+        running.status = TaskStatus::Running;
+        running.record_step_execution_start("plan", 1, now);
+        let running_store = ArtifactStore::create(&root, &running).unwrap();
+        let running_exec = running_store
+            .root()
+            .join(&running.step_executions[0].execution_dir);
+        fs::create_dir_all(&running_exec).unwrap();
+        fs::write(running_exec.join("prompt.md"), "prompt").unwrap();
+        fs::write(running_exec.join("transcript.md"), "line 1\n").unwrap();
+        fs::write(running_exec.join("stdout.log"), "out 1\n").unwrap();
+        fs::write(running_exec.join("stderr.log"), "err 1\n").unwrap();
+
+        let mut terminal = TaskMetadata::new(
+            "plan_implement_review",
+            root.clone(),
+            None,
+            TaskKind::Workflow,
+            1,
+        );
+        terminal.status = TaskStatus::Completed;
+        terminal.record_step_execution_start("plan", 1, now);
+        let terminal_store = ArtifactStore::create(&root, &terminal).unwrap();
+        let terminal_exec = terminal_store
+            .root()
+            .join(&terminal.step_executions[0].execution_dir);
+        fs::create_dir_all(&terminal_exec).unwrap();
+
+        // Create an interactive session with session.json + background.jsonl.
+        let session_dir = root.join(".forgra/sessions/session-1");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(session_dir.join("session.json"), "{}").unwrap();
+        fs::write(session_dir.join("background.jsonl"), "row 1\n").unwrap();
+
+        let mut recent_cache = RecentTaskCache::default();
+        let _ = load_recent_tasks_cached(&root, &mut recent_cache).unwrap();
+
+        let open_running = vec![TaskOutputProjectionRequest {
+            tab_id: 1,
+            task_id: running.id,
+            expanded_steps: BTreeSet::new(),
+        }];
+        let baseline =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+
+        // Appending to streaming logs, transcript.md, session background.jsonl,
+        // or writing inside an unchanged terminal task's execution dir must NOT
+        // invalidate the dashboard signature.
+        fs::write(running_exec.join("stdout.log"), "out 1\nout 2\nout 3\n").unwrap();
+        fs::write(running_exec.join("stderr.log"), "err 1\nerr 2\nerr 3\n").unwrap();
+        fs::write(
+            running_exec.join("transcript.md"),
+            "line 1\nstreaming delta 2\nstreaming delta 3\n",
+        )
+        .unwrap();
+        fs::write(
+            session_dir.join("background.jsonl"),
+            "row 1\nrow 2\nrow 3\n",
+        )
+        .unwrap();
+        fs::write(
+            terminal_exec.join("harness-invocations.json"),
+            "[{\"ignored\":true}]",
+        )
+        .unwrap();
+
+        let after_noise =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        assert_eq!(baseline, after_noise);
+
+        // Creating a new visible file for the open task MUST invalidate.
+        fs::write(running_exec.join("plan.md"), "# Plan\n").unwrap();
+        let after_new_visible =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        assert_ne!(baseline, after_new_visible);
+
+        // Updating harness-invocations.json on the running task MUST invalidate.
+        fs::write(running_exec.join("harness-invocations.json"), "[]").unwrap();
+        let after_audit =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        assert_ne!(after_new_visible, after_audit);
+
+        // Updating final.patch, fix-ready.json, session.json, queue items, or
+        // task.json MUST invalidate.
+        fs::write(running_store.root().join("final.patch"), "diff --git\n").unwrap();
+        let after_patch =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        assert_ne!(after_audit, after_patch);
+
+        fs::write(running_store.root().join("fix-ready.json"), "[]").unwrap();
+        let after_fix_ready =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        assert_ne!(after_patch, after_fix_ready);
+
+        fs::write(session_dir.join("session.json"), "{\"updated\":true}").unwrap();
+        let after_session =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        assert_ne!(after_fix_ready, after_session);
+
+        let queue_items = root.join(".forgra/queue/items");
+        fs::create_dir_all(&queue_items).unwrap();
+        fs::write(queue_items.join("item-1.json"), "{}").unwrap();
+        let after_queue =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        assert_ne!(after_session, after_queue);
+
+        let mut ask = TaskMetadata::new("ask", root.clone(), None, TaskKind::Workflow, 1);
+        ask.status = TaskStatus::Completed;
+        let ask_store = ArtifactStore::create(&root, &ask).unwrap();
+        let ask_seq = ask_store.root().join("ask-chat/1");
+        fs::create_dir_all(&ask_seq).unwrap();
+        fs::write(ask_seq.join("session.json"), "{}").unwrap();
+        let after_ask_chat =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        assert_ne!(after_queue, after_ask_chat);
+
+        // Reload recent_cache so ask task is cached, then verify ask-chat/1/session.json updates invalidate.
+        let _ = load_recent_tasks_cached(&root, &mut recent_cache).unwrap();
+        let ask_cached_sig =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        fs::write(ask_seq.join("session.json"), "{\"turns\":2}").unwrap();
+        let after_ask_update =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        assert_ne!(ask_cached_sig, after_ask_update);
+
+        // Queued task tui-launch.json changes MUST invalidate.
+        let mut queued = TaskMetadata::new("ask", root.clone(), None, TaskKind::Workflow, 1);
+        queued.status = TaskStatus::Queued;
+        let queued_store = ArtifactStore::create(&root, &queued).unwrap();
+        let _ = load_recent_tasks_cached(&root, &mut recent_cache).unwrap();
+        let queued_sig =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        fs::write(tui_launch_manifest_path(queued_store.root()), "{\"v\":1}").unwrap();
+        let after_manifest =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        assert_ne!(queued_sig, after_manifest);
+
+        // task.json mutation MUST invalidate.
+        let meta_path = task_metadata_path(running_store.root());
+        let mut meta_bytes = fs::read_to_string(&meta_path).unwrap();
+        meta_bytes.push('\n');
+        fs::write(&meta_path, meta_bytes).unwrap();
+        let after_task_json =
+            task_dashboard_projection_signature(&root, &recent_cache, &open_running, &[], 0);
+        assert_ne!(after_manifest, after_task_json);
+    }
+
+    #[test]
+    fn queue_projection_signature_ignores_queue_logs_and_detects_state_and_item_changes() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let queue_dir = root.join(".forgra/queue");
+        fs::create_dir_all(queue_dir.join("items")).unwrap();
+        fs::create_dir_all(queue_dir.join("logs")).unwrap();
+        fs::write(queue_dir.join("state.json"), "{\"paused\":false}").unwrap();
+        fs::write(queue_dir.join("items/1.json"), "{\"status\":\"queued\"}").unwrap();
+        fs::write(queue_dir.join("logs/1.log"), "initial log\n").unwrap();
+
+        let before = queue_projection_signature(&root);
+        fs::write(
+            queue_dir.join("logs/1.log"),
+            "initial log\nmore log lines\n",
+        )
+        .unwrap();
+        fs::write(queue_dir.join("logs/2.log"), "another log\n").unwrap();
+        assert_eq!(before, queue_projection_signature(&root));
+
+        fs::write(queue_dir.join("state.json"), "{\"paused\":true}").unwrap();
+        let after_state = queue_projection_signature(&root);
+        assert_ne!(before, after_state);
+
+        fs::write(queue_dir.join("items/1.json"), "{\"status\":\"delivered\"}").unwrap();
+        let after_item = queue_projection_signature(&root);
+        assert_ne!(after_state, after_item);
+    }
+
+    #[test]
+    fn project_refresh_signature_detects_task_json_changes() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let metadata = TaskMetadata::new("ask", root.clone(), None, TaskKind::Workflow, 1);
+        let store = ArtifactStore::create(&root, &metadata).unwrap();
+        let expanded = BTreeSet::new();
+
+        let before = project_refresh_signature(&root, &root, false, &expanded, None);
+        let meta_path = task_metadata_path(store.root());
+        let mut text = fs::read_to_string(&meta_path).unwrap();
+        text.push_str("\n ");
+        fs::write(&meta_path, text).unwrap();
+        let after = project_refresh_signature(&root, &root, false, &expanded, None);
+        assert_ne!(before, after);
     }
 }

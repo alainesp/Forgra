@@ -861,7 +861,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn rooted_windows_drive_markdown_links_open_files_and_folders() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
         let src = root.join("src");
         std::fs::create_dir_all(&src).unwrap();

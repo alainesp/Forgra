@@ -287,11 +287,23 @@ impl TuiApp {
             if saved.id == 0 || !seen.insert(saved.id) {
                 continue;
             }
-            let result = match saved.kind {
-                WorkspaceTabKindState::Chat { session_id } => {
-                    self.restore_standalone(session_id, saved.id)
-                }
-                WorkspaceTabKindState::Ask { task_id, sequence } => {
+            let (result, viewport) = match saved.kind {
+                WorkspaceTabKindState::Chat {
+                    session_id,
+                    scroll,
+                    follow_tail,
+                    section,
+                } => (
+                    self.restore_standalone(session_id, saved.id),
+                    (scroll, follow_tail, section),
+                ),
+                WorkspaceTabKindState::Ask {
+                    task_id,
+                    sequence,
+                    scroll,
+                    follow_tail,
+                    section,
+                } => {
                     let key = AskKey {
                         task: task_id,
                         sequence,
@@ -303,11 +315,23 @@ impl TuiApp {
                     {
                         continue;
                     }
-                    self.restore_ask_tab(key, saved.id)
+                    (
+                        self.restore_ask_tab(key, saved.id),
+                        (scroll, follow_tail, section),
+                    )
                 }
                 _ => continue,
             };
             if let Ok(mut tab) = result {
+                let (scroll, follow_tail, section) = viewport;
+                tab.follow_tail = follow_tail;
+                tab.scroll = if follow_tail { 0 } else { scroll };
+                if !follow_tail && let Some(section) = section {
+                    self.transcript_fold_states
+                        .entry(saved.id)
+                        .or_default()
+                        .section = Some(section);
+                }
                 // Gate submission even before the runtime installs its sender.
                 tab.restoring_history = true;
                 tab.history_request = Some((Uuid::new_v4(), tab.semantic_transcript_version));

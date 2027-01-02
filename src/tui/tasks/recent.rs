@@ -31,7 +31,10 @@ pub(in crate::tui) fn scan_startup_tasks_for_restore(
 ) -> Result<(Vec<RecentTask>, RecentTaskCache)> {
     let mut restored_ask = std::collections::HashMap::<Uuid, Vec<u32>>::new();
     for tab in tabs {
-        if let WorkspaceTabKindState::Ask { task_id, sequence } = tab.kind {
+        if let WorkspaceTabKindState::Ask {
+            task_id, sequence, ..
+        } = tab.kind
+        {
             restored_ask.entry(task_id).or_default().push(sequence);
         }
     }
@@ -216,7 +219,10 @@ pub(in crate::tui) fn recover_startup_tasks_from_scan(
 ) -> Result<usize> {
     let mut restored = std::collections::HashMap::<_, Vec<_>>::new();
     for tab in tabs {
-        if let WorkspaceTabKindState::Ask { task_id, sequence } = tab.kind {
+        if let WorkspaceTabKindState::Ask {
+            task_id, sequence, ..
+        } = tab.kind
+        {
             restored.entry(task_id).or_default().push(sequence);
         }
     }

@@ -986,7 +986,7 @@ impl TuiApp {
                     self.status_message =
                         Some(format!("task {} waiting for user", outcome.task_id));
                     self.request_workflow_refresh(true);
-                    if !diagnostic {
+                    if !diagnostic && self.selected_task_card.is_none() {
                         self.selected_task_card = Some(TaskCardSelection::Active(task_key));
                     }
                     return;
@@ -1011,8 +1011,10 @@ impl TuiApp {
                     self.refresh_project_state();
                 }
                 self.harness_limits_refresh_due = true;
-                if (!diagnostic && outcome.status != TaskStatus::Blocked)
-                    || self.selected_task_card == Some(TaskCardSelection::Active(task_key))
+                if self.selected_task_card == Some(TaskCardSelection::Active(task_key))
+                    || (!diagnostic
+                        && outcome.status != TaskStatus::Blocked
+                        && self.selected_task_card.is_none())
                 {
                     self.selected_task_card = Some(TaskCardSelection::Recent(outcome.task_id));
                 }
@@ -1034,8 +1036,9 @@ impl TuiApp {
                 if let Some(task_id) = failed_task_id {
                     self.replace_active_task_tab(task_key, task_id);
                     self.run_action_errors.insert(task_id, error.clone());
-                    if !self.is_active_diagnostic(task_key)
-                        || self.selected_task_card == Some(TaskCardSelection::Active(task_key))
+                    if self.selected_task_card == Some(TaskCardSelection::Active(task_key))
+                        || (!self.is_active_diagnostic(task_key)
+                            && self.selected_task_card.is_none())
                     {
                         self.selected_task_card = Some(TaskCardSelection::Recent(task_id));
                     }

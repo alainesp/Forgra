@@ -724,3 +724,85 @@ fn file_tab_oversized_tab_indented_line_uses_plain_fallback_and_visible_spaces()
     );
     drop(_guard);
 }
+
+#[test]
+fn file_tab_and_transcript_file_tab_preserve_scroll_across_temporary_size_changes() {
+    let (_temp, root) = temp_root();
+    let palette = ThemePalette::dark();
+
+    // 1. Regular FileTab: narrow width produces more wrapped lines than wide width.
+    // Scrolling near the bottom while narrow, rendering wider, and returning narrow restores scroll.
+    let path = root.join("wrapped.txt");
+    let content = (1..=30)
+        .map(|i| format!("line {i:02} {}", "abcdefghij".repeat(6)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, &content).unwrap();
+    let mut tab = read_only_file_tab(&root, path, 0, 0);
+    let _ = render_file_tab_with_palette(&mut tab, palette, 30, 10);
+    tab.scroll = 55;
+    let narrow_before = render_file_tab_with_palette(&mut tab, palette, 30, 10);
+    assert_eq!(tab.scroll, 55);
+
+    // Wide render clamps display to fewer wrapped rows without mutating stored tab.scroll.
+    let _ = render_file_tab_with_palette(&mut tab, palette, 120, 10);
+    assert_eq!(
+        tab.scroll, 55,
+        "temporary wider viewport must not destructively clamp FileTab.scroll"
+    );
+    let narrow_after = render_file_tab_with_palette(&mut tab, palette, 30, 10);
+    assert_eq!(
+        buffer_row_text(&narrow_after, 1, 1, 28),
+        buffer_row_text(&narrow_before, 1, 1, 28)
+    );
+
+    // While clamped at wide width, the first scroll-up tick moves immediately from clamped top.
+    let wide_options =
+        TuiApp::markdown_preview_options_for_area(Rect::new(0, 0, 120, 10), IconMode::Unicode);
+    let wide_max = file_tab_max_scroll(&mut tab, palette, wide_options, 118);
+    assert!(tab.scroll > wide_max);
+    scroll_file_tab(&mut tab, -1, 1, palette, wide_options, 118);
+    assert_eq!(tab.scroll, wide_max.saturating_sub(1));
+
+    // 2. Transcript FileTab: non-destructive clamping across taller viewport restores scroll.
+    let transcript_path = forgra_root(&root).join("codex-sessions").join("t.md");
+    fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+    let transcript_body = (1..=60)
+        .map(|i| format!("transcript row {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(
+        &transcript_path,
+        encoded_transcript(&TranscriptEvent::agent(transcript_body)),
+    )
+    .unwrap();
+    let mut app = test_app(root.clone());
+    let mut file_tab = read_only_file_tab(&root, transcript_path, 35, 0);
+    file_tab.transcript_max_scroll = Some(0);
+    let tab_id = app.push_tab(MainTabKind::File(file_tab));
+
+    // Render at shorter height (20), then taller height (45 where max_scroll < 35), then back to 20.
+    let short_before = render_to_buffer(&mut app, 100, 20);
+    assert_eq!(
+        match &app.tab_by_id(tab_id).unwrap().kind {
+            MainTabKind::File(f) => f.scroll,
+            _ => unreachable!(),
+        },
+        35
+    );
+    let _ = render_to_buffer(&mut app, 100, 45);
+    assert_eq!(
+        match &app.tab_by_id(tab_id).unwrap().kind {
+            MainTabKind::File(f) => f.scroll,
+            _ => unreachable!(),
+        },
+        35,
+        "taller viewport must not destructively clamp transcript FileTab.scroll"
+    );
+    let short_after = render_to_buffer(&mut app, 100, 20);
+    assert_eq!(
+        buffer_to_text(&short_after),
+        buffer_to_text(&short_before),
+        "returning to previous height restores exact transcript FileTab lines"
+    );
+}

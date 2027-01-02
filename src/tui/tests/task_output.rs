@@ -1981,7 +1981,7 @@ fn steerable_task_tab_previews_saved_transcript_without_live_scroll_state() {
 }
 
 #[test]
-fn default_output_selection_returns_reused_active_task_tab_to_following() {
+fn reusing_active_task_tab_without_sequence_preserves_selection_lock_and_scroll() {
     let (_temp, root) = temp_root();
     let (mut app, fixture) = steerable_app(&root, write_steerable_task(&root, true, 2));
     let tab_id = app.push_tab(MainTabKind::ActiveTask(ActiveTaskTab {
@@ -1991,12 +1991,14 @@ fn default_output_selection_returns_reused_active_task_tab_to_following() {
         selected_step: 0,
         output: TaskOutputViewState::active_default(),
         output_selection_locked: true,
-        follow_tail: true,
+        follow_tail: false,
     }));
     if let Some(tab) = app.tabs.iter_mut().find(|tab| tab.id == tab_id)
         && let MainTabKind::ActiveTask(run) = &mut tab.kind
     {
         run.output.expanded_folders.insert("exec:1".to_owned());
+        run.output.content_scroll = 9;
+        run.output.transcript_scroll = 4;
     }
 
     app.open_task_execution_output(fixture.task_id, None);
@@ -2011,14 +2013,13 @@ fn default_output_selection_returns_reused_active_task_tab_to_following() {
         panic!("tab stays an ActiveTask tab");
     };
     assert!(
-        !run.output_selection_locked,
-        "default selection keeps following new executions"
+        run.output_selection_locked,
+        "reusing an already-open tab with sequence=None preserves selection lock"
     );
-    assert!(run.output.expanded_folders.is_empty());
-    let state = app
-        .task_output_state_for_tab(tab_id)
-        .expect("state after default selection");
-    assert!(!state.expanded_steps.contains("exec:1"));
+    assert!(run.output.expanded_folders.contains("exec:1"));
+    assert_eq!(run.output.content_scroll, 9);
+    assert_eq!(run.output.transcript_scroll, 4);
+    assert!(!run.follow_tail);
 }
 
 #[test]
@@ -2385,4 +2386,293 @@ fn task_output_lists_labeling_transcript_after_classification_with_status_notice
         explain_idx < class_idx && class_idx < label_idx,
         "{file_labels:?}"
     );
+}
+
+#[tokio::test]
+async fn task_tab_large_transcript_evicted_by_retain_layouts_preserves_scroll_and_anchor() {
+    let (_temp, root) = temp_root();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.runtime_tx = Some(tx.clone());
+
+    // Build a task with BOTH:
+    // 1. A large plain workflow transcript (> INLINE = 256 KiB) that uses the layout worker and
+    //    is tracked/evicted by retain_layouts();
+    // 2. An indexed workflow transcript with a fold anchor so we also verify placeholder frames
+    //    never clobber view.folds.anchor or view.scroll.
+    let mut run = transcript_header_task(&root, "plan_implement_review", "plan", false, 1, &[]);
+    let task_id = run.metadata.id;
+    let exec_dir = run
+        .task_dir
+        .join(&run.metadata.step_executions[0].execution_dir);
+    let large_transcript_path = exec_dir.join("transcript.md");
+    let mut plain_body = String::new();
+    for i in 1..=320 {
+        plain_body.push_str(&format!("LARGE_WF_LINE_{i:03} {}\n", "w".repeat(900)));
+    }
+    fs::write(&large_transcript_path, &plain_body).unwrap();
+    run.metadata.status = TaskStatus::Completed;
+    let store = ArtifactStore::open(&root, task_id).unwrap();
+    store.replace_metadata(&run.metadata).unwrap();
+    app.recent_tasks = vec![run.clone()];
+
+    // Open the Task tab and wait for TranscriptLoaded + layout worker to finish.
+    let tab_id = app
+        .open_dashboard_task_output_tab(task_id)
+        .expect("task output tab");
+    if let Some(MainTab {
+        kind: MainTabKind::Task(task_tab),
+        ..
+    }) = app.tab_mut_by_id(tab_id)
+    {
+        task_tab.output.expanded_folders.insert("exec:1".to_owned());
+        task_tab.output.selected_key = Some(TaskOutputSelectionKey::File {
+            path: "01-plan/transcript.md".to_owned(),
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = render_to_buffer(&mut app, 120, 30);
+        while let Ok(msg) = rx.try_recv() {
+            app.handle_tui_message_with_sender(msg, &tx);
+        }
+        let ready = app
+            .task_artifact_preview_cache
+            .get(&tab_id)
+            .is_some_and(|cache| {
+                cache.key.path == large_transcript_path
+                    && !matches!(cache.key.file, FileSignature::Session(0))
+                    && cache.line_count > 50
+            })
+            && !app
+                .artifact_jobs
+                .get(&tab_id)
+                .is_some_and(|job| job.loading);
+        if ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out loading large transcript"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Scroll up into the middle of the large workflow transcript and record it in layout_recency.
+    app.scroll_task_output_content_by_id(tab_id, -1, 30);
+    let before_buffer = render_to_buffer(&mut app, 120, 30);
+    app.retain_layouts();
+    assert!(app.artifact_jobs.contains_key(&tab_id));
+    let saved_scroll = match &app.tab_by_id(tab_id).unwrap().kind {
+        MainTabKind::Task(task_tab) => task_tab.output.content_scroll,
+        _ => unreachable!(),
+    };
+    assert!(saved_scroll > 0);
+    let test_anchor = (FoldId::Call(42), 3);
+    app.task_artifact_views
+        .entry(tab_id)
+        .or_default()
+        .entry(large_transcript_path.clone())
+        .or_default()
+        .folds
+        .anchor = Some(test_anchor);
+    let content_area = app
+        .task_artifact_preview_area_for_tab(tab_id)
+        .expect("content area");
+    let expected_top_row = buffer_row_text(
+        &before_buffer,
+        content_area.y,
+        content_area.x,
+        content_area.width,
+    );
+
+    // Open 3 large file tabs and render each with retain_layouts() so `tab_id` gets evicted!
+    for i in 0..3 {
+        let path = root.join(format!("large-{i}.txt"));
+        fs::write(&path, "filler line\n".repeat(40_000)).unwrap();
+        let file_tab = read_only_file_tab(&root, path, 0, 0);
+        assert!(matches!(file_tab.content, FileContent::Large(_)));
+        app.push_tab(MainTabKind::File(file_tab));
+        let _ = render_to_buffer(&mut app, 120, 30);
+        app.retain_layouts();
+    }
+    assert!(
+        !app.task_artifact_preview_cache.contains_key(&tab_id),
+        "retain_layouts must have evicted the hidden TaskTab preview cache"
+    );
+
+    // Return to the evicted TaskTab: the first frame renders the placeholder without
+    // clobbering view.scroll, view.folds.anchor, or tab.output.content_scroll.
+    app.activate_tab_by_id(tab_id);
+    let placeholder_text = buffer_to_text(&render_to_buffer(&mut app, 120, 30));
+    assert!(
+        placeholder_text.contains("Loading preview...")
+            || app
+                .task_artifact_preview_cache
+                .get(&tab_id)
+                .is_some_and(|cache| cache.line_count > 50),
+        "{placeholder_text}"
+    );
+    assert_eq!(
+        match &app.tab_by_id(tab_id).unwrap().kind {
+            MainTabKind::Task(task_tab) => task_tab.output.content_scroll,
+            _ => unreachable!(),
+        },
+        saved_scroll,
+        "placeholder frame must not clobber tab.output.content_scroll"
+    );
+    assert_eq!(
+        app.task_artifact_views
+            .get(&tab_id)
+            .and_then(|views| views.get(&large_transcript_path))
+            .and_then(|view| view.folds.anchor),
+        Some(test_anchor),
+        "placeholder frame must not clobber view.folds.anchor"
+    );
+
+    // Wait for background layout worker to complete and verify exact top row is restored.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let restored_buffer = loop {
+        let buffer = render_to_buffer(&mut app, 120, 30);
+        let ready = app
+            .task_artifact_preview_cache
+            .get(&tab_id)
+            .is_some_and(|cache| {
+                cache.key.path == large_transcript_path
+                    && !matches!(cache.key.file, FileSignature::Session(0))
+                    && cache.line_count > 50
+            })
+            && !app
+                .artifact_jobs
+                .get(&tab_id)
+                .is_some_and(|job| job.loading);
+        if ready {
+            break buffer;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out re-laying out evicted transcript"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let restored_top_row = buffer_row_text(
+        &restored_buffer,
+        content_area.y,
+        content_area.x,
+        content_area.width,
+    );
+    assert_eq!(restored_top_row, expected_top_row);
+}
+
+#[test]
+fn active_task_tab_non_destructive_clamp_scroll_responsiveness_and_cross_pane_reuse() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let dashboard_id = app.active_tab_id().expect("dashboard tab");
+    let (key, id) = seed_detached_active_task(&mut app, &root, "test");
+    app.active_tasks.get_mut(&key).unwrap().phase = crate::tui::ActiveTaskPhase::Running;
+    app.refresh_tasks();
+    app.selected_task_card = Some(TaskCardSelection::Active(key));
+    app.open_active_task_tab();
+    let live_tab_id = active_tab_id(&app);
+    send_step_started(&mut app, key, id);
+    let lines = (1..=60)
+        .map(|i| format!("- live line {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.handle_task_event(
+        key,
+        TaskEvent::Harness(
+            crate::harness_adapters::HarnessStreamEvent::SemanticTranscript {
+                step_id: "step".into(),
+                event: TranscriptEvent::agent(lines),
+            },
+        ),
+    );
+
+    // Render at shorter height (20) and scroll up slightly above bottom.
+    let _ = render_to_buffer(&mut app, 120, 20);
+    app.scroll_task_transcript_by_id(live_tab_id, -1, 3);
+    let _ = render_to_buffer(&mut app, 120, 20);
+    let desired_top = app
+        .transcript_fold_states
+        .get(&live_tab_id)
+        .and_then(|state| state.paused_top)
+        .expect("paused_top recorded");
+    assert!(
+        matches!(
+            app.tab_by_id(live_tab_id).map(|t| &t.kind),
+            Some(MainTabKind::ActiveTask(run)) if !run.follow_tail
+        ),
+        "ActiveTask must stay paused"
+    );
+
+    // Temporarily render taller (height 40) where max_scroll < desired_top.
+    let _ = render_to_buffer(&mut app, 120, 40);
+    assert_eq!(
+        app.transcript_fold_states
+            .get(&live_tab_id)
+            .and_then(|state| state.paused_top),
+        Some(desired_top),
+        "temporary height growth must not overwrite paused_top"
+    );
+    assert!(
+        matches!(
+            app.tab_by_id(live_tab_id).map(|t| &t.kind),
+            Some(MainTabKind::ActiveTask(run)) if !run.follow_tail
+        ),
+        "temporary height growth must not flip follow_tail"
+    );
+
+    // Returning to height 20 restores exact top row.
+    let _ = render_to_buffer(&mut app, 120, 20);
+    assert_eq!(
+        app.transcript_fold_states
+            .get(&live_tab_id)
+            .and_then(|state| state.paused_top),
+        Some(desired_top)
+    );
+
+    // While clamped at height 40, the first scroll-up tick must move immediately from clamped top.
+    let _ = render_to_buffer(&mut app, 120, 40);
+    let taller_height = usize::from(
+        app.task_artifact_preview_area_for_tab(live_tab_id)
+            .expect("taller content area")
+            .height,
+    );
+    let line_count = app
+        .active_tasks
+        .get(&key)
+        .unwrap()
+        .semantic_transcript
+        .render_cache
+        .as_ref()
+        .unwrap()
+        .line_count;
+    let taller_max = line_count.saturating_sub(taller_height.max(1));
+    assert!(desired_top > taller_max);
+    app.scroll_task_transcript_by_id(live_tab_id, -1, 1);
+    assert_eq!(
+        app.transcript_fold_states
+            .get(&live_tab_id)
+            .and_then(|state| state.paused_top),
+        Some(taller_max.saturating_sub(1)),
+        "first scroll-up tick from clamped frame must move immediately"
+    );
+
+    // Cross-pane reuse: split active tab into pane 2, focus Dashboard in pane 1,
+    // and invoke open_active_task_tab() -> reuses pane 2's tab without spawning a duplicate.
+    let _ = render_to_buffer(&mut app, 140, 30);
+    app.split_active_pane(PaneAxis::Horizontal);
+    assert_eq!(app.pane_tree.leaf_count(), 2);
+    app.activate_tab_by_id(dashboard_id);
+    app.selected_task_card = Some(TaskCardSelection::Active(key));
+    let tabs_before = app.tabs.len();
+    app.open_active_task_tab();
+    assert_eq!(
+        app.tabs.len(),
+        tabs_before,
+        "open_active_task_tab must reuse the existing tab across panes"
+    );
+    assert_eq!(app.active_tab_id(), Some(live_tab_id));
 }

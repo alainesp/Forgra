@@ -15,9 +15,15 @@ impl TuiApp {
             return;
         }
         self.clear_transient_tab_pickers();
-        if let Some(tab_id) = self.find_tab_in_active_pane(
-            |tab| matches!(&tab.kind, MainTabKind::Core(existing) if *existing == view),
-        ) {
+        if let Some(tab_id) = self
+            .tabs
+            .iter()
+            .find(|tab| matches!(&tab.kind, MainTabKind::Core(existing) if *existing == view))
+            .map(|tab| tab.id)
+        {
+            if self.pane_tree.pane_for_tab(tab_id).is_none() {
+                self.pane_tree.insert_tab(self.active_pane_id, tab_id, None);
+            }
             self.activate_tab_by_id(tab_id);
         } else {
             self.push_tab(MainTabKind::Core(view));

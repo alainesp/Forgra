@@ -2073,14 +2073,14 @@ impl TuiApp {
             .transcript_fold_states
             .get(&tab_id)
             .and_then(|s| s.paused_top);
-        let scroll = if follow_tail {
+        let desired_top = if follow_tail {
             max_scroll
         } else {
             top.unwrap_or_else(|| max_scroll.saturating_sub(transcript_scroll))
-                .min(max_scroll)
         };
+        let scroll = desired_top.min(max_scroll);
         let state = self.transcript_fold_states.entry(tab_id).or_default();
-        state.paused_top = (!follow_tail).then_some(scroll);
+        state.paused_top = (!follow_tail).then_some(desired_top);
         let cache = self
             .active_tasks
             .get(&task_key)?
@@ -2099,7 +2099,7 @@ impl TuiApp {
         if let Some(MainTabKind::ActiveTask(run)) = self.tab_mut_by_id(tab_id).map(|t| &mut t.kind)
         {
             run.follow_tail = follow_tail;
-            run.output.transcript_scroll = max_scroll - scroll;
+            run.output.transcript_scroll = max_scroll.saturating_sub(scroll);
         }
         let cache = self
             .active_tasks
@@ -2134,6 +2134,14 @@ impl TuiApp {
         let viewport_height = self.task_transcript_viewport_height(tab_id).max(1);
         let cache = self.active_semantic_transcript_cache(task_key, tab_id, viewport_width)?;
         let max_scroll = cache.line_count.saturating_sub(viewport_height);
+        if !follow_tail
+            && let Some(paused_top) = self
+                .transcript_fold_states
+                .get(&tab_id)
+                .and_then(|state| state.paused_top)
+        {
+            return Some(paused_top.min(max_scroll));
+        }
         Some(live_tail_relative_scroll_to_top(
             scroll,
             follow_tail,
@@ -2513,13 +2521,10 @@ impl TuiApp {
             }
             (TaskOutputEntry::Folder { label, key, .. }, _) => {
                 let text = folder_preview(self, run, key, label, inner.width);
-                let scroll =
+                let render_scroll =
                     content_scroll.min(text.lines.len().saturating_sub(inner.height as usize));
-                if scroll != content_scroll {
-                    self.set_task_output_content_scroll_for_tab(tab_id, scroll);
-                }
                 frame.render_widget(
-                    artifact_preview_viewport_text(&text, scroll, inner.height),
+                    artifact_preview_viewport_text(&text, render_scroll, inner.height),
                     inner,
                 );
             }
@@ -2597,105 +2602,117 @@ impl TuiApp {
                         .folds
                         .turn_ended = ended;
                 }
-                let preview = self.task_artifact_preview(tab_id, &path, inner);
-                if live && preview.terminal_stream {
+                let (terminal_stream, session_zero, preview_line_count) = {
+                    let preview = self.task_artifact_preview(tab_id, &path, inner);
+                    (
+                        preview.terminal_stream,
+                        matches!(preview.key.file, FileSignature::Session(0)),
+                        preview.line_count,
+                    )
+                };
+                if live && terminal_stream {
                     let scrollback = if follow_tail { 0 } else { transcript_scroll };
                     self.render_task_transcript_replay(frame, inner, tab_id, &path, scrollback);
                     return;
                 }
-                let max_scroll = preview.line_count.saturating_sub(usize::from(inner.height));
-                if let Some(preview) = self.task_artifact_preview_cache.get(&tab_id)
-                    && let Some(view) = self
-                        .task_artifact_views
-                        .get_mut(&tab_id)
-                        .and_then(|v| v.get_mut(&path))
-                    && view.request.is_none()
-                    && view.retry_after.is_none()
-                    && let Some(top) = view.folds.page_top(
-                        &preview.semantic_header_lines,
-                        &preview.call_rows,
-                        inner.height.into(),
-                    )
-                {
-                    view.folds.anchor = None;
-                    if top == 0 || view.scroll.is_some() {
-                        view.scroll = Some(top);
-                    }
-                }
-                if let Some(preview) = self.task_artifact_preview_cache.get(&tab_id)
-                    && let Some(view) = self
-                        .task_artifact_views
-                        .get_mut(&tab_id)
-                        .and_then(|v| v.get_mut(&path))
-                    && let Some(ArtifactPreviewSource {
-                        content: TranscriptAwareContent::Semantic(source),
-                        ..
-                    }) = view.source.as_deref()
-                    && let Some(window) = &source.window
-                {
-                    let old = (view.folds.section, view.folds.overlap);
-                    view.folds.movement.delta = view
-                        .folds
-                        .movement
-                        .delta
-                        .saturating_add(std::mem::take(&mut view.navigation.delta));
-                    let loading = view.request.is_some() || view.retry_after.is_some();
-                    view.scroll = view.folds.position_workflow(
-                        window,
-                        &preview.positions,
-                        DetailPages {
-                            headers: &preview.semantic_header_lines,
-                            calls: &preview.call_rows,
-                            counts: &source.page_counts,
-                            height: inner.height.into(),
-                        },
-                        view.scroll,
-                        max_scroll,
-                        loading,
-                    );
-                    if (view.folds.section, view.folds.overlap) != old
-                        || (!loading && view.folds.page_jump.is_some())
-                    {
-                        self.task_artifact_preview(tab_id, &path, inner);
-                    }
-                }
+                let layout_pending = self.runtime_tx.is_some()
+                    && (self
+                        .artifact_jobs
+                        .get(&tab_id)
+                        .is_some_and(|job| job.loading)
+                        || session_zero);
+                let max_scroll = preview_line_count.saturating_sub(usize::from(inner.height));
                 let mut content_scroll = content_scroll;
-                if !self
-                    .artifact_jobs
-                    .get(&tab_id)
-                    .is_some_and(|job| job.loading)
-                    && let Some(view) = self
+                if !layout_pending {
+                    if let Some(preview) = self.task_artifact_preview_cache.get(&tab_id)
+                        && let Some(view) = self
+                            .task_artifact_views
+                            .get_mut(&tab_id)
+                            .and_then(|v| v.get_mut(&path))
+                        && view.request.is_none()
+                        && view.retry_after.is_none()
+                        && let Some(top) = view.folds.page_top(
+                            &preview.semantic_header_lines,
+                            &preview.call_rows,
+                            inner.height.into(),
+                        )
+                    {
+                        view.folds.anchor = None;
+                        if top == 0 || view.scroll.is_some() {
+                            view.scroll = Some(top);
+                        }
+                    }
+                    if let Some(preview) = self.task_artifact_preview_cache.get(&tab_id)
+                        && let Some(view) = self
+                            .task_artifact_views
+                            .get_mut(&tab_id)
+                            .and_then(|v| v.get_mut(&path))
+                        && let Some(ArtifactPreviewSource {
+                            content: TranscriptAwareContent::Semantic(source),
+                            ..
+                        }) = view.source.as_deref()
+                        && let Some(window) = &source.window
+                    {
+                        let old = (view.folds.section, view.folds.overlap);
+                        view.folds.movement.delta = view
+                            .folds
+                            .movement
+                            .delta
+                            .saturating_add(std::mem::take(&mut view.navigation.delta));
+                        let loading = view.request.is_some() || view.retry_after.is_some();
+                        view.scroll = view.folds.position_workflow(
+                            window,
+                            &preview.positions,
+                            DetailPages {
+                                headers: &preview.semantic_header_lines,
+                                calls: &preview.call_rows,
+                                counts: &source.page_counts,
+                                height: inner.height.into(),
+                            },
+                            view.scroll,
+                            max_scroll,
+                            loading,
+                        );
+                        if (view.folds.section, view.folds.overlap) != old
+                            || (!loading && view.folds.page_jump.is_some())
+                        {
+                            self.task_artifact_preview(tab_id, &path, inner);
+                        }
+                    }
+                    if let Some(view) = self
                         .task_artifact_views
                         .get_mut(&tab_id)
                         .and_then(|v| v.get_mut(&path))
-                    && view.loaded
-                    && view.navigation.pending()
-                {
-                    let start = if artifact_name_is_transcript(path.as_str()) {
-                        view.scroll.unwrap_or(max_scroll)
-                    } else {
-                        content_scroll
-                    };
-                    content_scroll = view.navigation.apply(start, max_scroll);
-                    self.apply_task_output_scroll(
-                        tab_id,
-                        Some(path.clone()),
-                        content_scroll,
-                        max_scroll,
-                    );
+                        && view.loaded
+                        && view.navigation.pending()
+                    {
+                        let start = if artifact_name_is_transcript(path.as_str()) {
+                            view.scroll.unwrap_or(max_scroll)
+                        } else {
+                            content_scroll
+                        };
+                        content_scroll = view.navigation.apply(start, max_scroll);
+                        self.apply_task_output_scroll(
+                            tab_id,
+                            Some(path.clone()),
+                            content_scroll,
+                            max_scroll,
+                        );
+                    }
                 }
-                let content_scroll = if artifact_name_is_transcript(path.as_str()) {
-                    let scroll = self
+                let content_scroll = if layout_pending {
+                    0
+                } else if artifact_name_is_transcript(path.as_str()) {
+                    let desired = self
                         .task_artifact_views
                         .get(&tab_id)
                         .and_then(|views| views.get(&path))
-                        .and_then(|view| view.scroll)
-                        .unwrap_or(max_scroll)
-                        .min(max_scroll);
-                    if scroll != content_scroll {
-                        self.set_task_output_content_scroll_for_tab(tab_id, scroll);
+                        .and_then(|view| view.scroll);
+                    let stored = desired.unwrap_or(max_scroll);
+                    if stored != content_scroll {
+                        self.set_task_output_content_scroll_for_tab(tab_id, stored);
                     }
-                    scroll
+                    stored.min(max_scroll)
                 } else {
                     content_scroll.min(max_scroll)
                 };
@@ -2740,10 +2757,11 @@ impl TuiApp {
                 frame.render_widget(Paragraph::new(text), inner);
                 self.images
                     .paint(frame, inner, content_scroll, &preview.images, false);
-                if let Some(view) = self
-                    .task_artifact_views
-                    .get_mut(&tab_id)
-                    .and_then(|v| v.get_mut(&path))
+                if !layout_pending
+                    && let Some(view) = self
+                        .task_artifact_views
+                        .get_mut(&tab_id)
+                        .and_then(|v| v.get_mut(&path))
                     && view.folds.cached_new_output(
                         version,
                         view.scroll.is_some(),
@@ -3061,6 +3079,11 @@ impl TuiApp {
     }
 
     pub(super) fn open_dashboard_task_output_tab(&mut self, task_id: Uuid) -> Option<u64> {
+        self.open_dashboard_task_output_tab_inner(task_id)
+            .map(|(tab_id, _)| tab_id)
+    }
+
+    fn open_dashboard_task_output_tab_inner(&mut self, task_id: Uuid) -> Option<(u64, bool)> {
         if self.report_unsupported_task(task_id) {
             return None;
         }
@@ -3070,13 +3093,16 @@ impl TuiApp {
             .find(|tab| tab_displays_task(tab, task_id))
             .map(|tab| tab.id)
         {
+            if self.pane_tree.pane_for_tab(tab_id).is_none() {
+                self.pane_tree.insert_tab(self.active_pane_id, tab_id, None);
+            }
             self.activate_tab_by_id(tab_id);
-            return Some(tab_id);
+            return Some((tab_id, true));
         }
         let tab_id = self.push_tab_auto_panel(MainTabKind::Task(TaskTab::output(task_id)));
         self.select_default_task_output(tab_id);
         self.focus_pane = FocusPane::Main;
-        Some(tab_id)
+        Some((tab_id, false))
     }
 
     pub(super) fn open_dashboard_task_step_output_tab(&mut self, task_id: Uuid, step_id: &str) {
@@ -3088,15 +3114,16 @@ impl TuiApp {
     }
 
     pub(super) fn open_task_execution_output(&mut self, task_id: Uuid, sequence: Option<u32>) {
-        let Some(tab_id) = self.open_dashboard_task_output_tab(task_id) else {
+        let Some((tab_id, reused)) = self.open_dashboard_task_output_tab_inner(task_id) else {
             return;
         };
-        // Selection scans the execution directory again. A reused tab may still
-        // cache the transcript-only list from before the result was written.
-        self.task_output_entries_cache.remove(&tab_id);
         if let Some(sequence) = sequence {
+            // Selection scans the execution directory again. A reused tab may still
+            // cache the transcript-only list from before the result was written.
+            self.task_output_entries_cache.remove(&tab_id);
             self.expand_execution_and_select_primary_output(tab_id, sequence);
-        } else {
+        } else if !reused {
+            self.task_output_entries_cache.remove(&tab_id);
             self.select_default_task_output(tab_id);
         }
     }
@@ -3114,8 +3141,14 @@ impl TuiApp {
             return;
         };
         if let Some(tab_id) = active.tab_id
-            && self.active_pane_owns_tab(tab_id)
+            && self.tab_by_id(tab_id).is_some()
         {
+            if self.pane_tree.pane_for_tab(tab_id).is_none() {
+                self.pane_tree.insert_tab(self.active_pane_id, tab_id, None);
+            }
+            if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                active.detached = false;
+            }
             self.activate_tab_by_id(tab_id);
             return;
         }
@@ -3506,9 +3539,11 @@ impl TuiApp {
             && let Some(cache) = active.semantic_transcript.render_cache()
         {
             let state = self.transcript_fold_states.entry(tab_id).or_default();
+            let cache_max_scroll = cache.line_count.saturating_sub(height);
             let top = state
                 .paused_top
-                .unwrap_or_else(|| cache.line_count.saturating_sub(height + scroll));
+                .unwrap_or_else(|| cache_max_scroll.saturating_sub(scroll))
+                .min(cache_max_scroll);
             if state.change_page(
                 &cache.header_lines,
                 &cache.call_rows,
@@ -3527,12 +3562,20 @@ impl TuiApp {
                 return;
             }
         }
+        let is_live_semantic = self
+            .active_semantic_transcript_context_for_tab(tab_id)
+            .is_some();
+        let previous_paused_top = self
+            .transcript_fold_states
+            .get(&tab_id)
+            .and_then(|state| state.paused_top);
         if let Some(state) = self.transcript_fold_states.get_mut(&tab_id) {
             state.anchor = None;
             state.paused_top = None;
         }
         let live_active = self.active_task_tab_is_live(tab_id);
         let max_scroll = self.task_transcript_max_scroll_by_id(tab_id);
+        let mut next_semantic_paused_top = None;
         let Some(tab) = self.tab_mut_by_id(tab_id) else {
             return;
         };
@@ -3550,7 +3593,30 @@ impl TuiApp {
                 }
             }
             MainTabKind::ActiveTask(run) => {
-                if live_active {
+                if is_live_semantic {
+                    let current_top = if run.follow_tail {
+                        max_scroll
+                    } else {
+                        previous_paused_top
+                            .unwrap_or_else(|| {
+                                max_scroll.saturating_sub(run.output.transcript_scroll)
+                            })
+                            .min(max_scroll)
+                    };
+                    if delta > 0 {
+                        let next_top = current_top.saturating_add(amount).min(max_scroll);
+                        run.output.transcript_scroll = max_scroll.saturating_sub(next_top);
+                        run.follow_tail = next_top >= max_scroll;
+                        if !run.follow_tail {
+                            next_semantic_paused_top = Some(next_top);
+                        }
+                    } else {
+                        let next_top = current_top.saturating_sub(amount);
+                        run.output.transcript_scroll = max_scroll.saturating_sub(next_top);
+                        run.follow_tail = false;
+                        next_semantic_paused_top = Some(next_top);
+                    }
+                } else if live_active {
                     if delta > 0 {
                         run.output.transcript_scroll =
                             run.output.transcript_scroll.saturating_sub(amount);
@@ -3565,26 +3631,27 @@ impl TuiApp {
                         run.follow_tail = false;
                     }
                 } else {
+                    let base = if run.follow_tail {
+                        max_scroll
+                    } else {
+                        run.output.transcript_scroll.min(max_scroll)
+                    };
                     if delta > 0 {
-                        let base = if run.follow_tail {
-                            max_scroll
-                        } else {
-                            run.output.transcript_scroll
-                        };
                         run.output.transcript_scroll = base.saturating_add(amount).min(max_scroll);
                         run.follow_tail = run.output.transcript_scroll >= max_scroll;
                     } else {
-                        let base = if run.follow_tail {
-                            max_scroll
-                        } else {
-                            run.output.transcript_scroll
-                        };
                         run.output.transcript_scroll = base.saturating_sub(amount);
                         run.follow_tail = false;
                     }
                 }
             }
             _ => {}
+        }
+        if let Some(paused_top) = next_semantic_paused_top {
+            self.transcript_fold_states
+                .entry(tab_id)
+                .or_default()
+                .paused_top = Some(paused_top);
         }
     }
 
@@ -3599,16 +3666,27 @@ impl TuiApp {
             nav.shift(delta, amount);
             return;
         }
-        let current = self.task_output_content_scroll_for_tab(tab_id);
+        let raw_current = self.task_output_content_scroll_for_tab(tab_id);
+        if matches!(
+            self.selected_task_output_entry(tab_id),
+            Some(TaskOutputEntry::History)
+        ) {
+            let scroll = if delta > 0 {
+                raw_current.saturating_add(amount)
+            } else {
+                raw_current.saturating_sub(amount)
+            };
+            if self.move_history(tab_id, 0, Some(scroll)) {
+                return;
+            }
+        }
+        let max_scroll = self.task_output_content_max_scroll_by_id(tab_id);
+        let current = raw_current.min(max_scroll);
         let scroll = if delta > 0 {
             current.saturating_add(amount)
         } else {
             current.saturating_sub(amount)
         };
-        if self.move_history(tab_id, 0, Some(scroll)) {
-            return;
-        }
-        let max_scroll = self.task_output_content_max_scroll_by_id(tab_id);
         let height = self.task_output_content_viewport_height(tab_id);
         if let Some(cache) = self.task_artifact_preview_cache.get(&tab_id)
             && let Some(view) = self
@@ -4371,10 +4449,17 @@ impl TuiApp {
         }
         self.pin_active_task_output_selection(tab_id);
         self.clear_codex_session_transcript_selection_for_tab(tab_id);
+        let visible_chat_scroll = self
+            .layout
+            .codex_session_transcript_body_hits
+            .iter()
+            .find(|hit| hit.tab_id == tab_id)
+            .map(|hit| hit.scroll);
         if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
             tab.follow_tail = false;
+            let top = visible_chat_scroll.unwrap_or(tab.scroll);
             if let Some(cache) = &tab.render_cache
-                && let Some(row) = cache.body.pinned_call_row(tab.scroll)
+                && let Some(row) = cache.body.pinned_call_row(top)
                 && cache.header_lines.contains(&(row, event_index))
             {
                 tab.scroll = row;
@@ -4393,7 +4478,15 @@ impl TuiApp {
                 self.bind_chat_fold_reveal_history_request(tab_id);
             }
         } else if let Some(path) = self.fold_artifact_path(tab_id) {
+            let max_scroll = self.task_artifact_preview_cache.get(&tab_id).map(|cache| {
+                cache
+                    .line_count
+                    .saturating_sub(self.task_output_content_viewport_height(tab_id))
+            });
             let mut top = self.task_output_content_scroll_for_tab(tab_id);
+            if let Some(max_scroll) = max_scroll {
+                top = top.min(max_scroll);
+            }
             if let Some(cache) = self.task_artifact_preview_cache.get(&tab_id)
                 && let Some(range) = cache.call_rows.iter().find(|r| r.contains(&top))
                 && cache

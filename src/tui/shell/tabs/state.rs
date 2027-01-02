@@ -55,12 +55,6 @@ impl TuiApp {
         self.sync_active_tab_index_from_pane();
     }
 
-    pub(in crate::tui) fn active_pane_owns_tab(&self, tab_id: u64) -> bool {
-        self.pane_tree
-            .tab_ids_for_pane(self.active_pane_id)
-            .is_some_and(|tab_ids| tab_ids.contains(&tab_id))
-    }
-
     pub(in crate::tui) fn find_tab_in_active_pane(
         &self,
         mut matches: impl FnMut(&MainTab) -> bool,

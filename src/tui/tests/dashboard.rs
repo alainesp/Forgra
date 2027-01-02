@@ -260,3 +260,125 @@ fn active_semantic_transcript_cache_animates_spinner_without_rebuilding() {
         "4 Hz spinner ticks must patch headers in place without rebuilding transcript cache"
     );
 }
+
+#[test]
+fn background_task_finish_and_waiting_preserve_unrelated_dashboard_selection_and_scroll() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+
+    // Create several recent tasks on disk so refresh_tasks() retains them, and select a card
+    // far down the grid so dashboard_scroll > 0.
+    let mut recent = Vec::new();
+    for i in 0..8 {
+        let run = dashboard_recent_task(&root, &format!("recent task {i}"), TaskStatus::Completed);
+        fs::create_dir_all(&run.task_dir).unwrap();
+        write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
+        recent.push(run);
+    }
+    let selected_recent_id = recent[6].metadata.id;
+    app.recent_tasks = recent;
+    // Seed unrelated background active tasks BEFORE fixing selected_task_card
+    // (seed_detached_active_task updates selected_task_card as a convenience helper).
+    let (bg_key1, bg_id1) = seed_detached_active_task(&mut app, &root, "bg-waiting");
+    let bg_dir1 = app.active_tasks[&bg_key1].task_dir.clone().unwrap();
+    let (bg_key2, bg_id2) = seed_detached_active_task(&mut app, &root, "bg-ok");
+    let bg_dir2 = app.active_tasks[&bg_key2].task_dir.clone().unwrap();
+    let (bg_key3, _bg_id3) = seed_detached_active_task(&mut app, &root, "bg-err");
+    app.selected_task_card = Some(TaskCardSelection::Recent(selected_recent_id));
+    let _ = render_to_buffer(&mut app, 60, 20);
+    let scroll_before = app.dashboard_scroll;
+    assert!(scroll_before > 0);
+
+    // 1. An unrelated background active task enters WaitingForUser: must not hijack selection/scroll.
+    app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Finished {
+        task_key: bg_key1,
+        result: Ok(crate::tui::TaskOutcome {
+            task_id: bg_id1,
+            task_dir: bg_dir1,
+            status: TaskStatus::WaitingForUser,
+        }),
+    }));
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Recent(selected_recent_id)),
+        "unrelated WaitingForUser task must not hijack selected_task_card"
+    );
+    let _ = render_to_buffer(&mut app, 60, 20);
+    assert_eq!(
+        app.dashboard_scroll, scroll_before,
+        "unrelated WaitingForUser task must not jump dashboard_scroll"
+    );
+
+    // 2. An unrelated background task finishes Ok: must not hijack selection.
+    app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Finished {
+        task_key: bg_key2,
+        result: Ok(crate::tui::TaskOutcome {
+            task_id: bg_id2,
+            task_dir: bg_dir2,
+            status: TaskStatus::Completed,
+        }),
+    }));
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Recent(selected_recent_id)),
+        "unrelated completed task must not hijack selected_task_card"
+    );
+
+    // 3. An unrelated background task finishes Err: must not hijack selection.
+    app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Finished {
+        task_key: bg_key3,
+        result: Err("boom".to_owned()),
+    }));
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Recent(selected_recent_id)),
+        "unrelated failed task must not hijack selected_task_card"
+    );
+    let _ = render_to_buffer(&mut app, 60, 20);
+    assert_eq!(
+        app.dashboard_scroll, scroll_before,
+        "unrelated finished tasks must not jump dashboard_scroll"
+    );
+
+    // 4. When the selected Active task itself finishes, remap Active -> Recent!
+    let (owned_key, owned_id) = seed_detached_active_task(&mut app, &root, "owned-ok");
+    let owned_dir = app.active_tasks[&owned_key].task_dir.clone().unwrap();
+    app.selected_task_card = Some(TaskCardSelection::Active(owned_key));
+    app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Finished {
+        task_key: owned_key,
+        result: Ok(crate::tui::TaskOutcome {
+            task_id: owned_id,
+            task_dir: owned_dir,
+            status: TaskStatus::Completed,
+        }),
+    }));
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Recent(owned_id)),
+        "selected Active task must remap to Recent on completion"
+    );
+}
+
+#[test]
+fn open_core_tab_reuses_existing_core_tabs_across_split_panes() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let dashboard_id = app.active_tab_id().expect("dashboard tab");
+    app.open_core_tab(MainView::Settings);
+    let settings_id = app.active_tab_id().expect("settings tab");
+    let _ = render_to_buffer(&mut app, 140, 30);
+    app.split_active_pane(PaneAxis::Horizontal);
+    assert_eq!(app.pane_tree.leaf_count(), 2);
+    assert_eq!(app.active_tab_id(), Some(settings_id));
+
+    // Focusing Dashboard from Pane 2 must reuse Pane 1's Dashboard tab instead of opening a duplicate.
+    let tabs_before = app.tabs.len();
+    app.open_core_tab(MainView::Dashboard);
+    assert_eq!(app.tabs.len(), tabs_before);
+    assert_eq!(app.active_tab_id(), Some(dashboard_id));
+
+    // Focusing Settings from Pane 1 must reuse Pane 2's Settings tab instead of opening a duplicate.
+    app.open_core_tab(MainView::Settings);
+    assert_eq!(app.tabs.len(), tabs_before);
+    assert_eq!(app.active_tab_id(), Some(settings_id));
+}

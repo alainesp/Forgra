@@ -89,10 +89,24 @@ pub(super) fn workspace_tab_state(tab: &MainTab, app: &TuiApp) -> Option<Workspa
                 .interactive_sessions
                 .iter()
                 .find(|r| r.id == chat.session_id)?;
+            let (scroll, follow_tail, section) = if chat.follow_tail {
+                (0, true, None)
+            } else {
+                (
+                    chat.scroll,
+                    false,
+                    app.transcript_fold_states
+                        .get(&tab.id)
+                        .and_then(|state| state.section),
+                )
+            };
             if let Some(key) = chat.ask {
                 WorkspaceTabKindState::Ask {
                     task_id: key.task,
                     sequence: key.sequence,
+                    scroll,
+                    follow_tail,
+                    section,
                 }
             } else {
                 let saved_fork = record.harness == InteractiveHarness::OpenCode
@@ -113,6 +127,9 @@ pub(super) fn workspace_tab_state(tab: &MainTab, app: &TuiApp) -> Option<Workspa
                 }
                 WorkspaceTabKindState::Chat {
                     session_id: chat.session_id,
+                    scroll,
+                    follow_tail,
+                    section,
                 }
             }
         }

@@ -876,6 +876,7 @@ impl TuiApp {
         result: Result<(u64, tasks::SemanticTranscriptSource), String>,
     ) {
         let folds = self.transcript_fold_states.get(&id).cloned();
+        let unpinned = folds.as_ref().is_none_or(|state| state.section.is_none());
         let Some(tab) = self.codex_session_tab_mut_by_id(id) else {
             return;
         };
@@ -959,11 +960,36 @@ impl TuiApp {
                 tab.pending_history = None;
             }
         }
+        let was_no_history = tab.history.is_none();
+        let was_paused = !tab.follow_tail;
+        let pending_pin = tab.pending_section_pin;
+        tab.pending_section_reload = false;
         tab.semantic_transcript_version = tab.semantic_transcript_version.wrapping_add(1);
+        let mut pinned_section = None;
+        let mut reload_pinned_section = false;
         match result {
             Ok(history) => {
                 tab.history_error = None;
                 let warning = history.1.warning.clone();
+                let section_count = history.1.page_counts.get(&usize::MAX).copied().unwrap_or(1);
+                if was_no_history
+                    && was_paused
+                    && unpinned
+                    && let Some(anchored) = pending_pin
+                {
+                    tab.pending_section_pin = None;
+                    let target = if section_count > 1 {
+                        history.1.indexes.first().map_or(0, |index| {
+                            index.section_for_event(anchored).min(section_count - 1)
+                        })
+                    } else {
+                        0
+                    };
+                    pinned_section = Some(target);
+                    reload_pinned_section = section_count > 1 && target + 1 < section_count;
+                } else if !was_no_history {
+                    tab.pending_section_pin = None;
+                }
                 tab.history = Some(history);
                 if !tab.transcript_only
                     && let Some(picked_effort) = tab.pending_settings.take()
@@ -981,7 +1007,13 @@ impl TuiApp {
                 self.error_message = Some(error);
             }
         }
-        if let Some(state) = translated {
+        if let Some(target) = pinned_section {
+            self.transcript_fold_states.entry(id).or_default().section = Some(target);
+        }
+        if let Some(mut state) = translated {
+            if let Some(target) = pinned_section {
+                state.section = Some(target);
+            }
             self.transcript_fold_states.insert(id, state);
             if let Some(remapped_pending) = translated_pending {
                 match remapped_pending {
@@ -996,6 +1028,17 @@ impl TuiApp {
                 }
             }
             self.request_chat_history(id, false);
+            if reload_pinned_section && let Some(tab) = self.codex_session_tab_mut_by_id(id) {
+                tab.pending_section_reload = tab.history_request.is_some();
+            }
+            if matching_reveal {
+                self.bind_chat_fold_reveal_history_request(id);
+            }
+        } else if reload_pinned_section {
+            self.request_chat_history(id, false);
+            if let Some(tab) = self.codex_session_tab_mut_by_id(id) {
+                tab.pending_section_reload = tab.history_request.is_some();
+            }
             if matching_reveal {
                 self.bind_chat_fold_reveal_history_request(id);
             }

@@ -1629,14 +1629,17 @@ impl TuiApp {
                 let max = preview.line_count.saturating_sub(usize::from(inner.height));
                 let scroll = if !pending && let MainTabKind::File(file) = &mut self.tabs[index].kind
                 {
-                    let top = self
+                    let page_top = self
                         .task_artifact_views
                         .get_mut(&tab_id)
                         .and_then(|views| views.get_mut(&path))
-                        .and_then(|v| v.page_top(preview, inner.height.into()))
-                        .unwrap_or(scroll);
+                        .and_then(|v| v.page_top(preview, inner.height.into()));
                     file.transcript_max_scroll = Some(max);
-                    file.scroll = file.layout.nav.apply_transcript(top, max);
+                    if let Some(top) = page_top {
+                        file.scroll = file.layout.nav.apply_transcript(top, max);
+                    } else if file.layout.nav.pending() {
+                        file.scroll = file.layout.nav.apply_transcript(file.scroll, max);
+                    }
                     file.scroll.min(max)
                 } else {
                     scroll.min(max)

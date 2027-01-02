@@ -1549,10 +1549,7 @@ impl TuiApp {
                 return;
             };
             let max_scroll = total_lines.saturating_sub(viewport);
-            if tab.scroll > max_scroll {
-                tab.scroll = max_scroll;
-            }
-            let scroll = tab.scroll;
+            let scroll = tab.scroll.min(max_scroll);
             let visible_hits = |first_row: Option<usize>, count: usize| -> Vec<(Rect, usize)> {
                 let mut hits: Vec<(Rect, usize)> = Vec::new();
                 if let Some(first) = first_row {
@@ -1675,18 +1672,16 @@ impl TuiApp {
         let viewport = usize::from(body_area.height);
         let Some(scroll) = self.backlog_detail_tab_mut(tab_id).map(|tab| {
             let max_scroll = total_lines.saturating_sub(viewport);
-            if tab.scroll > max_scroll {
-                tab.scroll = max_scroll;
-            }
+            let scroll = tab.scroll.min(max_scroll);
             for (row_index, x_offset, width, action) in &buttons {
-                if *row_index >= tab.scroll
-                    && *row_index < tab.scroll + viewport
+                if *row_index >= scroll
+                    && *row_index < scroll + viewport
                     && *x_offset < body_area.width
                 {
                     header_hits.push((
                         Rect {
                             x: body_area.x.saturating_add(*x_offset),
-                            y: body_area.y.saturating_add((row_index - tab.scroll) as u16),
+                            y: body_area.y.saturating_add((row_index - scroll) as u16),
                             width: (*width).min(body_area.width - *x_offset),
                             height: 1,
                         },
@@ -1702,7 +1697,7 @@ impl TuiApp {
             tab.layout.action_hits = header_hits;
             tab.layout.dependency_hits.clear();
             tab.layout.attachment_hits.clear();
-            tab.scroll
+            scroll
         }) else {
             return;
         };
@@ -2105,10 +2100,11 @@ impl TuiApp {
         if let Some(tab) = self.backlog_detail_tab_mut(tab_id) {
             let max_scroll =
                 metrics.map_or(usize::MAX, |m| m.total_lines.saturating_sub(m.viewport));
+            let current = tab.scroll.min(max_scroll);
             if delta > 0 {
-                tab.scroll = tab.scroll.saturating_add(delta as usize).min(max_scroll);
+                tab.scroll = current.saturating_add(delta as usize).min(max_scroll);
             } else {
-                tab.scroll = tab.scroll.saturating_sub(delta.unsigned_abs());
+                tab.scroll = current.saturating_sub(delta.unsigned_abs());
             }
         }
     }

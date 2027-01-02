@@ -1173,12 +1173,14 @@ impl TuiApp {
                 *cached_layout = Some((grid_area, Arc::clone(&layout)));
                 layout
             });
-        self.set_task_card_grid_metrics(scope, &cards, &grid, grid_area.height);
-        self.ensure_task_card_scroll_for_grid(scope, &cards, &grid, grid_area.height);
-        self.set_task_card_grid_metrics(scope, &cards, &grid, grid_area.height);
+        let initial_scroll = self
+            .task_card_scroll(scope)
+            .min(grid.row_heights.len().saturating_sub(1));
+        self.set_task_card_grid_metrics(scope, &cards, &grid, grid_area.height, initial_scroll);
+        let scroll = self.render_scroll_for_task_card_grid(scope, &cards, &grid, grid_area.height);
+        self.set_task_card_grid_metrics(scope, &cards, &grid, grid_area.height, scroll);
 
         let selected = self.selected_task_card_for_scope(scope);
-        let scroll = self.task_card_scroll(scope);
         if cards.is_empty() {
             self.reset_task_card_grid_state(scope);
             self.clear_dashboard_card_text_selection_for_scope(scope);
@@ -3891,8 +3893,8 @@ impl TuiApp {
         cards: &[DashboardCard],
         grid: &DashboardGridLayout,
         area_height: u16,
+        scroll: usize,
     ) {
-        let scroll = self.task_card_scroll(scope);
         let visible_rows = grid.visible_rows_from_viewport(cards, scroll, area_height);
         let visible_cards = grid.visible_cards(cards, scroll, area_height);
         match scope {
@@ -3983,16 +3985,16 @@ impl TuiApp {
         self.set_task_card_scroll(scope, next_scroll);
     }
 
-    fn ensure_task_card_scroll_for_grid(
+    fn render_scroll_for_task_card_grid(
         &mut self,
         scope: TaskDetailHitScope,
         cards: &[DashboardCard],
         grid: &DashboardGridLayout,
         area_height: u16,
-    ) {
+    ) -> usize {
         if cards.is_empty() {
             self.set_task_card_scroll(scope, 0);
-            return;
+            return 0;
         }
         let selected = self
             .selected_task_card_for_scope(scope)
@@ -4000,23 +4002,28 @@ impl TuiApp {
             .unwrap_or(0);
         let Some(selected_row) = grid.card_rows.get(selected).copied() else {
             self.ensure_task_card_scroll_for_cards(scope, cards);
-            return;
+            return self.task_card_scroll(scope);
         };
         let row_count = grid.row_heights.len().max(1);
-        let mut scroll = self
-            .task_card_scroll(scope)
-            .min(row_count.saturating_sub(1));
+        let stored_scroll = self.task_card_scroll(scope);
+        let mut scroll = stored_scroll.min(row_count.saturating_sub(1));
+        let mut shifted = false;
         if selected_row < scroll {
             scroll = selected_row;
+            shifted = true;
         }
         while selected_row
             >= scroll.saturating_add(grid.visible_rows_from_viewport(cards, scroll, area_height))
             && scroll < selected_row
         {
             scroll = scroll.saturating_add(1);
+            shifted = true;
         }
         scroll = scroll.min(row_count.saturating_sub(1));
-        self.set_task_card_scroll(scope, scroll);
+        if shifted {
+            self.set_task_card_scroll(scope, scroll);
+        }
+        scroll
     }
 
     pub(super) fn open_selected_dashboard_task(&mut self) {

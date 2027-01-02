@@ -325,3 +325,63 @@ fn git_diff_large_binary_and_pipe_output() {
         GitDiffContent::Binary
     ));
 }
+
+#[test]
+fn git_diff_tab_non_destructive_clamping_preserves_scroll_anchor_and_responsive_scroll() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let left_lines: Vec<String> = (1..=60).map(|i| format!("old line {i:02}")).collect();
+    let right_lines: Vec<String> = (1..=60).map(|i| format!("new line {i:02}")).collect();
+    let left_refs: Vec<&str> = left_lines.iter().map(String::as_str).collect();
+    let right_refs: Vec<&str> = right_lines.iter().map(String::as_str).collect();
+    let doc = synthetic_diff_document(&left_refs, &right_refs);
+    let mut diff = synthetic_diff_tab(doc);
+    diff.layout_mode = GitDiffLayoutMode::Unified;
+    diff.collapse_unchanged = false;
+    let tab_id = app.push_tab(MainTabKind::GitDiff(diff));
+
+    // Render at shorter height (20) and scroll near the bottom.
+    let _ = render_to_buffer(&mut app, 100, 20);
+    if let Some(diff) = app.git_diff_tab_mut(tab_id) {
+        scroll_git_diff_tab(diff, 1, 35, 100);
+    }
+    let short_before = render_to_buffer(&mut app, 100, 20);
+    let (saved_scroll, saved_anchor) = match &app.tab_by_id(tab_id).unwrap().kind {
+        MainTabKind::GitDiff(d) => (d.scroll, d.viewport_anchor.clone()),
+        _ => unreachable!(),
+    };
+    assert!(saved_scroll >= 30);
+
+    // Temporarily render taller (height 45) where visible top is clamped below saved_scroll.
+    let tall_before = render_to_buffer(&mut app, 100, 45);
+    let (after_tall_scroll, after_tall_anchor) = match &app.tab_by_id(tab_id).unwrap().kind {
+        MainTabKind::GitDiff(d) => (d.scroll, d.viewport_anchor.clone()),
+        _ => unreachable!(),
+    };
+    assert_eq!(after_tall_scroll, saved_scroll);
+    assert_eq!(after_tall_anchor, saved_anchor);
+
+    // Returning to height 20 restores exact visual rows.
+    let short_after = render_to_buffer(&mut app, 100, 20);
+    assert_eq!(buffer_to_text(&short_after), buffer_to_text(&short_before));
+
+    // While clamped at height 45, the first scroll-up tick moves visible content immediately.
+    let _ = render_to_buffer(&mut app, 100, 45);
+    if let Some(diff) = app.git_diff_tab_mut(tab_id) {
+        scroll_git_diff_tab(diff, -1, 1, 100);
+    }
+    let tall_after_up = render_to_buffer(&mut app, 100, 45);
+    let after_scroll_up = match &app.tab_by_id(tab_id).unwrap().kind {
+        MainTabKind::GitDiff(d) => d.scroll,
+        _ => unreachable!(),
+    };
+    assert!(
+        after_scroll_up < saved_scroll,
+        "first scroll-up tick on clamped GitDiffTab must move immediately (was {saved_scroll}, now {after_scroll_up})"
+    );
+    assert_ne!(
+        buffer_to_text(&tall_after_up),
+        buffer_to_text(&tall_before),
+        "first scroll-up tick must visibly shift the clamped GitDiff viewport"
+    );
+}

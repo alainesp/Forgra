@@ -120,6 +120,14 @@ struct ReadyRenderState {
     pane_focused: bool,
 }
 
+fn scroll_ui_preview_detail(tab: &mut UiPreviewTab, delta: isize) {
+    let current = tab
+        .detail_max_scroll
+        .map_or(tab.detail_scroll, |max| tab.detail_scroll.min(max));
+    let next = current.saturating_add_signed(delta);
+    tab.detail_scroll = tab.detail_max_scroll.map_or(next, |max| next.min(max));
+}
+
 pub(in crate::tui) fn ui_preview_model_candidates(
     harness: HarnessKind,
     model: Option<&str>,
@@ -654,18 +662,21 @@ impl TuiApp {
         }
         let meta_cap = usize::from(meta_area.height);
         let max_scroll = rows.len().saturating_sub(meta_cap);
-        let mut scroll = state.detail_scroll.min(max_scroll);
+        let mut render_scroll = state.detail_scroll.min(max_scroll);
+        let mut sources_auto_scrolled = false;
         if state.focus == UiPreviewFocus::Sources && !change.sources.is_empty() && meta_cap > 0 {
             let target_row = first_source_row + selected_source;
-            if target_row < scroll {
-                scroll = target_row;
-            } else if target_row >= scroll + meta_cap {
-                scroll = (target_row + 1).saturating_sub(meta_cap);
+            if target_row < render_scroll {
+                render_scroll = target_row;
+                sources_auto_scrolled = true;
+            } else if target_row >= render_scroll + meta_cap {
+                render_scroll = (target_row + 1).saturating_sub(meta_cap);
+                sources_auto_scrolled = true;
             }
-            scroll = scroll.min(max_scroll);
+            render_scroll = render_scroll.min(max_scroll);
         }
         let mut source_hits = Vec::new();
-        for (visible, row) in rows.iter().skip(scroll).take(meta_cap).enumerate() {
+        for (visible, row) in rows.iter().skip(render_scroll).take(meta_cap).enumerate() {
             let rect = Rect {
                 y: meta_area.y + visible as u16,
                 height: 1,
@@ -713,7 +724,10 @@ impl TuiApp {
             tab.list_area = list_area;
             tab.meta_area = Some(meta_area);
             tab.list_scroll = list_scroll;
-            tab.detail_scroll = scroll;
+            tab.detail_max_scroll = Some(max_scroll);
+            if sources_auto_scrolled {
+                tab.detail_scroll = render_scroll;
+            }
             tab.selected_change = selected_change;
             tab.selected_source = selected_source;
         }
@@ -915,6 +929,7 @@ impl TuiApp {
             tab.selected_change = 0;
             tab.selected_source = 0;
             tab.detail_scroll = 0;
+            tab.detail_max_scroll = None;
             tab.status = UiPreviewTabStatus::Loading {
                 started_at: Instant::now(),
                 progress: "Preparing isolated worktrees…".into(),
@@ -1082,6 +1097,7 @@ impl TuiApp {
                             tab.selected_change = next;
                             tab.selected_source = 0;
                             tab.detail_scroll = 0;
+                            tab.detail_max_scroll = None;
                             state_changed = ready;
                         }
                     }
@@ -1093,7 +1109,7 @@ impl TuiApp {
                 }
                 UiPreviewFocus::Images => {
                     if let MainTabKind::UiPreview(tab) = &mut self.tabs[index].kind {
-                        tab.detail_scroll = tab.detail_scroll.saturating_sub(1);
+                        scroll_ui_preview_detail(tab, -1);
                     }
                 }
             },
@@ -1107,6 +1123,7 @@ impl TuiApp {
                             tab.selected_change = next;
                             tab.selected_source = 0;
                             tab.detail_scroll = 0;
+                            tab.detail_max_scroll = None;
                             state_changed = ready;
                         }
                     }
@@ -1120,18 +1137,18 @@ impl TuiApp {
                 }
                 UiPreviewFocus::Images => {
                     if let MainTabKind::UiPreview(tab) = &mut self.tabs[index].kind {
-                        tab.detail_scroll = tab.detail_scroll.saturating_add(1);
+                        scroll_ui_preview_detail(tab, 1);
                     }
                 }
             },
             KeyCode::PageDown => {
                 if let MainTabKind::UiPreview(tab) = &mut self.tabs[index].kind {
-                    tab.detail_scroll = tab.detail_scroll.saturating_add(10);
+                    scroll_ui_preview_detail(tab, 10);
                 }
             }
             KeyCode::PageUp => {
                 if let MainTabKind::UiPreview(tab) = &mut self.tabs[index].kind {
-                    tab.detail_scroll = tab.detail_scroll.saturating_sub(10);
+                    scroll_ui_preview_detail(tab, -10);
                 }
             }
             KeyCode::Enter => match focus {
@@ -1217,11 +1234,12 @@ impl TuiApp {
                     tab.selected_change = next;
                     tab.selected_source = 0;
                     tab.detail_scroll = 0;
+                    tab.detail_max_scroll = None;
                     changed = ready;
                 }
             }
         } else {
-            tab.detail_scroll = tab.detail_scroll.saturating_add_signed(delta);
+            scroll_ui_preview_detail(tab, delta);
         }
         if changed {
             self.mark_tui_state_dirty_debounced(Instant::now());
@@ -1290,6 +1308,7 @@ impl TuiApp {
                 tab.selected_change = *i;
                 tab.selected_source = 0;
                 tab.detail_scroll = 0;
+                tab.detail_max_scroll = None;
                 tab.focus = UiPreviewFocus::List;
             }
             if ready {

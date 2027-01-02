@@ -2024,9 +2024,15 @@ impl TuiApp {
         path: Utf8PathBuf,
         record: &InteractiveSessionRecord,
     ) {
-        let id = if let Some(tab_id) = self.find_tab_in_active_pane(
-            |tab| matches!(&tab.kind, MainTabKind::File(file) if file.path == path),
-        ) {
+        let id = if let Some(tab_id) = self
+            .tabs
+            .iter()
+            .find(|tab| matches!(&tab.kind, MainTabKind::File(file) if file.path == path))
+            .map(|tab| tab.id)
+        {
+            if self.pane_tree.pane_for_tab(tab_id).is_none() {
+                self.pane_tree.insert_tab(self.active_pane_id, tab_id, None);
+            }
             self.activate_tab_by_id(tab_id);
             tab_id
         } else {

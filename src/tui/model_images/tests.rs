@@ -1666,3 +1666,65 @@ fn local_image_links_structured_and_wrapped_paragraphs() {
     bare.collect(&[(0, doc("See file:///tmp/bare%20name.bmp here."))]);
     assert!(!bare.empty());
 }
+
+#[test]
+fn catalog_survives_hidden_frames_bounded_by_lru_and_prunes_on_scope_removal() {
+    let (_dir, base, scope, store) = setup();
+    let capture = store.markdown("a".into(), &input(sample(ImageFormat::Png)));
+    let mut slots = Slots::default();
+    slots.result = true;
+    slots.collect(&[(0, doc(&capture.text))]);
+    let catalog = Arc::new(scope.load(&base).unwrap());
+    let mut images = Images::new(ModelImages::Blocks);
+    let area = Rect::new(0, 0, 30, 12);
+    let index = slots.index(scope.clone());
+    images.catalogs.insert(index.clone(), Ok(catalog.clone()));
+    let layout = images.project(&slots, scope.clone(), area, 2);
+
+    let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+    // Paint once so the catalog is touched, then paint a frame without the layout (like Dashboard).
+    terminal
+        .draw(|frame| {
+            images.begin(IconMode::Unicode);
+            images.paint(frame, area, 0, &layout, false);
+            images.finish(frame);
+        })
+        .unwrap();
+    terminal
+        .draw(|frame| {
+            images.begin(IconMode::Unicode);
+            images.finish(frame);
+        })
+        .unwrap();
+
+    assert!(
+        images.has_catalog_for(&slots, scope.clone()),
+        "hidden tab catalog must survive Dashboard frames"
+    );
+    assert!(
+        layout.current(&images, area),
+        "layout must remain current after switching away and back"
+    );
+
+    // LRU cap bounds total catalogs while keeping wanted entries.
+    for i in 0..(MAX_CACHED_CATALOGS + 8) {
+        let extra = Index {
+            scope: Scope::Session(Uuid::from_u128(i as u128 + 1), None),
+            revision: 0,
+        };
+        images.catalogs.insert(extra, Ok(catalog.clone()));
+    }
+    terminal
+        .draw(|frame| {
+            images.begin(IconMode::Unicode);
+            images.paint(frame, area, 0, &layout, false);
+            images.finish(frame);
+        })
+        .unwrap();
+    assert!(images.catalogs.len() <= MAX_CACHED_CATALOGS);
+    assert!(images.catalogs.contains_key(&index));
+
+    // Closing a tab explicitly prunes its scope.
+    images.remove_scope(&scope);
+    assert!(!images.has_catalog_for(&slots, scope));
+}

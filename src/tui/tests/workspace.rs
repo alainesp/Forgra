@@ -255,3 +255,293 @@ fn workspace_restore_expanded_task_tab_with_large_transcript_keeps_input_respons
 
     assert_eq!(app.composer.prompt, "responsive");
 }
+
+#[test]
+fn chat_and_ask_workspace_state_round_trip_and_legacy_defaults() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root.clone());
+
+    // 1. Standalone Chat tab: paused (follow_tail = false) preserves scroll & section.
+    let mut paused_chat = codex_session_stub("Paused Chat");
+    paused_chat.cwd = root.clone();
+    paused_chat.state_dir = root.clone();
+    paused_chat.status = CodexSessionStatus::Idle;
+    paused_chat.active_turn_generation = None;
+    paused_chat.scroll = 27;
+    paused_chat.follow_tail = false;
+    let paused_session_id = paused_chat.session_id;
+    let paused_tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(paused_chat)));
+    app.transcript_fold_states
+        .entry(paused_tab_id)
+        .or_default()
+        .section = Some(1);
+    let mut paused_record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Paused Chat".into(),
+        root.clone(),
+        None,
+        vec![],
+        vec![],
+        paused_tab_id,
+    );
+    paused_record.id = paused_session_id;
+    paused_record.status = InteractiveSessionStatus::Completed;
+    app.interactive_sessions.push(paused_record);
+
+    // 2. Standalone Chat tab: following tail normalizes to scroll: 0, follow_tail: true, section: None.
+    let mut tail_chat = codex_session_stub("Tail Chat");
+    tail_chat.cwd = root.clone();
+    tail_chat.state_dir = root.clone();
+    tail_chat.status = CodexSessionStatus::Idle;
+    tail_chat.active_turn_generation = None;
+    tail_chat.scroll = 99;
+    tail_chat.follow_tail = true;
+    let tail_session_id = tail_chat.session_id;
+    let tail_tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tail_chat)));
+    app.transcript_fold_states
+        .entry(tail_tab_id)
+        .or_default()
+        .section = Some(2);
+    let mut tail_record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Tail Chat".into(),
+        root.clone(),
+        None,
+        vec![],
+        vec![],
+        tail_tab_id,
+    );
+    tail_record.id = tail_session_id;
+    tail_record.status = InteractiveSessionStatus::Completed;
+    app.interactive_sessions.push(tail_record);
+
+    // 3. Ask tab: paused preserves scroll & section.
+    let (ask_task_id, _) = write_completed_ask_task(&root, "ask", "Question", "Answer");
+    app.continue_ask(ask_task_id);
+    let ask_tab_id = app.active_tab_id().expect("ask tab");
+    {
+        let ask_tab = app.codex_session_tab_mut_by_id(ask_tab_id).unwrap();
+        ask_tab.scroll = 14;
+        ask_tab.follow_tail = false;
+    }
+    app.transcript_fold_states
+        .entry(ask_tab_id)
+        .or_default()
+        .section = Some(0);
+
+    let captured = capture_tui_state(&app);
+    save_tui_state(&root, captured.clone()).unwrap();
+    let (loaded, warning) = load_tui_state(&root);
+    assert!(warning.is_none());
+    assert_eq!(loaded, captured);
+
+    assert!(loaded.tabs.iter().any(|tab| {
+        tab.id == paused_tab_id
+            && matches!(
+                tab.kind,
+                WorkspaceTabKindState::Chat {
+                    session_id,
+                    scroll: 27,
+                    follow_tail: false,
+                    section: Some(1),
+                } if session_id == paused_session_id
+            )
+    }));
+    assert!(loaded.tabs.iter().any(|tab| {
+        tab.id == tail_tab_id
+            && matches!(
+                tab.kind,
+                WorkspaceTabKindState::Chat {
+                    session_id,
+                    scroll: 0,
+                    follow_tail: true,
+                    section: None,
+                } if session_id == tail_session_id
+            )
+    }));
+    assert!(loaded.tabs.iter().any(|tab| {
+        tab.id == ask_tab_id
+            && matches!(
+                tab.kind,
+                WorkspaceTabKindState::Ask {
+                    task_id,
+                    sequence: 1,
+                    scroll: 14,
+                    follow_tail: false,
+                    section: Some(0),
+                } if task_id == ask_task_id
+            )
+    }));
+
+    // Backward compatibility: legacy entries omitting scroll/follow_tail/section deserialize cleanly.
+    let legacy_chat: WorkspaceTabState = serde_json::from_value(json!({
+        "id": 50,
+        "kind": "chat",
+        "session_id": paused_session_id
+    }))
+    .expect("legacy chat entry deserializes");
+    assert_eq!(
+        legacy_chat.kind,
+        WorkspaceTabKindState::Chat {
+            session_id: paused_session_id,
+            scroll: 0,
+            follow_tail: true,
+            section: None,
+        }
+    );
+    let legacy_ask: WorkspaceTabState = serde_json::from_value(json!({
+        "id": 51,
+        "kind": "ask",
+        "task_id": ask_task_id,
+        "sequence": 1
+    }))
+    .expect("legacy ask entry deserializes");
+    assert_eq!(
+        legacy_ask.kind,
+        WorkspaceTabKindState::Ask {
+            task_id: ask_task_id,
+            sequence: 1,
+            scroll: 0,
+            follow_tail: true,
+            section: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn restored_paused_chat_tab_survives_loading_placeholder_and_lands_on_saved_scroll_and_section()
+ {
+    let (_temp, root) = temp_root();
+    let log_dir = forgra_root(&root).join("codex-sessions");
+    fs::create_dir_all(&log_dir).unwrap();
+    let log_path = log_dir.join("restored-chat.md");
+    let jsonl_path = log_dir.join("restored-chat.jsonl");
+    // Write a multi-section transcript where section 0 has recognizable lines.
+    let section0_lines = (1..=80)
+        .map(|i| format!("- RESTORED_S0_LINE_{i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut encoded = String::new();
+    encoded.push_str(&encoded_transcript(&TranscriptEvent::agent(format!(
+        "{section0_lines}\n\n{}",
+        "p".repeat(70 * 1024)
+    ))));
+    encoded.push_str(&encoded_transcript(&TranscriptEvent::agent(format!(
+        "RESTORED_S1_TAIL\n{}",
+        "q".repeat(70 * 1024)
+    ))));
+    fs::write(&log_path, &encoded).unwrap();
+    fs::write(&jsonl_path, "").unwrap();
+
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Restored Chat".into(),
+        root.clone(),
+        Some(log_path.clone()),
+        vec![jsonl_path],
+        vec![],
+        7,
+    );
+    let turn = record.push_running_turn(None, None);
+    record.mark_turn_running(Some(turn), 1);
+    let mut launch = codex_launch_options("restore");
+    launch.native_thread = Some("thread-restored".to_owned());
+    record.turns[0].acp_launch = Some(launch);
+    record.mark_terminal(InteractiveSessionStatus::Completed);
+    save_interactive_session(&root, &record).unwrap();
+
+    save_tui_state(
+        &root,
+        TuiState {
+            active_tab_id: Some(7),
+            tabs: vec![
+                WorkspaceTabState {
+                    id: 1,
+                    kind: WorkspaceTabKindState::Core {
+                        view: "dashboard".to_owned(),
+                    },
+                },
+                WorkspaceTabState {
+                    id: 7,
+                    kind: WorkspaceTabKindState::Chat {
+                        session_id: record.id,
+                        scroll: 12,
+                        follow_tail: false,
+                        section: Some(0),
+                    },
+                },
+            ],
+            pane_tree: Some(WorkspacePaneNode::Leaf {
+                id: 1,
+                tab_ids: vec![1, 7],
+                active: 1,
+                tab_scroll: 0,
+            }),
+            ..TuiState::default()
+        },
+    )
+    .unwrap();
+    save_tui_onboarding_marker_config(&root, false, "2026-06-30T00:00:00Z").unwrap();
+
+    let mut restored = TuiApp::new(root).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    restored.runtime_tx = Some(tx.clone());
+    assert_eq!(restored.active_tab_id(), Some(7));
+    assert_eq!(codex_session_tab_ref(&restored, 7).scroll, 12);
+    assert!(!codex_session_tab_ref(&restored, 7).follow_tail);
+    assert_eq!(
+        restored
+            .transcript_fold_states
+            .get(&7)
+            .and_then(|s| s.section),
+        Some(0)
+    );
+
+    // Render while awaiting history validation ("Loading transcript..." placeholder).
+    let loading_text = buffer_to_text(&render_to_buffer(&mut restored, 120, 30));
+    assert!(
+        loading_text.contains("Loading transcript..."),
+        "{loading_text}"
+    );
+    assert_eq!(
+        codex_session_tab_ref(&restored, 7).scroll,
+        12,
+        "placeholder render must not clobber restored scroll"
+    );
+    assert!(
+        !codex_session_tab_ref(&restored, 7).follow_tail,
+        "placeholder render must not flip restored follow_tail"
+    );
+
+    // Start and publish restored history; must land on saved scroll (12) and section (0).
+    restored.start_restored_histories();
+    let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("chat history timeout")
+        .expect("chat history message");
+    restored.handle_tui_message_with_sender(msg, &tx);
+
+    let final_buffer = render_to_buffer(&mut restored, 120, 30);
+    let final_text = buffer_to_text(&final_buffer);
+    assert!(!codex_session_tab_ref(&restored, 7).follow_tail);
+    assert_eq!(codex_session_tab_ref(&restored, 7).scroll, 12);
+    assert_eq!(
+        restored
+            .transcript_fold_states
+            .get(&7)
+            .and_then(|s| s.section),
+        Some(0)
+    );
+    assert!(
+        final_text.contains("RESTORED_S0_LINE_013"),
+        "expected restored section 0 content at scroll 12: {final_text}"
+    );
+    assert!(
+        !final_text.contains("RESTORED_S0_LINE_001"),
+        "must be scrolled past line 1: {final_text}"
+    );
+    assert!(
+        !final_text.contains("RESTORED_S1_TAIL"),
+        "must stay on section 0 rather than jumping to section 1: {final_text}"
+    );
+}

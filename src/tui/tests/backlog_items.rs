@@ -2869,3 +2869,67 @@ async fn tui_local_task_auto_creates_claims_guards_duplicates_surfaces_warnings_
             .contains("## Plan\n\n# Billing Migration Plan")
     );
 }
+
+#[test]
+fn backlog_detail_tab_non_destructive_clamping_preserves_scroll_and_responds_on_first_tick() {
+    let (_temp, root) = temp_root();
+    let long_prompt = (1..=60)
+        .map(|i| format!("Backlog detail paragraph line {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let item = crate::tui::add_backlog_item(
+        &root,
+        long_prompt,
+        "plan_implement_review".to_owned(),
+        Vec::new(),
+        &[],
+    )
+    .unwrap();
+    let mut app = test_app(root);
+    app.refresh_backlog();
+    let tab_id = open_backlog_detail_tab_for_test(&mut app, &item);
+
+    // Render at shorter height (22) and scroll near the bottom.
+    let _ = render_to_buffer(&mut app, 100, 22);
+    app.scroll_backlog_detail_by(tab_id, 10_000);
+    let short_before = render_to_buffer(&mut app, 100, 22);
+    let saved_scroll = match &app.tab_by_id(tab_id).unwrap().kind {
+        MainTabKind::BacklogDetail(tab) => tab.scroll,
+        _ => unreachable!(),
+    };
+    assert!(saved_scroll > 20);
+
+    // Temporarily render taller (height 48): stored scroll stays preserved.
+    let _ = render_to_buffer(&mut app, 100, 48);
+    let (after_tall_scroll, tall_max) = match &app.tab_by_id(tab_id).unwrap().kind {
+        MainTabKind::BacklogDetail(tab) => (
+            tab.scroll,
+            tab.layout
+                .total_lines
+                .saturating_sub(usize::from(tab.layout.body_area.unwrap().height)),
+        ),
+        _ => unreachable!(),
+    };
+    assert!(saved_scroll > tall_max);
+    assert_eq!(
+        after_tall_scroll, saved_scroll,
+        "temporary height growth must not overwrite BacklogDetailTab.scroll"
+    );
+
+    // Returning to height 22 restores exact rendered view.
+    let short_after = render_to_buffer(&mut app, 100, 22);
+    assert_eq!(buffer_to_text(&short_after), buffer_to_text(&short_before));
+
+    // While clamped at height 48, first scroll-up tick moves immediately from clamped top.
+    let _ = render_to_buffer(&mut app, 100, 48);
+    app.scroll_backlog_detail_by(tab_id, -1);
+    let after_up = match &app.tab_by_id(tab_id).unwrap().kind {
+        MainTabKind::BacklogDetail(tab) => tab.scroll,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        after_up,
+        tall_max.saturating_sub(1),
+        "first scroll-up tick from clamped BacklogDetailTab must move immediately"
+    );
+}

@@ -2149,3 +2149,68 @@ fn git_step_completion_and_approval_dialogs_show_preview_recover_snapshot_and_st
         }
     }
 }
+
+#[test]
+fn ui_preview_tab_non_destructive_clamping_preserves_detail_scroll_and_responds_on_first_tick() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.skip_onboarding();
+    let mut record = preview_record(&root);
+    record.changes[0].description = (1..=30)
+        .map(|i| format!("Detail description line {i:02} describing visual changes"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tab_id = install_ready_preview(&mut app, record);
+    if let Some(MainTab {
+        kind: MainTabKind::UiPreview(tab),
+        ..
+    }) = app.tab_mut_by_id(tab_id)
+    {
+        tab.focus = UiPreviewFocus::Images;
+    }
+
+    // Render at shorter height (18 -> meta_h = 4) and scroll near bottom of metadata.
+    let _ = render_to_buffer(&mut app, 100, 18);
+    let (app_tx, _rx) = mpsc::unbounded_channel();
+    for _ in 0..5 {
+        app.handle_ui_preview_tab_key(
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            &app_tx,
+        );
+    }
+    let short_before = render_to_buffer(&mut app, 100, 18);
+    let saved_scroll = match &app.tab_by_id(tab_id).unwrap().kind {
+        MainTabKind::UiPreview(tab) => tab.detail_scroll,
+        _ => unreachable!(),
+    };
+    assert!(saved_scroll > 10);
+
+    // Temporarily render taller (height 48 -> meta_h = 12): stored detail_scroll stays intact.
+    let _ = render_to_buffer(&mut app, 100, 48);
+    let (after_tall_scroll, tall_max) = match &app.tab_by_id(tab_id).unwrap().kind {
+        MainTabKind::UiPreview(tab) => (tab.detail_scroll, tab.detail_max_scroll.unwrap()),
+        _ => unreachable!(),
+    };
+    assert!(saved_scroll > tall_max);
+    assert_eq!(
+        after_tall_scroll, saved_scroll,
+        "temporary height growth must not overwrite UiPreviewTab.detail_scroll"
+    );
+
+    // Returning to height 18 restores exact rendered view.
+    let short_after = render_to_buffer(&mut app, 100, 18);
+    assert_eq!(buffer_to_text(&short_after), buffer_to_text(&short_before));
+
+    // While clamped at height 48, first Up key moves immediately from the clamped top.
+    let _ = render_to_buffer(&mut app, 100, 48);
+    app.handle_ui_preview_tab_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &app_tx);
+    let after_up = match &app.tab_by_id(tab_id).unwrap().kind {
+        MainTabKind::UiPreview(tab) => tab.detail_scroll,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        after_up,
+        tall_max.saturating_sub(1),
+        "first scroll-up tick from clamped UiPreviewTab must move immediately"
+    );
+}

@@ -339,6 +339,11 @@ impl Layout {
             *e == images.epoch && *f == images.format(area) && images.catalogs.contains_key(index)
         })
     }
+    pub fn missing_catalog_only(&self, images: &Images, area: Rect) -> bool {
+        self.stamp.as_ref().is_some_and(|(index, _, f)| {
+            *f == images.format(area) && !images.catalogs.contains_key(index)
+        })
+    }
     pub fn same_document(&self, next: &Self, width: u16) -> bool {
         matches!((&self.stamp, &next.stamp),
             (Some((old, _, format)), Some((new, _, _))) if old == new && format.width == width)

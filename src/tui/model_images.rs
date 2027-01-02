@@ -16,6 +16,8 @@ pub(super) use prepare::Protocol;
 use prepare::{Format, Prepared};
 
 const LIMIT: usize = 64 * 1024 * 1024;
+const MAX_CACHED_CATALOGS: usize = 64;
+const MAX_CACHED_FAILURES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Index {
@@ -175,7 +177,11 @@ pub(super) struct Images {
     queue: Queue,
     cache: Cache,
     catalogs: HashMap<Index, Result<Arc<Catalog>, String>>,
+    catalog_recency: HashMap<Index, u64>,
+    catalog_tick: u64,
     failures: HashMap<Preview, String>,
+    failure_recency: HashMap<Preview, u64>,
+    failure_tick: u64,
     epoch: u64,
     history_revision: u64,
     graphics: Graphics,
@@ -200,7 +206,11 @@ impl Images {
             queue: Default::default(),
             cache: Default::default(),
             catalogs: Default::default(),
+            catalog_recency: Default::default(),
+            catalog_tick: 0,
             failures: Default::default(),
+            failure_recency: Default::default(),
+            failure_tick: 0,
             epoch: 0,
             history_revision: image_history::revision(),
             graphics: Default::default(),
@@ -268,6 +278,9 @@ impl Images {
                     Output::Index(c) => Arc::new(c),
                     _ => unreachable!(),
                 });
+                self.catalog_tick = self.catalog_tick.wrapping_add(1);
+                self.catalog_recency
+                    .insert(index.clone(), self.catalog_tick);
                 self.catalogs.insert(index, result);
             }
             (Job::Preview(key), Ok(Output::Preview(preview))) => {
@@ -278,6 +291,8 @@ impl Images {
                 }
             }
             (Job::Preview(key), Err(error)) => {
+                self.failure_tick = self.failure_tick.wrapping_add(1);
+                self.failure_recency.insert(key.clone(), self.failure_tick);
                 self.failures.insert(key, error);
             }
             _ => unreachable!(),
@@ -287,12 +302,28 @@ impl Images {
     pub fn retry_failed_preview(&mut self, source: &OriginalRef) -> bool {
         let before = self.failures.len();
         self.failures.retain(|key, _| &key.source != source);
+        self.failure_recency.retain(|key, _| &key.source != source);
         if self.failures.len() != before {
             self.epoch += 1;
             true
         } else {
             false
         }
+    }
+    pub fn has_catalog_for(&self, slots: &Slots, scope: Scope) -> bool {
+        self.catalogs.contains_key(&slots.index(scope))
+    }
+    pub fn request_layout_catalog(&mut self, layout: &Projection) {
+        if let Some((index, _, _)) = &layout.stamp
+            && !self.catalogs.contains_key(index)
+        {
+            self.queue.request(Job::Index(index.clone()), true);
+        }
+    }
+    pub fn remove_scope(&mut self, scope: &Scope) {
+        self.catalogs.retain(|index, _| &index.scope != scope);
+        self.catalog_recency
+            .retain(|index, _| &index.scope != scope);
     }
     pub fn invalidate(&mut self) {
         self.epoch += 1;
@@ -301,7 +332,9 @@ impl Images {
         self.queue.pending.clear();
         self.queue.wanted.clear();
         self.catalogs.clear();
+        self.catalog_recency.clear();
         self.failures.clear();
+        self.failure_recency.clear();
         self.cache = Cache::default();
     }
 }

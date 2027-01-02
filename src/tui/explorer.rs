@@ -280,9 +280,10 @@ impl TuiApp {
             let text = file.layout.rows.as_ref().map_or_else(
                 || Text::from(label),
                 |rows| {
+                    let render_scroll = file.scroll.min(rows.lines.len().saturating_sub(1));
                     tasks::artifact_preview_viewport_text(
                         rows,
-                        file.scroll,
+                        render_scroll,
                         area.height.saturating_sub(2),
                     )
                 },
@@ -303,17 +304,16 @@ impl TuiApp {
             let render_text = file_tab_render_text(file, palette, options);
             std::sync::Arc::new(wrap_file_tab_text(&render_text, inner_width))
         };
-        if !file.layout.reloading {
-            file.scroll = file
-                .layout
-                .nav
-                .apply(file.scroll, text.lines.len().saturating_sub(1));
+        let max_scroll = text.lines.len().saturating_sub(1);
+        if !file.layout.reloading && file.layout.nav.pending() {
+            file.scroll = file.layout.nav.apply(file.scroll, max_scroll);
         }
+        let render_scroll = file.scroll.min(max_scroll);
         file.horizontal_scroll = 0;
         frame.render_widget(
             Paragraph::new(tasks::artifact_preview_viewport_text(
                 text.as_ref(),
-                file.scroll,
+                render_scroll,
                 area.height.saturating_sub(2),
             ))
             .block(focused_panel_block("read-only", pane_focused, palette)),
@@ -689,7 +689,9 @@ impl FileTab {
         if self.layout.ready == Some(key) {
             if self.layout.job.loading || self.layout.job.failed {
                 self.layout.job.use_cached();
-                if let Some(rows) = &self.layout.rows {
+                if let Some(rows) = &self.layout.rows
+                    && self.layout.nav.pending()
+                {
                     self.scroll = self
                         .layout
                         .nav
@@ -720,10 +722,12 @@ impl FileTab {
         }) else {
             return;
         };
-        self.scroll = self.layout.nav.apply(
-            top.unwrap_or(self.scroll),
-            rows.lines.len().saturating_sub(1),
-        );
+        if top.is_some() || self.layout.nav.pending() {
+            self.scroll = self.layout.nav.apply(
+                top.unwrap_or(self.scroll),
+                rows.lines.len().saturating_sub(1),
+            );
+        }
         if self.layout.target.take().is_some() {
             self.layout.heading_missing = top.is_none();
         }

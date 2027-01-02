@@ -320,6 +320,23 @@ impl IndexedFile {
         self.index.sections.len().max(1)
     }
 
+    pub(in crate::tui) fn section_for_event(&self, event_index: usize) -> usize {
+        self.index
+            .sections
+            .iter()
+            .position(|section| section.records.contains(&event_index))
+            .unwrap_or_else(|| {
+                if event_index == 0 {
+                    0
+                } else {
+                    self.index
+                        .sections
+                        .partition_point(|section| section.records.end <= event_index)
+                        .min(self.index.sections.len().saturating_sub(1))
+                }
+            })
+    }
+
     pub(in crate::tui) fn open(
         file: &fs::File,
         path: &Utf8Path,

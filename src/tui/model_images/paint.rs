@@ -366,10 +366,53 @@ impl Images {
         }
         g.last = current;
         self.dialog = g.dialog.take();
-        self.catalogs
-            .retain(|index, _| self.queue.wanted.contains(&Job::Index(index.clone())));
-        self.failures
-            .retain(|key, _| self.queue.wanted.contains(&Job::Preview(key.clone())));
+        // Retain catalogs and failure records across hidden open tabs so switching
+        // to Dashboard and back never forces a disk reload or image-less flash,
+        // while keeping both maps bounded by LRU eviction.
+        for job in &self.queue.wanted {
+            match job {
+                Job::Index(index) if self.catalogs.contains_key(index) => {
+                    self.catalog_tick = self.catalog_tick.wrapping_add(1);
+                    self.catalog_recency
+                        .insert(index.clone(), self.catalog_tick);
+                }
+                Job::Preview(key) if self.failures.contains_key(key) => {
+                    self.failure_tick = self.failure_tick.wrapping_add(1);
+                    self.failure_recency.insert(key.clone(), self.failure_tick);
+                }
+                _ => {}
+            }
+        }
+        self.catalog_recency
+            .retain(|index, _| self.catalogs.contains_key(index));
+        while self.catalogs.len() > MAX_CACHED_CATALOGS {
+            let Some(oldest) = self
+                .catalogs
+                .keys()
+                .filter(|index| !self.queue.wanted.contains(&Job::Index((*index).clone())))
+                .min_by_key(|index| self.catalog_recency.get(*index).copied().unwrap_or(0))
+                .cloned()
+            else {
+                break;
+            };
+            self.catalogs.remove(&oldest);
+            self.catalog_recency.remove(&oldest);
+        }
+        self.failure_recency
+            .retain(|key, _| self.failures.contains_key(key));
+        while self.failures.len() > MAX_CACHED_FAILURES {
+            let Some(oldest) = self
+                .failures
+                .keys()
+                .filter(|key| !self.queue.wanted.contains(&Job::Preview((*key).clone())))
+                .min_by_key(|key| self.failure_recency.get(*key).copied().unwrap_or(0))
+                .cloned()
+            else {
+                break;
+            };
+            self.failures.remove(&oldest);
+            self.failure_recency.remove(&oldest);
+        }
     }
 
     pub fn clear_native(&mut self) {

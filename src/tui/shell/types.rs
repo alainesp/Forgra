@@ -1346,6 +1346,7 @@ pub(in crate::tui) struct CodexSessionTranscriptSelectionState {
     pub(in crate::tui) anchor: SelectableTextPosition,
     pub(in crate::tui) focus: SelectableTextPosition,
     pub(in crate::tui) dragging: bool,
+    pub(in crate::tui) restore_follow_tail: bool,
     pub(in crate::tui) body_area: Rect,
     pub(in crate::tui) scroll: usize,
     pub(in crate::tui) row_count: usize,

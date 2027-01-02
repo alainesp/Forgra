@@ -1484,3 +1484,637 @@ fn embedded_composer_forwards_unmodified_page_keys_and_respects_popups_modifiers
         assert_eq!(codex_session_tab_ref(&app, tab_id).scroll, mid_scroll);
     }
 }
+
+fn seed_long_chat_tab(app: &mut TuiApp, root: &Utf8Path, lines: usize) -> u64 {
+    let mut tab = codex_session_stub("Chat");
+    tab.cwd = root.to_path_buf();
+    tab.state_dir = root.to_path_buf();
+    tab.status = CodexSessionStatus::Idle;
+    tab.active_turn_generation = None;
+    let body = (1..=lines)
+        .map(|i| format!("- chat line {i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    append_codex_session_semantic_event(&mut tab, TranscriptEvent::agent(body));
+    app.push_tab(MainTabKind::CodexSession(Box::new(tab)))
+}
+
+#[test]
+fn interactive_session_single_pane_switch_and_side_focus_preserve_viewport() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (app_tx, log_tx) = test_channels();
+    let dashboard_id = app.active_tab_id().expect("dashboard tab");
+    let chat_id = seed_long_chat_tab(&mut app, &root, 80);
+
+    let _ = render_to_buffer(&mut app, 120, 32);
+    assert!(codex_session_tab_ref(&app, chat_id).follow_tail);
+
+    // Scroll up from the tail so follow_tail is false.
+    app.scroll_codex_session_by_id(chat_id, -15);
+    let before_buffer = render_to_buffer(&mut app, 120, 32);
+    let expected_scroll = codex_session_tab_ref(&app, chat_id).scroll;
+    assert!(!codex_session_tab_ref(&app, chat_id).follow_tail);
+    assert!(expected_scroll > 0);
+    let body_hit = app
+        .layout
+        .codex_session_transcript_body_hits
+        .iter()
+        .find(|hit| hit.tab_id == chat_id)
+        .copied()
+        .expect("chat body hit");
+    let expected_rows: Vec<String> = (body_hit.area.y..body_hit.area.bottom())
+        .map(|y| buffer_row_text(&before_buffer, y, body_hit.area.x, body_hit.area.width))
+        .collect();
+
+    // Switch to Dashboard via tab strip click, then return via tab strip click.
+    let dash_hit = app
+        .layout
+        .tab_hits
+        .iter()
+        .find(|hit| hit.id == dashboard_id)
+        .cloned()
+        .expect("dashboard tab hit");
+    let tab_y = app
+        .layout
+        .pane_hits
+        .iter()
+        .find(|pane| pane.id == dash_hit.pane_id)
+        .expect("pane hit")
+        .tab_strip
+        .y;
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            dash_hit.x_start,
+            tab_y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let _ = render_to_buffer(&mut app, 120, 32);
+    assert_eq!(app.active_tab_id(), Some(dashboard_id));
+
+    let chat_hit = app
+        .layout
+        .tab_hits
+        .iter()
+        .find(|hit| hit.id == chat_id)
+        .cloned()
+        .expect("chat tab hit");
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            chat_hit.x_start,
+            tab_y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let after_click = render_to_buffer(&mut app, 120, 32);
+    assert_eq!(app.active_tab_id(), Some(chat_id));
+    assert_eq!(codex_session_tab_ref(&app, chat_id).scroll, expected_scroll);
+    assert!(!codex_session_tab_ref(&app, chat_id).follow_tail);
+    let after_click_rows: Vec<String> = (body_hit.area.y..body_hit.area.bottom())
+        .map(|y| buffer_row_text(&after_click, y, body_hit.area.x, body_hit.area.width))
+        .collect();
+    assert_eq!(after_click_rows, expected_rows);
+
+    // Switch away and back with Ctrl+Tab.
+    app.handle_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let _ = render_to_buffer(&mut app, 120, 32);
+    assert_eq!(app.active_tab_id(), Some(dashboard_id));
+    app.handle_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let after_ctrl_tab = render_to_buffer(&mut app, 120, 32);
+    assert_eq!(app.active_tab_id(), Some(chat_id));
+    assert_eq!(codex_session_tab_ref(&app, chat_id).scroll, expected_scroll);
+    assert!(!codex_session_tab_ref(&app, chat_id).follow_tail);
+    let after_ctrl_tab_rows: Vec<String> = (body_hit.area.y..body_hit.area.bottom())
+        .map(|y| buffer_row_text(&after_ctrl_tab, y, body_hit.area.x, body_hit.area.width))
+        .collect();
+    assert_eq!(after_ctrl_tab_rows, expected_rows);
+
+    // Toggle FocusPane::Side -> FocusPane::Main while scrolled near the bottom.
+    let near_bottom = body_hit
+        .row_count
+        .saturating_sub(usize::from(body_hit.area.height))
+        .saturating_sub(2);
+    app.codex_session_tab_mut_by_id(chat_id).unwrap().scroll = near_bottom;
+    app.codex_session_tab_mut_by_id(chat_id)
+        .unwrap()
+        .follow_tail = false;
+    let _ = render_to_buffer(&mut app, 120, 32);
+
+    app.focus_pane = FocusPane::Side;
+    let _ = render_to_buffer(&mut app, 120, 32);
+    assert!(!codex_session_tab_ref(&app, chat_id).follow_tail);
+    assert_eq!(codex_session_tab_ref(&app, chat_id).scroll, near_bottom);
+
+    app.focus_pane = FocusPane::Main;
+    let _ = render_to_buffer(&mut app, 120, 32);
+    assert!(!codex_session_tab_ref(&app, chat_id).follow_tail);
+    assert_eq!(codex_session_tab_ref(&app, chat_id).scroll, near_bottom);
+}
+
+#[test]
+fn interactive_session_split_pane_focus_click_and_scroll_preserve_viewport() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (app_tx, log_tx) = test_channels();
+    // Open a non-Dashboard tab (Settings) in Pane 1 so focusing Pane 1 collapses the global
+    // composer bar while Pane 2's unfocused Chat drops its embedded composer and grows taller.
+    app.open_core_tab(MainView::Settings);
+    let other_pane_tab_id = app.active_tab_id().expect("settings tab");
+    let chat_id = seed_long_chat_tab(&mut app, &root, 60);
+    let _ = render_to_buffer(&mut app, 140, 30);
+    app.split_active_pane(PaneAxis::Horizontal);
+    assert_eq!(app.pane_tree.leaf_count(), 2);
+    assert_eq!(app.active_tab_id(), Some(chat_id));
+
+    // Focused chat embeds the composer, so its transcript area is shorter.
+    let _ = render_to_buffer(&mut app, 140, 30);
+    let focused_hit = app
+        .layout
+        .codex_session_transcript_body_hits
+        .iter()
+        .find(|hit| hit.tab_id == chat_id)
+        .copied()
+        .expect("focused chat hit");
+    let focused_max = focused_hit
+        .row_count
+        .saturating_sub(usize::from(focused_hit.area.height));
+    // Scroll just 2 rows above the bottom (within composer_height of max_scroll).
+    let target_scroll = focused_max.saturating_sub(2);
+    app.scroll_codex_session_by_id(chat_id, -2);
+    let _ = render_to_buffer(&mut app, 140, 30);
+    assert_eq!(codex_session_tab_ref(&app, chat_id).scroll, target_scroll);
+    assert!(!codex_session_tab_ref(&app, chat_id).follow_tail);
+
+    // Switch focus to Pane 1; unfocused chat pane grows taller (no embedded composer).
+    app.activate_tab_by_id(other_pane_tab_id);
+    let _ = render_to_buffer(&mut app, 140, 30);
+    let unfocused_hit = app
+        .layout
+        .codex_session_transcript_body_hits
+        .iter()
+        .find(|hit| hit.tab_id == chat_id)
+        .copied()
+        .expect("unfocused chat hit");
+    assert!(
+        unfocused_hit.area.height > focused_hit.area.height,
+        "unfocused chat pane should grow taller without embedded composer"
+    );
+    let unfocused_max = unfocused_hit
+        .row_count
+        .saturating_sub(usize::from(unfocused_hit.area.height));
+    assert!(
+        target_scroll > unfocused_max,
+        "target_scroll ({target_scroll}) must exceed taller pane max_scroll ({unfocused_max})"
+    );
+    // Non-destructive render clamping: rendered at unfocused_max, stored scroll & follow_tail preserved.
+    assert_eq!(unfocused_hit.scroll, unfocused_max);
+    assert_eq!(codex_session_tab_ref(&app, chat_id).scroll, target_scroll);
+    assert!(!codex_session_tab_ref(&app, chat_id).follow_tail);
+
+    // Clicking inside the unfocused chat transcript body (down + up) must focus it
+    // WITHOUT flipping follow_tail = true or losing target_scroll.
+    let click_x = unfocused_hit.area.x + 1;
+    let click_y = unfocused_hit.area.y + 1;
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), click_x, click_y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Up(MouseButton::Left), click_x, click_y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let _ = render_to_buffer(&mut app, 140, 30);
+    assert_eq!(app.active_tab_id(), Some(chat_id));
+    assert!(!codex_session_tab_ref(&app, chat_id).follow_tail);
+    assert_eq!(codex_session_tab_ref(&app, chat_id).scroll, target_scroll);
+
+    // Now test tab strip click return as well.
+    app.activate_tab_by_id(other_pane_tab_id);
+    let _ = render_to_buffer(&mut app, 140, 30);
+    let chat_tab_hit = app
+        .layout
+        .tab_hits
+        .iter()
+        .find(|hit| hit.id == chat_id)
+        .cloned()
+        .expect("chat tab strip hit");
+    let chat_tab_y = app
+        .layout
+        .pane_hits
+        .iter()
+        .find(|pane| pane.id == chat_tab_hit.pane_id)
+        .expect("chat pane hit")
+        .tab_strip
+        .y;
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            chat_tab_hit.x_start,
+            chat_tab_y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let _ = render_to_buffer(&mut app, 140, 30);
+    assert_eq!(app.active_tab_id(), Some(chat_id));
+    assert!(!codex_session_tab_ref(&app, chat_id).follow_tail);
+    assert_eq!(codex_session_tab_ref(&app, chat_id).scroll, target_scroll);
+
+    // Manual scroll responsiveness while clamped on the taller unfocused pane:
+    // the first scroll-up tick must move the visible top row immediately.
+    app.activate_tab_by_id(other_pane_tab_id);
+    let _ = render_to_buffer(&mut app, 140, 30);
+    assert_eq!(codex_session_tab_ref(&app, chat_id).scroll, target_scroll);
+    app.scroll_codex_session_by_id(chat_id, -1);
+    assert_eq!(
+        codex_session_tab_ref(&app, chat_id).scroll,
+        unfocused_max.saturating_sub(1),
+        "first scroll-up tick on clamped pane must start from visible clamped top"
+    );
+}
+
+#[test]
+fn interactive_session_live_streaming_while_hidden_anchors_paused_and_follows_tail() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let dashboard_id = app.active_tab_id().expect("dashboard tab");
+    let paused_id = seed_long_chat_tab(&mut app, &root, 60);
+    let following_id = seed_long_chat_tab(&mut app, &root, 60);
+
+    // Mark both as running.
+    for id in [paused_id, following_id] {
+        let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+        tab.status = CodexSessionStatus::Running;
+        tab.active_turn_generation = Some(1);
+    }
+
+    // Pause `paused_id` in the middle, keep `following_id` following the tail.
+    app.activate_tab_by_id(paused_id);
+    let _ = render_to_buffer(&mut app, 120, 30);
+    app.scroll_codex_session_by_id(paused_id, -20);
+    let paused_before = render_to_buffer(&mut app, 120, 30);
+    let paused_scroll = codex_session_tab_ref(&app, paused_id).scroll;
+    assert!(!codex_session_tab_ref(&app, paused_id).follow_tail);
+    let hit = app
+        .layout
+        .codex_session_transcript_body_hits
+        .iter()
+        .find(|hit| hit.tab_id == paused_id)
+        .copied()
+        .expect("paused chat hit");
+    let paused_top_before = buffer_row_text(&paused_before, hit.area.y, hit.area.x, hit.area.width);
+
+    app.activate_tab_by_id(following_id);
+    let _ = render_to_buffer(&mut app, 120, 30);
+    assert!(codex_session_tab_ref(&app, following_id).follow_tail);
+
+    // Switch to Dashboard and append new live output + complete turns while hidden.
+    app.activate_tab_by_id(dashboard_id);
+    let _ = render_to_buffer(&mut app, 120, 30);
+    for id in [paused_id, following_id] {
+        let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+        append_codex_session_semantic_event(
+            tab,
+            TranscriptEvent::agent("\n\n- new streamed tail line 999\n- final hidden line 1000"),
+        );
+        tab.status = CodexSessionStatus::Idle;
+        tab.active_turn_generation = None;
+    }
+
+    // Returning to paused tab stays anchored on the exact pre-switch content.
+    app.activate_tab_by_id(paused_id);
+    let paused_after = render_to_buffer(&mut app, 120, 30);
+    assert!(!codex_session_tab_ref(&app, paused_id).follow_tail);
+    assert_eq!(codex_session_tab_ref(&app, paused_id).scroll, paused_scroll);
+    let paused_top_after = buffer_row_text(&paused_after, hit.area.y, hit.area.x, hit.area.width);
+    assert_eq!(paused_top_after, paused_top_before);
+
+    // Returning to following tab shows the latest output at the tail.
+    app.activate_tab_by_id(following_id);
+    let following_after = buffer_to_text(&render_to_buffer(&mut app, 120, 30));
+    assert!(codex_session_tab_ref(&app, following_id).follow_tail);
+    assert!(
+        following_after.contains("final hidden line 1000"),
+        "following tab must remain at latest output: {following_after}"
+    );
+}
+
+#[test]
+fn interactive_session_first_turn_scroll_up_pins_section_when_multipage_history_publishes() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let dashboard_id = app.active_tab_id().expect("dashboard tab");
+    let chat_id = seed_long_chat_tab(&mut app, &root, 60);
+    let session_id = codex_session_tab_ref(&app, chat_id).session_id;
+    let log_path = codex_session_tab_ref(&app, chat_id)
+        .markdown_log_path
+        .clone();
+    fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+    let record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Turn 1".into(),
+        root.clone(),
+        Some(log_path.clone()),
+        vec![],
+        vec![],
+        chat_id,
+    );
+    app.interactive_sessions.push(InteractiveSessionRecord {
+        id: session_id,
+        ..record
+    });
+
+    // Render Turn 1 while history is still None, then scroll up near the start.
+    let _ = render_to_buffer(&mut app, 120, 30);
+    assert!(codex_session_tab_ref(&app, chat_id).history.is_none());
+    app.scroll_codex_session_by_id(chat_id, -100);
+    assert!(!codex_session_tab_ref(&app, chat_id).follow_tail);
+    assert_eq!(codex_session_tab_ref(&app, chat_id).scroll, 0);
+    assert_eq!(
+        codex_session_tab_ref(&app, chat_id).pending_section_pin,
+        Some(0)
+    );
+
+    // Switch to Dashboard while Turn 1 persists a multi-page history (3 sections).
+    app.activate_tab_by_id(dashboard_id);
+    let _ = render_to_buffer(&mut app, 120, 30);
+
+    // Build a real multi-page transcript on disk and publish the final section (as an unpinned
+    // background read would have loaded).
+    let mut encoded = String::new();
+    for i in 0..3 {
+        encoded.push_str(&encoded_transcript(&TranscriptEvent::agent(format!(
+            "SECTION_{i}_MARKER\n{}",
+            "x".repeat(70 * 1024)
+        ))));
+    }
+    fs::write(&log_path, &encoded).unwrap();
+    let size = fs::metadata(&log_path).unwrap().len();
+    let unpinned_source = crate::tui::tasks::indexed_session_history(
+        &log_path,
+        &TranscriptFoldState::default(),
+        false,
+        Some(size),
+        0,
+        None,
+    )
+    .unwrap()
+    .expect("indexed history");
+    let section_count = unpinned_source
+        .page_counts
+        .get(&usize::MAX)
+        .copied()
+        .unwrap_or(1);
+    assert!(section_count > 1, "fixture must span multiple sections");
+
+    let req = uuid::Uuid::new_v4();
+    let version = codex_session_tab_ref(&app, chat_id).semantic_transcript_version;
+    app.codex_session_tab_mut_by_id(chat_id)
+        .unwrap()
+        .history_request = Some((req, version));
+    app.publish_chat_history(req, chat_id, Ok((size, unpinned_source)));
+
+    // Pinning must select section 0 (not the final section) and request section 0.
+    assert_eq!(
+        app.transcript_fold_states
+            .get(&chat_id)
+            .and_then(|s| s.section),
+        Some(0),
+        "scrolled-up Turn 1 must pin to section 0 instead of jumping to the final section"
+    );
+    assert!(
+        codex_session_tab_ref(&app, chat_id).pending_section_reload,
+        "wrong final section must schedule a reload of the pinned section"
+    );
+    assert!(
+        codex_session_tab_ref(&app, chat_id)
+            .history_request
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn interactive_session_with_images_retains_catalog_and_viewport_across_tab_switches_without_io()
+ {
+    let (_temp, root) = temp_root();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.runtime_tx = Some(tx.clone());
+    app.icon_mode = IconMode::Unicode;
+    app.images.mode = crate::tui::config::ModelImages::Blocks;
+    let dashboard_id = app.active_tab_id().expect("dashboard tab");
+
+    let mut png = io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(12, 12)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png_path = root.join("chart.png");
+    fs::write(&png_path, png.into_inner()).unwrap();
+
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Image session".into(),
+        root.clone(),
+        None,
+        vec![],
+        vec![],
+        2,
+    );
+    let turn = record.push_running_turn(None, None);
+    record.mark_turn_running(Some(turn), 1);
+    save_interactive_session(&root, &record).unwrap();
+    let image_store = crate::tui::image_history::ImageStore::turn(&root, record.id, turn, 1, None);
+    let capture = image_store.markdown("reply".into(), "![chart](chart.png)");
+
+    let mut tab = codex_session_stub("Images");
+    tab.session_id = record.id;
+    tab.cwd = root.clone();
+    tab.state_dir = root.clone();
+    tab.status = CodexSessionStatus::Idle;
+    tab.active_turn_generation = None;
+    let mut body = (1..=35)
+        .map(|i| format!("- before image line {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    body.push_str(&format!("\n\n{}\n\n", capture.text));
+    body.push_str(
+        &(1..=35)
+            .map(|i| format!("- after image line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    append_codex_session_semantic_event(&mut tab, TranscriptEvent::agent(body));
+    for event in capture.events {
+        append_codex_session_semantic_event(&mut tab, event);
+    }
+    let chat_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+    app.interactive_sessions.push(record);
+
+    // Cold path: first render enqueues background catalog/preview jobs without UI-thread disk I/O.
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let _ = render_to_buffer(&mut app, 120, 30);
+    }
+    for _ in 0..8 {
+        let buffer = {
+            let _guard = super::super::guarded_fs::forbid_io();
+            render_to_buffer(&mut app, 120, 30)
+        };
+        if text_position(&buffer, "▀").is_some() {
+            break;
+        }
+        if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
+            app.handle_tui_message_with_sender(msg, &tx);
+        }
+    }
+
+    // Scroll up into the middle of the transcript (follow_tail = false).
+    app.scroll_codex_session_by_id(chat_id, -20);
+    let before = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_buffer(&mut app, 120, 30)
+    };
+    let expected_scroll = codex_session_tab_ref(&app, chat_id).scroll;
+    assert!(expected_scroll > 0);
+    let rebuilds_before = codex_session_tab_ref(&app, chat_id)
+        .render_cache
+        .as_ref()
+        .expect("render cache")
+        .rebuild_count;
+    assert!(!codex_session_tab_ref(&app, chat_id).follow_tail);
+    let body_hit = app
+        .layout
+        .codex_session_transcript_body_hits
+        .iter()
+        .find(|hit| hit.tab_id == chat_id)
+        .copied()
+        .expect("body hit");
+    let expected_rows: Vec<String> = (body_hit.area.y..body_hit.area.bottom())
+        .map(|y| buffer_row_text(&before, y, body_hit.area.x, body_hit.area.width))
+        .collect();
+
+    // Warm path: switch to Dashboard and render multiple frames, then return — zero UI-thread I/O.
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        app.activate_tab_by_id(dashboard_id);
+        let _ = render_to_buffer(&mut app, 120, 30);
+        let _ = render_to_buffer(&mut app, 120, 30);
+        app.activate_tab_by_id(chat_id);
+        let after = render_to_buffer(&mut app, 120, 30);
+        assert!(!codex_session_tab_ref(&app, chat_id).follow_tail);
+        assert_eq!(codex_session_tab_ref(&app, chat_id).scroll, expected_scroll);
+        assert_eq!(
+            codex_session_tab_ref(&app, chat_id)
+                .render_cache
+                .as_ref()
+                .expect("render cache kept")
+                .rebuild_count,
+            rebuilds_before,
+            "returning from Dashboard must reuse cached image layout without rebuilding"
+        );
+        let after_rows: Vec<String> = (body_hit.area.y..body_hit.area.bottom())
+            .map(|y| buffer_row_text(&after, y, body_hit.area.x, body_hit.area.width))
+            .collect();
+        assert_eq!(after_rows, expected_rows);
+    }
+
+    // Also verify an ask_answer continuation tab retains its Scope::Session(_, Some(ask_key))
+    // catalog across Dashboard switches without rebuilding render_cache or doing UI-thread I/O.
+    let ask_answer = (1..=60)
+        .map(|i| format!("- ask image session line {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (ask_task_id, _) = write_completed_ask_task(&root, "ask", "Question", &ask_answer);
+    app.continue_ask(ask_task_id);
+    let ask_tab_id = app.active_tab_id().expect("ask tab");
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let _ = render_to_buffer(&mut app, 120, 30);
+    }
+    for _ in 0..8 {
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            let _ = render_to_buffer(&mut app, 120, 30);
+        }
+        let scope_loaded = codex_session_tab_ref(&app, ask_tab_id)
+            .render_cache
+            .as_ref()
+            .is_some_and(|cache| !cache.placeholder && !cache.catalog_pending);
+        if scope_loaded && !codex_session_tab_ref(&app, ask_tab_id).awaiting_validation() {
+            break;
+        }
+        if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
+            app.handle_tui_message_with_sender(msg, &tx);
+        }
+    }
+    app.scroll_codex_session_by_id(ask_tab_id, -15);
+    let ask_before = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_buffer(&mut app, 120, 30)
+    };
+    let ask_scroll = codex_session_tab_ref(&app, ask_tab_id).scroll;
+    assert!(ask_scroll > 0);
+    assert!(!codex_session_tab_ref(&app, ask_tab_id).follow_tail);
+    let ask_rebuilds = codex_session_tab_ref(&app, ask_tab_id)
+        .render_cache
+        .as_ref()
+        .expect("ask render cache")
+        .rebuild_count;
+    let ask_hit = app
+        .layout
+        .codex_session_transcript_body_hits
+        .iter()
+        .find(|hit| hit.tab_id == ask_tab_id)
+        .copied()
+        .expect("ask body hit");
+    let ask_expected_rows: Vec<String> = (ask_hit.area.y..ask_hit.area.bottom())
+        .map(|y| buffer_row_text(&ask_before, y, ask_hit.area.x, ask_hit.area.width))
+        .collect();
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        app.activate_tab_by_id(dashboard_id);
+        let _ = render_to_buffer(&mut app, 120, 30);
+        let _ = render_to_buffer(&mut app, 120, 30);
+        app.activate_tab_by_id(ask_tab_id);
+        let ask_after = render_to_buffer(&mut app, 120, 30);
+        assert!(!codex_session_tab_ref(&app, ask_tab_id).follow_tail);
+        assert_eq!(codex_session_tab_ref(&app, ask_tab_id).scroll, ask_scroll);
+        assert_eq!(
+            codex_session_tab_ref(&app, ask_tab_id)
+                .render_cache
+                .as_ref()
+                .expect("ask render cache kept")
+                .rebuild_count,
+            ask_rebuilds,
+            "returning to ask_answer tab from Dashboard must retain catalog and reuse render_cache"
+        );
+        let ask_after_rows: Vec<String> = (ask_hit.area.y..ask_hit.area.bottom())
+            .map(|y| buffer_row_text(&ask_after, y, ask_hit.area.x, ask_hit.area.width))
+            .collect();
+        assert_eq!(ask_after_rows, ask_expected_rows);
+    }
+}

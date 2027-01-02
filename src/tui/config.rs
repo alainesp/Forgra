@@ -783,15 +783,31 @@ pub(super) struct WorkspaceTabState {
     pub(super) kind: WorkspaceTabKindState,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum WorkspaceTabKindState {
     Chat {
         session_id: Uuid,
+        #[serde(default)]
+        scroll: usize,
+        #[serde(default = "default_true")]
+        follow_tail: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section: Option<usize>,
     },
     Ask {
         task_id: Uuid,
         sequence: u32,
+        #[serde(default)]
+        scroll: usize,
+        #[serde(default = "default_true")]
+        follow_tail: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section: Option<usize>,
     },
     Core {
         view: String,

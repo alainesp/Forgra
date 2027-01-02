@@ -578,6 +578,8 @@ pub(super) fn codex_session_stub(title: &str) -> CodexSessionTab {
         scroll: 0,
         follow_tail: true,
         pending_fold_reveal: None,
+        pending_section_pin: None,
+        pending_section_reload: false,
     }
 }
 

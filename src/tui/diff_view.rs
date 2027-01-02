@@ -496,7 +496,12 @@ impl TuiApp {
         };
         let presentation = &cache.presentation;
         let wrapped = &cache.rows;
-        let visual = wrapped.visual_map.visual_start(diff.scroll) + diff.continuation;
+        let raw_visual = (wrapped.visual_map.visual_start(diff.scroll) + diff.continuation).min(
+            wrapped
+                .visual_map
+                .visual_start(diff.scroll + 1)
+                .saturating_sub(1),
+        );
         self.render_git_diff_toolbar(frame, sections[0], tab_id, diff, document);
         let content = sections[1];
 
@@ -512,6 +517,13 @@ impl TuiApp {
                     focused_panel_block(document.right_title.clone(), pane_focused, self.palette);
                 let left_inner = left_block.inner(panes[0]);
                 let right_inner = right_block.inner(panes[1]);
+                let viewport_height = usize::from(left_inner.height.min(right_inner.height));
+                let visual = raw_visual.min(
+                    wrapped
+                        .visual_map
+                        .total_rows
+                        .saturating_sub(viewport_height),
+                );
                 frame.render_widget(left_block, panes[0]);
                 frame.render_widget(right_block, panes[1]);
                 self.render_git_diff_lines(
@@ -551,6 +563,12 @@ impl TuiApp {
                 let title = format!("{} → {}", document.left_title, document.right_title);
                 let block = focused_panel_block(title, pane_focused, self.palette);
                 let inner = block.inner(content);
+                let visual = raw_visual.min(
+                    wrapped
+                        .visual_map
+                        .total_rows
+                        .saturating_sub(usize::from(inner.height)),
+                );
                 frame.render_widget(block, content);
                 self.render_git_diff_lines(frame, inner, wrapped, None, visual, diff.cursor);
                 self.register_git_diff_row_hits(
@@ -1001,22 +1019,32 @@ impl TuiApp {
             select_git_diff_display_row(diff, &cache.presentation, target, diff.height);
         }
         let map = &cache.rows.visual_map;
+        let max_visual_top = map.total_rows.saturating_sub(diff.height);
         let mut top = (map.visual_start(diff.scroll) + diff.continuation)
             .min(map.visual_start(diff.scroll + 1).saturating_sub(1));
+        let mut updated = false;
         if diff.ensure_visible {
             let cursor = map.visual_start(diff.cursor);
-            top = top
+            let visible_top = top.min(max_visual_top);
+            let next_top = visible_top
                 .min(cursor)
                 .max((cursor + 1).saturating_sub(diff.height));
+            if next_top != visible_top {
+                top = next_top;
+                updated = true;
+            }
             diff.ensure_visible = false;
         }
         if diff.layout.wheel.delta != 0 {
             top = diff
                 .layout
                 .wheel
-                .apply(top, map.total_rows.saturating_sub(diff.height));
+                .apply(top.min(max_visual_top), max_visual_top);
+            updated = true;
         }
-        set_visual_top(diff, &cache, top);
+        if updated {
+            set_visual_top(diff, &cache, top);
+        }
     }
 
     pub(super) fn git_diff_tab_mut(&mut self, tab_id: u64) -> Option<&mut GitDiffTab> {
@@ -3407,7 +3435,11 @@ pub(super) fn scroll_git_diff_tab(diff: &mut GitDiffTab, delta: isize, amount: u
         return;
     };
     if let Some(cache) = diff.wrapped.clone() {
-        let top = cache.rows.visual_map.visual_start(diff.scroll) + diff.continuation;
+        let map = &cache.rows.visual_map;
+        let max_visual_top = map.total_rows.saturating_sub(diff.height);
+        let top = (map.visual_start(diff.scroll) + diff.continuation)
+            .min(map.visual_start(diff.scroll + 1).saturating_sub(1))
+            .min(max_visual_top);
         diff.ensure_visible = false;
         set_visual_top(
             diff,

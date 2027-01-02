@@ -802,3 +802,154 @@ fn copilot_ask_unsettled_session_blocks_acp_resume_without_auto_handoff() -> any
     );
     Ok(())
 }
+
+#[test]
+fn reselecting_open_ask_tab_preserves_viewport_and_scroll() {
+    let (_tmp, root) = temp_git_root();
+    let long_answer = (1..=80)
+        .map(|i| format!("- ask answer line {i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (id, _) = write_completed_ask_task(&root, "ask", "Original question", &long_answer);
+    let mut app = test_app(root.clone());
+    let dashboard_id = app.active_tab_id().expect("dashboard tab");
+
+    app.continue_ask(id);
+    let ask_tab_id = app.active_tab_id().expect("ask tab");
+    let _ = render_to_buffer(&mut app, 120, 30);
+    app.scroll_codex_session_by_id(ask_tab_id, -25);
+    let _ = render_to_buffer(&mut app, 120, 30);
+    let expected_scroll = codex_session_tab_ref(&app, ask_tab_id).scroll;
+    assert!(!codex_session_tab_ref(&app, ask_tab_id).follow_tail);
+    assert!(expected_scroll > 0);
+
+    // Switch to Dashboard and re-open the same Ask via continue_ask_execution.
+    app.activate_tab_by_id(dashboard_id);
+    let _ = render_to_buffer(&mut app, 120, 30);
+    let tabs_before = app.tabs.len();
+    app.continue_ask_execution(id, None);
+    let _ = render_to_buffer(&mut app, 120, 30);
+
+    assert_eq!(app.tabs.len(), tabs_before);
+    assert_eq!(app.active_tab_id(), Some(ask_tab_id));
+    assert!(!codex_session_tab_ref(&app, ask_tab_id).follow_tail);
+    assert_eq!(
+        codex_session_tab_ref(&app, ask_tab_id).scroll,
+        expected_scroll
+    );
+}
+
+#[test]
+fn reselecting_open_session_card_and_transcript_file_across_panes_preserves_viewport() {
+    let (_tmp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let dashboard_id = app.active_tab_id().expect("dashboard tab");
+
+    // 1. Standalone interactive session card across split panes.
+    let mut chat_tab = codex_session_stub("Live Session");
+    chat_tab.cwd = root.clone();
+    chat_tab.state_dir = root.clone();
+    chat_tab.status = CodexSessionStatus::Idle;
+    chat_tab.active_turn_generation = None;
+    let body = (1..=80)
+        .map(|i| format!("- session line {i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    append_codex_session_semantic_event(&mut chat_tab, TranscriptEvent::agent(body));
+    let session_id = chat_tab.session_id;
+    let chat_tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(chat_tab)));
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Live Session".into(),
+        root.clone(),
+        None,
+        vec![],
+        vec![],
+        chat_tab_id,
+    );
+    record.id = session_id;
+    app.interactive_sessions.push(record);
+    let _ = render_to_buffer(&mut app, 140, 30);
+    app.split_active_pane(PaneAxis::Horizontal);
+    assert_eq!(app.pane_tree.leaf_count(), 2);
+    let _ = render_to_buffer(&mut app, 140, 30);
+    app.scroll_codex_session_by_id(chat_tab_id, -20);
+    let _ = render_to_buffer(&mut app, 140, 30);
+    let expected_chat_scroll = codex_session_tab_ref(&app, chat_tab_id).scroll;
+    assert!(!codex_session_tab_ref(&app, chat_tab_id).follow_tail);
+    assert!(expected_chat_scroll > 0);
+
+    app.activate_tab_by_id(dashboard_id);
+    let _ = render_to_buffer(&mut app, 140, 30);
+    let tabs_before = app.tabs.len();
+    app.open_interactive_session_card(session_id);
+    let _ = render_to_buffer(&mut app, 140, 30);
+    assert_eq!(app.tabs.len(), tabs_before);
+    assert_eq!(app.active_tab_id(), Some(chat_tab_id));
+    assert!(!codex_session_tab_ref(&app, chat_tab_id).follow_tail);
+    assert_eq!(
+        codex_session_tab_ref(&app, chat_tab_id).scroll,
+        expected_chat_scroll
+    );
+
+    // 2. Read-only session transcript file opened from Dashboard reuses across split panes.
+    let transcript_path = forgra_root(&root)
+        .join("codex-sessions")
+        .join("readonly-session.md");
+    fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+    let transcript_body = (1..=80)
+        .map(|i| format!("- readonly transcript line {i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(
+        &transcript_path,
+        encoded_transcript(&TranscriptEvent::agent(transcript_body)),
+    )
+    .unwrap();
+    let mut readonly_record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Readonly Session".into(),
+        root.clone(),
+        Some(transcript_path.clone()),
+        vec![],
+        vec![],
+        999,
+    );
+    readonly_record.live_tab_id = None;
+    readonly_record.status = InteractiveSessionStatus::Completed;
+    let readonly_id = readonly_record.id;
+    app.interactive_sessions.push(readonly_record);
+
+    // Open in Pane 2, scroll up, switch to Dashboard in Pane 1, then reopen via card.
+    app.activate_tab_by_id(chat_tab_id);
+    app.open_interactive_session_card(readonly_id);
+    let file_tab_id = app.active_tab_id().expect("readonly file tab");
+    assert!(matches!(
+        app.tab_by_id(file_tab_id).map(|t| &t.kind),
+        Some(MainTabKind::File(file)) if file.path == transcript_path
+    ));
+    if let Some(MainTab {
+        kind: MainTabKind::File(file),
+        ..
+    }) = app.tab_mut_by_id(file_tab_id)
+    {
+        file.scroll = 18;
+    }
+    let _ = render_to_buffer(&mut app, 140, 30);
+
+    app.activate_tab_by_id(dashboard_id);
+    let _ = render_to_buffer(&mut app, 140, 30);
+    let tabs_before = app.tabs.len();
+    app.open_interactive_session_card(readonly_id);
+    let _ = render_to_buffer(&mut app, 140, 30);
+    assert_eq!(
+        app.tabs.len(),
+        tabs_before,
+        "must reuse existing read-only transcript file tab across panes"
+    );
+    assert_eq!(app.active_tab_id(), Some(file_tab_id));
+    let MainTabKind::File(file) = &app.tab_by_id(file_tab_id).unwrap().kind else {
+        panic!("expected FileTab");
+    };
+    assert_eq!(file.scroll, 18);
+}

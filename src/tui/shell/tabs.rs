@@ -23,8 +23,8 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn cleanup_removed_tab(&mut self, tab_id: u64, index: usize) {
-        let removed_session_id = match &self.tabs[index].kind {
-            MainTabKind::CodexSession(session) => Some(session.session_id),
+        let removed_session = match &self.tabs[index].kind {
+            MainTabKind::CodexSession(session) => Some((session.session_id, session.ask)),
             _ => None,
         };
         if let MainTabKind::ActiveTask(active_tab) = &self.tabs[index].kind
@@ -36,10 +36,22 @@ impl TuiApp {
             active.tab_id = None;
             active.detached = true;
         }
-        if let Some(session_id) = removed_session_id {
+        if let Some((session_id, ask)) = removed_session {
             self.failed_chat_drafts.retain(|_, id| *id != session_id);
             self.chat_drafts.remove(&session_id);
             self.detach_interactive_session_live_tab(session_id);
+            let scope_still_open = self.tabs.iter().enumerate().any(|(i, tab)| {
+                i != index
+                    && matches!(
+                        &tab.kind,
+                        MainTabKind::CodexSession(other)
+                            if other.session_id == session_id && other.ask == ask
+                    )
+            });
+            if !scope_still_open {
+                self.images
+                    .remove_scope(&image_history::display::Scope::Session(session_id, ask));
+            }
         }
         if let MainTabKind::CodexSession(session) = &mut self.tabs[index].kind
             && session.harness == InteractiveHarness::OpenCode

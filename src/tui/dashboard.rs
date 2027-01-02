@@ -606,6 +606,7 @@ struct DashboardInlineProgressSpec {
     expanded: BTreeSet<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DashboardInlineProgressOrientation {
     Right,
@@ -615,11 +616,16 @@ enum DashboardInlineProgressOrientation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DashboardInlineProgressPlacement {
     source: DashboardProgressSource,
+    #[cfg(test)]
     orientation: DashboardInlineProgressOrientation,
     x_offset: u16,
     y_offset_in_row: u16,
     width: u16,
     height: u16,
+}
+
+fn centered_pair_offset(outer: u16, inner: u16) -> u16 {
+    (outer / 2).saturating_sub(inner / 2)
 }
 
 #[derive(Debug, Clone)]
@@ -628,6 +634,7 @@ struct DashboardGridLayout {
     card_heights: Vec<u16>,
     card_rows: Vec<usize>,
     card_x_offsets: Vec<u16>,
+    card_y_offsets: Vec<u16>,
     inline_progress: Vec<Option<DashboardInlineProgressPlacement>>,
     row_heights: Vec<u16>,
     row_y_offsets: Vec<usize>,
@@ -656,6 +663,7 @@ impl DashboardGridLayout {
                 card_heights: vec![0; cards.len()],
                 card_rows: vec![0; cards.len()],
                 card_x_offsets: vec![0; cards.len()],
+                card_y_offsets: vec![0; cards.len()],
                 inline_progress: vec![None; cards.len()],
                 row_heights: Vec::new(),
                 row_y_offsets: vec![0],
@@ -675,6 +683,7 @@ impl DashboardGridLayout {
             .collect::<Vec<_>>();
         let mut card_rows = Vec::with_capacity(cards.len());
         let mut card_x_offsets = Vec::with_capacity(cards.len());
+        let mut card_y_offsets = Vec::with_capacity(cards.len());
         let mut inline_progress = vec![None; cards.len()];
         let mut row_heights = Vec::new();
         let mut row = 0_usize;
@@ -698,6 +707,8 @@ impl DashboardGridLayout {
                 row = row.saturating_add(1);
             }
             let card_height = card_heights[index];
+            let mut card_x_in_item = 0_u16;
+            let mut card_y_in_row = 0_u16;
             let mut item_width = *width;
             let mut item_height = card_height;
             if let Some(spec) = inline_specs.get(index).and_then(Option::as_ref)
@@ -725,11 +736,19 @@ impl DashboardGridLayout {
                         &spec.expanded,
                     );
                     let inline_height = measured.clamp(3, max_inline_height);
+                    let visible_card_height = card_height.min(max_viewport_height);
+                    let panel_y_in_row = if inline_height <= visible_card_height {
+                        centered_pair_offset(visible_card_height, inline_height)
+                    } else {
+                        card_y_in_row = centered_pair_offset(inline_height, card_height);
+                        0
+                    };
                     inline_progress[index] = Some(DashboardInlineProgressPlacement {
                         source: spec.source,
+                        #[cfg(test)]
                         orientation: DashboardInlineProgressOrientation::Right,
                         x_offset: width.saturating_add(DASHBOARD_INLINE_PROGRESS_GAP),
-                        y_offset_in_row: 0,
+                        y_offset_in_row: panel_y_in_row,
                         width: inline_width,
                         height: inline_height,
                     });
@@ -739,7 +758,6 @@ impl DashboardGridLayout {
                     item_height = card_height.max(inline_height);
                 } else {
                     let inline_width = preferred_width
-                        .max(*width)
                         .min(DASHBOARD_CARD_MAX_WIDTH)
                         .min(area.width);
                     let available_below = area
@@ -757,10 +775,17 @@ impl DashboardGridLayout {
                             &spec.expanded,
                         );
                         let inline_height = measured.clamp(3, max_inline_height);
+                        let panel_x_in_item = if inline_width <= *width {
+                            centered_pair_offset(*width, inline_width)
+                        } else {
+                            card_x_in_item = centered_pair_offset(inline_width, *width);
+                            0
+                        };
                         inline_progress[index] = Some(DashboardInlineProgressPlacement {
                             source: spec.source,
+                            #[cfg(test)]
                             orientation: DashboardInlineProgressOrientation::Below,
-                            x_offset: 0,
+                            x_offset: panel_x_in_item,
                             y_offset_in_row: card_height
                                 .saturating_add(DASHBOARD_INLINE_PROGRESS_GAP),
                             width: inline_width,
@@ -788,14 +813,18 @@ impl DashboardGridLayout {
                 row_height = 0;
                 row_count = 0;
             }
-            let x_offset = if row_count == 0 {
+            let item_x = if row_count == 0 {
                 0
             } else {
                 row_width.saturating_add(DASHBOARD_CARD_GAP)
             };
             card_rows.push(row);
-            card_x_offsets.push(x_offset);
-            row_width = x_offset.saturating_add(item_width);
+            card_x_offsets.push(item_x.saturating_add(card_x_in_item));
+            card_y_offsets.push(card_y_in_row);
+            if let Some(placement) = inline_progress[index].as_mut() {
+                placement.x_offset = item_x.saturating_add(placement.x_offset);
+            }
+            row_width = item_x.saturating_add(item_width);
             row_height = row_height.max(item_height);
             row_count = row_count.saturating_add(1);
         }
@@ -809,6 +838,7 @@ impl DashboardGridLayout {
             card_heights,
             card_rows,
             card_x_offsets,
+            card_y_offsets,
             inline_progress,
             row_heights,
             row_y_offsets,
@@ -921,7 +951,9 @@ impl DashboardGridLayout {
         if x_offset >= area.width {
             return None;
         }
-        let y_offset = self.row_y_offset(start_row, row)?;
+        let y_offset = self
+            .row_y_offset(start_row, row)?
+            .saturating_add(*self.card_y_offsets.get(index)?);
         if y_offset >= area.height {
             return None;
         }
@@ -954,22 +986,13 @@ impl DashboardGridLayout {
         if row < start_row {
             return None;
         }
-        let x_offset =
-            self.card_x_offsets
-                .get(index)?
-                .saturating_add(match placement.orientation {
-                    DashboardInlineProgressOrientation::Right => placement.x_offset,
-                    DashboardInlineProgressOrientation::Below => 0,
-                });
+        let x_offset = placement.x_offset;
         if x_offset >= area.width {
             return None;
         }
-        let y_offset =
-            self.row_y_offset(start_row, row)?
-                .saturating_add(match placement.orientation {
-                    DashboardInlineProgressOrientation::Right => 0,
-                    DashboardInlineProgressOrientation::Below => placement.y_offset_in_row,
-                });
+        let y_offset = self
+            .row_y_offset(start_row, row)?
+            .saturating_add(placement.y_offset_in_row);
         if y_offset >= area.height {
             return None;
         }
@@ -14439,9 +14462,15 @@ mod tests {
             card_area
         );
         assert_eq!(hit.area.x, card_area.right() + 1);
-        assert_eq!(hit.area.y, card_area.y);
-        let arrow_y = (card_area.y + card_area.height / 2)
-            .clamp(hit.area.y, hit.area.bottom().saturating_sub(1));
+        assert_eq!(
+            card_area.y,
+            hit.area.y + centered_pair_offset(hit.area.height, card_area.height),
+            "card vertically centered beside taller right panel: panel {:?} card {:?}",
+            hit.area,
+            card_area
+        );
+        let arrow_y = card_area.y + card_area.height / 2;
+        assert_eq!(arrow_y, hit.area.y + hit.area.height / 2);
         assert_eq!(buffer[(card_area.right(), arrow_y)].symbol(), "←");
         assert!(hit.overflows);
 
@@ -14451,19 +14480,31 @@ mod tests {
         let hit = app.layout.dashboard_inline_progress_hits[0];
         let card_area = dashboard_card_hit_area(&app, selection);
         assert_eq!(hit.area.x, card_area.right() + 1);
-        assert_eq!(hit.area.y, card_area.y);
-        let arrow_y = (card_area.y + card_area.height / 2)
-            .clamp(hit.area.y, hit.area.bottom().saturating_sub(1));
+        assert_eq!(
+            card_area.y,
+            hit.area.y + centered_pair_offset(hit.area.height, card_area.height)
+        );
+        let arrow_y = card_area.y + card_area.height / 2;
+        assert_eq!(arrow_y, hit.area.y + hit.area.height / 2);
         assert_eq!(buffer[(card_area.right(), arrow_y)].symbol(), "<");
 
-        // Narrow Dashboard: the panel stacks below with a 1-row arrow gap.
+        // Narrow Dashboard: the narrower panel stacks below, centered under the card.
         let buffer = render_dashboard_test_buffer(&mut app, 56, 50);
         let hit = app.layout.dashboard_inline_progress_hits[0];
         let card_area = dashboard_card_hit_area(&app, selection);
+        assert!(
+            hit.area.width < card_area.width,
+            "narrow below panel keeps natural content width: panel {:?} card {:?}",
+            hit.area,
+            card_area
+        );
         assert_eq!(hit.area.y, card_area.bottom() + 1);
-        assert_eq!(hit.area.x, card_area.x);
-        let arrow_x = (card_area.x + card_area.width / 2)
-            .clamp(hit.area.x, hit.area.right().saturating_sub(1));
+        assert_eq!(
+            hit.area.x,
+            card_area.x + centered_pair_offset(card_area.width, hit.area.width)
+        );
+        let arrow_x = card_area.x + card_area.width / 2;
+        assert_eq!(arrow_x, hit.area.x + hit.area.width / 2);
         assert_eq!(buffer[(arrow_x, card_area.bottom())].symbol(), "^");
 
         // Unicode below placement uses `↑`.
@@ -14471,9 +14512,14 @@ mod tests {
         let buffer = render_dashboard_test_buffer(&mut app, 56, 50);
         let hit = app.layout.dashboard_inline_progress_hits[0];
         let card_area = dashboard_card_hit_area(&app, selection);
+        assert!(hit.area.width < card_area.width);
         assert_eq!(hit.area.y, card_area.bottom() + 1);
-        let arrow_x = (card_area.x + card_area.width / 2)
-            .clamp(hit.area.x, hit.area.right().saturating_sub(1));
+        assert_eq!(
+            hit.area.x,
+            card_area.x + centered_pair_offset(card_area.width, hit.area.width)
+        );
+        let arrow_x = card_area.x + card_area.width / 2;
+        assert_eq!(arrow_x, hit.area.x + hit.area.width / 2);
         assert_eq!(buffer[(arrow_x, card_area.bottom())].symbol(), "↑");
     }
 
@@ -14550,10 +14596,20 @@ mod tests {
         let inline1 = grid.inline_progress_area(area, 1, 0).unwrap();
         assert_eq!(card0.height, card_height);
         assert_eq!(card1.height, card_height);
+        assert!(inline0.height <= card0.height);
+        assert!(inline1.height <= card1.height);
         assert_eq!(inline0.x, card0.right() + 1);
-        assert_eq!(inline0.y, card0.y);
+        assert_eq!(
+            inline0.y,
+            card0.y + centered_pair_offset(card0.height, inline0.height)
+        );
+        assert_eq!(inline0.y + inline0.height / 2, card0.y + card0.height / 2);
         assert_eq!(inline1.x, card1.right() + 1);
-        assert_eq!(inline1.y, card1.y);
+        assert_eq!(
+            inline1.y,
+            card1.y + centered_pair_offset(card1.height, inline1.height)
+        );
+        assert_eq!(inline1.y + inline1.height / 2, card1.y + card1.height / 2);
         assert!(inline1.x + inline1.width <= area.right());
         assert_eq!(
             grid.inline_progress_source(0),
@@ -14582,7 +14638,18 @@ mod tests {
         let card = grid.card_area(narrow, 0, 0).unwrap();
         let inline = grid.inline_progress_area(narrow, 0, 0).unwrap();
         assert_eq!(inline.y, card.bottom() + 1);
-        assert_eq!(inline.x, card.x);
+        if inline.width <= card.width {
+            assert_eq!(
+                inline.x,
+                card.x + centered_pair_offset(card.width, inline.width)
+            );
+        } else {
+            assert_eq!(
+                card.x,
+                inline.x + centered_pair_offset(inline.width, card.width)
+            );
+        }
+        assert_eq!(card.x + card.width / 2, inline.x + inline.width / 2);
 
         let tiny = Rect::new(0, 0, card_width.saturating_add(20), card_height);
         let grid = DashboardGridLayout::new(
@@ -15181,17 +15248,55 @@ mod tests {
                     inline.area,
                     card_area
                 );
+                if inline.area.height <= card_area.height {
+                    assert_eq!(
+                        inline.area.y,
+                        card_area.y + centered_pair_offset(card_area.height, inline.area.height),
+                        "{selection:?} at {width}x{height}: inline {:?} card {:?}",
+                        inline.area,
+                        card_area
+                    );
+                } else {
+                    assert_eq!(
+                        card_area.y,
+                        inline.area.y + centered_pair_offset(inline.area.height, card_area.height),
+                        "{selection:?} at {width}x{height}: inline {:?} card {:?}",
+                        inline.area,
+                        card_area
+                    );
+                }
                 assert_eq!(
-                    inline.area.y, card_area.y,
+                    card_area.y + card_area.height / 2,
+                    inline.area.y + inline.area.height / 2,
                     "{selection:?} at {width}x{height}: inline {:?} card {:?}",
-                    inline.area, card_area
+                    inline.area,
+                    card_area
                 );
             }
             TestInlinePlacement::Below => {
+                if inline.area.width <= card_area.width {
+                    assert_eq!(
+                        inline.area.x,
+                        card_area.x + centered_pair_offset(card_area.width, inline.area.width),
+                        "{selection:?} at {width}x{height}: inline {:?} card {:?}",
+                        inline.area,
+                        card_area
+                    );
+                } else {
+                    assert_eq!(
+                        card_area.x,
+                        inline.area.x + centered_pair_offset(inline.area.width, card_area.width),
+                        "{selection:?} at {width}x{height}: inline {:?} card {:?}",
+                        inline.area,
+                        card_area
+                    );
+                }
                 assert_eq!(
-                    inline.area.x, card_area.x,
+                    card_area.x + card_area.width / 2,
+                    inline.area.x + inline.area.width / 2,
                     "{selection:?} at {width}x{height}: inline {:?} card {:?}",
-                    inline.area, card_area
+                    inline.area,
+                    card_area
                 );
                 assert_eq!(
                     inline.area.y,
@@ -15917,6 +16022,855 @@ mod tests {
                 "unexpected underline at {column}: {bottom}"
             );
         }
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_right_centers_smaller_panel_including_odd_3_row_even_card() {
+        use crate::agent_progress::{Entry, Status};
+        use crate::artifacts::StepStatus;
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        app.dashboard_tasks_mode = DashboardTasksMode::ExpandedProgress;
+        let mut run = plan_review_test_run(&root, &["plan", "implement"]);
+        run.metadata.status = TaskStatus::Running;
+        run.metadata.steps[0].status = StepStatus::Completed;
+        run.metadata.steps[0].started_at = Some(OffsetDateTime::UNIX_EPOCH);
+        run.metadata.steps[0].completed_at =
+            Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(12));
+        let task_key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![run];
+        app.active_tasks
+            .get_mut(&task_key)
+            .unwrap()
+            .progress
+            .entries = vec![Entry {
+            text: "single item".into(),
+            status: Status::Active,
+        }];
+        app.open_core_tab(MainView::Dashboard);
+        let selection = TaskCardSelection::Active(task_key);
+
+        let buffer = render_dashboard_test_buffer(&mut app, 160, 50);
+        let card_area = dashboard_card_hit_area(&app, selection);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        assert_eq!(
+            card_area.height % 2,
+            0,
+            "expected even card height: {card_area:?}"
+        );
+        assert_eq!(hit.area.height, 3, "expected 3-row panel: {:?}", hit.area);
+        assert_eq!(hit.area.x, card_area.right() + 1);
+        assert_eq!(
+            hit.area.y,
+            card_area.y + centered_pair_offset(card_area.height, hit.area.height)
+        );
+        let center_y = card_area.y + card_area.height / 2;
+        assert_eq!(center_y, hit.area.y + hit.area.height / 2);
+        assert_eq!(
+            center_y,
+            hit.area.y + 1,
+            "arrow hits middle row, not border corner"
+        );
+        assert_eq!(buffer[(card_area.right(), center_y)].symbol(), "←");
+
+        app.icon_mode = IconMode::Ascii;
+        let buffer = render_dashboard_test_buffer(&mut app, 160, 50);
+        let card_area = dashboard_card_hit_area(&app, selection);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        assert_eq!(hit.area.height, 3);
+        let center_y = card_area.y + card_area.height / 2;
+        assert_eq!(center_y, hit.area.y + 1);
+        assert_eq!(buffer[(card_area.right(), center_y)].symbol(), "<");
+
+        // Clicking inside the centered panel selects the card, and clicking a
+        // subagent toggle on a smaller right-centered panel toggles in place.
+        app.icon_mode = IconMode::Unicode;
+        let long_task = format!("{} smaller-right-tail", "word ".repeat(24));
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.entries.clear();
+            let tool = serde_json::json!({
+                "title": "launch_subagent",
+                "rawInput": {
+                    "name": "Alpha",
+                    "role": "explore",
+                    "prompt": long_task,
+                },
+            });
+            active
+                .progress
+                .apply(crate::agent_progress::acp_tool("call", &tool, false).unwrap());
+        }
+        let source = DashboardProgressSource::ActiveTask(task_key);
+        let _buffer = render_dashboard_test_buffer(&mut app, 160, 50);
+        let card_area = dashboard_card_hit_area(&app, selection);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        assert!(
+            hit.area.height < card_area.height,
+            "panel {:?} card {:?}",
+            hit.area,
+            card_area
+        );
+        assert_eq!(
+            hit.area.y,
+            card_area.y + centered_pair_offset(card_area.height, hit.area.height)
+        );
+        let toggle = app
+            .dashboard_inline_progress_views
+            .get(&source)
+            .unwrap()
+            .view
+            .toggles[0]
+            .1;
+        app.selected_task_card = Some(TaskCardSelection::Session(Uuid::new_v4()));
+        app.handle_mouse_event(dashboard_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x + 2,
+            hit.area.y + 2,
+        ));
+        assert_eq!(app.selected_task_card, Some(selection));
+        assert_eq!(app.focus_pane, FocusPane::Main);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Timeline);
+
+        app.handle_mouse_event(dashboard_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            toggle.x,
+            toggle.y,
+        ));
+        assert!(app.dashboard_progress_dialog.is_none());
+        assert!(
+            app.dashboard_inline_progress_views
+                .get(&source)
+                .unwrap()
+                .view
+                .expanded
+                .contains("call/0")
+        );
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_right_centers_card_beside_taller_panel_and_toggles_smoothly() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut app, _run, task_key) = dashboard_expanded_test_app(&root, "right toggle center");
+        let long_task = format!("{} expanded-right-tail", "word ".repeat(140));
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            let tool = serde_json::json!({
+                "title": "launch_subagent",
+                "rawInput": {
+                    "name": "Alpha",
+                    "role": "explore",
+                    "prompt": long_task,
+                },
+            });
+            active
+                .progress
+                .apply(crate::agent_progress::acp_tool("call", &tool, false).unwrap());
+        }
+        let source = DashboardProgressSource::ActiveTask(task_key);
+        let selection = TaskCardSelection::Active(task_key);
+
+        // Collapsed: panel is shorter than the card, so the panel centers vertically.
+        let buffer_before = render_dashboard_test_buffer(&mut app, 160, 50);
+        let card_before = dashboard_card_hit_area(&app, selection);
+        let hit_before = app.layout.dashboard_inline_progress_hits[0];
+        let row_top = card_before.y;
+        assert!(
+            hit_before.area.height < card_before.height,
+            "collapsed panel {:?} card {:?}",
+            hit_before.area,
+            card_before
+        );
+        assert_eq!(
+            hit_before.area.y,
+            card_before.y + centered_pair_offset(card_before.height, hit_before.area.height)
+        );
+        let center_before = card_before.y + card_before.height / 2;
+        assert_eq!(
+            center_before,
+            hit_before.area.y + hit_before.area.height / 2
+        );
+        assert_eq!(
+            buffer_before[(card_before.right(), center_before)].symbol(),
+            "←"
+        );
+
+        let toggle_expand = app
+            .dashboard_inline_progress_views
+            .get(&source)
+            .unwrap()
+            .view
+            .toggles[0]
+            .1;
+        app.handle_mouse_event(dashboard_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            toggle_expand.x,
+            toggle_expand.y,
+        ));
+
+        // Expanded: panel grows taller than the card at the exact same width,
+        // shifting the card down to center beside the taller panel.
+        let buffer_after = render_dashboard_test_buffer(&mut app, 160, 50);
+        let card_after = dashboard_card_hit_area(&app, selection);
+        let hit_after = app.layout.dashboard_inline_progress_hits[0];
+        assert_eq!(hit_after.area.width, hit_before.area.width);
+        assert!(
+            hit_after.area.height > card_after.height,
+            "expanded panel {:?} card {:?}",
+            hit_after.area,
+            card_after
+        );
+        assert_eq!(hit_after.area.y, row_top);
+        assert_eq!(
+            card_after.y,
+            hit_after.area.y + centered_pair_offset(hit_after.area.height, card_after.height)
+        );
+        let center_after = card_after.y + card_after.height / 2;
+        assert_eq!(center_after, hit_after.area.y + hit_after.area.height / 2);
+        assert_eq!(
+            buffer_after[(card_after.right(), center_after)].symbol(),
+            "←"
+        );
+
+        // Collapsing returns smoothly to the original centered-panel geometry.
+        let toggle_collapse = app
+            .dashboard_inline_progress_views
+            .get(&source)
+            .unwrap()
+            .view
+            .toggles[0]
+            .1;
+        app.handle_mouse_event(dashboard_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            toggle_collapse.x,
+            toggle_collapse.y,
+        ));
+        let _buffer_collapsed = render_dashboard_test_buffer(&mut app, 160, 50);
+        let card_collapsed = dashboard_card_hit_area(&app, selection);
+        let hit_collapsed = app.layout.dashboard_inline_progress_hits[0];
+        assert_eq!(card_collapsed, card_before);
+        assert_eq!(hit_collapsed.area, hit_before.area);
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_below_centers_narrower_panel_at_content_width() {
+        use crate::agent_progress::{Entry, Status};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut app, _run, task_key) = dashboard_expanded_test_app(&root, "below narrower panel");
+        app.active_tasks
+            .get_mut(&task_key)
+            .unwrap()
+            .progress
+            .entries = vec![Entry {
+            text: "ok".into(),
+            status: Status::Active,
+        }];
+        let selection = TaskCardSelection::Active(task_key);
+
+        let buffer = render_dashboard_test_buffer(&mut app, 56, 50);
+        let card_area = dashboard_card_hit_area(&app, selection);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        let preferred_width = app.active_tasks[&task_key]
+            .progress
+            .inline_preferred_width(app.icon_mode, app.palette);
+        assert_eq!(hit.area.width, preferred_width);
+        assert!(
+            hit.area.width < card_area.width,
+            "narrow panel should not stretch to card width: panel {:?} card {:?}",
+            hit.area,
+            card_area
+        );
+        assert_eq!(hit.area.y, card_area.bottom() + 1);
+        assert_eq!(
+            hit.area.x,
+            card_area.x + centered_pair_offset(card_area.width, hit.area.width)
+        );
+        let center_x = card_area.x + card_area.width / 2;
+        assert_eq!(center_x, hit.area.x + hit.area.width / 2);
+        assert_eq!(buffer[(center_x, card_area.bottom())].symbol(), "↑");
+
+        app.icon_mode = IconMode::Ascii;
+        let buffer = render_dashboard_test_buffer(&mut app, 56, 50);
+        let card_area = dashboard_card_hit_area(&app, selection);
+        let hit = app.layout.dashboard_inline_progress_hits[0];
+        let preferred_width = app.active_tasks[&task_key]
+            .progress
+            .inline_preferred_width(app.icon_mode, app.palette);
+        assert_eq!(hit.area.width, preferred_width);
+        assert!(hit.area.width < card_area.width);
+        assert_eq!(
+            hit.area.x,
+            card_area.x + centered_pair_offset(card_area.width, hit.area.width)
+        );
+        let center_x = card_area.x + card_area.width / 2;
+        assert_eq!(center_x, hit.area.x + hit.area.width / 2);
+        assert_eq!(buffer[(center_x, card_area.bottom())].symbol(), "^");
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_below_centers_card_above_wider_panel_and_preserves_navigation() {
+        use crate::agent_progress::{Entry, Progress, Status};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        app.dashboard_tasks_mode = DashboardTasksMode::ExpandedProgress;
+        let first = dashboard_test_task(&root, "short", TaskStatus::Running);
+        let second = dashboard_test_task(&root, "second card", TaskStatus::Running);
+        let first_key = insert_dashboard_test_active(&mut app, &first, ActiveTaskPhase::Running);
+        let second_key = insert_dashboard_test_active(&mut app, &second, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![first, second];
+        app.active_tasks
+            .get_mut(&first_key)
+            .unwrap()
+            .progress
+            .entries = vec![Entry {
+            text: "wide progress entry description spanning beyond card width".into(),
+            status: Status::Active,
+        }];
+        app.open_core_tab(MainView::Dashboard);
+        let cards = app.dashboard_cards();
+        let first_selection = TaskCardSelection::Active(first_key);
+        let second_selection = TaskCardSelection::Active(second_key);
+        let first_card = cards
+            .iter()
+            .find(|card| card.selection == first_selection)
+            .unwrap();
+        let card_width = dashboard_card_outer_width(first_card, 1000, IconMode::Unicode);
+        let preferred_width = app.active_tasks[&first_key]
+            .progress
+            .inline_preferred_width(IconMode::Unicode, app.palette);
+        assert!(
+            preferred_width > card_width,
+            "preferred {preferred_width} card {card_width}"
+        );
+        // Choose a viewport wide enough for the wider bottom panel while leaving
+        // less than DASHBOARD_INLINE_PROGRESS_MIN_SIDE_WIDTH beside the card.
+        let grid_width = card_width + DASHBOARD_INLINE_PROGRESS_MIN_SIDE_WIDTH;
+        let terminal_width = grid_width + ACTIVITY_RAIL_WIDTH + 6;
+        assert!(preferred_width <= grid_width);
+
+        let buffer = render_dashboard_test_buffer(&mut app, terminal_width, 50);
+        let card_area = dashboard_card_hit_area(&app, first_selection);
+        let hit = app
+            .layout
+            .dashboard_inline_progress_hits
+            .iter()
+            .find(|hit| hit.selection == first_selection)
+            .copied()
+            .expect("below panel for first card");
+        assert_eq!(hit.area.width, preferred_width);
+        assert!(hit.area.width > card_area.width);
+        assert_eq!(hit.area.y, card_area.bottom() + 1);
+        assert_eq!(
+            card_area.x,
+            hit.area.x + centered_pair_offset(hit.area.width, card_area.width)
+        );
+        let center_x = card_area.x + card_area.width / 2;
+        assert_eq!(center_x, hit.area.x + hit.area.width / 2);
+        assert_eq!(buffer[(center_x, card_area.bottom())].symbol(), "↑");
+
+        app.icon_mode = IconMode::Ascii;
+        let buffer = render_dashboard_test_buffer(&mut app, terminal_width, 50);
+        let card_area = dashboard_card_hit_area(&app, first_selection);
+        let hit = app
+            .layout
+            .dashboard_inline_progress_hits
+            .iter()
+            .find(|hit| hit.selection == first_selection)
+            .copied()
+            .expect("below panel in ASCII mode");
+        assert!(hit.area.width > card_area.width);
+        assert_eq!(
+            card_area.x,
+            hit.area.x + centered_pair_offset(hit.area.width, card_area.width)
+        );
+        let center_x = card_area.x + card_area.width / 2;
+        assert_eq!(center_x, hit.area.x + hit.area.width / 2);
+        assert_eq!(buffer[(center_x, card_area.bottom())].symbol(), "^");
+
+        // Verify card_centers() tracks the centered card and Up/Down navigation works.
+        app.icon_mode = IconMode::Unicode;
+        let _ = render_dashboard_test_buffer(&mut app, terminal_width, 50);
+        let (grid_area, grid) = app
+            .dashboard_frame_cache
+            .dashboard_layout
+            .as_ref()
+            .map(|(area, layout)| (*area, Arc::clone(layout)))
+            .unwrap();
+        let ordered = app.dashboard_cards();
+        let first_idx = ordered
+            .iter()
+            .position(|card| card.selection == first_selection)
+            .unwrap();
+        let first_rect = grid.card_area(grid_area, first_idx, 0).unwrap();
+        assert_eq!(
+            grid.card_centers()[first_idx],
+            first_rect.x - grid_area.x + first_rect.width / 2
+        );
+        let second_card_area = dashboard_card_hit_area(&app, second_selection);
+        let (top_sel, bottom_sel) = if card_area.y < second_card_area.y {
+            (first_selection, second_selection)
+        } else {
+            (second_selection, first_selection)
+        };
+        app.selected_task_card = Some(top_sel);
+        let (app_tx, log_tx) = (mpsc::unbounded_channel().0, mpsc::unbounded_channel().0);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert_eq!(app.selected_task_card, Some(bottom_sel));
+        app.handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert_eq!(app.selected_task_card, Some(top_sel));
+
+        // Verify row_width accounting when a wider bottom panel shares a row
+        // with a sibling card: the sibling starts after the wider panel without
+        // overlapping or double-counting the card's centering offset.
+        let mut wide_card = first_card.clone();
+        wide_card.status = "S".repeat(32);
+        let mut sibling_card = first_card.clone();
+        sibling_card.selection = TaskCardSelection::Recent(Uuid::from_u128(99));
+        sibling_card.task_id = Some(Uuid::from_u128(99));
+        sibling_card.name = "B".into();
+        sibling_card.status = "ok".into();
+        sibling_card.aggregate_metadata.parts.clear();
+        sibling_card.aggregate_metadata.compactions = 0;
+        sibling_card.actions.clear();
+        sibling_card.steps.clear();
+        let wide_card_w = dashboard_card_outer_width(&wide_card, 1000, IconMode::Unicode);
+        let sibling_w = dashboard_card_outer_width(&sibling_card, 1000, IconMode::Unicode);
+        assert_eq!(sibling_w, DASHBOARD_CARD_MIN_WIDTH);
+        let inline_w = wide_card_w + 2;
+        let row_area_w = inline_w + DASHBOARD_CARD_GAP + sibling_w;
+        assert!(
+            row_area_w
+                .saturating_sub(wide_card_w)
+                .saturating_sub(DASHBOARD_INLINE_PROGRESS_GAP)
+                < DASHBOARD_INLINE_PROGRESS_MIN_SIDE_WIDTH
+        );
+        let progress = Progress {
+            entries: vec![Entry {
+                text: "x".repeat(usize::from(inline_w)),
+                status: Status::Active,
+            }],
+            ..Default::default()
+        };
+        let specs = vec![
+            Some(DashboardInlineProgressSpec {
+                source: DashboardProgressSource::ActiveTask(1),
+                preferred_width: inline_w,
+                progress: progress.clone(),
+                expanded: BTreeSet::new(),
+            }),
+            None,
+        ];
+        let area = Rect::new(0, 0, row_area_w, 40);
+        let grid = DashboardGridLayout::new(
+            area,
+            &[wide_card.clone(), sibling_card],
+            IconMode::Unicode,
+            ThemePalette::default(),
+            false,
+            &specs,
+        );
+        assert_eq!(grid.card_rows, vec![0, 0]);
+        assert_eq!(
+            grid.placement_orientation(0),
+            Some(DashboardInlineProgressOrientation::Below)
+        );
+        let card0 = grid.card_area(area, 0, 0).unwrap();
+        let inline0 = grid.inline_progress_area(area, 0, 0).unwrap();
+        let card1 = grid.card_area(area, 1, 0).unwrap();
+        assert_eq!(inline0.x, 0);
+        assert_eq!(inline0.width, inline_w);
+        assert_eq!(card0.x, centered_pair_offset(inline0.width, card0.width));
+        assert!(card0.x > 0);
+        assert_eq!(card1.x, inline0.right() + DASHBOARD_CARD_GAP);
+        assert_eq!(card1.right(), area.right());
+
+        // Verify Below panel width clamps to DASHBOARD_CARD_MAX_WIDTH.min(area.width).
+        let huge_card = {
+            let mut card = wide_card;
+            card.status = "C".repeat(92);
+            card
+        };
+        let huge_w = dashboard_card_outer_width(&huge_card, 140, IconMode::Unicode);
+        assert!(
+            huge_w > 100 && huge_w < DASHBOARD_CARD_MAX_WIDTH,
+            "huge_w={huge_w}"
+        );
+        let huge_area = Rect::new(0, 0, 140, 40);
+        let huge_specs = vec![Some(DashboardInlineProgressSpec {
+            source: DashboardProgressSource::ActiveTask(1),
+            preferred_width: 150,
+            progress,
+            expanded: BTreeSet::new(),
+        })];
+        let huge_grid = DashboardGridLayout::new(
+            huge_area,
+            &[huge_card],
+            IconMode::Unicode,
+            ThemePalette::default(),
+            false,
+            &huge_specs,
+        );
+        let huge_card_rect = huge_grid.card_area(huge_area, 0, 0).unwrap();
+        let huge_inline = huge_grid.inline_progress_area(huge_area, 0, 0).unwrap();
+        assert_eq!(huge_inline.width, DASHBOARD_CARD_MAX_WIDTH);
+        assert_eq!(
+            huge_card_rect.x,
+            huge_inline.x + centered_pair_offset(huge_inline.width, huge_card_rect.width)
+        );
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_wide_row_keeps_sibling_top_aligned() {
+        use crate::agent_progress::{Entry, Status};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        app.dashboard_tasks_mode = DashboardTasksMode::ExpandedProgress;
+        let paired = dashboard_test_task(&root, "paired tall card", TaskStatus::Running);
+        let sibling = dashboard_test_task(&root, "sibling card", TaskStatus::Running);
+        let paired_key = insert_dashboard_test_active(&mut app, &paired, ActiveTaskPhase::Running);
+        let sibling_key =
+            insert_dashboard_test_active(&mut app, &sibling, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![paired, sibling];
+        app.active_tasks
+            .get_mut(&paired_key)
+            .unwrap()
+            .progress
+            .entries = (0..24)
+            .map(|index| Entry {
+                text: format!("item {index:02}"),
+                status: if index == 0 {
+                    Status::Active
+                } else {
+                    Status::Pending
+                },
+            })
+            .collect();
+        app.open_core_tab(MainView::Dashboard);
+
+        let _buffer = render_dashboard_test_buffer(&mut app, 200, 50);
+        let paired_sel = TaskCardSelection::Active(paired_key);
+        let sibling_sel = TaskCardSelection::Active(sibling_key);
+        let paired_card = dashboard_card_hit_area(&app, paired_sel);
+        let sibling_card = dashboard_card_hit_area(&app, sibling_sel);
+        let inline = app
+            .layout
+            .dashboard_inline_progress_hits
+            .iter()
+            .find(|hit| hit.selection == paired_sel)
+            .copied()
+            .expect("taller inline panel");
+        let (_, grid) = app.dashboard_frame_cache.dashboard_layout.as_ref().unwrap();
+        assert_eq!(grid.card_rows[0], grid.card_rows[1], "same grid row");
+        assert!(inline.area.height > paired_card.height);
+        assert_eq!(
+            sibling_card.y, inline.area.y,
+            "sibling stays top-aligned at row top"
+        );
+        assert_eq!(
+            paired_card.y,
+            inline.area.y + centered_pair_offset(inline.area.height, paired_card.height)
+        );
+        assert!(paired_card.y > sibling_card.y);
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_short_pane_and_bottom_clipped_scroll_edge_cases() {
+        use crate::agent_progress::{Entry, Status};
+        use crate::artifacts::StepStatus;
+
+        // Short pane (area.height < card_height): smaller right panel stays
+        // visible and centers against the visible card height.
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        app.dashboard_tasks_mode = DashboardTasksMode::ExpandedProgress;
+        let mut run = plan_review_test_run(&root, &["plan", "implement"]);
+        run.metadata.status = TaskStatus::Running;
+        run.metadata.steps[0].status = StepStatus::Completed;
+        run.metadata.steps[0].started_at = Some(OffsetDateTime::UNIX_EPOCH);
+        run.metadata.steps[0].completed_at =
+            Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10));
+        let task_key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![run];
+        app.active_tasks
+            .get_mut(&task_key)
+            .unwrap()
+            .progress
+            .entries = vec![Entry {
+            text: "short pane item".into(),
+            status: Status::Active,
+        }];
+        app.open_core_tab(MainView::Dashboard);
+        let selection = TaskCardSelection::Active(task_key);
+
+        // Direct grid test without section headings: pane height 5 < 8-row card
+        // keeps the 3-row panel visible and centered against the 5-row slice.
+        let cards = app.dashboard_cards();
+        let card_width = dashboard_card_outer_width(&cards[0], 160, IconMode::Unicode);
+        let full_card_height =
+            dashboard_card_outer_height(&cards[0], card_width, IconMode::Unicode);
+        assert_eq!(full_card_height, 8);
+        let short_specs = app.dashboard_inline_progress_specs(&cards);
+        let short_area = Rect::new(0, 0, 160, 5);
+        let short_grid = DashboardGridLayout::new(
+            short_area,
+            &cards,
+            IconMode::Unicode,
+            app.palette,
+            false,
+            &short_specs,
+        );
+        let short_card = short_grid.card_area(short_area, 0, 0).unwrap();
+        let short_inline = short_grid.inline_progress_area(short_area, 0, 0).unwrap();
+        assert_eq!(short_card.height, 5);
+        assert_eq!(short_inline.height, 3);
+        assert!(short_inline.bottom() <= short_card.bottom());
+        assert_eq!(
+            short_inline.y,
+            short_card.y + centered_pair_offset(short_card.height, short_inline.height)
+        );
+        assert_eq!(
+            short_card.y + short_card.height / 2,
+            short_inline.y + short_inline.height / 2
+        );
+
+        // Full TUI render at a short terminal height whose inner grid height is
+        // 5 (1-row Active heading + 4 visible card rows, shorter than the 8-row
+        // card) keeps the 3-row panel visible and centered with its arrow.
+        let mut short_pane_verified = false;
+        for height in 8..=30u16 {
+            let buffer = render_dashboard_test_buffer(&mut app, 160, height);
+            let Some((grid_area, _)) = app.dashboard_frame_cache.dashboard_layout.as_ref() else {
+                continue;
+            };
+            if grid_area.height != 5 {
+                continue;
+            }
+            let card_area = dashboard_card_hit_area(&app, selection);
+            assert_eq!(app.layout.dashboard_inline_progress_hits.len(), 1);
+            let hit = app.layout.dashboard_inline_progress_hits[0];
+            assert_eq!(card_area.height, 4);
+            assert!(card_area.height < full_card_height);
+            assert_eq!(hit.area.height, 3);
+            assert!(hit.area.bottom() <= card_area.bottom());
+            assert_eq!(
+                hit.area.y,
+                card_area.y + centered_pair_offset(card_area.height, hit.area.height)
+            );
+            let center_y = card_area.y + card_area.height / 2;
+            assert_eq!(center_y, hit.area.y + hit.area.height / 2);
+            assert_eq!(buffer[(card_area.right(), center_y)].symbol(), "←");
+            short_pane_verified = true;
+            break;
+        }
+        assert!(
+            short_pane_verified,
+            "expected a short terminal height with 5-row inner grid height"
+        );
+
+        // Bottom-clipped scroll: when a row with a vertically centered card
+        // beside a taller panel is partially visible at the bottom such that
+        // the panel starts on-screen but the card is clipped off-screen, no
+        // orphaned panel renders.
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        app.dashboard_tasks_mode = DashboardTasksMode::ExpandedProgress;
+        let first = dashboard_test_task(&root, "top row card", TaskStatus::Running);
+        let second = dashboard_test_task(&root, "bottom row tall card", TaskStatus::Running);
+        let first_key = insert_dashboard_test_active(&mut app, &first, ActiveTaskPhase::Running);
+        let second_key = insert_dashboard_test_active(&mut app, &second, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![first, second];
+        for key in [first_key, second_key] {
+            app.active_tasks.get_mut(&key).unwrap().progress.entries = (0..24)
+                .map(|index| Entry {
+                    text: format!("scroll clip entry {index:02}"),
+                    status: if index == 0 {
+                        Status::Active
+                    } else {
+                        Status::Pending
+                    },
+                })
+                .collect();
+        }
+        app.open_core_tab(MainView::Dashboard);
+        let ordered = app.dashboard_cards();
+        let top_sel = ordered[0].selection;
+        let bottom_sel = ordered[1].selection;
+
+        let mut verified = false;
+        for height in 10..=55u16 {
+            app.selected_task_card = Some(top_sel);
+            app.dashboard_scroll = 0;
+            let _buffer = render_dashboard_test_buffer(&mut app, 96, height);
+            let Some((grid_area, grid)) = app
+                .dashboard_frame_cache
+                .dashboard_layout
+                .as_ref()
+                .map(|(area, layout)| (*area, Arc::clone(layout)))
+            else {
+                continue;
+            };
+            let cards = app.dashboard_cards();
+            let bottom_idx = cards
+                .iter()
+                .position(|card| card.selection == bottom_sel)
+                .unwrap();
+            if grid.placement_orientation(bottom_idx)
+                != Some(DashboardInlineProgressOrientation::Right)
+            {
+                continue;
+            }
+            let sticky = grid
+                .sticky_heading_section(&cards, app.dashboard_scroll, grid_area.height)
+                .is_some();
+            let content_area = dashboard_grid_content_area(grid_area, sticky);
+            if grid
+                .inline_progress_area(content_area, bottom_idx, app.dashboard_scroll)
+                .is_some()
+                && grid
+                    .card_area(content_area, bottom_idx, app.dashboard_scroll)
+                    .is_none()
+            {
+                assert!(
+                    app.layout.main_content_hits.iter().all(|hit| {
+                        !matches!(hit.kind, MainContentHitKind::DashboardCard(sel) if sel == bottom_sel)
+                    }),
+                    "height {height}: card should be clipped out"
+                );
+                assert!(
+                    app.layout
+                        .dashboard_inline_progress_hits
+                        .iter()
+                        .all(|hit| hit.selection != bottom_sel),
+                    "height {height}: orphaned inline panel rendered: {:?}",
+                    app.layout.dashboard_inline_progress_hits
+                );
+                verified = true;
+                break;
+            }
+        }
+        assert!(
+            verified,
+            "expected a viewport height where row 1's taller panel starts on screen while its centered card is clipped out"
+        );
+    }
+
+    #[test]
+    fn dashboard_expanded_progress_centered_layouts_repaint_is_disk_free() {
+        use crate::agent_progress::{Entry, Status};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut app, _run, task_key) = dashboard_expanded_test_app(&root, "short");
+        let selection = TaskCardSelection::Active(task_key);
+
+        let _guard = crate::tui::guarded_fs::forbid_io();
+
+        // Centered right (shorter panel) — cold & warm repaints.
+        app.active_tasks
+            .get_mut(&task_key)
+            .unwrap()
+            .progress
+            .entries = vec![Entry {
+            text: "one".into(),
+            status: Status::Active,
+        }];
+        for _ in 0..2 {
+            let _ = render_dashboard_test_buffer(&mut app, 160, 50);
+            let card = dashboard_card_hit_area(&app, selection);
+            let hit = app.layout.dashboard_inline_progress_hits[0];
+            assert!(hit.area.height < card.height);
+            assert_eq!(
+                hit.area.y,
+                card.y + centered_pair_offset(card.height, hit.area.height)
+            );
+        }
+
+        // Centered right (taller panel) — cold & warm repaints.
+        app.active_tasks
+            .get_mut(&task_key)
+            .unwrap()
+            .progress
+            .entries = (0..24)
+            .map(|index| Entry {
+                text: format!("tall item {index:02}"),
+                status: if index == 0 {
+                    Status::Active
+                } else {
+                    Status::Pending
+                },
+            })
+            .collect();
+        for _ in 0..2 {
+            let _ = render_dashboard_test_buffer(&mut app, 160, 50);
+            let card = dashboard_card_hit_area(&app, selection);
+            let hit = app.layout.dashboard_inline_progress_hits[0];
+            assert!(hit.area.height > card.height);
+            assert_eq!(
+                card.y,
+                hit.area.y + centered_pair_offset(hit.area.height, card.height)
+            );
+        }
+
+        // Centered below (narrower panel) — cold & warm repaints.
+        for _ in 0..2 {
+            let _ = render_dashboard_test_buffer(&mut app, 56, 50);
+            let card = dashboard_card_hit_area(&app, selection);
+            let hit = app.layout.dashboard_inline_progress_hits[0];
+            assert!(hit.area.width < card.width);
+            assert_eq!(
+                hit.area.x,
+                card.x + centered_pair_offset(card.width, hit.area.width)
+            );
+        }
+
+        // Centered below (wider panel) — cold & warm repaints.
+        app.active_tasks
+            .get_mut(&task_key)
+            .unwrap()
+            .progress
+            .entries = vec![Entry {
+            text: "wide progress entry spanning well beyond compact card width".into(),
+            status: Status::Active,
+        }];
+        let card_width =
+            dashboard_card_outer_width(&app.dashboard_cards()[0], 1000, IconMode::Unicode);
+        let terminal_width =
+            card_width + DASHBOARD_INLINE_PROGRESS_MIN_SIDE_WIDTH + ACTIVITY_RAIL_WIDTH + 6;
+        for _ in 0..2 {
+            let _ = render_dashboard_test_buffer(&mut app, terminal_width, 50);
+            let card = dashboard_card_hit_area(&app, selection);
+            let hit = app.layout.dashboard_inline_progress_hits[0];
+            assert!(hit.area.width > card.width);
+            assert_eq!(
+                card.x,
+                hit.area.x + centered_pair_offset(hit.area.width, card.width)
+            );
+        }
+
+        drop(_guard);
     }
 
     #[test]

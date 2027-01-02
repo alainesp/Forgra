@@ -1,28 +1,53 @@
-use super::*;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use camino::Utf8Path;
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
 use crate::artifacts::{
-    HarnessInvocationAudit, HarnessInvocationStatus, StepStatus, StepTaskMetadata,
+    ArtifactStore, HarnessInvocationAudit, HarnessInvocationStatus, StepStatus, StepTaskMetadata,
+    TaskKind, TaskMetadata, TaskStatus, read_json,
 };
-use crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION as CLASSIFIER;
-use crate::harness_adapters::PLAN_LABELING_INVOCATION as LABELER;
+use crate::harness_adapters::{
+    PLAN_DIFFICULTY_INVOCATION as CLASSIFIER, PLAN_LABELING_INVOCATION as LABELER,
+};
+use crate::harness_catalog::HarnessCatalog;
+use crate::harness_config::ForgraConfig;
+use crate::rate_limits::{
+    CODEX_FIVE_HOUR_WINDOW_MINS, CODEX_WEEKLY_WINDOW_MINS, ProviderRateLimitDetails,
+    ProviderRateLimitWindow,
+};
+use crate::task_options::{builtin_review_step_disabled, disabled_builtin_review};
+use crate::task_runner::TaskOptions;
+use crate::tui::interactive_sessions::{InteractiveSessionRecord, InteractiveSessionTurnRecord};
+use crate::tui::state::RecentTask;
+use crate::tui::task_cost::{
+    PricingPeriod, estimate_harness_invocations_cost_result, estimate_latest_invocation_cost_usd,
+    explanation_cost, format_usd_estimate, main_step_cost, main_turn_cost,
+};
+use crate::tui::tasks::short_task_id;
+use crate::workflows::types::{HarnessKind, HarnessRole, StepKind, ToolSpec};
 
 const LIMIT_HISTORY_SAMPLE_THRESHOLD: usize = 5;
 const LIMIT_HISTORY_RECENT_DAYS: i64 = 90;
 
 #[derive(Debug, Clone)]
-pub(super) struct TaskCostForecastInput {
-    pub(super) metadata: TaskMetadata,
-    pub(super) run_options: TaskOptions,
-    pub(super) harness_config: crate::harness_config::ForgraConfig,
-    pub(super) model_catalog: HarnessCatalog,
-    pub(super) label_definitions_configured: bool,
+pub(in crate::tui) struct TaskCostForecastInput {
+    pub(in crate::tui) metadata: TaskMetadata,
+    pub(in crate::tui) run_options: TaskOptions,
+    pub(in crate::tui) harness_config: ForgraConfig,
+    pub(in crate::tui) model_catalog: HarnessCatalog,
+    pub(in crate::tui) label_definitions_configured: bool,
     prior_calls: ForecastCalls,
 }
 
 impl TaskCostForecastInput {
-    pub(super) fn new(
+    pub(in crate::tui) fn new(
         metadata: TaskMetadata,
         run_options: TaskOptions,
-        harness_config: crate::harness_config::ForgraConfig,
+        harness_config: ForgraConfig,
         model_catalog: HarnessCatalog,
     ) -> Self {
         Self {
@@ -35,16 +60,16 @@ impl TaskCostForecastInput {
         }
     }
 
-    pub(super) fn with_label_definitions_configured(mut self, configured: bool) -> Self {
+    pub(in crate::tui) fn with_label_definitions_configured(mut self, configured: bool) -> Self {
         self.label_definitions_configured = configured;
         self
     }
 
-    pub(super) fn load_prior_calls(&mut self, store: &ArtifactStore) {
+    pub(in crate::tui) fn load_prior_calls(&mut self, store: &ArtifactStore) {
         self.prior_calls = ForecastCalls::load(&self.metadata, store.root());
     }
 
-    pub(super) fn limit_task(&self) -> LimitTask<'_> {
+    pub(in crate::tui) fn limit_task(&self) -> LimitTask<'_> {
         LimitTask::new(&self.metadata, Some(&self.prior_calls))
     }
 
@@ -54,17 +79,17 @@ impl TaskCostForecastInput {
         Self::new(
             metadata,
             options,
-            crate::harness_config::ForgraConfig::default(),
+            ForgraConfig::default(),
             HarnessCatalog::with_static_fallbacks(),
         )
     }
 
     fn step_harness_kinds(&self, step: &StepTaskMetadata) -> BTreeSet<HarnessKind> {
-        if crate::task_options::builtin_review_step_disabled(
+        if builtin_review_step_disabled(
             &self.metadata.workflow_id,
             &step.id,
             self.run_options.review_minimum,
-        ) || crate::task_options::disabled_builtin_review(&self.metadata, &step.id)
+        ) || disabled_builtin_review(&self.metadata, &step.id)
         {
             return BTreeSet::new();
         }
@@ -78,7 +103,7 @@ impl TaskCostForecastInput {
                     step.kind,
                     StepKind::Harness
                         | StepKind::Tool {
-                            tool: crate::workflows::types::ToolSpec::Git { .. }
+                            tool: ToolSpec::Git { .. }
                         }
                 )
             })
@@ -114,11 +139,11 @@ impl TaskCostForecastInput {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct CostBand {
-    pub(super) lower_usd: f64,
-    pub(super) mean_usd: f64,
-    pub(super) upper_usd: f64,
-    pub(super) samples: usize,
+pub(in crate::tui) struct CostBand {
+    pub(in crate::tui) lower_usd: f64,
+    pub(in crate::tui) mean_usd: f64,
+    pub(in crate::tui) upper_usd: f64,
+    pub(in crate::tui) samples: usize,
 }
 
 impl CostBand {
@@ -146,86 +171,82 @@ impl CostBand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct HarnessCostBand {
-    pub(super) harness: HarnessKind,
-    pub(super) band: CostBand,
+pub(in crate::tui) struct HarnessCostBand {
+    pub(in crate::tui) harness: HarnessKind,
+    pub(in crate::tui) band: CostBand,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum LimitWindowKind {
+pub(in crate::tui) enum LimitWindowKind {
     FiveHour,
     Weekly,
 }
 
 impl LimitWindowKind {
-    pub(super) fn label(self) -> &'static str {
+    pub(in crate::tui) fn label(self) -> &'static str {
         match self {
             Self::FiveHour => "5h",
             Self::Weekly => "weekly",
         }
     }
 
-    pub(super) fn reading(
+    pub(in crate::tui) fn reading(
         self,
-        details: &crate::rate_limits::ProviderRateLimitDetails,
-    ) -> Option<&crate::rate_limits::ProviderRateLimitWindow> {
+        details: &ProviderRateLimitDetails,
+    ) -> Option<&ProviderRateLimitWindow> {
         match self {
             Self::FiveHour => details.codex_five_hour_window(),
             Self::Weekly => details.codex_weekly_window(),
         }
     }
 
-    pub(super) fn duration(self) -> time::Duration {
+    pub(in crate::tui) fn duration(self) -> time::Duration {
         match self {
-            Self::FiveHour => {
-                time::Duration::minutes(crate::rate_limits::CODEX_FIVE_HOUR_WINDOW_MINS as i64)
-            }
-            Self::Weekly => {
-                time::Duration::minutes(crate::rate_limits::CODEX_WEEKLY_WINDOW_MINS as i64)
-            }
+            Self::FiveHour => time::Duration::minutes(CODEX_FIVE_HOUR_WINDOW_MINS as i64),
+            Self::Weekly => time::Duration::minutes(CODEX_WEEKLY_WINDOW_MINS as i64),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct LimitWindowObservation {
-    pub(super) kind: LimitWindowKind,
-    pub(super) used_percent: f64,
-    pub(super) resets_at_epoch_secs: Option<i64>,
-    pub(super) observed_at: OffsetDateTime,
+pub(in crate::tui) struct LimitWindowObservation {
+    pub(in crate::tui) kind: LimitWindowKind,
+    pub(in crate::tui) used_percent: f64,
+    pub(in crate::tui) resets_at_epoch_secs: Option<i64>,
+    pub(in crate::tui) observed_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct LimitWindowDollarEstimate {
-    pub(super) kind: LimitWindowKind,
-    pub(super) full_limit_usd: f64,
-    pub(super) remaining_usd: f64,
-    pub(super) used_percent: f64,
-    pub(super) cached_estimated_at: Option<OffsetDateTime>,
+pub(in crate::tui) struct LimitWindowDollarEstimate {
+    pub(in crate::tui) kind: LimitWindowKind,
+    pub(in crate::tui) full_limit_usd: f64,
+    pub(in crate::tui) remaining_usd: f64,
+    pub(in crate::tui) used_percent: f64,
+    pub(in crate::tui) cached_estimated_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct LimitDollarEstimate {
-    pub(super) harness: HarnessKind,
-    pub(super) windows: Vec<LimitWindowDollarEstimate>,
+pub(in crate::tui) struct LimitDollarEstimate {
+    pub(in crate::tui) harness: HarnessKind,
+    pub(in crate::tui) windows: Vec<LimitWindowDollarEstimate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct LimitRiskAssessment {
-    pub(super) harness: HarnessKind,
-    pub(super) window: LimitWindowKind,
-    pub(super) remaining_usd: f64,
-    pub(super) active_reserved_upper_usd: f64,
-    pub(super) candidate_upper_usd: f64,
-    pub(super) full_limit_usd: f64,
-    pub(super) used_percent: f64,
-    pub(super) cached_estimated_at: Option<OffsetDateTime>,
+pub(in crate::tui) struct LimitRiskAssessment {
+    pub(in crate::tui) harness: HarnessKind,
+    pub(in crate::tui) window: LimitWindowKind,
+    pub(in crate::tui) remaining_usd: f64,
+    pub(in crate::tui) active_reserved_upper_usd: f64,
+    pub(in crate::tui) candidate_upper_usd: f64,
+    pub(in crate::tui) full_limit_usd: f64,
+    pub(in crate::tui) used_percent: f64,
+    pub(in crate::tui) cached_estimated_at: Option<OffsetDateTime>,
 }
 
 impl LimitRiskAssessment {
-    pub(super) fn confirmation_message(self, task_id: Uuid, workflow_id: &str) -> String {
+    pub(in crate::tui) fn confirmation_message(self, task_id: Uuid, workflow_id: &str) -> String {
         format!(
             "Task {} ({}) may exhaust the {} {} limit: adjusted remaining {}, active reserved {}, this task up to {} (inferred full {}, last reported usage {:.1}%{}). Continue?",
             short_task_id(task_id),
@@ -247,10 +268,10 @@ impl LimitRiskAssessment {
 // The latest invocation lives in metadata. Earlier ones are retained by the
 // dashboard worker so that rendering Charts never has to read audit files.
 #[derive(Debug, Default, Clone)]
-pub(super) struct ForecastCalls(BTreeMap<String, Vec<HarnessInvocationAudit>>);
+pub(in crate::tui) struct ForecastCalls(BTreeMap<String, Vec<HarnessInvocationAudit>>);
 
 impl ForecastCalls {
-    pub(super) fn load(metadata: &TaskMetadata, task_dir: &Utf8Path) -> Self {
+    pub(in crate::tui) fn load(metadata: &TaskMetadata, task_dir: &Utf8Path) -> Self {
         let mut calls = Self::default();
         for execution in &metadata.step_executions {
             let Some(step) = metadata.step(&execution.step_id) else {
@@ -277,7 +298,7 @@ impl ForecastCalls {
         calls
     }
 
-    pub(super) fn record(
+    pub(in crate::tui) fn record(
         &mut self,
         step: &StepTaskMetadata,
         mut audits: Vec<HarnessInvocationAudit>,
@@ -297,16 +318,16 @@ impl ForecastCalls {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct LimitTask<'a> {
+pub(in crate::tui) struct LimitTask<'a> {
     metadata: &'a TaskMetadata,
     prior_calls: Option<&'a ForecastCalls>,
     running_at_reading: &'a [StepTaskMetadata],
 }
 
-pub(super) struct RunningLimitSteps(BTreeMap<Uuid, Vec<StepTaskMetadata>>);
+pub(in crate::tui) struct RunningLimitSteps(BTreeMap<Uuid, Vec<StepTaskMetadata>>);
 
 impl RunningLimitSteps {
-    pub(super) fn capture(tasks: &[RecentTask], now: OffsetDateTime) -> Self {
+    pub(in crate::tui) fn capture(tasks: &[RecentTask], now: OffsetDateTime) -> Self {
         // Usage is cumulative and has no per-request timestamps. Keep only
         // in-flight steps so a later dashboard cannot rewrite this sample.
         let mut running = BTreeMap::<_, Vec<_>>::new();
@@ -331,7 +352,7 @@ impl RunningLimitSteps {
         Self(running)
     }
 
-    pub(super) fn attach<'a>(&'a self, tasks: &mut [LimitTask<'a>]) {
+    pub(in crate::tui) fn attach<'a>(&'a self, tasks: &mut [LimitTask<'a>]) {
         for task in tasks {
             task.running_at_reading = self.0.get(&task.metadata.id).map_or(&[], Vec::as_slice);
         }
@@ -339,7 +360,10 @@ impl RunningLimitSteps {
 }
 
 impl<'a> LimitTask<'a> {
-    pub(super) fn new(metadata: &'a TaskMetadata, prior_calls: Option<&'a ForecastCalls>) -> Self {
+    pub(in crate::tui) fn new(
+        metadata: &'a TaskMetadata,
+        prior_calls: Option<&'a ForecastCalls>,
+    ) -> Self {
         Self {
             metadata,
             prior_calls,
@@ -505,24 +529,166 @@ fn latest_tasks<'a>(tasks: impl Iterator<Item = LimitTask<'a>>) -> Vec<LimitTask
     latest.into_values().collect()
 }
 
-impl TuiApp {
-    pub(super) fn limit_tasks<'a>(
-        &'a self,
+#[derive(Clone, Default)]
+pub(in crate::tui) struct LimitForecastContext<'a> {
+    tasks: Cow<'a, [LimitTask<'a>]>,
+    active_tasks: &'a [TaskCostForecastInput],
+    sessions: &'a [InteractiveSessionRecord],
+    limit_estimates: &'a [LimitDollarEstimate],
+}
+
+impl<'a> LimitForecastContext<'a> {
+    pub(in crate::tui) fn from_slice(tasks: &'a [LimitTask<'a>]) -> Self {
+        Self {
+            tasks: Cow::Borrowed(tasks),
+            ..Self::default()
+        }
+    }
+
+    #[allow(dead_code)] // Consumed by Wave 2 data producers and pure tests.
+    pub(in crate::tui) fn new(tasks: impl IntoIterator<Item = LimitTask<'a>>) -> Self {
+        Self {
+            tasks: Cow::Owned(latest_tasks(tasks.into_iter())),
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::tui) fn from_recent_tasks(
+        recent_tasks: &'a [RecentTask],
+        forecast_calls: impl Fn(Uuid) -> Option<&'a ForecastCalls>,
+    ) -> Self {
+        let tasks = latest_tasks(
+            recent_tasks
+                .iter()
+                .map(|run| LimitTask::new(&run.metadata, forecast_calls(run.metadata.id))),
+        );
+        Self {
+            tasks: Cow::Owned(tasks),
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::tui) fn with_updates(
+        mut self,
         updates: impl IntoIterator<Item = LimitTask<'a>>,
-    ) -> Vec<LimitTask<'a>> {
-        let recent = self.recent_tasks.iter().map(|run| {
-            let calls = self
-                .dashboard_task_projections
-                .get(&run.metadata.id)
-                .map(|projection| projection.forecast_calls.as_ref());
-            LimitTask::new(&run.metadata, calls)
-        });
-        latest_tasks(recent.chain(updates))
+    ) -> Self {
+        self.tasks = Cow::Owned(latest_tasks(self.tasks.iter().copied().chain(updates)));
+        self
+    }
+
+    pub(in crate::tui) fn with_active_tasks(
+        mut self,
+        active_tasks: &'a [TaskCostForecastInput],
+    ) -> Self {
+        self.active_tasks = active_tasks;
+        self
+    }
+
+    pub(in crate::tui) fn with_sessions(
+        mut self,
+        sessions: &'a [InteractiveSessionRecord],
+    ) -> Self {
+        self.sessions = sessions;
+        self
+    }
+
+    pub(in crate::tui) fn with_limit_estimates(
+        mut self,
+        limit_estimates: &'a [LimitDollarEstimate],
+    ) -> Self {
+        self.limit_estimates = limit_estimates;
+        self
+    }
+
+    pub(in crate::tui) fn limit_tasks(&self) -> &[LimitTask<'a>] {
+        self.tasks.as_ref()
+    }
+
+    pub(in crate::tui) fn into_limit_tasks(self) -> Vec<LimitTask<'a>> {
+        self.tasks.into_owned()
+    }
+
+    pub(in crate::tui) fn sessions(&self) -> &'a [InteractiveSessionRecord] {
+        self.sessions
+    }
+
+    pub(in crate::tui) fn estimate_remaining_cost_bands(
+        &self,
+        candidate: &TaskCostForecastInput,
+        now: OffsetDateTime,
+    ) -> Vec<HarnessCostBand> {
+        estimate_remaining_task_cost_bands(self.limit_tasks(), candidate, now)
+    }
+
+    pub(in crate::tui) fn active_reservations(
+        &self,
+        candidate_id: Uuid,
+        now: OffsetDateTime,
+    ) -> BTreeMap<HarnessKind, f64> {
+        active_limit_reservations(self.limit_tasks(), self.active_tasks, candidate_id, now)
+    }
+
+    pub(in crate::tui) fn assess_limit_risk(
+        &self,
+        candidate: &TaskCostForecastInput,
+        now: OffsetDateTime,
+    ) -> Option<LimitRiskAssessment> {
+        if self.limit_estimates.is_empty() {
+            return None;
+        }
+        let active_reservations = self.active_reservations(candidate.metadata.id, now);
+        let candidate_bands = self.estimate_remaining_cost_bands(candidate, now);
+        let mut warnings = Vec::new();
+        for candidate in candidate_bands {
+            let Some(limit) = self
+                .limit_estimates
+                .iter()
+                .find(|limit| limit.harness == candidate.harness.real_kind())
+            else {
+                continue;
+            };
+            let active_reserved_upper_usd = active_reservations
+                .get(&candidate.harness.real_kind())
+                .copied()
+                .unwrap_or(0.0);
+            for estimate in &limit.windows {
+                let projected_upper = active_reserved_upper_usd + candidate.band.upper_usd;
+                if projected_upper >= estimate.remaining_usd {
+                    warnings.push(LimitRiskAssessment {
+                        harness: candidate.harness.real_kind(),
+                        window: estimate.kind,
+                        remaining_usd: estimate.remaining_usd,
+                        active_reserved_upper_usd,
+                        candidate_upper_usd: candidate.band.upper_usd,
+                        full_limit_usd: estimate.full_limit_usd,
+                        used_percent: estimate.used_percent,
+                        cached_estimated_at: estimate.cached_estimated_at,
+                    });
+                }
+            }
+        }
+        warnings.into_iter().min_by(|left, right| {
+            risk_margin(left)
+                .total_cmp(&risk_margin(right))
+                .then_with(|| left.window.label().cmp(right.window.label()))
+                .then_with(|| left.harness.cmp(&right.harness))
+        })
+    }
+
+    #[allow(dead_code)] // Consumed by Wave 2 data producers and pure tests.
+    pub(in crate::tui) fn window_spend(
+        &self,
+        observation: LimitWindowObservation,
+        harness: HarnessKind,
+        through: OffsetDateTime,
+        period: PricingPeriod,
+    ) -> f64 {
+        observation.spend(self.limit_tasks(), self.sessions, harness, through, period)
     }
 }
 
 #[cfg(test)]
-pub(super) fn limit_task_metadata<'a>(
+pub(in crate::tui) fn limit_task_metadata<'a>(
     recent: &'a [RecentTask],
     updates: impl IntoIterator<Item = &'a TaskMetadata>,
 ) -> Vec<LimitTask<'a>> {
@@ -535,57 +701,21 @@ pub(super) fn limit_task_metadata<'a>(
     )
 }
 
-pub(super) fn assess_limit_risk(
+pub(in crate::tui) fn assess_limit_risk(
     tasks: &[LimitTask<'_>],
     limit_estimates: &[LimitDollarEstimate],
     active_tasks: &[TaskCostForecastInput],
     candidate: &TaskCostForecastInput,
     now: OffsetDateTime,
 ) -> Option<LimitRiskAssessment> {
-    if limit_estimates.is_empty() {
-        return None;
-    }
-    let active_reservations =
-        active_limit_reservations(tasks, active_tasks, candidate.metadata.id, now);
-    let candidate_bands = estimate_remaining_task_cost_bands(tasks, candidate, now);
-    let mut warnings = Vec::new();
-    for candidate in candidate_bands {
-        let Some(limit) = limit_estimates
-            .iter()
-            .find(|limit| limit.harness == candidate.harness.real_kind())
-        else {
-            continue;
-        };
-        let active_reserved_upper_usd = active_reservations
-            .get(&candidate.harness.real_kind())
-            .copied()
-            .unwrap_or(0.0);
-        for estimate in &limit.windows {
-            let projected_upper = active_reserved_upper_usd + candidate.band.upper_usd;
-            if projected_upper >= estimate.remaining_usd {
-                warnings.push(LimitRiskAssessment {
-                    harness: candidate.harness.real_kind(),
-                    window: estimate.kind,
-                    remaining_usd: estimate.remaining_usd,
-                    active_reserved_upper_usd,
-                    candidate_upper_usd: candidate.band.upper_usd,
-                    full_limit_usd: estimate.full_limit_usd,
-                    used_percent: estimate.used_percent,
-                    cached_estimated_at: estimate.cached_estimated_at,
-                });
-            }
-        }
-    }
-    warnings.into_iter().min_by(|left, right| {
-        risk_margin(left)
-            .total_cmp(&risk_margin(right))
-            .then_with(|| left.window.label().cmp(right.window.label()))
-            .then_with(|| left.harness.cmp(&right.harness))
-    })
+    LimitForecastContext::from_slice(tasks)
+        .with_limit_estimates(limit_estimates)
+        .with_active_tasks(active_tasks)
+        .assess_limit_risk(candidate, now)
 }
 
 #[cfg(test)]
-pub(super) fn estimate_candidate_task_cost_bands(
+pub(in crate::tui) fn estimate_candidate_task_cost_bands(
     tasks: &[RecentTask],
     metadata: &TaskMetadata,
     now: OffsetDateTime,
@@ -608,17 +738,17 @@ fn cached_usage_snapshot_provenance(estimated_at: OffsetDateTime) -> String {
 }
 
 impl LimitWindowObservation {
-    pub(super) fn reset_at(self) -> Option<OffsetDateTime> {
+    pub(in crate::tui) fn reset_at(self) -> Option<OffsetDateTime> {
         self.resets_at_epoch_secs
             .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
     }
 
-    pub(super) fn expiry(self) -> OffsetDateTime {
+    pub(in crate::tui) fn expiry(self) -> OffsetDateTime {
         self.reset_at()
             .unwrap_or_else(|| self.observed_at.saturating_add(self.kind.duration()))
     }
 
-    pub(super) fn spend(
+    pub(in crate::tui) fn spend(
         self,
         tasks: &[LimitTask<'_>],
         sessions: &[InteractiveSessionRecord],
@@ -722,12 +852,12 @@ fn estimate_remaining_task_cost_bands(
     let mut unfinished = BTreeMap::<HarnessKind, Vec<(&str, f64)>>::new();
     for step in &input.metadata.steps {
         if matches!(step.status, StepStatus::Completed | StepStatus::Skipped)
-            || crate::task_options::builtin_review_step_disabled(
+            || builtin_review_step_disabled(
                 &input.metadata.workflow_id,
                 &step.id,
                 input.run_options.review_minimum,
             )
-            || crate::task_options::disabled_builtin_review(&input.metadata, &step.id)
+            || disabled_builtin_review(&input.metadata, &step.id)
         {
             continue;
         }
@@ -937,14 +1067,49 @@ fn step_harness_kind(step: &StepTaskMetadata) -> Option<HarnessKind> {
         .map(HarnessKind::real_kind)
 }
 
-pub(super) fn harness_limit_display_name(harness: HarnessKind) -> &'static str {
+pub(in crate::tui) fn harness_limit_display_name(harness: HarnessKind) -> &'static str {
     harness.real_kind().display_name()
+}
+
+mod tui_adapter {
+    use super::{LimitForecastContext, LimitTask};
+    use crate::tui::app::TuiApp;
+
+    impl TuiApp {
+        pub(in crate::tui) fn limit_tasks<'a>(
+            &'a self,
+            updates: impl IntoIterator<Item = LimitTask<'a>>,
+        ) -> Vec<LimitTask<'a>> {
+            LimitForecastContext::from_recent_tasks(&self.recent_tasks, |task_id| {
+                self.dashboard_task_projections
+                    .get(&task_id)
+                    .map(|projection| projection.forecast_calls.as_ref())
+            })
+            .with_updates(updates)
+            .into_limit_tasks()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use camino::Utf8PathBuf;
+
     use super::*;
-    use crate::artifacts::StepHarnessInvocationSummary;
+    use crate::artifacts::{StepHarnessInvocationSummary, StepUsageMetrics};
+    use crate::task_runner::StepHarnessOverride;
+    use crate::tui::guarded_fs;
+    use crate::tui::harness_limits::{HarnessLimitEntry, HarnessLimitStatus};
+    use crate::tui::interactive::InteractiveHarness;
+    use crate::tui::interactive_sessions::{
+        InteractiveSessionStatus, InteractiveSessionTurnStatus,
+    };
+    use crate::tui::usage_limit_estimates::{UsageLimitEstimateSnapshot, measured_limits};
+    use crate::workflows::types::{
+        PermissionPosture, ReviewMinimum, Step, StepMode, WorkflowGraph,
+    };
 
     fn metadata(
         workflow_id: &str,
@@ -2405,5 +2570,299 @@ mod tests {
                 BTreeSet::from([provider])
             );
         }
+    }
+
+    #[test]
+    fn limit_forecast_context_from_recent_tasks_and_with_updates_overlay() {
+        let now = time::macros::datetime!(2026-12-15 12:00 UTC);
+        let mut plan_with_aux = dollar_step("plan", 4, StepStatus::Completed);
+        plan_with_aux.completed_at = Some(now - time::Duration::minutes(30));
+        let mut calls = ForecastCalls::default();
+        calls.record(
+            &plan_with_aux,
+            vec![HarnessInvocationAudit {
+                selection: None,
+                step_id: CLASSIFIER.into(),
+                invocation_index: 2,
+                attempt: 1,
+                harness: HarnessKind::Codex,
+                role: None,
+                mode: StepMode::ReadOnly,
+                cwd: ".".into(),
+                requested_model: Some("gpt-6.3-astra".into()),
+                requested_effort: None,
+                requested_service_tier: None,
+                requested_sandbox: None,
+                requested_approval: None,
+                image_attachments: vec![],
+                started_at: now - time::Duration::minutes(25),
+                completed_at: Some(now - time::Duration::minutes(25)),
+                status: HarnessInvocationStatus::Completed,
+                error: None,
+                actual: None,
+                usage: dollar_step("plan", 2, StepStatus::Completed).usage,
+                request_usage: vec![],
+                idle_recoveries: 0,
+                idle_recovery_notes: vec![],
+            }],
+        );
+        let first = metadata("wf", TaskStatus::Completed, now, vec![plan_with_aux]);
+        let first_id = first.id;
+
+        let mut second_older = metadata(
+            "wf",
+            TaskStatus::Running,
+            now - time::Duration::minutes(10),
+            vec![dollar_step("plan", 1, StepStatus::Running)],
+        );
+        let second_id = second_older.id;
+        let mut second_newer = second_older.clone();
+        second_newer.updated_at = now;
+        second_newer.steps[0] = dollar_step("plan", 5, StepStatus::Completed);
+
+        let third = metadata(
+            "wf",
+            TaskStatus::Completed,
+            now,
+            vec![dollar_step("plan", 3, StepStatus::Completed)],
+        );
+        let third_id = third.id;
+
+        let recent_tasks = vec![recent(first.clone()), recent(second_older.clone())];
+        let calls_by_task = BTreeMap::from([(first_id, calls)]);
+
+        // Older update for `first` must not overwrite newer recent task; newer
+        // update for `second` must win; new `third` task is added.
+        let mut stale_first = first.clone();
+        stale_first.updated_at = now - time::Duration::minutes(5);
+        stale_first.steps[0] = dollar_step("plan", 99, StepStatus::Completed);
+        second_older.steps[0] = dollar_step("plan", 1, StepStatus::Running);
+
+        let context = LimitForecastContext::from_recent_tasks(&recent_tasks, |task_id| {
+            calls_by_task.get(&task_id)
+        })
+        .with_updates([
+            LimitTask::new(&stale_first, None),
+            LimitTask::new(&second_newer, None),
+            LimitTask::new(&third, None),
+        ]);
+
+        let tasks = context.limit_tasks();
+        assert_eq!(tasks.len(), 3);
+        let first_task = tasks
+            .iter()
+            .copied()
+            .find(|task| task.metadata.id == first_id)
+            .expect("first task");
+        // Retains the recent metadata ($4) plus attached ForecastCalls ($2 classifier).
+        assert_close(
+            first_task
+                .step_cost(
+                    &first_task.metadata.steps[0],
+                    HarnessKind::Codex,
+                    PricingPeriod::Verified,
+                    CostScope::All,
+                )
+                .unwrap(),
+            6.0,
+        );
+        let second_task = tasks
+            .iter()
+            .copied()
+            .find(|task| task.metadata.id == second_id)
+            .expect("second task");
+        assert_close(
+            second_task
+                .step_cost(
+                    &second_task.metadata.steps[0],
+                    HarnessKind::Codex,
+                    PricingPeriod::Verified,
+                    CostScope::All,
+                )
+                .unwrap(),
+            5.0,
+        );
+        assert!(tasks.iter().any(|task| task.metadata.id == third_id));
+
+        // LimitForecastContext::new deduplicates the same way.
+        let from_new = LimitForecastContext::new([
+            LimitTask::new(&second_older, None),
+            LimitTask::new(&second_newer, None),
+        ]);
+        assert_eq!(from_new.into_limit_tasks().len(), 1);
+    }
+
+    #[test]
+    fn limit_forecast_context_assess_limit_risk_matches_free_function() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(10);
+        let runs = history(now, [10; 5]);
+        let active = TaskCostForecastInput::with_defaults(metadata(
+            "wf",
+            TaskStatus::Running,
+            now,
+            vec![dollar_step("plan", 4, StepStatus::Running)],
+        ));
+        let candidate = TaskCostForecastInput::with_defaults(metadata(
+            "wf",
+            TaskStatus::Queued,
+            now,
+            vec![dollar_step("plan", 0, StepStatus::Pending)],
+        ));
+        let spend = metadata(
+            "wf",
+            TaskStatus::Completed,
+            now,
+            vec![dollar_step("plan", 85, StepStatus::Completed)],
+        );
+        let (_, limits) = measured_limits(
+            &[LimitTask::new(&spend, None)],
+            &[],
+            &[codex_limit(
+                85.0,
+                0.0,
+                Some((now + time::Duration::hours(1)).unix_timestamp()),
+                None,
+            )],
+            now,
+        );
+        let tasks = limit_task_metadata(&runs, []);
+        let active_slice = [active];
+
+        let context = LimitForecastContext::from_slice(&tasks)
+            .with_active_tasks(&active_slice)
+            .with_limit_estimates(&limits);
+        assert_close(
+            context.active_reservations(candidate.metadata.id, now)[&HarnessKind::Codex],
+            6.0,
+        );
+        assert_close(
+            context.estimate_remaining_cost_bands(&candidate, now)[0]
+                .band
+                .upper_usd,
+            10.0,
+        );
+        let expected = assess_limit_risk(&tasks, &limits, &active_slice, &candidate, now);
+        let actual = context.assess_limit_risk(&candidate, now);
+        assert_eq!(actual, expected);
+        assert!(actual.is_some());
+
+        // Without active reservations, $10 candidate fits inside $15 remaining.
+        let without_active = LimitForecastContext::from_slice(&tasks).with_limit_estimates(&limits);
+        assert_eq!(
+            without_active.assess_limit_risk(&candidate, now),
+            assess_limit_risk(&tasks, &limits, &[], &candidate, now)
+        );
+        assert!(without_active.assess_limit_risk(&candidate, now).is_none());
+    }
+
+    #[test]
+    fn limit_forecast_context_window_spend_matches_observation_spend() {
+        let now = time::macros::datetime!(2026-12-15 12:00 UTC);
+        let reset = (now + time::Duration::hours(1)).unix_timestamp();
+        let mut step = dollar_step("plan", 12, StepStatus::Completed);
+        step.completed_at = Some(now - time::Duration::minutes(30));
+        let task = metadata("wf", TaskStatus::Completed, now, vec![step]);
+        let tasks = [LimitTask::new(&task, None)];
+
+        let mut turn = interactive_turn(
+            0,
+            InteractiveSessionTurnStatus::Completed,
+            Some("gpt-6.3-astra"),
+            0,
+            now - time::Duration::minutes(15),
+        );
+        turn.usage.tokens_written = 75_000; // $3
+        let sessions = [interactive_session(
+            InteractiveHarness::Codex,
+            now,
+            vec![turn],
+        )];
+        let observation = LimitWindowObservation {
+            kind: LimitWindowKind::FiveHour,
+            used_percent: 50.0,
+            resets_at_epoch_secs: Some(reset),
+            observed_at: now,
+        };
+        let context = LimitForecastContext::from_slice(&tasks).with_sessions(&sessions);
+        let actual = context.window_spend(
+            observation,
+            HarnessKind::Codex,
+            now,
+            PricingPeriod::Verified,
+        );
+        let expected = observation.spend(
+            &tasks,
+            &sessions,
+            HarnessKind::Codex,
+            now,
+            PricingPeriod::Verified,
+        );
+        assert_close(actual, 15.0);
+        assert_close(actual, expected);
+    }
+
+    #[test]
+    fn limit_forecast_context_performs_zero_synchronous_io() {
+        let now = time::macros::datetime!(2026-12-15 12:00 UTC);
+        let runs = history(now, [10; 5]);
+        let active = TaskCostForecastInput::with_defaults(metadata(
+            "wf",
+            TaskStatus::Running,
+            now,
+            vec![dollar_step("plan", 2, StepStatus::Running)],
+        ));
+        let candidate = TaskCostForecastInput::with_defaults(metadata(
+            "wf",
+            TaskStatus::Queued,
+            now,
+            vec![dollar_step("plan", 0, StepStatus::Pending)],
+        ));
+        let spend = metadata(
+            "wf",
+            TaskStatus::Completed,
+            now,
+            vec![dollar_step("plan", 90, StepStatus::Completed)],
+        );
+        let (_, limits) = measured_limits(
+            &[LimitTask::new(&spend, None)],
+            &[],
+            &[codex_limit(90.0, 0.0, None, None)],
+            now,
+        );
+        let sessions = [interactive_session(InteractiveHarness::Codex, now, vec![])];
+        let observation = LimitWindowObservation {
+            kind: LimitWindowKind::FiveHour,
+            used_percent: 90.0,
+            resets_at_epoch_secs: None,
+            observed_at: now,
+        };
+
+        let _guard = guarded_fs::forbid_io();
+        let active_slice = [active];
+        let context = LimitForecastContext::from_recent_tasks(&runs, |_| None)
+            .with_updates([candidate.limit_task()])
+            .with_active_tasks(&active_slice)
+            .with_sessions(&sessions)
+            .with_limit_estimates(&limits);
+        assert_eq!(context.sessions().len(), 1);
+        assert!(
+            !context
+                .estimate_remaining_cost_bands(&candidate, now)
+                .is_empty()
+        );
+        assert!(
+            context
+                .active_reservations(candidate.metadata.id, now)
+                .contains_key(&HarnessKind::Codex)
+        );
+        assert!(context.assess_limit_risk(&candidate, now).is_some());
+        assert!(
+            context.window_spend(
+                observation,
+                HarnessKind::Codex,
+                now,
+                PricingPeriod::Verified
+            ) >= 0.0
+        );
     }
 }

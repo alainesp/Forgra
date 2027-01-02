@@ -1373,7 +1373,11 @@ mod tests {
             Ok(labels
                 .iter()
                 .cloned()
-                .map(|name| GitHubLabel { name, color: None })
+                .map(|name| GitHubLabel {
+                    name,
+                    color: None,
+                    description: None,
+                })
                 .collect())
         }
 
@@ -1392,6 +1396,10 @@ mod tests {
                 label.to_owned(),
             ));
             Ok(())
+        }
+
+        fn list_repository_labels(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubLabel>> {
+            Ok(Vec::new())
         }
 
         fn list_open_issues(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
@@ -1733,6 +1741,7 @@ mod tests {
                 .map(|name| GitHubLabel {
                     name: (*name).to_owned(),
                     color: None,
+                    description: None,
                 })
                 .collect(),
             pull_request: pr.then(|| serde_json::json!({})),

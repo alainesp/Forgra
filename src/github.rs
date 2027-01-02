@@ -282,6 +282,8 @@ pub struct GitHubLabel {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,6 +408,7 @@ pub trait GitHubApi: Send + Sync {
         labels: &[String],
     ) -> Result<Vec<GitHubLabel>>;
     fn remove_issue_label(&self, repo: &GitHubRepo, issue_number: u64, label: &str) -> Result<()>;
+    fn list_repository_labels(&self, repo: &GitHubRepo) -> Result<Vec<GitHubLabel>>;
     fn list_open_issues(&self, repo: &GitHubRepo) -> Result<Vec<GitHubIssue>>;
     fn create_issue(
         &self,
@@ -715,6 +718,33 @@ impl GhGitHubClient {
             Err(error)
         }
     }
+
+    fn list_paginated_items<T: serde::de::DeserializeOwned>(
+        &self,
+        action: &str,
+        resource: &str,
+        endpoint_for_page: impl Fn(usize) -> String,
+    ) -> Result<Vec<T>> {
+        let mut items = Vec::new();
+        for page_number in 1..=GITHUB_ISSUE_MAX_PAGES {
+            let endpoint = endpoint_for_page(page_number);
+            let output = self.run_gh_api(action, "GET", &endpoint, true, None)?;
+            let (headers, body) = split_include_output(&output);
+            let has_next_page = link_header_has_next_page(&headers);
+            let batch: Vec<T> = parse_gh_json(body, action)?;
+            if items.len().saturating_add(batch.len()) > GITHUB_ISSUE_MAX_ITEMS {
+                bail!("GitHub {resource} listing exceeded {GITHUB_ISSUE_MAX_ITEMS} item limit");
+            }
+            items.extend(batch);
+            if !has_next_page {
+                break;
+            }
+            if page_number == GITHUB_ISSUE_MAX_PAGES {
+                bail!("GitHub {resource} listing exceeded {GITHUB_ISSUE_MAX_PAGES} page limit");
+            }
+        }
+        Ok(items)
+    }
 }
 
 fn parse_github_pr_url(stdout: &str, repo: &GitHubRepo) -> Option<(u64, String)> {
@@ -960,35 +990,25 @@ impl GitHubApi for GhGitHubClient {
         }
     }
 
+    fn list_repository_labels(&self, repo: &GitHubRepo) -> Result<Vec<GitHubLabel>> {
+        let base = repo_endpoint(repo);
+        self.list_paginated_items("list GitHub repository labels", "label", |page_number| {
+            format!("{base}/labels?per_page={GITHUB_ISSUE_PAGE_SIZE}&page={page_number}")
+        })
+    }
+
     fn list_open_issues(&self, repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
-        let mut issues = Vec::new();
-        let mut raw_items = 0_usize;
-        for page_number in 1..=GITHUB_ISSUE_MAX_PAGES {
-            let endpoint = format!(
-                "{}/issues?state=open&per_page={GITHUB_ISSUE_PAGE_SIZE}&page={page_number}",
-                repo_endpoint(repo)
-            );
-            let output = self.run_gh_api("list GitHub issues", "GET", &endpoint, true, None)?;
-            let (headers, body) = split_include_output(&output);
-            let has_next_page = link_header_has_next_page(&headers);
-            let batch: Vec<GitHubIssue> = parse_gh_json(body, "list GitHub issues")?;
-            if raw_items.saturating_add(batch.len()) > GITHUB_ISSUE_MAX_ITEMS {
-                bail!("GitHub issue listing exceeded {GITHUB_ISSUE_MAX_ITEMS} item limit");
-            }
-            raw_items += batch.len();
-            issues.extend(
-                batch
-                    .into_iter()
-                    .filter(|issue| issue.pull_request.is_none()),
-            );
-            if !has_next_page {
-                break;
-            }
-            if page_number == GITHUB_ISSUE_MAX_PAGES {
-                bail!("GitHub issue listing exceeded {GITHUB_ISSUE_MAX_PAGES} page limit");
-            }
-        }
-        Ok(issues)
+        let base = repo_endpoint(repo);
+        let items: Vec<GitHubIssue> =
+            self.list_paginated_items("list GitHub issues", "issue", |page_number| {
+                format!(
+                    "{base}/issues?state=open&per_page={GITHUB_ISSUE_PAGE_SIZE}&page={page_number}"
+                )
+            })?;
+        Ok(items
+            .into_iter()
+            .filter(|issue| issue.pull_request.is_none())
+            .collect())
     }
 
     fn create_issue(
@@ -1593,7 +1613,9 @@ pub fn create_issue_from_backlog_item_with_tracker(
         );
     }
     let _creation = begin_issue_creation(base, connector_id)?;
-    let create_labels = crate::connectors::compose_create_labels(tracker, &item.labels, true);
+    let resolved_extra_labels = crate::connectors::resolve_remote_label_names(base, &item.labels);
+    let create_labels =
+        crate::connectors::compose_create_labels(tracker, &resolved_extra_labels, true);
     let issue = api.create_issue(
         &repo,
         &CreateGitHubIssueRequest {
@@ -1906,6 +1928,8 @@ mod tests {
         authenticated_user: Option<GitHubUser>,
         authenticated_user_error: Option<String>,
         issues: Vec<GitHubIssue>,
+        repository_labels: Vec<GitHubLabel>,
+        list_repository_labels_error: Option<String>,
         get_issue_error: Option<String>,
         created_issues: Mutex<Vec<CreateGitHubIssueRequest>>,
         created_label_colors: BTreeMap<String, String>,
@@ -2028,7 +2052,11 @@ mod tests {
             Ok(labels
                 .iter()
                 .cloned()
-                .map(|name| GitHubLabel { name, color: None })
+                .map(|name| GitHubLabel {
+                    name,
+                    color: None,
+                    description: None,
+                })
                 .collect())
         }
 
@@ -2047,6 +2075,13 @@ mod tests {
                 label.to_owned(),
             ));
             Ok(())
+        }
+
+        fn list_repository_labels(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubLabel>> {
+            if let Some(error) = &self.list_repository_labels_error {
+                bail!("{error}");
+            }
+            Ok(self.repository_labels.clone())
         }
 
         fn list_open_issues(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
@@ -2075,6 +2110,7 @@ mod tests {
                     .map(|name| GitHubLabel {
                         color: self.created_label_colors.get(&name).cloned(),
                         name,
+                        description: None,
                     })
                     .collect(),
                 pull_request: None,
@@ -2382,6 +2418,128 @@ mod tests {
         let error = format!("{:#}", client.list_open_issues(&repo).unwrap_err());
 
         assert!(error.contains("page limit"), "{error}");
+    }
+
+    #[test]
+    fn gh_list_repository_labels_paginates_parses_metadata_enforces_caps_and_propagates_errors() {
+        let page_one = gh_include_output(
+            "Link: <https://api.github.com/repos/owner/repo/labels?page=2>; rel=\"next\"\r\nContent-Type: application/json\r\n",
+            &json!([
+                {
+                    "name": "bug",
+                    "color": "d73a4a",
+                    "description": "Something isn't working"
+                },
+                {
+                    "name": "good first issue",
+                    "color": "7057ff",
+                    "description": null
+                }
+            ]),
+        );
+        let page_two = gh_include_output(
+            "",
+            &json!([
+                {
+                    "name": "enhancement",
+                    "color": "a2eeef",
+                    "description": "New feature or request"
+                }
+            ]),
+        );
+        let (_temp, exe, client) = gh_client_with_script(json!({
+            "responses": [
+                gh_response(0, page_one, ""),
+                gh_response(0, page_two, ""),
+            ]
+        }));
+        let repo = GitHubRepo::parse("owner/repo").unwrap();
+
+        let labels = client.list_repository_labels(&repo).unwrap();
+        assert_eq!(
+            labels,
+            vec![
+                GitHubLabel {
+                    name: "bug".to_owned(),
+                    color: Some("d73a4a".to_owned()),
+                    description: Some("Something isn't working".to_owned()),
+                },
+                GitHubLabel {
+                    name: "good first issue".to_owned(),
+                    color: Some("7057ff".to_owned()),
+                    description: None,
+                },
+                GitHubLabel {
+                    name: "enhancement".to_owned(),
+                    color: Some("a2eeef".to_owned()),
+                    description: Some("New feature or request".to_owned()),
+                },
+            ]
+        );
+        let requests = gh_requests(&exe);
+        assert_eq!(requests.len(), 2);
+        for (index, request) in requests.iter().enumerate() {
+            let args = gh_args(request);
+            assert_eq!(args[0], "api");
+            assert!(args.contains(&"--include".to_owned()), "{args:?}");
+            assert!(args.contains(&"GET".to_owned()), "{args:?}");
+            let endpoint = args.last().unwrap();
+            assert_eq!(
+                endpoint,
+                &format!(
+                    "repos/owner/repo/labels?per_page={GITHUB_ISSUE_PAGE_SIZE}&page={}",
+                    index + 1
+                )
+            );
+            assert_eq!(request["gh_prompt_disabled"], json!(true));
+        }
+
+        // 20-page cap fails when page 20 still advertises rel="next".
+        let next_page_responses: Vec<Value> = (1..=GITHUB_ISSUE_MAX_PAGES)
+            .map(|page| {
+                gh_response(
+                    0,
+                    gh_include_output(
+                        &format!(
+                            "Link: <https://api.github.com/repos/owner/repo/labels?page={}>; rel=\"next\"\r\n",
+                            page + 1
+                        ),
+                        &json!([{"name": format!("label-{page}"), "color": "ffffff"}]),
+                    ),
+                    "",
+                )
+            })
+            .collect();
+        let (_temp, _exe, page_cap_client) =
+            gh_client_with_script(json!({ "responses": next_page_responses }));
+        let page_err = format!(
+            "{:#}",
+            page_cap_client.list_repository_labels(&repo).unwrap_err()
+        );
+        assert!(page_err.contains("page limit"), "{page_err}");
+
+        // 2,000-item cap fails when responses exceed GITHUB_ISSUE_MAX_ITEMS.
+        let big_page: Vec<Value> = (0..=GITHUB_ISSUE_MAX_ITEMS)
+            .map(|i| json!({"name": format!("lbl-{i}"), "color": "000000"}))
+            .collect();
+        let (_temp, _exe, item_cap_client) = gh_client_with_script(json!({
+            "responses": [gh_response(0, gh_include_output("", &Value::Array(big_page)), "")]
+        }));
+        let item_err = format!(
+            "{:#}",
+            item_cap_client.list_repository_labels(&repo).unwrap_err()
+        );
+        assert!(item_err.contains("item limit"), "{item_err}");
+
+        // Auth error propagates actionable guidance.
+        let (_temp, _exe, auth_client) = gh_client_with_script(json!({
+            "responses": [gh_response(4, String::new(), "HTTP 401: Bad credentials")]
+        }));
+        let auth_err = format!(
+            "{:#}",
+            auth_client.list_repository_labels(&repo).unwrap_err()
+        );
+        assert!(auth_err.contains("gh auth login"), "{auth_err}");
     }
 
     #[test]
@@ -3414,6 +3572,7 @@ mod tests {
             labels: vec![GitHubLabel {
                 name: "help wanted".to_owned(),
                 color: None,
+                description: None,
             }],
             pull_request: None,
             state: Some("open".to_owned()),
@@ -3472,6 +3631,7 @@ mod tests {
             labels: vec![GitHubLabel {
                 name: "ready\n# injected".to_owned(),
                 color: None,
+                description: None,
             }],
             pull_request: None,
             state: Some("open".to_owned()),
@@ -3890,10 +4050,12 @@ mod tests {
                         GitHubLabel {
                             name: "forgra".to_owned(),
                             color: None,
+                            description: None,
                         },
                         GitHubLabel {
                             name: "help wanted".to_owned(),
                             color: None,
+                            description: None,
                         },
                     ],
                     pull_request: None,
@@ -3971,6 +4133,7 @@ mod tests {
         GitHubLabel {
             name: name.to_owned(),
             color: color.map(str::to_owned),
+            description: None,
         }
     }
 
@@ -4197,6 +4360,7 @@ mod tests {
         issue.labels.push(GitHubLabel {
             name: "ready".to_owned(),
             color: None,
+            description: None,
         });
         let listing = FakeGitHubApi {
             issues: vec![
@@ -4554,6 +4718,7 @@ mod tests {
                 .map(|name| GitHubLabel {
                     name: (*name).to_owned(),
                     color: None,
+                    description: None,
                 })
                 .collect(),
             pull_request: None,

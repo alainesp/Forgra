@@ -361,10 +361,7 @@ fn backlog_detail_unwraps_remote_issue_and_toggles_raw() {
     );
 
     // Configured label_definitions render as padded action-button pills.
-    app.label_definitions = vec![crate::labels::ConfiguredLabel {
-        name: "review".to_owned(),
-        color: Color::Yellow,
-    }];
+    app.label_definitions = vec![crate::labels::ConfiguredLabel::new("review", Color::Yellow)];
     app.backlog_items[0].labels = vec!["bug".to_owned(), "review".to_owned()];
     let configured_buffer = render_to_buffer(&mut app, 120, 35);
     let configured_text = buffer_to_text(&configured_buffer);
@@ -2931,5 +2928,419 @@ fn backlog_detail_tab_non_destructive_clamping_preserves_scroll_and_responds_on_
         after_up,
         tall_max.saturating_sub(1),
         "first scroll-up tick from clamped BacklogDetailTab must move immediately"
+    );
+}
+
+#[tokio::test]
+async fn startup_tracker_label_sync_lifecycle_warnings_settings_and_no_io_repaint() {
+    use crate::connectors::{
+        ConnectorConfig, LabelSyncOutcome, TrackerClaimClients, TrackerConnectorConfig,
+        TrackerProvider, save_connector_config,
+    };
+    use crate::github::{
+        CreateGitHubIssueRequest, CreateGitHubPullRequestRequest, GitHubApi, GitHubIssue,
+        GitHubIssueComment, GitHubLabel, GitHubPullRequest, GitHubPullRequestAttachmentOutcome,
+        GitHubPullRequestWithAttachmentsRequest, GitHubRepo, GitHubRepository, GitHubSettings,
+        GitHubUser,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct StartupLabelSyncGitHub {
+        labels: Mutex<Vec<GitHubLabel>>,
+        error: Mutex<Option<String>>,
+    }
+
+    impl GitHubApi for StartupLabelSyncGitHub {
+        fn authenticated_user(&self) -> anyhow::Result<GitHubUser> {
+            Ok(GitHubUser {
+                login: "octocat".to_owned(),
+            })
+        }
+        fn get_issue(&self, _: &GitHubRepo, _: u64) -> anyhow::Result<GitHubIssue> {
+            anyhow::bail!("unused")
+        }
+        fn add_issue_assignees(
+            &self,
+            _: &GitHubRepo,
+            _: u64,
+            _: &[String],
+        ) -> anyhow::Result<GitHubIssue> {
+            anyhow::bail!("unused")
+        }
+        fn add_issue_labels(
+            &self,
+            _: &GitHubRepo,
+            _: u64,
+            _: &[String],
+        ) -> anyhow::Result<Vec<GitHubLabel>> {
+            anyhow::bail!("unused")
+        }
+        fn remove_issue_label(&self, _: &GitHubRepo, _: u64, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn list_repository_labels(&self, _: &GitHubRepo) -> anyhow::Result<Vec<GitHubLabel>> {
+            if let Some(err) = self.error.lock().unwrap().clone() {
+                anyhow::bail!("{err}");
+            }
+            Ok(self.labels.lock().unwrap().clone())
+        }
+        fn list_open_issues(&self, _: &GitHubRepo) -> anyhow::Result<Vec<GitHubIssue>> {
+            Ok(Vec::new())
+        }
+        fn create_issue(
+            &self,
+            _: &GitHubRepo,
+            _: &CreateGitHubIssueRequest,
+        ) -> anyhow::Result<GitHubIssue> {
+            anyhow::bail!("unused")
+        }
+        fn repository(&self, _: &GitHubRepo) -> anyhow::Result<GitHubRepository> {
+            anyhow::bail!("unused")
+        }
+        fn list_open_pull_requests_for_branch(
+            &self,
+            _: &GitHubRepo,
+            _: &str,
+        ) -> anyhow::Result<Vec<GitHubPullRequest>> {
+            anyhow::bail!("unused")
+        }
+        fn create_pull_request(
+            &self,
+            _: &GitHubRepo,
+            _: &CreateGitHubPullRequestRequest,
+        ) -> anyhow::Result<GitHubPullRequest> {
+            anyhow::bail!("unused")
+        }
+        fn update_pull_request(
+            &self,
+            _: &GitHubRepo,
+            _: u64,
+            _: &CreateGitHubPullRequestRequest,
+        ) -> anyhow::Result<GitHubPullRequest> {
+            anyhow::bail!("unused")
+        }
+        fn close_issue(&self, _: &GitHubRepo, _: u64) -> anyhow::Result<GitHubIssue> {
+            anyhow::bail!("unused")
+        }
+        fn create_issue_comment(
+            &self,
+            _: &GitHubRepo,
+            _: u64,
+            _: &str,
+        ) -> anyhow::Result<GitHubIssueComment> {
+            anyhow::bail!("unused")
+        }
+        fn get_pull_request_body(&self, _: &GitHubRepo, _: u64) -> anyhow::Result<Option<String>> {
+            anyhow::bail!("unused")
+        }
+        fn create_pull_request_with_attachments(
+            &self,
+            _: &GitHubRepo,
+            _: &GitHubPullRequestWithAttachmentsRequest,
+        ) -> anyhow::Result<GitHubPullRequestAttachmentOutcome> {
+            anyhow::bail!("unused")
+        }
+        fn update_pull_request_with_attachments(
+            &self,
+            _: &GitHubRepo,
+            _: u64,
+            _: &GitHubPullRequestWithAttachmentsRequest,
+        ) -> anyhow::Result<GitHubPullRequestAttachmentOutcome> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    let (_temp, root) = temp_git_root();
+    let mut cfg = ConnectorConfig::default();
+    cfg.trackers.insert(
+        "github".to_owned(),
+        TrackerConnectorConfig::from_github_settings(&GitHubSettings {
+            enabled: true,
+            repo: Some(GitHubRepo::parse("owner/repo").unwrap()),
+            ..Default::default()
+        }),
+    );
+    save_connector_config(&root, &cfg).unwrap();
+
+    let api = Arc::new(StartupLabelSyncGitHub {
+        labels: Mutex::new(vec![
+            GitHubLabel {
+                name: "good first issue".to_owned(),
+                color: Some("7057ff".to_owned()),
+                description: Some("Good for newcomers".to_owned()),
+            },
+            GitHubLabel {
+                name: "dark-tag".to_owned(),
+                color: Some("0075ca".to_owned()),
+                description: None,
+            },
+        ]),
+        error: Mutex::new(None),
+    });
+
+    // 1. Owning TUI runs async startup sync silently and updates label_definitions + tui.json.
+    let mut app = test_app(root.clone());
+    clear_panel_warnings(&mut app);
+    app.status_message = None;
+    app.github_sync_warning = Some("existing issue sync warning".to_owned());
+    app.github_sync_feedback = Some(super::super::app::TrackerSyncFeedback::Warning(
+        "existing issue sync warning".to_owned(),
+    ));
+    let reset_epoch_before = app.manual_tracker_sync_reset_epoch;
+    app.tracker_claim_clients = Some(TrackerClaimClients::default().with_github(api.clone()));
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+
+    assert!(app.start_startup_tracker_label_sync(&app_tx));
+    assert!(app.tracker_label_sync_pending);
+    assert!(
+        !app.start_startup_tracker_label_sync(&app_tx),
+        "duplicate in-flight startup label sync must be suppressed"
+    );
+
+    let msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(msg, &app_tx);
+    assert!(!app.tracker_label_sync_pending);
+    assert!(app.tracker_label_sync_warning.is_none());
+    assert!(
+        app.status_message.is_none(),
+        "successful startup label sync must stay silent: {:?}",
+        app.status_message
+    );
+    assert_eq!(
+        app.github_sync_warning.as_deref(),
+        Some("existing issue sync warning")
+    );
+    assert_eq!(app.manual_tracker_sync_reset_epoch, reset_epoch_before);
+    assert_eq!(app.label_definitions.len(), 2);
+    assert_eq!(app.label_definitions[0].name, "dark-tag");
+    assert_eq!(app.label_definitions[0].color, Color::Rgb(0, 117, 202));
+    assert_eq!(app.label_definitions[1].name, "good-first-issue");
+    assert_eq!(
+        app.label_definitions[1].remote_name.as_deref(),
+        Some("good first issue")
+    );
+    assert_eq!(
+        app.label_definitions[1].description.as_deref(),
+        Some("Good for newcomers")
+    );
+
+    // 2. Non-owning passive TUI does not trigger sync or mutate .forgra/tui.json.
+    let tui_path = tui_config_path(&root);
+    let saved_before_passive = fs::read_to_string(&tui_path).unwrap();
+    let mut passive = test_app(root.clone());
+    assert!(!passive.owns_workspace());
+    passive.tracker_claim_clients = Some(TrackerClaimClients::default().with_github(api.clone()));
+    assert!(!passive.start_startup_tracker_label_sync(&app_tx));
+    assert_eq!(fs::read_to_string(&tui_path).unwrap(), saved_before_passive);
+
+    // 3. Startup sync failure surfaces dismissible redacted warning in banner & footer
+    //    without touching existing label_definitions or github_sync_* state.
+    app.github_sync_warning = None;
+    app.github_sync_feedback = None;
+    *api.error.lock().unwrap() =
+        Some("HTTP 401 ghp_123456789012345678901234567890123456".to_owned());
+    assert!(app.start_startup_tracker_label_sync(&app_tx));
+    let fail_msg = next_backlog_message(&mut app_rx).await;
+    app.handle_tui_message_with_sender(fail_msg, &app_tx);
+    let warning = app
+        .tracker_label_sync_warning
+        .clone()
+        .expect("tracker_label_sync_warning set on failure");
+    assert!(warning.contains("Tracker label sync failed:"), "{warning}");
+    assert!(
+        !warning.contains("ghp_123456789012345678901234567890123456"),
+        "secret must be redacted: {warning}"
+    );
+    assert_eq!(app.label_definitions.len(), 2);
+    assert!(app.github_sync_warning.is_none());
+    assert!(app.github_sync_feedback.is_none());
+    assert_eq!(
+        app.footer_message(),
+        Some((warning.clone(), FooterTone::Warning))
+    );
+
+    // Seed a dashboard task with the synced RGB label so no-I/O repaint covers both
+    // the WarningSource::TrackerLabelSync banner/footer AND synced RGB label pills.
+    let mut metadata = TaskMetadata::new(
+        "plan_implement_review",
+        root.clone(),
+        Some(crate::workflows::types::WorkflowInput {
+            user_prompt: "Render synced RGB label pill".to_owned(),
+            target: root.clone(),
+            input: None,
+            image_attachments: Vec::new(),
+        }),
+        TaskKind::Workflow,
+        1,
+    );
+    metadata.set_status(TaskStatus::Completed);
+    metadata.labels = vec!["dark-tag".to_owned()];
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    app.recent_tasks = vec![RecentTask {
+        metadata,
+        task_dir: store.root().to_path_buf(),
+    }];
+    app.open_core_tab(MainView::Dashboard);
+    let (rendered_text, buffer) = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 140, 35);
+        (buffer_to_text(&buffer), buffer)
+    };
+    assert!(
+        rendered_text.contains("Tracker label sync failed:"),
+        "{rendered_text}"
+    );
+    assert!(rendered_text.contains(" dark-tag "), "{rendered_text}");
+    let has_wcag_rgb_pill = (0..buffer.area.height).any(|y| {
+        (0..buffer.area.width).any(|x| {
+            let cell = &buffer[(x, y)];
+            cell.bg == Color::Rgb(0, 117, 202)
+                && cell.fg == Color::Rgb(255, 255, 255)
+                && cell.modifier.contains(Modifier::BOLD)
+        })
+    });
+    assert!(
+        has_wcag_rgb_pill,
+        "synced RGB label pill should render with WCAG contrasting foreground"
+    );
+
+    // Dismissing hides the warning from both the Warnings banner and footer.
+    app.dismiss_warnings(&[WarningIdentity {
+        source: WarningSource::TrackerLabelSync,
+        message: warning.clone(),
+        provider_check: None,
+    }]);
+    assert_eq!(app.footer_message(), None);
+    let dismissed_text = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_text(&mut app, 140, 35)
+    };
+    assert!(
+        !dismissed_text.contains("Tracker label sync failed:"),
+        "{dismissed_text}"
+    );
+
+    // 4. Manual Settings save preserves remote_name & description and bumps edit epoch,
+    //    blocking a stale in-flight TrackerLabelSync from overwriting it.
+    let stale_epoch = app.label_definitions_edit_epoch;
+    let edited = parse_label_definition_tokens("good-first-issue=cyan dark-tag=yellow").unwrap();
+    app.persist_label_definitions(edited);
+    assert_eq!(
+        app.label_definitions_edit_epoch,
+        stale_epoch.wrapping_add(1)
+    );
+    assert_eq!(app.label_definitions[0].color, Color::Cyan);
+    assert_eq!(
+        app.label_definitions[0].remote_name.as_deref(),
+        Some("good first issue")
+    );
+    assert_eq!(
+        app.label_definitions[0].description.as_deref(),
+        Some("Good for newcomers")
+    );
+    let saved_after_settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&tui_path).unwrap()).unwrap();
+    assert_eq!(
+        saved_after_settings["labels"][0]["remote_name"],
+        "good first issue"
+    );
+    assert_eq!(
+        saved_after_settings["labels"][0]["description"],
+        "Good for newcomers"
+    );
+
+    app.handle_tui_message(TuiMessage::Backlog(TuiBacklogMessage::TrackerLabelSync {
+        edit_epoch: stale_epoch,
+        result: Ok(LabelSyncOutcome::Synced {
+            connector_id: "github".to_owned(),
+            provider: TrackerProvider::GitHub,
+            labels: vec![
+                crate::runtime_config::tui_document::ValidatedLabelDefinition {
+                    name: "stale-remote".to_owned(),
+                    color: crate::runtime_config::tui_document::ColorValue::Red,
+                    remote_name: None,
+                    description: None,
+                },
+            ],
+            changed: true,
+        }),
+    }));
+    assert_eq!(app.label_definitions[0].name, "good-first-issue");
+    assert_eq!(app.label_definitions[0].color, Color::Cyan);
+
+    // 5. In-flight forced ProjectRefresh is invalidated on changed TrackerLabelSync and Settings
+    //    saves, while non-forced startup refresh is left undisturbed.
+    app.project_refresh_pending = Some(super::super::state::ProjectRefreshPending {
+        request_id: 77,
+        started_at: Instant::now(),
+        warned_stale: false,
+        invalidated: false,
+        force: false,
+        explicit_load: false,
+    });
+    let current_epoch = app.label_definitions_edit_epoch;
+    app.handle_tui_message(TuiMessage::Backlog(TuiBacklogMessage::TrackerLabelSync {
+        edit_epoch: current_epoch,
+        result: Ok(LabelSyncOutcome::Synced {
+            connector_id: "github".to_owned(),
+            provider: TrackerProvider::GitHub,
+            labels: vec![
+                crate::runtime_config::tui_document::ValidatedLabelDefinition {
+                    name: "fresh-remote".to_owned(),
+                    color: crate::runtime_config::tui_document::ColorValue::Green,
+                    remote_name: None,
+                    description: None,
+                },
+            ],
+            changed: true,
+        }),
+    }));
+    assert!(
+        !app.project_refresh_pending.as_ref().unwrap().invalidated,
+        "non-forced refresh does not reload tui.json and must not be invalidated"
+    );
+
+    app.project_refresh_pending = Some(super::super::state::ProjectRefreshPending {
+        request_id: 78,
+        started_at: Instant::now(),
+        warned_stale: false,
+        invalidated: false,
+        force: true,
+        explicit_load: true,
+    });
+    app.handle_tui_message(TuiMessage::Backlog(TuiBacklogMessage::TrackerLabelSync {
+        edit_epoch: current_epoch,
+        result: Ok(LabelSyncOutcome::Synced {
+            connector_id: "github".to_owned(),
+            provider: TrackerProvider::GitHub,
+            labels: vec![
+                crate::runtime_config::tui_document::ValidatedLabelDefinition {
+                    name: "forced-guarded".to_owned(),
+                    color: crate::runtime_config::tui_document::ColorValue::Blue,
+                    remote_name: None,
+                    description: None,
+                },
+            ],
+            changed: true,
+        }),
+    }));
+    assert!(
+        app.project_refresh_pending.as_ref().unwrap().invalidated,
+        "in-flight forced refresh must be invalidated so stale tui.json cannot overwrite synced labels"
+    );
+
+    app.project_refresh_pending = Some(super::super::state::ProjectRefreshPending {
+        request_id: 79,
+        started_at: Instant::now(),
+        warned_stale: false,
+        invalidated: false,
+        force: true,
+        explicit_load: true,
+    });
+    app.persist_label_definitions(parse_label_definition_tokens("manual=magenta").unwrap());
+    assert!(
+        app.project_refresh_pending.as_ref().unwrap().invalidated,
+        "in-flight forced refresh must be invalidated when Settings saves label definitions"
     );
 }

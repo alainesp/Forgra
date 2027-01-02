@@ -1232,4 +1232,49 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
         }
     }
+
+    #[test]
+    fn global_defaults_preserve_labels_with_remote_name_and_description() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join("defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(harness::config_path(&base), "{}").unwrap();
+        write_atomic_text(
+            tui_document::tui_config_path(&base),
+            r##"{"labels":[
+                {"name":"good-first-issue","color":"#7057ff","remote_name":"good first issue","description":"Good for newcomers"},
+                {"name":"bug","color":"#d73a4a"}
+            ]}"##,
+        )
+        .unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["tui"]["labels"],
+            json!([
+                {
+                    "name": "good-first-issue",
+                    "color": "#7057ff",
+                    "remote_name": "good first issue",
+                    "description": "Good for newcomers"
+                },
+                {
+                    "name": "bug",
+                    "color": "#d73a4a"
+                }
+            ])
+        );
+
+        let (_fresh, fresh) = temp_utf8_dir();
+        assert!(initialize(&fresh, &path).unwrap());
+        let doc = tui_document::read_strict(&fresh).unwrap().unwrap();
+        let labels = doc.labels.expect("labels seeded from global defaults");
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[0].name, "good-first-issue");
+        assert_eq!(labels[0].remote_name.as_deref(), Some("good first issue"));
+        assert_eq!(labels[0].description.as_deref(), Some("Good for newcomers"));
+        assert_eq!(labels[1].name, "bug");
+        assert_eq!(labels[1].remote_name, None);
+        assert_eq!(labels[1].description, None);
+    }
 }

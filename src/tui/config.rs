@@ -194,11 +194,19 @@ fn default_icon_info() -> &'static IconModeInfo {
 pub(super) fn default_label_definitions() -> Vec<ConfiguredLabel<Color>> {
     tui_document::DEFAULT_LABEL_DEFINITIONS
         .into_iter()
-        .map(|(name, color)| ConfiguredLabel {
-            name: name.to_owned(),
-            color: color_from_value(color),
-        })
+        .map(|(name, color)| ConfiguredLabel::new(name, color_from_value(color)))
         .collect()
+}
+
+pub(super) fn configured_label_from_validated(
+    label: tui_document::ValidatedLabelDefinition,
+) -> ConfiguredLabel<Color> {
+    ConfiguredLabel {
+        name: label.name,
+        color: color_from_value(label.color),
+        remote_name: label.remote_name,
+        description: label.description,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1031,10 +1039,7 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
         .map_or_else(default_label_definitions, |labels| {
             labels
                 .into_iter()
-                .map(|label| ConfiguredLabel {
-                    name: label.name,
-                    color: color_from_value(label.color),
-                })
+                .map(configured_label_from_validated)
                 .collect()
         });
     let connectors = ConnectorConfig::from(document.connectors)
@@ -1154,6 +1159,29 @@ fn color_from_value(value: ColorValue) -> Color {
         ColorValue::LightCyan => Color::LightCyan,
         ColorValue::White => Color::White,
         ColorValue::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
+    }
+}
+
+fn color_value_from_color(color: Color) -> ColorValue {
+    match color {
+        Color::Reset | Color::Indexed(_) => ColorValue::Reset,
+        Color::Black => ColorValue::Black,
+        Color::Red => ColorValue::Red,
+        Color::Green => ColorValue::Green,
+        Color::Yellow => ColorValue::Yellow,
+        Color::Blue => ColorValue::Blue,
+        Color::Magenta => ColorValue::Magenta,
+        Color::Cyan => ColorValue::Cyan,
+        Color::Gray => ColorValue::Gray,
+        Color::DarkGray => ColorValue::DarkGray,
+        Color::LightRed => ColorValue::LightRed,
+        Color::LightGreen => ColorValue::LightGreen,
+        Color::LightYellow => ColorValue::LightYellow,
+        Color::LightBlue => ColorValue::LightBlue,
+        Color::LightMagenta => ColorValue::LightMagenta,
+        Color::LightCyan => ColorValue::LightCyan,
+        Color::White => ColorValue::White,
+        Color::Rgb(red, green, blue) => ColorValue::Rgb(red, green, blue),
     }
 }
 
@@ -1337,20 +1365,16 @@ pub(super) fn save_tui_label_definitions_config(
     base: &Utf8Path,
     labels: &[ConfiguredLabel<Color>],
 ) -> Result<()> {
-    tui_document::update_labels(
-        base,
-        serde_json::Value::Array(
-            labels
-                .iter()
-                .map(|definition| {
-                    serde_json::json!({
-                        "name": definition.name,
-                        "color": config_color_value(definition.color),
-                    })
-                })
-                .collect(),
-        ),
-    )
+    let validated: Vec<_> = labels
+        .iter()
+        .map(|definition| tui_document::ValidatedLabelDefinition {
+            name: definition.name.clone(),
+            color: color_value_from_color(definition.color),
+            remote_name: definition.remote_name.clone(),
+            description: definition.description.clone(),
+        })
+        .collect();
+    tui_document::update_labels(base, tui_document::label_definitions_to_json(&validated))
 }
 
 fn git_config_value(git: GitConfig) -> serde_json::Value {
@@ -1391,27 +1415,7 @@ fn task_config_value(tasks: TaskConfig) -> serde_json::Value {
 }
 
 pub(super) fn config_color_value(color: Color) -> String {
-    match color {
-        Color::Reset => "reset".to_owned(),
-        Color::Black => "black".to_owned(),
-        Color::Red => "red".to_owned(),
-        Color::Green => "green".to_owned(),
-        Color::Yellow => "yellow".to_owned(),
-        Color::Blue => "blue".to_owned(),
-        Color::Magenta => "magenta".to_owned(),
-        Color::Cyan => "cyan".to_owned(),
-        Color::Gray => "gray".to_owned(),
-        Color::DarkGray => "dark_gray".to_owned(),
-        Color::LightRed => "light_red".to_owned(),
-        Color::LightGreen => "light_green".to_owned(),
-        Color::LightYellow => "light_yellow".to_owned(),
-        Color::LightBlue => "light_blue".to_owned(),
-        Color::LightMagenta => "light_magenta".to_owned(),
-        Color::LightCyan => "light_cyan".to_owned(),
-        Color::White => "white".to_owned(),
-        Color::Rgb(red, green, blue) => format!("#{red:02x}{green:02x}{blue:02x}"),
-        Color::Indexed(_) => "reset".to_owned(),
-    }
+    color_value_from_color(color).config_value()
 }
 
 pub fn tui_config_path(base: &Utf8Path) -> Utf8PathBuf {

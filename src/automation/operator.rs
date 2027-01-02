@@ -1045,6 +1045,13 @@ mod tests {
                 anyhow::bail!("not used")
             }
 
+            fn list_repository_labels(
+                &self,
+                _repo: &GitHubRepo,
+            ) -> Result<Vec<crate::github::GitHubLabel>> {
+                Ok(Vec::new())
+            }
+
             fn list_open_issues(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
                 Ok(Vec::new())
             }
@@ -1671,6 +1678,10 @@ mod tests {
                 labels: vec![LinearIssueLabel {
                     id: "lbl-1".to_owned(),
                     name: "ready".to_owned(),
+                    color: None,
+                    description: None,
+                    is_group: false,
+                    team_id: Some("team-1".to_owned()),
                 }],
                 state: Some(LinearWorkflowState {
                     id: format!("st-{state_type}"),
@@ -1924,6 +1935,10 @@ mod tests {
                 Ok(vec![LinearIssueLabel {
                     id: "lbl-nightly".to_owned(),
                     name: "nightly".to_owned(),
+                    color: None,
+                    description: None,
+                    is_group: false,
+                    team_id: Some("team-1".to_owned()),
                 }])
             }
             fn create_issue(&self, request: &CreateLinearIssueRequest) -> Result<LinearIssue> {
@@ -1940,6 +1955,10 @@ mod tests {
                     labels: vec![LinearIssueLabel {
                         id: "lbl-nightly".to_owned(),
                         name: "nightly".to_owned(),
+                        color: None,
+                        description: None,
+                        is_group: false,
+                        team_id: Some("team-1".to_owned()),
                     }],
                     state: None,
                     assignee: None,

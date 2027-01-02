@@ -3,14 +3,8 @@ use super::*;
 #[test]
 fn task_label_spans_use_configured_colors_and_muted_unknowns() {
     let definitions = vec![
-        crate::labels::ConfiguredLabel {
-            name: "review".to_owned(),
-            color: Color::Yellow,
-        },
-        crate::labels::ConfiguredLabel {
-            name: "plain".to_owned(),
-            color: Color::Reset,
-        },
+        crate::labels::ConfiguredLabel::new("review", Color::Yellow),
+        crate::labels::ConfiguredLabel::new("plain", Color::Reset),
     ];
     let labels = vec![
         "Review".to_owned(),
@@ -59,10 +53,7 @@ fn task_label_spans_use_configured_colors_and_muted_unknowns() {
 
 #[test]
 fn task_label_spans_use_captured_github_colors_with_contrasting_foregrounds() {
-    let definitions = vec![crate::labels::ConfiguredLabel {
-        name: "bug".to_owned(),
-        color: Color::Yellow,
-    }];
+    let definitions = vec![crate::labels::ConfiguredLabel::new("bug", Color::Yellow)];
     let colors = std::collections::BTreeMap::from([
         ("bug".to_owned(), "#d73a4a".to_owned()),
         ("Dark".to_owned(), "#0075ca".to_owned()),
@@ -167,6 +158,72 @@ fn contrasting_foreground_matches_wcag_threshold_edges() {
         contrasting_rgb_foreground(0, 0, 0),
         Color::Rgb(255, 255, 255)
     );
+}
+
+#[test]
+fn task_label_spans_apply_wcag_contrasting_foreground_to_rgb_label_definitions() {
+    let definitions = vec![
+        crate::labels::ConfiguredLabel::new("dark-blue", Color::Rgb(0, 117, 202)),
+        crate::labels::ConfiguredLabel::new("pale-cyan", Color::Rgb(162, 238, 239)),
+    ];
+    let labels = vec!["dark-blue".to_owned(), "pale-cyan".to_owned()];
+    for palette in [
+        ThemePalette::default(),
+        ThemePalette::dark(),
+        ThemePalette::light(),
+        ThemePalette::high_contrast(),
+    ] {
+        let spans = task_label_spans(&labels, &definitions, &Default::default(), palette);
+        assert_eq!(spans[0].content.as_ref(), " dark-blue ");
+        assert_eq!(spans[0].style.bg, Some(Color::Rgb(0, 117, 202)));
+        assert_eq!(spans[0].style.fg, Some(Color::Rgb(255, 255, 255)));
+        assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
+
+        assert_eq!(spans[2].content.as_ref(), " pale-cyan ");
+        assert_eq!(spans[2].style.bg, Some(Color::Rgb(162, 238, 239)));
+        assert_eq!(spans[2].style.fg, Some(Color::Rgb(0, 0, 0)));
+        assert!(spans[2].style.add_modifier.contains(Modifier::BOLD));
+    }
+}
+
+#[test]
+fn label_definitions_config_round_trips_remote_name_and_description() {
+    let config = parse_tui_config(
+        r##"{
+            "labels": [
+                {
+                    "name": "good-first-issue",
+                    "color": "#7057ff",
+                    "remote_name": "good first issue",
+                    "description": "Good for newcomers"
+                },
+                {
+                    "name": "bug",
+                    "color": "#d73a4a"
+                }
+            ]
+        }"##,
+    )
+    .unwrap();
+    assert_eq!(
+        config.labels[0].remote_name.as_deref(),
+        Some("good first issue")
+    );
+    assert_eq!(
+        config.labels[0].description.as_deref(),
+        Some("Good for newcomers")
+    );
+    assert_eq!(config.labels[1].remote_name, None);
+    assert_eq!(config.labels[1].description, None);
+
+    let (_temp, root) = temp_root();
+    save_tui_label_definitions_config(&root, &config.labels).unwrap();
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(value["labels"][0]["remote_name"], "good first issue");
+    assert_eq!(value["labels"][0]["description"], "Good for newcomers");
+    assert!(value["labels"][1].get("remote_name").is_none());
+    assert!(value["labels"][1].get("description").is_none());
 }
 
 #[test]

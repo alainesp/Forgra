@@ -2764,6 +2764,10 @@ mod tests {
                 Ok(vec![LinearIssueLabel {
                     id: "lbl-chore".to_owned(),
                     name: "chore".to_owned(),
+                    color: None,
+                    description: None,
+                    is_group: false,
+                    team_id: Some("team-1".to_owned()),
                 }])
             }
             fn create_issue(&self, req: &CreateLinearIssueRequest) -> Result<LinearIssue> {

@@ -2540,6 +2540,14 @@ impl TuiApp {
         push_panel_warning(
             &mut warnings,
             panel_warning(
+                Source::TrackerLabelSync,
+                self.tracker_label_sync_warning.as_deref(),
+                Plain,
+            ),
+        );
+        push_panel_warning(
+            &mut warnings,
+            panel_warning(
                 Source::QueueNotice,
                 self.queue_notice_warning.as_deref(),
                 Plain,
@@ -3157,6 +3165,14 @@ impl TuiApp {
                 .map(|text| (text, FooterTone::Warning)),
             self.tracker_claim_warning
                 .as_ref()
+                .map(|text| (text, FooterTone::Warning)),
+            self.tracker_label_sync_warning
+                .as_ref()
+                .filter(|text| {
+                    self.dismissed_warnings
+                        .get(&WarningSource::TrackerLabelSync)
+                        .is_none_or(|dismissed| dismissed != text.as_str())
+                })
                 .map(|text| (text, FooterTone::Warning)),
         ]
         .into_iter()

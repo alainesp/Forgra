@@ -7,6 +7,7 @@ mod claim;
 mod config;
 mod create;
 mod jira;
+mod labels;
 mod linear;
 mod reports;
 mod source;
@@ -19,6 +20,7 @@ pub use config::*;
 pub use create::*;
 pub use jira::*;
 pub(crate) use jira::{jira_issue_source, jira_site_url, jira_sync_jql};
+pub(crate) use labels::*;
 pub(crate) use linear::linear_issue_source;
 pub use linear::*;
 pub use reports::*;
@@ -547,6 +549,10 @@ mod tests {
                 .map(|(index, name)| LinearIssueLabel {
                     id: format!("label-{index}"),
                     name: (*name).to_owned(),
+                    color: None,
+                    description: None,
+                    is_group: false,
+                    team_id: Some("team-id".to_owned()),
                 })
                 .collect(),
             state: Some(LinearWorkflowState {
@@ -2602,6 +2608,10 @@ mod tests {
             labels: vec![LinearIssueLabel {
                 id: "bug-id".to_owned(),
                 name: "bug".to_owned(),
+                color: None,
+                description: None,
+                is_group: false,
+                team_id: Some("team-id".to_owned()),
             }],
             ..FakeLinearApi::default()
         };
@@ -3366,6 +3376,7 @@ mod tests {
                 .map(|name| crate::github::GitHubLabel {
                     name,
                     color: Some("0075ca".to_owned()),
+                    description: None,
                 })
                 .collect())
         }
@@ -3382,6 +3393,13 @@ mod tests {
                 label.to_owned(),
             ));
             Ok(())
+        }
+
+        fn list_repository_labels(
+            &self,
+            _repo: &crate::github::GitHubRepo,
+        ) -> Result<Vec<crate::github::GitHubLabel>> {
+            Ok(Vec::new())
         }
 
         fn list_open_issues(
@@ -3417,7 +3435,11 @@ mod tests {
                     .labels
                     .iter()
                     .cloned()
-                    .map(|name| crate::github::GitHubLabel { name, color: None })
+                    .map(|name| crate::github::GitHubLabel {
+                        name,
+                        color: None,
+                        description: None,
+                    })
                     .collect(),
                 pull_request: None,
                 state: Some("open".to_owned()),
@@ -4142,6 +4164,686 @@ mod tests {
                     .iter()
                     .any(|(_, _, labels)| labels == &vec!["bug".to_owned()]),
                 "expected late Plan labeling catch-up to push [\"bug\"], got {added:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn linear_list_issue_labels_fetches_team_and_workspace_filters_groups_and_paginates() {
+        let (endpoint, requests) = spawn_json_responses_recording_requests(vec![
+            json!({
+                "data": {
+                    "issueLabels": {
+                        "nodes": [
+                            {
+                                "id": "lbl-group",
+                                "name": "Area",
+                                "color": "#111111",
+                                "description": "Non-assignable group",
+                                "isGroup": true,
+                                "team": { "id": "team-1" }
+                            },
+                            {
+                                "id": "lbl-ws-bug",
+                                "name": "Bug",
+                                "color": "#aaaaaa",
+                                "description": "Workspace bug",
+                                "isGroup": false,
+                                "team": null
+                            }
+                        ],
+                        "pageInfo": { "hasNextPage": true, "endCursor": "cursor-1" }
+                    }
+                }
+            }),
+            json!({
+                "data": {
+                    "issueLabels": {
+                        "nodes": [
+                            {
+                                "id": "lbl-team-bug",
+                                "name": "Bug",
+                                "color": "#d73a4a",
+                                "description": "Team bug",
+                                "isGroup": false,
+                                "team": { "id": "team-1" }
+                            },
+                            {
+                                "id": "lbl-ws-docs",
+                                "name": "Docs",
+                                "color": "#0075ca",
+                                "description": "Documentation",
+                                "isGroup": false,
+                                "team": null
+                            }
+                        ],
+                        "pageInfo": { "hasNextPage": false, "endCursor": null }
+                    }
+                }
+            }),
+        ]);
+        let client = test_linear_client(endpoint);
+
+        let labels = client.list_issue_labels("team-1").unwrap();
+        assert_eq!(labels.len(), 3);
+        assert!(labels.iter().all(|label| !label.is_group));
+        assert_eq!(labels[0].id, "lbl-ws-bug");
+        assert_eq!(labels[0].team_id, None);
+        assert_eq!(labels[0].color.as_deref(), Some("#aaaaaa"));
+        assert_eq!(labels[0].description.as_deref(), Some("Workspace bug"));
+        assert_eq!(labels[1].id, "lbl-team-bug");
+        assert_eq!(labels[1].team_id.as_deref(), Some("team-1"));
+        assert_eq!(labels[2].id, "lbl-ws-docs");
+        assert_eq!(labels[2].team_id, None);
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let query = recorded[0]["query"].as_str().unwrap();
+        assert!(
+            query.contains("or: [{ team: { id: { eq: $teamId } } }, { team: { null: true } }]"),
+            "{query}"
+        );
+        assert!(query.contains("isGroup"), "{query}");
+        assert!(query.contains("team { id }"), "{query}");
+        assert_eq!(recorded[0]["variables"]["after"], Value::Null);
+        assert_eq!(recorded[1]["variables"]["after"], json!("cursor-1"));
+
+        // resolve_linear_labels prefers team-scoped over workspace-scoped and ignores is_group.
+        let fake = FakeLinearApi {
+            labels: vec![
+                LinearIssueLabel {
+                    id: "lbl-group-bug".to_owned(),
+                    name: "Bug".to_owned(),
+                    color: None,
+                    description: None,
+                    is_group: true,
+                    team_id: Some("team-1".to_owned()),
+                },
+                LinearIssueLabel {
+                    id: "lbl-ws-bug".to_owned(),
+                    name: "Bug".to_owned(),
+                    color: None,
+                    description: None,
+                    is_group: false,
+                    team_id: None,
+                },
+                LinearIssueLabel {
+                    id: "lbl-team-bug".to_owned(),
+                    name: "Bug".to_owned(),
+                    color: None,
+                    description: None,
+                    is_group: false,
+                    team_id: Some("team-1".to_owned()),
+                },
+                LinearIssueLabel {
+                    id: "lbl-ws-docs".to_owned(),
+                    name: "Docs".to_owned(),
+                    color: None,
+                    description: None,
+                    is_group: false,
+                    team_id: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let (ids, resolved, warnings) =
+            linear::resolve_linear_labels(&fake, "team-1", &["bug".to_owned(), "docs".to_owned()])
+                .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(ids, vec!["lbl-team-bug", "lbl-ws-docs"]);
+        assert_eq!(resolved, vec!["Bug", "Docs"]);
+    }
+
+    #[test]
+    fn startup_label_sync_covers_default_tracker_filtering_collisions_colors_and_reverse_mapping() {
+        use crate::runtime_config::tui_document::{ColorValue, ValidatedLabelDefinition};
+
+        #[derive(Default)]
+        struct LabelSyncTestGitHub {
+            labels: Mutex<Vec<crate::github::GitHubLabel>>,
+            error: Mutex<Option<String>>,
+            created: Mutex<Vec<crate::github::CreateGitHubIssueRequest>>,
+            on_list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+        impl crate::github::GitHubApi for LabelSyncTestGitHub {
+            fn authenticated_user(&self) -> Result<crate::github::GitHubUser> {
+                Ok(crate::github::GitHubUser {
+                    login: "octocat".to_owned(),
+                })
+            }
+            fn get_issue(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: u64,
+            ) -> Result<crate::github::GitHubIssue> {
+                anyhow::bail!("unused")
+            }
+            fn add_issue_assignees(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: u64,
+                _: &[String],
+            ) -> Result<crate::github::GitHubIssue> {
+                anyhow::bail!("unused")
+            }
+            fn add_issue_labels(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: u64,
+                _: &[String],
+            ) -> Result<Vec<crate::github::GitHubLabel>> {
+                anyhow::bail!("unused")
+            }
+            fn remove_issue_label(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: u64,
+                _: &str,
+            ) -> Result<()> {
+                anyhow::bail!("unused")
+            }
+            fn list_repository_labels(
+                &self,
+                _: &crate::github::GitHubRepo,
+            ) -> Result<Vec<crate::github::GitHubLabel>> {
+                if let Some(hook) = self.on_list.lock().unwrap().take() {
+                    hook();
+                }
+                if let Some(err) = self.error.lock().unwrap().clone() {
+                    anyhow::bail!("{err}");
+                }
+                Ok(self.labels.lock().unwrap().clone())
+            }
+            fn list_open_issues(
+                &self,
+                _: &crate::github::GitHubRepo,
+            ) -> Result<Vec<crate::github::GitHubIssue>> {
+                Ok(Vec::new())
+            }
+            fn create_issue(
+                &self,
+                repo: &crate::github::GitHubRepo,
+                req: &crate::github::CreateGitHubIssueRequest,
+            ) -> Result<crate::github::GitHubIssue> {
+                self.created.lock().unwrap().push(req.clone());
+                Ok(crate::github::GitHubIssue {
+                    id: 123,
+                    number: 123,
+                    title: req.title.clone(),
+                    body: Some(req.body.clone()),
+                    html_url: format!("https://github.com/{}/issues/123", repo.slug()),
+                    labels: req
+                        .labels
+                        .iter()
+                        .cloned()
+                        .map(|name| crate::github::GitHubLabel {
+                            name,
+                            color: None,
+                            description: None,
+                        })
+                        .collect(),
+                    pull_request: None,
+                    state: Some("open".to_owned()),
+                    assignee: None,
+                    assignees: Vec::new(),
+                })
+            }
+            fn repository(
+                &self,
+                _: &crate::github::GitHubRepo,
+            ) -> Result<crate::github::GitHubRepository> {
+                anyhow::bail!("unused")
+            }
+            fn list_open_pull_requests_for_branch(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: &str,
+            ) -> Result<Vec<crate::github::GitHubPullRequest>> {
+                anyhow::bail!("unused")
+            }
+            fn create_pull_request(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: &crate::github::CreateGitHubPullRequestRequest,
+            ) -> Result<crate::github::GitHubPullRequest> {
+                anyhow::bail!("unused")
+            }
+            fn update_pull_request(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: u64,
+                _: &crate::github::CreateGitHubPullRequestRequest,
+            ) -> Result<crate::github::GitHubPullRequest> {
+                anyhow::bail!("unused")
+            }
+            fn close_issue(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: u64,
+            ) -> Result<crate::github::GitHubIssue> {
+                anyhow::bail!("unused")
+            }
+            fn create_issue_comment(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: u64,
+                _: &str,
+            ) -> Result<crate::github::GitHubIssueComment> {
+                anyhow::bail!("unused")
+            }
+            fn get_pull_request_body(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: u64,
+            ) -> Result<Option<String>> {
+                anyhow::bail!("unused")
+            }
+            fn create_pull_request_with_attachments(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: &crate::github::GitHubPullRequestWithAttachmentsRequest,
+            ) -> Result<crate::github::GitHubPullRequestAttachmentOutcome> {
+                anyhow::bail!("unused")
+            }
+            fn update_pull_request_with_attachments(
+                &self,
+                _: &crate::github::GitHubRepo,
+                _: u64,
+                _: &crate::github::GitHubPullRequestWithAttachmentsRequest,
+            ) -> Result<crate::github::GitHubPullRequestAttachmentOutcome> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        // 1. Explicit disabled or missing default_tracker skips without fallback.
+        {
+            let (_temp, root) = temp_utf8_dir();
+            let mut cfg = ConnectorConfig {
+                default_tracker: Some("disabled-gh".to_owned()),
+                ..Default::default()
+            };
+            cfg.trackers.insert(
+                "disabled-gh".to_owned(),
+                TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+                    enabled: false,
+                    repo: Some(crate::github::GitHubRepo::parse("owner/repo").unwrap()),
+                    ..Default::default()
+                }),
+            );
+            cfg.trackers
+                .insert("linear".to_owned(), linear_tracker_config());
+            save_connector_config(&root, &cfg).unwrap();
+            let clients = TrackerClaimClients::default()
+                .with_github(Arc::new(LabelSyncTestGitHub::default()))
+                .with_linear(Arc::new(FakeLinearApi::default()));
+            assert_eq!(
+                sync_default_tracker_label_definitions(&root, &clients).unwrap(),
+                LabelSyncOutcome::SkippedNoDefaultTracker
+            );
+
+            cfg.default_tracker = Some("missing-tracker".to_owned());
+            save_connector_config(&root, &cfg).unwrap();
+            assert_eq!(
+                sync_default_tracker_label_definitions(&root, &clients).unwrap(),
+                LabelSyncOutcome::SkippedNoDefaultTracker
+            );
+        }
+
+        // 2. GitHub: filtering, sanitization, exact-over-lossy collision, descriptions,
+        //    unchanged repeat no-op, empty/error preservation, concurrent edit skip, and backlog reverse map.
+        {
+            let (_temp, root) = temp_utf8_dir();
+            let mut cfg = ConnectorConfig::default();
+            cfg.trackers.insert(
+                "github".to_owned(),
+                TrackerConnectorConfig::from_github_settings(&crate::github::GitHubSettings {
+                    enabled: true,
+                    repo: Some(crate::github::GitHubRepo::parse("owner/repo").unwrap()),
+                    auto_start_label: Some("ready to go".to_owned()),
+                    backlog_label: Some("backlog".to_owned()),
+                    in_progress_label: Some("in-progress".to_owned()),
+                    default_issue_create_labels: vec!["forgra".to_owned()],
+                    ..Default::default()
+                }),
+            );
+            save_connector_config(&root, &cfg).unwrap();
+
+            let gh = Arc::new(LabelSyncTestGitHub {
+                labels: Mutex::new(vec![
+                    crate::github::GitHubLabel {
+                        name: "Ready To Go".to_owned(),
+                        color: Some("111111".to_owned()),
+                        description: Some("workflow control".to_owned()),
+                    },
+                    crate::github::GitHubLabel {
+                        name: "backlog".to_owned(),
+                        color: Some("222222".to_owned()),
+                        description: None,
+                    },
+                    crate::github::GitHubLabel {
+                        name: "in-progress".to_owned(),
+                        color: Some("333333".to_owned()),
+                        description: None,
+                    },
+                    crate::github::GitHubLabel {
+                        name: "###".to_owned(),
+                        color: Some("444444".to_owned()),
+                        description: None,
+                    },
+                    crate::github::GitHubLabel {
+                        name: "forgra".to_owned(),
+                        color: Some("0e8a16".to_owned()),
+                        description: Some("Default create label stays".to_owned()),
+                    },
+                    crate::github::GitHubLabel {
+                        name: "good first issue".to_owned(),
+                        color: Some("7057ff".to_owned()),
+                        description: Some("Good\nfor\tnewcomers".to_owned()),
+                    },
+                    crate::github::GitHubLabel {
+                        name: "foo bar".to_owned(),
+                        color: Some("aaaaaa".to_owned()),
+                        description: Some("lossy".to_owned()),
+                    },
+                    crate::github::GitHubLabel {
+                        name: "foo-bar".to_owned(),
+                        color: Some("bbbbbb".to_owned()),
+                        description: Some("exact wins".to_owned()),
+                    },
+                ]),
+                ..Default::default()
+            });
+            let clients = TrackerClaimClients::default().with_github(gh.clone());
+            let first = sync_default_tracker_label_definitions(&root, &clients).unwrap();
+            let expected = vec![
+                ValidatedLabelDefinition {
+                    name: "foo-bar".to_owned(),
+                    color: ColorValue::Rgb(0xbb, 0xbb, 0xbb),
+                    remote_name: None,
+                    description: Some("exact wins".to_owned()),
+                },
+                ValidatedLabelDefinition {
+                    name: "forgra".to_owned(),
+                    color: ColorValue::Rgb(0x0e, 0x8a, 0x16),
+                    remote_name: None,
+                    description: Some("Default create label stays".to_owned()),
+                },
+                ValidatedLabelDefinition {
+                    name: "good-first-issue".to_owned(),
+                    color: ColorValue::Rgb(0x70, 0x57, 0xff),
+                    remote_name: Some("good first issue".to_owned()),
+                    description: Some("Good for newcomers".to_owned()),
+                },
+            ];
+            assert_eq!(
+                first,
+                LabelSyncOutcome::Synced {
+                    connector_id: "github".to_owned(),
+                    provider: TrackerProvider::GitHub,
+                    labels: expected.clone(),
+                    changed: true,
+                }
+            );
+
+            // Repeat sync with identical labels does not write disk.
+            let tui_path = crate::runtime_config::tui_document::tui_config_path(&root);
+            let saved_text = fs::read_to_string(&tui_path).unwrap();
+            {
+                let fault_path = tui_path.clone();
+                let _fault = set_before_persist_fault_hook(move |path| {
+                    if path == fault_path.as_std_path() {
+                        anyhow::bail!("unexpected write on unchanged sync");
+                    }
+                    Ok(())
+                });
+                assert_eq!(
+                    sync_default_tracker_label_definitions(&root, &clients).unwrap(),
+                    LabelSyncOutcome::Synced {
+                        connector_id: "github".to_owned(),
+                        provider: TrackerProvider::GitHub,
+                        labels: expected,
+                        changed: false,
+                    }
+                );
+            }
+
+            // GitHub backlog creation maps local `good-first-issue` back to `good first issue`.
+            let backlog_id = Uuid::new_v4();
+            let mut item = local_backlog_item(backlog_id, "Local", "Body", "ask");
+            item.labels = vec!["good-first-issue".to_owned()];
+            seed_backlog(&root, vec![item]).unwrap();
+            let tracker = load_connector_config(&root)
+                .unwrap()
+                .default_tracker_config()
+                .unwrap();
+            crate::github::create_issue_from_backlog_item_with_tracker(
+                &root,
+                backlog_id,
+                &tracker.id,
+                &tracker.config,
+                gh.as_ref(),
+            )
+            .unwrap();
+            assert_eq!(
+                gh.created.lock().unwrap()[0].labels,
+                vec!["forgra", "good first issue", "backlog"]
+            );
+
+            // 0 usable remote labels (only control/symbol labels) preserves existing tui.json.
+            *gh.labels.lock().unwrap() = vec![
+                crate::github::GitHubLabel {
+                    name: "backlog".to_owned(),
+                    color: None,
+                    description: None,
+                },
+                crate::github::GitHubLabel {
+                    name: "###".to_owned(),
+                    color: None,
+                    description: None,
+                },
+            ];
+            assert_eq!(
+                sync_default_tracker_label_definitions(&root, &clients).unwrap(),
+                LabelSyncOutcome::SkippedEmptyRemote
+            );
+            assert_eq!(fs::read_to_string(&tui_path).unwrap(), saved_text);
+
+            // API failure preserves existing tui.json.
+            *gh.error.lock().unwrap() = Some("gh api failed".to_owned());
+            assert!(sync_default_tracker_label_definitions(&root, &clients).is_err());
+            assert_eq!(fs::read_to_string(&tui_path).unwrap(), saved_text);
+
+            // Concurrent edit during remote fetch returns SkippedConcurrentEdit and keeps manual edit.
+            *gh.error.lock().unwrap() = None;
+            *gh.labels.lock().unwrap() = vec![crate::github::GitHubLabel {
+                name: "remote-new".to_owned(),
+                color: Some("123456".to_owned()),
+                description: None,
+            }];
+            let hook_root = root.clone();
+            *gh.on_list.lock().unwrap() = Some(Box::new(move || {
+                crate::runtime_config::tui_document::update_labels(
+                    &hook_root,
+                    json!([{"name": "manual-win", "color": "cyan"}]),
+                )
+                .unwrap();
+            }));
+            assert_eq!(
+                sync_default_tracker_label_definitions(&root, &clients).unwrap(),
+                LabelSyncOutcome::SkippedConcurrentEdit
+            );
+            let final_labels = crate::runtime_config::tui_document::read_strict(&root)
+                .unwrap()
+                .unwrap()
+                .labels
+                .unwrap();
+            assert_eq!(final_labels.len(), 1);
+            assert_eq!(final_labels[0].name, "manual-win");
+        }
+
+        // 3. Linear: team-scoped beats workspace-scoped even if workspace is exact and team is lossy;
+        //    is_group is excluded; backlog creation maps remote_name back for resolve_linear_labels.
+        {
+            let (_temp, root) = temp_utf8_dir();
+            let mut cfg = ConnectorConfig::default();
+            cfg.trackers
+                .insert("linear".to_owned(), linear_tracker_config());
+            save_connector_config(&root, &cfg).unwrap();
+
+            let lin = Arc::new(FakeLinearApi {
+                labels: vec![
+                    LinearIssueLabel {
+                        id: "lbl-group".to_owned(),
+                        name: "Area".to_owned(),
+                        color: Some("#111111".to_owned()),
+                        description: None,
+                        is_group: true,
+                        team_id: Some("team-id".to_owned()),
+                    },
+                    LinearIssueLabel {
+                        id: "lbl-ws".to_owned(),
+                        name: "area-ui".to_owned(),
+                        color: Some("#112233".to_owned()),
+                        description: Some("Workspace exact".to_owned()),
+                        is_group: false,
+                        team_id: None,
+                    },
+                    LinearIssueLabel {
+                        id: "lbl-team".to_owned(),
+                        name: "area: ui".to_owned(),
+                        color: Some("#445566".to_owned()),
+                        description: Some("Team wins over workspace".to_owned()),
+                        is_group: false,
+                        team_id: Some("team-id".to_owned()),
+                    },
+                ],
+                ..Default::default()
+            });
+            let clients = TrackerClaimClients::default().with_linear(lin.clone());
+            let outcome = sync_default_tracker_label_definitions(&root, &clients).unwrap();
+            assert_eq!(
+                outcome,
+                LabelSyncOutcome::Synced {
+                    connector_id: "linear".to_owned(),
+                    provider: TrackerProvider::Linear,
+                    labels: vec![ValidatedLabelDefinition {
+                        name: "area-ui".to_owned(),
+                        color: ColorValue::Rgb(0x44, 0x55, 0x66),
+                        remote_name: Some("area: ui".to_owned()),
+                        description: Some("Team wins over workspace".to_owned()),
+                    }],
+                    changed: true,
+                }
+            );
+
+            let backlog_id = Uuid::new_v4();
+            let mut item = local_backlog_item(backlog_id, "UI fix", "Body", "ask");
+            item.labels = vec!["area-ui".to_owned()];
+            seed_backlog(&root, vec![item]).unwrap();
+            let tracker = load_connector_config(&root)
+                .unwrap()
+                .default_tracker_config()
+                .unwrap();
+            let link =
+                create_linear_issue_from_backlog_item(&root, backlog_id, &tracker, lin.as_ref())
+                    .unwrap();
+            assert!(link.warnings.is_empty(), "{:?}", link.warnings);
+            assert_eq!(lin.created.lock().unwrap()[0].label_ids, vec!["lbl-team"]);
+        }
+
+        // 4. Jira: harvests distinct labels from search_issues(sync_jql), preserves existing
+        //    local color -> built-in default color -> gray, and maps remote_name on backlog create.
+        {
+            let (_temp, root) = temp_utf8_dir();
+            let mut cfg = ConnectorConfig::default();
+            cfg.trackers
+                .insert("jira".to_owned(), jira_tracker_config());
+            save_connector_config(&root, &cfg).unwrap();
+            crate::runtime_config::tui_document::update_labels(
+                &root,
+                json!([{"name": "bug", "color": "blue"}]),
+            )
+            .unwrap();
+
+            let jira = Arc::new(FakeJiraApi {
+                issues: Mutex::new(vec![
+                    jira_issue(
+                        "1",
+                        "FGR-1",
+                        "One",
+                        None,
+                        vec![
+                            "bug".to_owned(),
+                            "feature".to_owned(),
+                            "team/core".to_owned(),
+                        ],
+                    ),
+                    jira_issue(
+                        "2",
+                        "FGR-2",
+                        "Two",
+                        None,
+                        vec![
+                            "BUG".to_owned(),
+                            "Backend".to_owned(),
+                            "bad\nlabel".to_owned(),
+                        ],
+                    ),
+                ]),
+                ..Default::default()
+            });
+            let clients = TrackerClaimClients::default().with_jira(jira.clone());
+            let outcome = sync_default_tracker_label_definitions(&root, &clients).unwrap();
+            assert_eq!(
+                outcome,
+                LabelSyncOutcome::Synced {
+                    connector_id: "jira".to_owned(),
+                    provider: TrackerProvider::Jira,
+                    labels: vec![
+                        ValidatedLabelDefinition {
+                            name: "Backend".to_owned(),
+                            color: ColorValue::Gray,
+                            remote_name: None,
+                            description: None,
+                        },
+                        ValidatedLabelDefinition {
+                            name: "bug".to_owned(),
+                            color: ColorValue::Blue,
+                            remote_name: None,
+                            description: None,
+                        },
+                        ValidatedLabelDefinition {
+                            name: "feature".to_owned(),
+                            color: ColorValue::Green,
+                            remote_name: None,
+                            description: None,
+                        },
+                        ValidatedLabelDefinition {
+                            name: "team-core".to_owned(),
+                            color: ColorValue::Gray,
+                            remote_name: Some("team/core".to_owned()),
+                            description: None,
+                        },
+                    ],
+                    changed: true,
+                }
+            );
+
+            // Reverse mapping preserves both explicit remote_name and canonical remote casing
+            // when remote_name was omitted because it matched name.
+            let backlog_id = Uuid::new_v4();
+            let mut item = local_backlog_item(backlog_id, "Core fix", "Body", "ask");
+            item.labels = vec!["team-core".to_owned(), "backend".to_owned()];
+            seed_backlog(&root, vec![item]).unwrap();
+            let tracker = load_connector_config(&root)
+                .unwrap()
+                .default_tracker_config()
+                .unwrap();
+            create_jira_issue_from_backlog_item(&root, backlog_id, &tracker, jira.as_ref())
+                .unwrap();
+            assert_eq!(
+                jira.created.lock().unwrap()[0].fields["labels"],
+                json!(["team/core", "Backend"])
             );
         }
     }

@@ -92,6 +92,18 @@ pub struct LinearTeam {
 pub struct LinearIssueLabel {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(
+        default,
+        rename = "isGroup",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub is_group: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,7 +457,7 @@ impl LinearApi for RestLinearClient {
         #[derive(Deserialize)]
         struct LabelsData {
             #[serde(rename = "issueLabels")]
-            issue_labels: LinearConnection<LinearIssueLabel>,
+            issue_labels: LinearConnection<RawLinearIssueLabel>,
         }
         let mut labels = Vec::new();
         let mut after: Option<String> = None;
@@ -457,9 +469,9 @@ impl LinearApi for RestLinearClient {
                   issueLabels(
                     first: $first
                     after: $after
-                    filter: { team: { id: { eq: $teamId } } }
+                    filter: { or: [{ team: { id: { eq: $teamId } } }, { team: { null: true } }] }
                   ) {
-                    nodes { id name }
+                    nodes { id name color description isGroup team { id } }
                     pageInfo { hasNextPage endCursor }
                   }
                 }
@@ -470,7 +482,12 @@ impl LinearApi for RestLinearClient {
             let page_info = data.issue_labels.page_info;
             let nodes = data.issue_labels.nodes;
             pagination.record_page(nodes.len())?;
-            labels.extend(nodes);
+            labels.extend(
+                nodes
+                    .into_iter()
+                    .map(LinearIssueLabel::from)
+                    .filter(|label| !label.is_group),
+            );
             let Some(cursor) = next_linear_page(&mut pagination, page_info)? else {
                 break;
             };
@@ -556,6 +573,33 @@ fn next_linear_page(
 #[derive(Debug, Clone, Deserialize)]
 struct RawLinearTeamRef {
     id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawLinearIssueLabel {
+    id: String,
+    name: String,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default, rename = "isGroup")]
+    is_group: bool,
+    #[serde(default)]
+    team: Option<RawLinearTeamRef>,
+}
+
+impl From<RawLinearIssueLabel> for LinearIssueLabel {
+    fn from(label: RawLinearIssueLabel) -> Self {
+        Self {
+            id: label.id,
+            name: label.name,
+            color: label.color,
+            description: label.description,
+            is_group: label.is_group,
+            team_id: label.team.map(|team| team.id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -700,10 +744,18 @@ pub(super) fn resolve_linear_labels(
     let mut resolved_names = Vec::new();
     let mut warnings = Vec::new();
     for name in names {
-        if let Some(label) = labels
-            .iter()
-            .find(|label| label.name.eq_ignore_ascii_case(name))
-        {
+        let mut matched: Option<&LinearIssueLabel> = None;
+        for label in &labels {
+            if label.is_group || !label.name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if label.team_id.is_some() {
+                matched = Some(label);
+                break;
+            }
+            matched.get_or_insert(label);
+        }
+        if let Some(label) = matched {
             ids.push(label.id.clone());
             resolved_names.push(label.name.clone());
         } else {

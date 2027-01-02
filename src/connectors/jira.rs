@@ -13,7 +13,7 @@ use crate::bounded_http::{self, HttpRetryPolicy};
 use crate::github::encode_path_segment;
 use crate::remote_tracker_prompt::{RemoteIssuePrompt, remote_issue_prompt};
 
-use super::backlog::{ConnectorBacklogItem, RemoteTrackerIssue};
+use super::backlog::RemoteTrackerIssue;
 use super::config::{TrackerConnectorConfig, TrackerProvider};
 use super::source::{TrackerItemSource, sanitize_tracker_labels};
 use super::{PROVIDER_PAGE_SIZE, ProviderPagination};
@@ -478,21 +478,6 @@ pub(super) fn jira_create_issue_request_with_content(
     fields.insert("description".to_owned(), jira_adf_from_plain_text(body));
     fields.insert("labels".to_owned(), json!(labels));
     Ok(CreateJiraIssueRequest { fields })
-}
-
-pub(super) fn jira_create_issue_request(
-    item: &ConnectorBacklogItem,
-    tracker: &TrackerConnectorConfig,
-    connector_id: &str,
-) -> Result<CreateJiraIssueRequest> {
-    let labels = super::create::compose_create_labels(tracker, &item.labels, false);
-    jira_create_issue_request_with_content(
-        &item.title,
-        &item.prompt,
-        &labels,
-        tracker,
-        connector_id,
-    )
 }
 
 pub(super) fn default_jira_issue_type() -> String {

@@ -174,6 +174,13 @@ fn task_label_presentation(
                 .add_modifier(Modifier::BOLD),
             false,
         ),
+        Some(&Color::Rgb(r, g, b)) => (
+            Style::default()
+                .fg(contrasting_rgb_foreground(r, g, b))
+                .bg(Color::Rgb(r, g, b))
+                .add_modifier(Modifier::BOLD),
+            true,
+        ),
         Some(&color) => (
             Style::default()
                 .fg(palette.text)

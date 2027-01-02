@@ -2,10 +2,57 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
 
+pub(crate) const MAX_LABEL_DESCRIPTION_CHARS: usize = 160;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredLabel<C> {
     pub name: String,
     pub color: C,
+    pub remote_name: Option<String>,
+    pub description: Option<String>,
+}
+
+impl<C> ConfiguredLabel<C> {
+    pub fn new(name: impl Into<String>, color: C) -> Self {
+        Self {
+            name: name.into(),
+            color,
+            remote_name: None,
+            description: None,
+        }
+    }
+}
+
+pub(crate) fn sanitize_label_description(input: &str) -> Option<String> {
+    let mut normalized = String::new();
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= MAX_LABEL_DESCRIPTION_CHARS {
+        return Some(trimmed.to_owned());
+    }
+    let mut out: String = trimmed
+        .chars()
+        .take(MAX_LABEL_DESCRIPTION_CHARS.saturating_sub(1))
+        .collect();
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    Some(out)
 }
 
 pub fn normalize_label(input: &str) -> Result<String> {
@@ -212,11 +259,33 @@ mod tests {
 
     #[test]
     fn configured_label_lookup_is_case_insensitive() {
-        let definitions = vec![ConfiguredLabel {
-            name: "Review".to_owned(),
-            color: 7,
-        }];
+        let definitions = vec![ConfiguredLabel::new("Review", 7)];
         assert_eq!(configured_label_color(&definitions, "review"), Some(&7));
         assert_eq!(configured_label_color(&definitions, "blocked"), None);
+    }
+
+    #[test]
+    fn sanitize_label_description_normalizes_whitespace_and_truncates_cleanly() {
+        assert_eq!(sanitize_label_description(""), None);
+        assert_eq!(sanitize_label_description("   \n\t\r\x07  "), None);
+        assert_eq!(
+            sanitize_label_description("  Something\n\tisn't\r\n  working\x1b[31m  "),
+            Some("Something isn't working [31m".to_owned())
+        );
+
+        let exact = "a".repeat(MAX_LABEL_DESCRIPTION_CHARS);
+        assert_eq!(sanitize_label_description(&exact), Some(exact.clone()));
+
+        let over = format!("{}éé", "x".repeat(MAX_LABEL_DESCRIPTION_CHARS));
+        let truncated = sanitize_label_description(&over).unwrap();
+        assert!(truncated.ends_with('…'), "{truncated}");
+        assert_eq!(truncated.chars().count(), MAX_LABEL_DESCRIPTION_CHARS);
+        // Sanitization is idempotent on already-truncated descriptions.
+        assert_eq!(sanitize_label_description(&truncated), Some(truncated));
+
+        let multibyte = "🦀".repeat(MAX_LABEL_DESCRIPTION_CHARS + 5);
+        let truncated = sanitize_label_description(&multibyte).unwrap();
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated.chars().count(), MAX_LABEL_DESCRIPTION_CHARS);
     }
 }

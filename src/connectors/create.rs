@@ -26,9 +26,10 @@ use super::config::{
     ResolvedTrackerConnector, TrackerConnectorConfig, TrackerProvider, load_connector_config,
 };
 use super::jira::{
-    JiraApi, RestJiraClient, jira_create_issue_request, jira_create_issue_request_with_content,
-    jira_issue_source, jira_site_url,
+    JiraApi, RestJiraClient, jira_create_issue_request_with_content, jira_issue_source,
+    jira_site_url,
 };
+use super::labels::resolve_remote_label_names;
 use super::linear::{
     CreateLinearIssueRequest, LinearApi, RestLinearClient, UpdateLinearIssueRequest,
     linear_issue_source, resolve_linear_create_label_ids, resolve_linear_labels,
@@ -236,9 +237,10 @@ pub(crate) fn create_tracker_issue_for_local_task_with_refs(
     let include_github_backlog_label =
         matches!(metadata.status, TaskStatus::Backlog | TaskStatus::Blocked);
     let content = local_tracker_issue_content(&store, &metadata);
+    let resolved_extra_labels = resolve_remote_label_names(base, &content.extra_labels);
     let create_labels = compose_create_labels(
         &tracker.config,
-        &content.extra_labels,
+        &resolved_extra_labels,
         include_github_backlog_label,
     );
 
@@ -507,8 +509,9 @@ pub(crate) fn sync_applied_labels_to_remote_tracker_with_refs(
         .iter()
         .map(|label| label.trim().to_lowercase())
         .collect();
+    let remote_labels = resolve_remote_label_names(base, labels);
     let mut delta = Vec::new();
-    for raw in labels {
+    for raw in &remote_labels {
         let trimmed = raw.trim();
         if !trimmed.is_empty() && seen_existing.insert(trimmed.to_lowercase()) {
             delta.push(trimmed.to_owned());
@@ -925,7 +928,8 @@ pub fn create_linear_issue_from_backlog_item(
                 )
             })?;
         let team = api.team_by_key_or_id(team_key)?;
-        let create_labels = compose_create_labels(&tracker.config, &item.labels, false);
+        let resolved_extra_labels = resolve_remote_label_names(base, &item.labels);
+        let create_labels = compose_create_labels(&tracker.config, &resolved_extra_labels, false);
         let (label_ids, warnings) = resolve_linear_create_label_ids(api, &team.id, &create_labels)?;
         let issue = api.create_issue(&CreateLinearIssueRequest {
             team_id: team.id,
@@ -947,7 +951,15 @@ pub fn create_jira_issue_from_backlog_item(
 ) -> Result<TrackerIssueLink> {
     create_provider_issue_from_backlog_item(base, backlog_id, tracker, |item| {
         let site_url = jira_site_url(&tracker.config, &tracker.id)?;
-        let request = jira_create_issue_request(item, &tracker.config, &tracker.id)?;
+        let resolved_extra_labels = resolve_remote_label_names(base, &item.labels);
+        let create_labels = compose_create_labels(&tracker.config, &resolved_extra_labels, false);
+        let request = jira_create_issue_request_with_content(
+            &item.title,
+            &item.prompt,
+            &create_labels,
+            &tracker.config,
+            &tracker.id,
+        )?;
         let issue = api.create_issue(&request)?;
         let mut source = jira_issue_source(&tracker.id, site_url, &issue)?;
         source.locally_created = true;

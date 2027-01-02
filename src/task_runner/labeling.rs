@@ -337,6 +337,29 @@ pub(super) fn reconcile_initial_state(
     }
 }
 
+pub(super) fn format_configured_labels_for_prompt(
+    definitions: &[crate::runtime_config::PromptLabelDefinition],
+) -> String {
+    if definitions
+        .iter()
+        .all(|definition| definition.description.is_none())
+    {
+        return definitions
+            .iter()
+            .map(|definition| definition.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    definitions
+        .iter()
+        .map(|definition| match definition.description.as_deref() {
+            Some(description) => format!("- {}: {description}", definition.name),
+            None => format!("- {}", definition.name),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_request(
     metadata: &TaskMetadata,
@@ -346,7 +369,11 @@ pub(super) fn prepare_request(
     attempt: u32,
     cancellation_token: CancellationToken,
 ) -> Result<PreparedLabeling> {
-    let configured_labels = options.label_definitions.clone();
+    let configured_labels: Vec<String> = options
+        .label_definitions
+        .iter()
+        .map(|definition| definition.name.clone())
+        .collect();
     let id = metadata
         .labeling_prompt()
         .context("missing frozen labeling prompt")?;
@@ -354,7 +381,7 @@ pub(super) fn prepare_request(
         .prompt_snapshot
         .as_deref()
         .context("missing frozen prompts")?;
-    let labels_text = configured_labels.join(", ");
+    let labels_text = format_configured_labels_for_prompt(&options.label_definitions);
     let prompt = PromptCatalog::load_for_target(&metadata.target)?.render(
         id,
         Some(snapshot),
@@ -760,6 +787,37 @@ mod tests {
         assert_eq!(
             schema(&configured)["properties"]["labels"]["items"]["enum"],
             serde_json::json!(["Bug", "feature"])
+        );
+    }
+
+    #[test]
+    fn format_configured_labels_for_prompt_handles_plain_and_described_lists() {
+        use crate::runtime_config::PromptLabelDefinition;
+        let plain = vec![
+            PromptLabelDefinition {
+                name: "bug".to_owned(),
+                description: None,
+            },
+            PromptLabelDefinition {
+                name: "feature".to_owned(),
+                description: None,
+            },
+        ];
+        assert_eq!(format_configured_labels_for_prompt(&plain), "bug, feature");
+
+        let described = vec![
+            PromptLabelDefinition {
+                name: "bug".to_owned(),
+                description: Some("Something isn't working".to_owned()),
+            },
+            PromptLabelDefinition {
+                name: "chore".to_owned(),
+                description: None,
+            },
+        ];
+        assert_eq!(
+            format_configured_labels_for_prompt(&described),
+            "- bug: Something isn't working\n- chore"
         );
     }
 }

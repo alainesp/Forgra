@@ -679,7 +679,11 @@ impl TuiApp {
             }
         }
         self.dashboard_tasks_mode_config = config.tasks.dashboard_tasks;
-        self.label_definitions = config.labels;
+        if self.label_definitions != config.labels {
+            self.label_definitions = config.labels;
+            self.dashboard_frame_cache.clear();
+            self.sync_limit_relevance();
+        }
         self.github_settings = config.github;
         let dashboard = self
             .chat_composer
@@ -857,6 +861,52 @@ impl TuiApp {
             .config
             .auto_create_tracker_config()
             .is_some()
+    }
+
+    pub(in crate::tui) fn start_startup_tracker_label_sync(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        if !self.owns_workspace()
+            || self.tracker_label_sync_pending
+            || tokio::runtime::Handle::try_current().is_err()
+        {
+            return false;
+        }
+        let has_enabled_default = self
+            .connector_config_projection
+            .snapshot()
+            .config
+            .default_tracker_config()
+            .is_some_and(|tracker| tracker.config.enabled);
+        if !has_enabled_default {
+            return false;
+        }
+        #[cfg(test)]
+        let Some(clients) = self.tracker_claim_clients.clone() else {
+            return false;
+        };
+        #[cfg(not(test))]
+        let clients = crate::connectors::TrackerClaimClients::default();
+
+        let edit_epoch = self.label_definitions_edit_epoch;
+        let base = self.state_dir.clone();
+        let tx = app_tx.clone();
+        self.tracker_label_sync_pending = true;
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::connectors::sync_default_tracker_label_definitions(&base, &clients)
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .await
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|result| result);
+            let _ = tx.send(TuiMessage::Backlog(TuiBacklogMessage::TrackerLabelSync {
+                edit_epoch,
+                result,
+            }));
+        });
+        true
     }
 
     fn start_tracker_sync_worker(

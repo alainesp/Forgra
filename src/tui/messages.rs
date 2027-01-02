@@ -271,6 +271,10 @@ pub(super) enum TuiBacklogMessage {
         task_id: Uuid,
         result: Result<Box<crate::connectors::LocalTrackerCreateOutcome>, String>,
     },
+    TrackerLabelSync {
+        edit_epoch: u64,
+        result: Result<crate::connectors::LabelSyncOutcome, String>,
+    },
 }
 
 fn normalize_sync_message(text: &str) -> String {
@@ -531,6 +535,22 @@ impl TuiBacklogMessage {
                 TuiMessageEffects::redraw_and_check_work_queues()
             }
             Self::ClaimFinished { .. } => TuiMessageEffects::redraw(),
+            Self::TrackerLabelSync { result, .. } => match result {
+                Ok(
+                    crate::connectors::LabelSyncOutcome::SkippedNoDefaultTracker
+                    | crate::connectors::LabelSyncOutcome::SkippedEmptyRemote
+                    | crate::connectors::LabelSyncOutcome::SkippedConcurrentEdit,
+                ) => TuiMessageEffects::default(),
+                Ok(crate::connectors::LabelSyncOutcome::Synced { .. }) | Err(_) => {
+                    TuiMessageEffects {
+                        redraw: true,
+                        deferred_redraw: false,
+                        check_work_queues: false,
+                        persist_state: false,
+                        session_output_only: false,
+                    }
+                }
+            },
         }
     }
 }
@@ -1936,6 +1956,53 @@ impl TuiApp {
                             manual,
                             format!("tracker sync failed: {detail}"),
                         );
+                    }
+                }
+            }
+            TuiBacklogMessage::TrackerLabelSync { edit_epoch, result } => {
+                self.tracker_label_sync_pending = false;
+                match result {
+                    Ok(crate::connectors::LabelSyncOutcome::Synced {
+                        labels, changed, ..
+                    }) => {
+                        self.tracker_label_sync_warning = None;
+                        self.dismissed_warnings
+                            .remove(&WarningSource::TrackerLabelSync);
+                        if self.label_definitions_edit_epoch == edit_epoch {
+                            self.label_definitions = labels
+                                .into_iter()
+                                .map(configured_label_from_validated)
+                                .collect();
+                            self.dashboard_frame_cache.clear();
+                            self.sync_limit_relevance();
+                            if changed {
+                                self.config_checked_at = None;
+                                if self
+                                    .project_refresh_pending
+                                    .as_ref()
+                                    .is_some_and(|pending| pending.force)
+                                {
+                                    self.invalidate_pending_project_refresh();
+                                }
+                            }
+                        }
+                    }
+                    Ok(
+                        crate::connectors::LabelSyncOutcome::SkippedNoDefaultTracker
+                        | crate::connectors::LabelSyncOutcome::SkippedEmptyRemote
+                        | crate::connectors::LabelSyncOutcome::SkippedConcurrentEdit,
+                    ) => {
+                        self.tracker_label_sync_warning = None;
+                        self.dismissed_warnings
+                            .remove(&WarningSource::TrackerLabelSync);
+                    }
+                    Err(error) => {
+                        let detail =
+                            sanitize_plain_text(&crate::log_redaction::redact_secrets(&error));
+                        self.tracker_label_sync_warning =
+                            Some(format!("Tracker label sync failed: {detail}"));
+                        self.dismissed_warnings
+                            .remove(&WarningSource::TrackerLabelSync);
                     }
                 }
             }

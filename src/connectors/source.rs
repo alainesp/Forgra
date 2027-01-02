@@ -248,7 +248,7 @@ pub struct CodeHostPullRequestLink {
     pub linked_at: OffsetDateTime,
 }
 
-pub(super) fn sanitize_tracker_label(label: &str, fallback: &str) -> String {
+pub(super) fn sanitize_tracker_label_strict(label: &str) -> Option<String> {
     let mut value = String::new();
     let mut previous_dash = false;
     for ch in label.trim().trim_start_matches('#').chars() {
@@ -269,10 +269,14 @@ pub(super) fn sanitize_tracker_label(label: &str, fallback: &str) -> String {
     }
     let sanitized = value.trim_matches(['-', '.', '_']).to_owned();
     if sanitized.is_empty() {
-        fallback.to_owned()
+        None
     } else {
-        normalize_label(&sanitized).unwrap_or_else(|_| fallback.to_owned())
+        normalize_label(&sanitized).ok()
     }
+}
+
+pub(super) fn sanitize_tracker_label(label: &str, fallback: &str) -> String {
+    sanitize_tracker_label_strict(label).unwrap_or_else(|| fallback.to_owned())
 }
 
 pub(crate) fn parse_hex_rgb(input: &str) -> Option<(u8, u8, u8)> {

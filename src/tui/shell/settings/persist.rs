@@ -490,14 +490,42 @@ impl TuiApp {
 
     pub(in crate::tui) fn persist_label_definitions(
         &mut self,
-        definitions: Vec<ConfiguredLabel<Color>>,
+        mut definitions: Vec<ConfiguredLabel<Color>>,
     ) {
         if !self.ensure_workspace_owner("update label definitions") {
             return;
         }
+        for definition in &mut definitions {
+            if let Some(existing) = self
+                .label_definitions
+                .iter()
+                .find(|existing| existing.name.eq_ignore_ascii_case(&definition.name))
+            {
+                if definition.remote_name.is_none() {
+                    definition.remote_name = existing
+                        .remote_name
+                        .clone()
+                        .filter(|remote| remote != &definition.name);
+                }
+                if definition.description.is_none() {
+                    definition.description.clone_from(&existing.description);
+                }
+            }
+        }
         match save_tui_label_definitions_config(&self.state_dir, &definitions) {
             Ok(()) => {
                 self.label_definitions = definitions;
+                self.label_definitions_edit_epoch =
+                    self.label_definitions_edit_epoch.wrapping_add(1);
+                self.dashboard_frame_cache.clear();
+                self.sync_limit_relevance();
+                if self
+                    .project_refresh_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.force)
+                {
+                    self.invalidate_pending_project_refresh();
+                }
                 self.config_warning = None;
                 self.status_message = Some(format!(
                     "label definitions {}",
@@ -524,7 +552,7 @@ pub(in crate::tui) fn parse_label_definition_tokens(
             continue;
         }
         let color = parse_config_color(color)?;
-        definitions.push(ConfiguredLabel { name, color });
+        definitions.push(ConfiguredLabel::new(name, color));
     }
     Ok(definitions)
 }

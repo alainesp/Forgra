@@ -11,7 +11,7 @@ use url::Url;
 use crate::artifacts::{TaskDeliveryOptions, forgra_root, write_json};
 use crate::harness_adapters::{ApprovalPolicy, CodexServiceTierOverride};
 use crate::json_object::JsonObject;
-use crate::labels::normalize_label;
+use crate::labels::{normalize_label, sanitize_label_description};
 use crate::skills::validate_skill_name;
 use crate::task_options::StepSkillOverride;
 use crate::workflows::types::{HarnessKind, StepAutomationMode};
@@ -312,6 +312,29 @@ impl ColorValue {
             _ => bail!("unknown color '{value}'"),
         }
     }
+
+    pub(crate) fn config_value(self) -> String {
+        match self {
+            Self::Reset => "reset".to_owned(),
+            Self::Black => "black".to_owned(),
+            Self::Red => "red".to_owned(),
+            Self::Green => "green".to_owned(),
+            Self::Yellow => "yellow".to_owned(),
+            Self::Blue => "blue".to_owned(),
+            Self::Magenta => "magenta".to_owned(),
+            Self::Cyan => "cyan".to_owned(),
+            Self::Gray => "gray".to_owned(),
+            Self::DarkGray => "dark_gray".to_owned(),
+            Self::LightRed => "light_red".to_owned(),
+            Self::LightGreen => "light_green".to_owned(),
+            Self::LightYellow => "light_yellow".to_owned(),
+            Self::LightBlue => "light_blue".to_owned(),
+            Self::LightMagenta => "light_magenta".to_owned(),
+            Self::LightCyan => "light_cyan".to_owned(),
+            Self::White => "white".to_owned(),
+            Self::Rgb(red, green, blue) => format!("#{red:02x}{green:02x}{blue:02x}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,6 +381,8 @@ pub(crate) struct ValidatedComposerTargetConfig {
 pub(crate) struct ValidatedLabelDefinition {
     pub(crate) name: String,
     pub(crate) color: ColorValue,
+    pub(crate) remote_name: Option<String>,
+    pub(crate) description: Option<String>,
 }
 
 pub(crate) const DEFAULT_LABEL_DEFINITIONS: [(&str, ColorValue); 8] = [
@@ -371,14 +396,58 @@ pub(crate) const DEFAULT_LABEL_DEFINITIONS: [(&str, ColorValue); 8] = [
     ("review", ColorValue::LightYellow),
 ];
 
-pub(crate) fn effective_label_names(doc: Option<&ValidatedTuiDocument>) -> Vec<String> {
+pub(crate) fn effective_label_definitions(
+    doc: Option<&ValidatedTuiDocument>,
+) -> Vec<ValidatedLabelDefinition> {
     match doc.and_then(|doc| doc.labels.as_deref()) {
-        Some(labels) => labels.iter().map(|label| label.name.clone()).collect(),
+        Some(labels) => labels.to_vec(),
         None => DEFAULT_LABEL_DEFINITIONS
             .iter()
-            .map(|(name, _)| (*name).to_owned())
+            .map(|(name, color)| ValidatedLabelDefinition {
+                name: (*name).to_owned(),
+                color: *color,
+                remote_name: None,
+                description: None,
+            })
             .collect(),
     }
+}
+
+pub(crate) fn label_definitions_to_json(labels: &[ValidatedLabelDefinition]) -> Value {
+    Value::Array(
+        labels
+            .iter()
+            .map(|definition| {
+                let mut object = Map::new();
+                object.insert("name".to_owned(), Value::String(definition.name.clone()));
+                object.insert(
+                    "color".to_owned(),
+                    Value::String(definition.color.config_value()),
+                );
+                if let Some(remote_name) = definition
+                    .remote_name
+                    .as_deref()
+                    .filter(|remote| !remote.is_empty() && *remote != definition.name)
+                {
+                    object.insert(
+                        "remote_name".to_owned(),
+                        Value::String(remote_name.to_owned()),
+                    );
+                }
+                if let Some(description) = definition
+                    .description
+                    .as_deref()
+                    .filter(|desc| !desc.is_empty())
+                {
+                    object.insert(
+                        "description".to_owned(),
+                        Value::String(description.to_owned()),
+                    );
+                }
+                Value::Object(object)
+            })
+            .collect(),
+    )
 }
 
 pub(crate) type ValidatedWorkflowOverrides =
@@ -758,6 +827,10 @@ impl Default for GitConfig {
 struct RawLabelDefinition {
     name: String,
     color: String,
+    #[serde(default)]
+    remote_name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -980,10 +1053,27 @@ fn validate_labels(raw: Vec<RawLabelDefinition>) -> Result<Vec<ValidatedLabelDef
         if !seen.insert(name.to_ascii_lowercase()) {
             continue;
         }
+        let color = ColorValue::parse(&definition.color)
+            .with_context(|| format!("invalid color for label '{name}'"))?;
+        let remote_name = match definition.remote_name {
+            Some(raw_remote) => {
+                if raw_remote.chars().any(char::is_control) {
+                    bail!("remote_name for label '{name}' cannot contain control characters");
+                }
+                let trimmed = raw_remote.trim();
+                (!trimmed.is_empty() && trimmed != name).then(|| trimmed.to_owned())
+            }
+            None => None,
+        };
+        let description = definition
+            .description
+            .as_deref()
+            .and_then(sanitize_label_description);
         labels.push(ValidatedLabelDefinition {
-            color: ColorValue::parse(&definition.color)
-                .with_context(|| format!("invalid color for label '{name}'"))?,
             name,
+            color,
+            remote_name,
+            description,
         });
     }
     Ok(labels)
@@ -1441,10 +1531,58 @@ pub(crate) fn update_git(base: &Utf8Path, git: Value) -> Result<()> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LabelUpdateResult {
+    Updated,
+    Unchanged,
+    SkippedConcurrentEdit,
+}
+
+pub(crate) fn read_raw_labels_snapshot(
+    base: &Utf8Path,
+) -> Result<(Option<ValidatedTuiDocument>, Option<Value>)> {
+    let path = tui_config_path(base);
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let validated = parse_and_validate_strict(&text)
+                .map_err(|error| anyhow!("parsing {path}: {error:#}"))?;
+            let root = serde_json::from_str::<Map<String, Value>>(&text)
+                .with_context(|| format!("parsing {path}"))?;
+            let raw_labels = root.get("labels").cloned();
+            Ok((Some(validated), raw_labels))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((None, None)),
+        Err(error) => Err(error).with_context(|| format!("reading {path}")),
+    }
+}
+
 pub(crate) fn update_labels(base: &Utf8Path, labels: Value) -> Result<()> {
     update_document(base, UpdateContext::Tui, |root| {
         root.insert("labels".to_owned(), labels);
     })
+}
+
+pub(crate) fn update_labels_if_unchanged(
+    base: &Utf8Path,
+    expected_raw_labels: Option<&Value>,
+    new_labels: Value,
+) -> Result<LabelUpdateResult> {
+    let mut outcome = LabelUpdateResult::Unchanged;
+    let wrote = update_document_if(base, UpdateContext::Tui, |root, _| {
+        if root.get("labels") != expected_raw_labels {
+            outcome = LabelUpdateResult::SkippedConcurrentEdit;
+            return false;
+        }
+        if root.get("labels") == Some(&new_labels) {
+            outcome = LabelUpdateResult::Unchanged;
+            return false;
+        }
+        root.insert("labels".to_owned(), new_labels);
+        outcome = LabelUpdateResult::Updated;
+        true
+    })?;
+    debug_assert_eq!(wrote, outcome == LabelUpdateResult::Updated);
+    Ok(outcome)
 }
 
 fn set_optional_value(root: &mut Map<String, Value>, key: &str, value: Option<Value>) {
@@ -2286,5 +2424,157 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn label_definitions_remote_name_and_description_validate_and_round_trip() {
+        let parsed = parse_and_validate_strict(
+            &json!({
+                "labels": [
+                    {
+                        "name": "good-first-issue",
+                        "color": "#7057ff",
+                        "remote_name": "  good first issue  ",
+                        "description": "Good\nfor\tnewcomers"
+                    },
+                    {
+                        "name": "bug",
+                        "color": "red",
+                        "remote_name": "bug",
+                        "description": "   \n\t  "
+                    },
+                    {
+                        "name": "docs",
+                        "color": "cyan",
+                        "remote_name": "   "
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let labels = parsed.labels.as_ref().unwrap();
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[0].name, "good-first-issue");
+        assert_eq!(labels[0].color, ColorValue::Rgb(0x70, 0x57, 0xff));
+        assert_eq!(labels[0].remote_name.as_deref(), Some("good first issue"));
+        assert_eq!(labels[0].description.as_deref(), Some("Good for newcomers"));
+        assert_eq!(labels[1].remote_name, None);
+        assert_eq!(labels[1].description, None);
+        assert_eq!(labels[2].remote_name, None);
+        assert_eq!(labels[2].description, None);
+
+        let serialized = label_definitions_to_json(labels);
+        assert_eq!(
+            serialized,
+            json!([
+                {
+                    "name": "good-first-issue",
+                    "color": "#7057ff",
+                    "remote_name": "good first issue",
+                    "description": "Good for newcomers"
+                },
+                {
+                    "name": "bug",
+                    "color": "red"
+                },
+                {
+                    "name": "docs",
+                    "color": "cyan"
+                }
+            ])
+        );
+
+        // Control characters in remote_name are strictly rejected.
+        for bad_remote in ["bad\nname", "bad\tname", "bad\0name", "bad\rname"] {
+            assert!(
+                parse_and_validate_strict(
+                    &json!({
+                        "labels": [{"name": "bug", "color": "red", "remote_name": bad_remote}]
+                    })
+                    .to_string(),
+                )
+                .is_err(),
+                "{bad_remote:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_labels_if_unchanged_handles_updated_unchanged_concurrent_and_corrupt() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = tui_config_path(&root);
+
+        // Missing file -> creates tui.json with labels.
+        let (doc, raw) = read_raw_labels_snapshot(&root).unwrap();
+        assert!(doc.is_none());
+        assert!(raw.is_none());
+        let first = label_definitions_to_json(&[ValidatedLabelDefinition {
+            name: "bug".to_owned(),
+            color: ColorValue::Rgb(0xd7, 0x3a, 0x4a),
+            remote_name: None,
+            description: Some("Something isn't working".to_owned()),
+        }]);
+        assert_eq!(
+            update_labels_if_unchanged(&root, raw.as_ref(), first.clone()).unwrap(),
+            LabelUpdateResult::Updated
+        );
+        let after_first = fs::read_to_string(&path).unwrap();
+
+        // Identical labels -> Unchanged without touching disk (verified via fault hook).
+        let (_doc, raw) = read_raw_labels_snapshot(&root).unwrap();
+        {
+            let fault_path = path.clone();
+            let _fault = set_before_persist_fault_hook(move |persist_path| {
+                if persist_path == fault_path.as_std_path() {
+                    bail!("unexpected write when labels are unchanged");
+                }
+                Ok(())
+            });
+            assert_eq!(
+                update_labels_if_unchanged(&root, raw.as_ref(), first.clone()).unwrap(),
+                LabelUpdateResult::Unchanged
+            );
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), after_first);
+
+        // Concurrent edit to unrelated section preserves it and updates labels.
+        let second = label_definitions_to_json(&[ValidatedLabelDefinition {
+            name: "feature".to_owned(),
+            color: ColorValue::Green,
+            remote_name: None,
+            description: None,
+        }]);
+        update_theme(&root, ThemeId::Dark).unwrap();
+        assert_eq!(
+            update_labels_if_unchanged(&root, raw.as_ref(), second.clone()).unwrap(),
+            LabelUpdateResult::Updated
+        );
+        let doc = read_strict(&root).unwrap().unwrap();
+        assert_eq!(doc.theme, Some(ThemeId::Dark));
+        assert_eq!(doc.labels.as_ref().unwrap()[0].name, "feature");
+
+        // Concurrent edit to labels -> SkippedConcurrentEdit without modifying file.
+        let (_doc, stale_raw) = read_raw_labels_snapshot(&root).unwrap();
+        let manual = label_definitions_to_json(&[ValidatedLabelDefinition {
+            name: "manual".to_owned(),
+            color: ColorValue::Cyan,
+            remote_name: None,
+            description: None,
+        }]);
+        update_labels(&root, manual).unwrap();
+        let after_manual = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            update_labels_if_unchanged(&root, stale_raw.as_ref(), first.clone()).unwrap(),
+            LabelUpdateResult::SkippedConcurrentEdit
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), after_manual);
+
+        // Corrupt tui.json -> error without rewriting.
+        let corrupt = b"{ invalid json";
+        fs::write(&path, corrupt).unwrap();
+        assert!(read_raw_labels_snapshot(&root).is_err());
+        assert!(update_labels_if_unchanged(&root, None, first).is_err());
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
     }
 }

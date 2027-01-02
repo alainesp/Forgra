@@ -63,10 +63,16 @@ pub(crate) fn load_repo_launch_config(
     load_workflow_launch_config(repo_root, storage_base).map(|launch| launch.config)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PromptLabelDefinition {
+    pub(crate) name: String,
+    pub(crate) description: Option<String>,
+}
+
 pub(crate) struct WorkflowLaunchConfig {
     pub config: ForgraConfig,
     pub diagram: tui_document::ValidatedWorkflowOverrides,
-    pub label_definitions: Vec<String>,
+    pub label_definitions: Vec<PromptLabelDefinition>,
     pub pr_ui_preview: bool,
 }
 
@@ -122,7 +128,13 @@ fn read_launch_config(base: &Utf8Path) -> anyhow::Result<WorkflowLaunchConfig> {
         .as_ref()
         .map(|d| d.onboarding.model_preset)
         .unwrap_or_default();
-    let label_definitions = tui_document::effective_label_names(doc.as_ref());
+    let label_definitions = tui_document::effective_label_definitions(doc.as_ref())
+        .into_iter()
+        .map(|label| PromptLabelDefinition {
+            name: label.name,
+            description: label.description,
+        })
+        .collect();
     let pr_ui_preview = doc
         .as_ref()
         .map(|d| d.git)

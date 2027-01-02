@@ -461,6 +461,10 @@ mod tests {
             bail!("not used")
         }
 
+        fn list_repository_labels(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubLabel>> {
+            Ok(Vec::new())
+        }
+
         fn list_open_issues(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
             Ok(self.issues.clone())
         }
@@ -559,6 +563,7 @@ mod tests {
                 .map(|label| GitHubLabel {
                     name: (*label).to_owned(),
                     color: None,
+                    description: None,
                 })
                 .collect(),
             pull_request: pull_request.then(|| serde_json::json!({})),
@@ -641,6 +646,10 @@ mod tests {
                 .map(|(index, label)| LinearIssueLabel {
                     id: format!("label-{index}"),
                     name: (*label).to_owned(),
+                    color: None,
+                    description: None,
+                    is_group: false,
+                    team_id: Some("team-id".to_owned()),
                 })
                 .collect(),
             state: None,

@@ -1124,7 +1124,7 @@ struct GraphExecutionOptions {
     worktrees: WorktreeConfig,
     project_environment: ProjectCommandEnvironment,
     codex_process_owner: Option<Arc<CodexProcessOwner>>,
-    label_definitions: Vec<String>,
+    label_definitions: Vec<crate::runtime_config::PromptLabelDefinition>,
 }
 
 struct GraphExecutionSettings {
@@ -1134,7 +1134,7 @@ struct GraphExecutionSettings {
     harness_config: ForgraConfig,
     model_catalog: HarnessCatalog,
     worktrees: WorktreeConfig,
-    label_definitions: Vec<String>,
+    label_definitions: Vec<crate::runtime_config::PromptLabelDefinition>,
     pr_ui_preview: bool,
 }
 
@@ -3492,7 +3492,11 @@ impl TaskRunner {
         jobs: usize,
         options: TaskOptions,
         storage_base: Option<&Utf8Path>,
-    ) -> Result<(Utf8PathBuf, TaskMetadata, Vec<String>)> {
+    ) -> Result<(
+        Utf8PathBuf,
+        TaskMetadata,
+        Vec<crate::runtime_config::PromptLabelDefinition>,
+    )> {
         let workflow = self.registry.require(workflow_id)?;
         let graph = workflow.graph(&input)?;
         let target = normalize_existing_dir(&input.target, "target")?;

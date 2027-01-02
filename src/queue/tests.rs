@@ -119,6 +119,13 @@ impl GitHubApi for ReusingGitHubApiForQueue {
         bail!("remove_issue_label is not expected in queue tests")
     }
 
+    fn list_repository_labels(
+        &self,
+        _repo: &GitHubRepo,
+    ) -> Result<Vec<crate::github::GitHubLabel>> {
+        Ok(Vec::new())
+    }
+
     fn list_open_issues(&self, _repo: &GitHubRepo) -> Result<Vec<GitHubIssue>> {
         Ok(Vec::new())
     }

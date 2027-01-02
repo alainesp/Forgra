@@ -11623,10 +11623,7 @@ mod tests {
         app.onboarding = None;
         app.dashboard_max_age_hours = 1;
         app.dashboard_max_age_hours_config = Some(1);
-        app.label_definitions = vec![ConfiguredLabel {
-            name: "review".to_owned(),
-            color: Color::Yellow,
-        }];
+        app.label_definitions = vec![ConfiguredLabel::new("review", Color::Yellow)];
         let steps = ["plan", "implement", "tests", "review", "git"];
         let mut recent = plan_review_test_run(&root, &steps);
         recent.metadata.labels = vec!["Review".to_owned(), "unknown".to_owned()];
@@ -11740,10 +11737,7 @@ mod tests {
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
         app.icon_mode = IconMode::Ascii;
-        app.label_definitions = vec![ConfiguredLabel {
-            name: "review".to_owned(),
-            color: Color::Yellow,
-        }];
+        app.label_definitions = vec![ConfiguredLabel::new("review", Color::Yellow)];
         let mut run = plan_review_test_run(&root, &["plan", "implement", "tests", "review", "git"]);
         run.metadata.labels = vec!["Review".to_owned(), "unknown".to_owned()];
         let run_id = run.metadata.id;
@@ -11826,18 +11820,9 @@ mod tests {
     fn dashboard_action_row_label_spans_respect_budget_edges() {
         let palette = ThemePalette::default();
         let definitions = vec![
-            ConfiguredLabel {
-                name: "review".to_owned(),
-                color: Color::Yellow,
-            },
-            ConfiguredLabel {
-                name: "界x".to_owned(),
-                color: Color::Yellow,
-            },
-            ConfiguredLabel {
-                name: "plain".to_owned(),
-                color: Color::Reset,
-            },
+            ConfiguredLabel::new("review", Color::Yellow),
+            ConfiguredLabel::new("界x", Color::Yellow),
+            ConfiguredLabel::new("plain", Color::Reset),
         ];
         let joined = |spans: &[Span<'static>]| {
             spans
@@ -12010,10 +11995,7 @@ mod tests {
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
         app.icon_mode = IconMode::Ascii;
-        app.label_definitions = vec![ConfiguredLabel {
-            name: "review".to_owned(),
-            color: Color::Yellow,
-        }];
+        app.label_definitions = vec![ConfiguredLabel::new("review", Color::Yellow)];
         let mut run = plan_review_test_run(&root, &["plan", "implement", "tests", "review", "git"]);
         run.metadata.labels = vec!["Review".to_owned(), "unknown".to_owned()];
         app.recent_tasks = vec![run];
@@ -12058,10 +12040,7 @@ mod tests {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
-        app.label_definitions = vec![ConfiguredLabel {
-            name: "review".to_owned(),
-            color: Color::Yellow,
-        }];
+        app.label_definitions = vec![ConfiguredLabel::new("review", Color::Yellow)];
         let mut run = plan_review_test_run(&root, &["plan", "implement", "tests", "review", "git"]);
         run.metadata.labels = vec!["Review".to_owned(), "unknown".to_owned()];
         app.recent_tasks = vec![run];
@@ -12100,10 +12079,7 @@ mod tests {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
-        app.label_definitions = vec![ConfiguredLabel {
-            name: "bug".to_owned(),
-            color: Color::Yellow,
-        }];
+        app.label_definitions = vec![ConfiguredLabel::new("bug", Color::Yellow)];
         let colors = BTreeMap::from([
             ("bug".to_owned(), "#0075ca".to_owned()),
             ("help-wanted".to_owned(), "#a2eeef".to_owned()),

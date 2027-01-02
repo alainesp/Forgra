@@ -113,19 +113,10 @@ pub(super) enum PromptExternalPollOutcome {
     Error(String),
 }
 
-pub(super) type PromptCatalogLoadResult =
-    std::result::Result<(Box<PromptCatalog>, Option<(u64, u64)>), String>;
-
 pub(super) enum PromptSettingsMessage {
     ExternalPoll {
         generation: u64,
         outcome: PromptExternalPollOutcome,
-    },
-    Autosave {
-        generation: u64,
-        prompt_id: String,
-        draft_hash: String,
-        result: PromptCatalogLoadResult,
     },
 }
 

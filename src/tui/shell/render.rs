@@ -784,6 +784,10 @@ impl TuiApp {
             self.set_cursor_target(None);
             self.render_settings_popover(frame, root);
         }
+        if self.prompt_confirmation_open() {
+            self.set_cursor_target(None);
+            self.render_prompt_confirmation_modal(frame, root);
+        }
         if self.charts.picker.is_some() {
             self.set_cursor_target(None);
             self.render_charts_picker(frame, root);
@@ -847,6 +851,7 @@ impl TuiApp {
             || self.branch_picker.is_some()
             || self.project_picker.is_some()
             || self.settings.popover.is_some()
+            || self.prompt_confirmation_open()
             || self.charts.picker.is_some()
             || self.composer.popover.is_some()
             || self.composer.file_completion.is_some()
@@ -865,6 +870,7 @@ impl TuiApp {
             || self.ui_preview_picker.is_some()
             || self.branch_picker.is_some()
             || self.settings.popover.is_some()
+            || self.prompt_confirmation_open()
             || self.charts.picker.is_some()
             || self.composer.popover.is_some()
             || self.composer.slash_completion.is_some()

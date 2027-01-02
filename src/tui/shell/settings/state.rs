@@ -208,51 +208,110 @@ pub(in crate::tui) enum SettingsPage {
 pub(in crate::tui) enum PromptSettingsRegion {
     List,
     Editor,
-    Inspector,
+    Reference,
 }
 
 impl PromptSettingsRegion {
     pub(in crate::tui) fn next(self) -> Self {
         match self {
             Self::List => Self::Editor,
-            Self::Editor => Self::Inspector,
-            Self::Inspector => Self::List,
+            Self::Editor => Self::Reference,
+            Self::Reference => Self::List,
         }
     }
 
     pub(in crate::tui) fn previous(self) -> Self {
         match self {
-            Self::List => Self::Inspector,
+            Self::List => Self::Reference,
             Self::Editor => Self::List,
-            Self::Inspector => Self::Editor,
+            Self::Reference => Self::Editor,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::tui) enum PromptInspectorTab {
-    Members,
-    Variables,
-    Preview,
-    Default,
-    Info,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) enum PromptLayoutMode {
+    Narrow,
+    #[default]
+    Medium,
+    Wide,
 }
 
-impl PromptInspectorTab {
-    const ALL: [Self; 5] = [
-        Self::Members,
-        Self::Variables,
-        Self::Preview,
-        Self::Default,
-        Self::Info,
-    ];
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) enum PromptFilterMode {
+    #[default]
+    All,
+    Customized,
+}
 
-    pub(in crate::tui) fn next(self) -> Self {
-        cycle_value(&Self::ALL, self, 1)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) enum PromptWorkspaceTab {
+    #[default]
+    Template,
+    Variables,
+    Preview,
+    Diff,
+    Details,
+    Uses,
+}
+
+impl PromptWorkspaceTab {
+    pub(in crate::tui) fn to_reference_tab(self) -> Option<PromptReferenceTab> {
+        match self {
+            Self::Template => None,
+            Self::Variables => Some(PromptReferenceTab::Variables),
+            Self::Preview => Some(PromptReferenceTab::Preview),
+            Self::Diff => Some(PromptReferenceTab::Diff),
+            Self::Details => Some(PromptReferenceTab::Details),
+            Self::Uses => Some(PromptReferenceTab::Uses),
+        }
     }
 
-    pub(in crate::tui) fn previous(self) -> Self {
-        cycle_value(&Self::ALL, self, -1)
+    pub(in crate::tui) fn from_reference_tab(tab: PromptReferenceTab) -> Self {
+        match tab {
+            PromptReferenceTab::Variables => Self::Variables,
+            PromptReferenceTab::Preview => Self::Preview,
+            PromptReferenceTab::Diff => Self::Diff,
+            PromptReferenceTab::Details => Self::Details,
+            PromptReferenceTab::Uses => Self::Uses,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) enum PromptReferenceTab {
+    #[default]
+    Variables,
+    Preview,
+    Diff,
+    Details,
+    Uses,
+}
+
+impl PromptReferenceTab {
+    const ALL: [Self; 5] = [
+        Self::Variables,
+        Self::Preview,
+        Self::Diff,
+        Self::Details,
+        Self::Uses,
+    ];
+    const SINGLE_MEMBER: [Self; 4] = [Self::Variables, Self::Preview, Self::Diff, Self::Details];
+
+    pub(in crate::tui) fn available(has_multiple_members: bool) -> &'static [Self] {
+        if has_multiple_members {
+            &Self::ALL
+        } else {
+            &Self::SINGLE_MEMBER
+        }
+    }
+
+    pub(in crate::tui) fn next(self, has_multiple_members: bool) -> Self {
+        cycle_value(Self::available(has_multiple_members), self, 1)
+    }
+
+    pub(in crate::tui) fn previous(self, has_multiple_members: bool) -> Self {
+        cycle_value(Self::available(has_multiple_members), self, -1)
     }
 
     pub(in crate::tui) fn index(self) -> usize {
@@ -263,15 +322,85 @@ impl PromptInspectorTab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum PromptHeaderAction {
+    Save,
+    Discard,
+    Reset,
+    KeepDrift,
+    CompareDiff,
+    InspectUses,
+    ReloadExternal,
+    OverwriteExternal,
+    ToggleSelectedGroup,
+    ResetSelectedGroup,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::tui) enum PromptSettingsConfirmation {
-    ApplyWarnings,
-    ResetCurrent,
-    ResetCategory,
-    ResetAll,
-    AbandonAndContinue(PromptSettingsContinuation),
-    SelectEntry(usize),
+pub(in crate::tui) enum PromptListItem {
+    Group(String),
+    Entry(PromptFamilyRowId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) enum PromptUnsavedAction {
+    Continue(PromptSettingsContinuation),
+    SelectItem(PromptListItem),
+    ToggleGroup(String),
     SelectMember(usize),
+    StartSearch,
+    ClearSearch,
+    ChangeFilter(PromptFilterMode),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum PromptUnsavedSaveState {
+    Clean,
+    WithWarnings,
+    BlockedError,
+    BlockedMixed,
+    BlockedExternalConflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) enum PromptConfirmationKind {
+    ApplyWarnings {
+        warnings: Vec<String>,
+        mixed_members: Vec<String>,
+    },
+    ResetCurrent {
+        title: String,
+        member_count: usize,
+    },
+    ResetGroup {
+        category: String,
+        customized_count: usize,
+    },
+    ResetAll {
+        customized_count: usize,
+    },
+    UnsavedChanges {
+        title: String,
+        save_state: PromptUnsavedSaveState,
+        action: PromptUnsavedAction,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct PromptConfirmationModal {
+    pub(in crate::tui) kind: PromptConfirmationKind,
+    pub(in crate::tui) focused_button: usize,
+    pub(in crate::tui) scroll: usize,
+}
+
+impl PromptConfirmationModal {
+    pub(in crate::tui) fn new(kind: PromptConfirmationKind) -> Self {
+        Self {
+            kind,
+            focused_button: 0,
+            scroll: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,34 +414,41 @@ pub(in crate::tui) enum PromptSettingsContinuation {
     ClosePane(u64),
 }
 
+pub(in crate::tui) const DEFAULT_COLLAPSED_PROMPT_GROUPS: &[&str] =
+    &["Rework & Recovery", "System & Transport"];
+
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct PromptSettingsState {
     pub(in crate::tui) catalog: Option<PromptCatalog>,
-    pub(in crate::tui) selected: usize,
+    pub(in crate::tui) selected_item: Option<PromptListItem>,
     pub(in crate::tui) list_scroll: usize,
     pub(in crate::tui) filter: String,
+    pub(in crate::tui) filter_mode: PromptFilterMode,
     pub(in crate::tui) search_editing: bool,
+    pub(in crate::tui) collapsed_groups: BTreeSet<String>,
     pub(in crate::tui) region: PromptSettingsRegion,
-    pub(in crate::tui) inspector_tab: PromptInspectorTab,
+    pub(in crate::tui) layout_mode: PromptLayoutMode,
+    pub(in crate::tui) workspace_tab: PromptWorkspaceTab,
+    pub(in crate::tui) reference_tab: PromptReferenceTab,
     pub(in crate::tui) variable_selected: usize,
     pub(in crate::tui) member_selected: usize,
     pub(in crate::tui) draft: String,
     pub(in crate::tui) cursor: usize,
     pub(in crate::tui) editor_scroll: usize,
-    pub(in crate::tui) inspector_scrolls: [usize; 5],
-    pub(in crate::tui) undo: Vec<String>,
+    pub(in crate::tui) reference_scrolls: [usize; 5],
+    pub(in crate::tui) group_overview_scroll: usize,
+    pub(in crate::tui) undo: Vec<(String, usize)>,
+    pub(in crate::tui) redo: Vec<(String, usize)>,
     pub(in crate::tui) source_template_hash: String,
     pub(in crate::tui) acknowledged_warnings: Vec<String>,
-    pub(in crate::tui) last_edit: Option<Instant>,
     pub(in crate::tui) validation_error: Option<String>,
     pub(in crate::tui) draft_warnings: Vec<String>,
-    pub(in crate::tui) confirmation: Option<PromptSettingsConfirmation>,
+    pub(in crate::tui) confirmation: Option<PromptConfirmationModal>,
     pub(in crate::tui) external_signature: Option<(u64, u64)>,
     pub(in crate::tui) external_conflict: bool,
     pub(in crate::tui) source_mixed: bool,
     pub(in crate::tui) next_external_poll: Option<Instant>,
     pub(in crate::tui) external_poll_in_flight: bool,
-    pub(in crate::tui) autosave_in_flight: Option<(String, String)>,
     pub(in crate::tui) generation: u64,
 }
 
@@ -320,22 +456,30 @@ impl Default for PromptSettingsState {
     fn default() -> Self {
         Self {
             catalog: None,
-            selected: 0,
+            selected_item: None,
             list_scroll: 0,
             filter: String::new(),
+            filter_mode: PromptFilterMode::All,
             search_editing: false,
+            collapsed_groups: DEFAULT_COLLAPSED_PROMPT_GROUPS
+                .iter()
+                .map(|group| (*group).to_owned())
+                .collect(),
             region: PromptSettingsRegion::List,
-            inspector_tab: PromptInspectorTab::Variables,
+            layout_mode: PromptLayoutMode::Medium,
+            workspace_tab: PromptWorkspaceTab::Template,
+            reference_tab: PromptReferenceTab::Variables,
             variable_selected: 0,
             member_selected: 0,
             draft: String::new(),
             cursor: 0,
             editor_scroll: 0,
-            inspector_scrolls: [0; 5],
+            reference_scrolls: [0; 5],
+            group_overview_scroll: 0,
             undo: Vec::new(),
+            redo: Vec::new(),
             source_template_hash: String::new(),
             acknowledged_warnings: Vec::new(),
-            last_edit: None,
             validation_error: None,
             draft_warnings: Vec::new(),
             confirmation: None,
@@ -344,19 +488,37 @@ impl Default for PromptSettingsState {
             source_mixed: false,
             next_external_poll: None,
             external_poll_in_flight: false,
-            autosave_in_flight: None,
             generation: 0,
         }
     }
 }
 
 impl PromptSettingsState {
+    pub(in crate::tui) fn selected_entry_row_id(&self) -> Option<&PromptFamilyRowId> {
+        match self.selected_item.as_ref() {
+            Some(PromptListItem::Entry(row_id)) => Some(row_id),
+            _ => None,
+        }
+    }
+
+    pub(in crate::tui) fn selected_group_name(&self) -> Option<&str> {
+        match self.selected_item.as_ref() {
+            Some(PromptListItem::Group(category)) => Some(category.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(in crate::tui) fn auto_expand_groups(&self) -> bool {
+        !self.filter.trim().is_empty() || self.filter_mode == PromptFilterMode::Customized
+    }
+
     pub(in crate::tui) fn dirty(&self) -> bool {
-        prompt_content_hash(&self.draft) != self.source_template_hash
+        self.selected_entry_row_id().is_some()
+            && prompt_content_hash(&self.draft) != self.source_template_hash
     }
 
     pub(in crate::tui) fn pending_family_draft(&self) -> bool {
-        self.dirty() || self.source_mixed
+        self.selected_entry_row_id().is_some() && (self.dirty() || self.source_mixed)
     }
 }
 

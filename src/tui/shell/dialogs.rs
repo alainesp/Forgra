@@ -770,7 +770,11 @@ pub(in crate::tui) fn primary_dialog_button_style(palette: ThemePalette) -> Styl
         .add_modifier(Modifier::BOLD)
 }
 
-fn dialog_button_style(focused: bool, semantic_style: Style, palette: ThemePalette) -> Style {
+pub(in crate::tui) fn dialog_button_style(
+    focused: bool,
+    semantic_style: Style,
+    palette: ThemePalette,
+) -> Style {
     if focused {
         palette.selection_style()
     } else {
@@ -11963,6 +11967,7 @@ impl TuiApp {
         self.branch_picker = None;
         self.project_picker = None;
         self.settings.popover = None;
+        self.settings.prompts.confirmation = None;
         self.restore_committed_theme();
         self.charts.picker = None;
         self.composer.popover = None;

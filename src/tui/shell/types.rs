@@ -278,15 +278,25 @@ pub(in crate::tui) struct MainContentHit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum PromptHitKind {
     Page(SettingsPage),
-    Region(PromptSettingsRegion),
+    NarrowRegion(bool),
     Search,
+    SearchClear,
+    FilterChip(PromptFilterMode),
     ListViewport,
+    GroupHeader(usize),
     PromptRow(usize),
+    WorkspaceTab(PromptWorkspaceTab),
+    ReferenceTab(PromptReferenceTab),
+    HeaderAction(PromptHeaderAction),
     EditorBody,
-    InspectorTab(PromptInspectorTab),
-    InspectorViewport,
+    VariableChip(usize),
+    VariableInsert(usize),
+    ReferenceViewport,
     VariableRow(usize),
+    PreviewMemberCycle,
     MemberRow(usize),
+    ConfirmButton(usize),
+    ConfirmBackdrop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

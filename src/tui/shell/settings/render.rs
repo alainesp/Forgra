@@ -639,7 +639,14 @@ impl TuiApp {
             .constraints([Constraint::Length(1), Constraint::Min(0)])
             .split(area);
         if self.settings.page == SettingsPage::Prompts {
-            self.render_settings_navigation(frame, settings_chunks[0], pane_id, tab_id);
+            let content_height = settings_chunks[1].height.saturating_sub(1);
+            self.render_prompt_settings_navigation(
+                frame,
+                settings_chunks[0],
+                content_height,
+                pane_id,
+                tab_id,
+            );
             self.render_prompt_settings(frame, settings_chunks[1], pane_id, tab_id, pane_focused);
             return;
         }

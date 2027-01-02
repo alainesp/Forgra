@@ -2,8 +2,18 @@ use super::*;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-const PROMPT_AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(450);
+mod catalog_list;
+mod editor;
+mod inspector;
+mod modal;
+mod render;
+
+#[cfg(test)]
+mod tests;
+
 const PROMPT_EXTERNAL_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const PROMPT_UNDO_LIMIT: usize = 100;
+const PROMPT_VIEWPORT_WHEEL_ROWS: isize = 3;
 
 fn prompt_file_signature_for_path(path: &Utf8Path) -> Option<(u64, u64)> {
     let metadata = fs::metadata(path).ok()?;
@@ -15,71 +25,6 @@ fn prompt_file_signature_for_path(path: &Utf8Path) -> Option<(u64, u64)> {
         .as_nanos() as u64;
     Some((metadata.len(), modified))
 }
-const PROMPT_UNDO_LIMIT: usize = 100;
-const PROMPT_LIST_ITEM_HEIGHT: usize = 2;
-const PROMPT_VIEWPORT_WHEEL_ROWS: isize = 3;
-
-const PROMPT_CATEGORY_ORDER: &[&str] = &[
-    "Workflows",
-    "Shared",
-    "Task lifecycle",
-    "Context",
-    "Transport",
-    "Queue",
-    "TUI",
-    "Automation",
-];
-
-const WORKFLOW_PROMPT_ORDER: &[&str] = &[
-    "workflow.ask.ask",
-    "workflow.plan_implement_review.plan",
-    "workflow.plan_implement_review.difficulty_numeric",
-    "workflow.plan_implement_review.labeling",
-    "workflow.plan_implement_review.implement",
-    "workflow.plan_implement_review.review_v3",
-    "workflow.plan_implement_review.git",
-    "workflow.__suggest_features.suggest_features",
-    "workflow.__audit_codebase_modules.audit_codebase_modules",
-    "workflow.__audit_codebase_prompt.audit_codebase_prompt",
-    "workflow.__audit_codebase_summary.audit_codebase_summary",
-    "workflow.__for_each_items.extract_items",
-];
-
-const SHARED_PROMPT_ORDER: &[&str] = &[
-    "shared.plan",
-    "shared.validation_repair",
-    "shared.conflict_resolution",
-    "shared.commit_message",
-];
-
-const TASK_LIFECYCLE_PROMPT_ORDER: &[&str] = &[
-    "callsite.task.plan_revision",
-    "callsite.task.question_answers",
-    "callsite.task.implementation_retry",
-    "callsite.task.tests_rework",
-    "callsite.task.review_rework",
-    "callsite.task.retry_feedback",
-];
-
-const CONTEXT_PROMPT_ORDER: &[&str] = &["context.remote_tracker"];
-
-const TRANSPORT_PROMPT_ORDER: &[&str] = &[
-    "transport.skill",
-    "transport.image_attachments",
-    "transport.idle_recovery",
-];
-
-const TUI_PROMPT_ORDER: &[&str] = &[
-    "tui.interactive.plan",
-    "tui.interactive.review",
-    "tui.image_only_fallback",
-    "tui.onboarding.project_detection",
-    "tui.onboarding.test_command_repair",
-    "tui.git.commit_generation",
-    "tui.question.explain",
-    "tui.for_each.item",
-    "tui.ui_preview",
-];
 
 #[derive(PartialEq, Eq)]
 enum PromptSave {
@@ -88,72 +33,119 @@ enum PromptSave {
     OverwriteExternal,
 }
 
-#[derive(Debug, Clone)]
-struct PromptPresentationGroup {
-    category: String,
-    entries: Vec<(PromptFamilyRowId, PromptFamilyEntry)>,
+fn scrolled_prompt_offset(offset: usize, max_scroll: usize, delta: isize) -> usize {
+    if delta >= 0 {
+        offset.saturating_add(delta as usize).min(max_scroll)
+    } else {
+        offset.saturating_sub(delta.saturating_abs() as usize)
+    }
 }
 
-#[derive(Debug, Clone)]
-struct PromptPresentation {
-    groups: Vec<PromptPresentationGroup>,
-}
+fn poll_external_prompt_change(
+    path: &Utf8Path,
+    owner_root: &Utf8Path,
+    previous_signature: Option<(u64, u64)>,
+    pending_family_draft: bool,
+    selected_id: Option<&str>,
+    current_catalog: Option<&PromptCatalog>,
+) -> super::super::messages::PromptExternalPollOutcome {
+    use super::super::messages::PromptExternalPollOutcome;
 
-#[derive(Debug, Clone, Copy)]
-struct PromptTabSpec {
-    full: &'static str,
-    compact: &'static str,
-    single: &'static str,
-    active: bool,
-    kind: PromptHitKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PromptVisualRow {
-    start: usize,
-    end: usize,
-    width: usize,
-    ends_with_newline: bool,
-    graphemes: Vec<PromptVisualGrapheme>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PromptVisualGrapheme {
-    start: usize,
-    end: usize,
-    width: usize,
-    rendered: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PromptVisualLayout {
-    rows: Vec<PromptVisualRow>,
+    let signature = prompt_file_signature_for_path(path);
+    if signature == previous_signature {
+        return PromptExternalPollOutcome::Unchanged;
+    }
+    if pending_family_draft {
+        let Some(id) = selected_id else {
+            return PromptExternalPollOutcome::Conflict;
+        };
+        let changed = current_catalog
+            .ok_or_else(|| anyhow!("prompt catalog is not loaded"))
+            .and_then(|catalog| catalog.family_changed_on_disk(id));
+        match changed {
+            Ok(true) => PromptExternalPollOutcome::Conflict,
+            Ok(false) => match PromptCatalog::load_from_owner(owner_root) {
+                Ok(reloaded) => PromptExternalPollOutcome::Reloaded {
+                    catalog: Box::new(reloaded),
+                    signature,
+                    keep_draft: true,
+                },
+                Err(error) => PromptExternalPollOutcome::Error(format!(
+                    "Reloading externally changed prompts failed: {error:#}"
+                )),
+            },
+            Err(error) => PromptExternalPollOutcome::Error(format!(
+                "Inspecting externally changed prompt failed: {error:#}"
+            )),
+        }
+    } else {
+        match PromptCatalog::load_from_owner(owner_root) {
+            Ok(reloaded) => PromptExternalPollOutcome::Reloaded {
+                signature: prompt_file_signature_for_path(&reloaded.path()),
+                catalog: Box::new(reloaded),
+                keep_draft: false,
+            },
+            Err(error) => PromptExternalPollOutcome::Error(format!(
+                "Reloading externally changed prompts failed: {error:#}"
+            )),
+        }
+    }
 }
 
 impl TuiApp {
+    pub(in crate::tui) fn prompt_confirmation_open(&self) -> bool {
+        self.settings.page == SettingsPage::Prompts && self.settings.prompts.confirmation.is_some()
+    }
+
     pub(in crate::tui) fn open_prompt_settings(&mut self) {
+        let entering_prompts = self.settings.page != SettingsPage::Prompts;
         self.settings.page = SettingsPage::Prompts;
-        if self.settings.prompts.catalog.is_none()
-            && let Err(error) = self.reload_prompt_catalog(None)
+        if self.settings.prompts.catalog.is_none() {
+            if let Err(error) = self.reload_prompt_catalog(Some("shared.plan")) {
+                self.error_message = Some(format!("Prompt catalog unavailable: {error:#}"));
+            }
+        } else if self.settings.prompts.selected_item.is_none() {
+            let presentation = self.prompt_presentation();
+            let initial = presentation
+                .entry(&PromptFamilyRowId::Family("shared.plan".to_owned()))
+                .map(|_| PromptListItem::Entry(PromptFamilyRowId::Family("shared.plan".to_owned())))
+                .or_else(|| {
+                    presentation
+                        .first_visible_entry_row_id()
+                        .map(PromptListItem::Entry)
+                })
+                .or_else(|| {
+                    presentation
+                        .visible_rows
+                        .first()
+                        .map(catalog_list::PromptVisibleRow::to_list_item)
+                });
+            let _ = self.load_selected_prompt_item(initial);
+        } else if entering_prompts
+            && !self.settings.prompts.dirty()
+            && let Some(entry) = self.selected_prompt_family_entry()
         {
-            self.error_message = Some(format!("Prompt catalog unavailable: {error:#}"));
+            self.settings.prompts.source_mixed = entry.mixed;
         }
     }
 
     pub(in crate::tui) fn handle_prompt_settings_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
         if self.handle_prompt_confirmation_key(key) {
             return;
         }
         if self.settings.prompts.external_conflict {
             match key.code {
-                KeyCode::Char('l') => {
+                KeyCode::Char('l' | 'L') => {
                     let id = self.selected_prompt_id();
                     if let Err(error) = self.reload_prompt_catalog(id.as_deref()) {
                         self.error_message =
                             Some(format!("Reloading prompt catalog failed: {error:#}"));
                     }
                 }
-                KeyCode::Char('o') => {
+                KeyCode::Char('o' | 'O') => {
                     if let Err(error) = self.save_prompt_draft(PromptSave::OverwriteExternal) {
                         self.error_message = Some(format!("Saving prompt failed: {error:#}"));
                     }
@@ -166,65 +158,67 @@ impl TuiApp {
             match key.code {
                 KeyCode::Esc | KeyCode::Enter => {
                     self.settings.prompts.search_editing = false;
-                    self.settings.prompts.selected = 0;
-                    let _ = self.load_selected_prompt_draft(0);
+                    self.sync_selection_after_filter_change();
                 }
                 KeyCode::Backspace => {
                     self.settings.prompts.filter.pop();
-                    self.settings.prompts.selected = 0;
-                    let _ = self.load_selected_prompt_draft(0);
+                    self.sync_selection_after_filter_change();
                 }
                 KeyCode::Char(ch) if composer_text_char(key).is_some() => {
                     self.settings.prompts.filter.push(ch);
-                    self.settings.prompts.selected = 0;
-                    let _ = self.load_selected_prompt_draft(0);
+                    self.sync_selection_after_filter_change();
                 }
                 _ => {}
             }
             return;
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
+        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        let alt_only = key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl_only {
             match key.code {
-                KeyCode::Char('s') => {
+                KeyCode::Char('s' | 'S') => {
                     if let Err(error) = self.save_prompt_draft(PromptSave::Normal) {
                         self.error_message = Some(format!("Saving prompt failed: {error:#}"));
                     }
+                    return;
                 }
-                KeyCode::Char('z') => self.undo_prompt_edit(),
-                KeyCode::Char('r') if self.ensure_workspace_owner("update prompt overrides") => {
-                    self.settings.prompts.confirmation =
-                        Some(PromptSettingsConfirmation::ResetCurrent);
+                KeyCode::Char('z' | 'Z') => {
+                    self.undo_prompt_edit();
+                    return;
                 }
-                _ => {}
+                KeyCode::Char('y' | 'Y') => {
+                    self.redo_prompt_edit();
+                    return;
+                }
+                KeyCode::Char('r' | 'R') => {
+                    self.request_reset_current_prompt();
+                    return;
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
+                    if self.settings.prompts.region == PromptSettingsRegion::Editor =>
+                {
+                    self.handle_prompt_editor_key(key);
+                    return;
+                }
+                _ => return,
             }
-            return;
         }
-        if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('r') {
-            if self.ensure_workspace_owner("update prompt overrides") {
-                self.settings.prompts.confirmation =
-                    Some(PromptSettingsConfirmation::ResetCategory);
-            }
+        if alt_only && matches!(key.code, KeyCode::Char('r' | 'R')) {
+            self.request_reset_group_prompt();
             return;
         }
         match key.code {
             KeyCode::Char('R') if self.settings.prompts.region == PromptSettingsRegion::List => {
-                if self.ensure_workspace_owner("update prompt overrides") {
-                    self.settings.prompts.confirmation = Some(PromptSettingsConfirmation::ResetAll);
-                }
+                self.request_reset_all_prompts();
             }
             KeyCode::Char('/') if self.settings.prompts.region == PromptSettingsRegion::List => {
-                if self.settings.prompts.pending_family_draft() {
-                    self.status_message = Some(
-                        "unify, reset, or abandon the mixed family draft before searching"
-                            .to_owned(),
-                    );
-                } else {
-                    self.settings.prompts.search_editing = true;
-                    self.settings.prompts.region = PromptSettingsRegion::List;
-                }
+                self.request_start_prompt_search();
             }
             KeyCode::Char('g' | 'h')
-                if self.settings.prompts.region == PromptSettingsRegion::List =>
+                if self.settings.prompts.region == PromptSettingsRegion::List
+                    || self.settings.prompts.catalog.is_none() =>
             {
                 self.request_leave_prompt_settings(if key.code == KeyCode::Char('h') {
                     SettingsPage::GitHub
@@ -232,16 +226,12 @@ impl TuiApp {
                     SettingsPage::General
                 });
             }
-            KeyCode::Tab => {
-                self.settings.prompts.region = self.settings.prompts.region.next();
-            }
-            KeyCode::BackTab => {
-                self.settings.prompts.region = self.settings.prompts.region.previous();
-            }
+            KeyCode::Tab => self.cycle_prompt_region(true),
+            KeyCode::BackTab => self.cycle_prompt_region(false),
             _ => match self.settings.prompts.region {
                 PromptSettingsRegion::List => self.handle_prompt_list_key(key),
                 PromptSettingsRegion::Editor => self.handle_prompt_editor_key(key),
-                PromptSettingsRegion::Inspector => self.handle_prompt_inspector_key(key),
+                PromptSettingsRegion::Reference => self.handle_prompt_reference_key(key),
             },
         }
     }
@@ -258,14 +248,15 @@ impl TuiApp {
                 .prompts
                 .filter
                 .push_str(&normalize_single_line_paste(text));
-            self.settings.prompts.selected = 0;
-            let _ = self.load_selected_prompt_draft(0);
+            self.sync_selection_after_filter_change();
             return;
         }
         if self.settings.prompts.region == PromptSettingsRegion::Editor
-            && self.ensure_workspace_owner("update prompt overrides")
+            && self.ensure_prompt_editable()
         {
-            self.insert_prompt_text(text);
+            let normalized = normalize_multiline_paste(text);
+            self.insert_prompt_text(&normalized);
+            self.ensure_prompt_editor_cursor_visible();
         }
     }
 
@@ -273,19 +264,12 @@ impl TuiApp {
         if !self.prompt_settings_visible() || self.settings.prompts.catalog.is_none() {
             return None;
         }
-        let mut deadline = (!self.settings.prompts.external_poll_in_flight).then(|| {
+        (!self.settings.prompts.external_poll_in_flight).then(|| {
             self.settings
                 .prompts
                 .next_external_poll
                 .unwrap_or(now + PROMPT_EXTERNAL_POLL_INTERVAL)
-        });
-        if self.prompt_autosave_eligible()
-            && let Some(last_edit) = self.settings.prompts.last_edit
-        {
-            let autosave = last_edit + PROMPT_AUTOSAVE_DEBOUNCE;
-            deadline = Some(deadline.map_or(autosave, |current| current.min(autosave)));
-        }
-        deadline
+        })
     }
 
     pub(in crate::tui) fn service_prompt_settings(
@@ -300,10 +284,8 @@ impl TuiApp {
             && tokio::runtime::Handle::try_current().is_ok()
         {
             self.spawn_prompt_external_poll_worker(now, tx);
-            self.spawn_prompt_autosave_worker(tx);
             return false;
         }
-        let mut changed = false;
         if self
             .settings
             .prompts
@@ -311,17 +293,16 @@ impl TuiApp {
             .is_none_or(|deadline| now >= deadline)
         {
             self.settings.prompts.next_external_poll = Some(now + PROMPT_EXTERNAL_POLL_INTERVAL);
-            changed |= self.detect_external_prompt_change();
+            return self.detect_external_prompt_change();
         }
-        changed |= self.maybe_autosave_prompt_draft();
-        changed
+        false
     }
 
     pub(in crate::tui) fn handle_prompt_settings_message(
         &mut self,
         message: super::super::messages::PromptSettingsMessage,
     ) {
-        use super::super::messages::{PromptExternalPollOutcome, PromptSettingsMessage};
+        use super::super::messages::PromptSettingsMessage;
 
         match message {
             PromptSettingsMessage::ExternalPoll {
@@ -332,69 +313,45 @@ impl TuiApp {
                 if generation != self.settings.prompts.generation {
                     return;
                 }
-                match outcome {
-                    PromptExternalPollOutcome::Unchanged => {}
-                    PromptExternalPollOutcome::Conflict => {
-                        self.settings.prompts.external_conflict = true;
-                    }
-                    PromptExternalPollOutcome::Reloaded {
-                        catalog,
-                        signature,
-                        keep_draft,
-                    } => {
-                        if keep_draft {
-                            self.settings.prompts.catalog = Some(*catalog);
-                            self.reset_prompt_inspector_offsets();
-                            self.settings.prompts.external_signature = signature;
-                        } else {
-                            let preferred_id = self.selected_prompt_id();
-                            self.apply_reloaded_prompt_catalog(
-                                *catalog,
-                                signature,
-                                preferred_id.as_deref(),
-                            );
-                        }
-                    }
-                    PromptExternalPollOutcome::Error(error) => {
-                        self.error_message = Some(error);
-                    }
-                }
+                self.apply_prompt_external_poll_outcome(outcome);
             }
-            PromptSettingsMessage::Autosave {
-                generation,
-                prompt_id,
-                draft_hash,
-                result,
+        }
+    }
+
+    fn apply_prompt_external_poll_outcome(
+        &mut self,
+        outcome: super::super::messages::PromptExternalPollOutcome,
+    ) -> bool {
+        use super::super::messages::PromptExternalPollOutcome;
+
+        match outcome {
+            PromptExternalPollOutcome::Unchanged => false,
+            PromptExternalPollOutcome::Conflict => {
+                self.settings.prompts.external_conflict = true;
+                true
+            }
+            PromptExternalPollOutcome::Reloaded {
+                catalog,
+                signature,
+                keep_draft,
             } => {
-                if self
-                    .settings
-                    .prompts
-                    .autosave_in_flight
-                    .as_ref()
-                    .is_some_and(|(id, hash)| *id == prompt_id && *hash == draft_hash)
-                {
-                    self.settings.prompts.autosave_in_flight = None;
+                if keep_draft {
+                    self.settings.prompts.catalog = Some(*catalog);
+                    self.reset_prompt_reference_offsets();
+                    self.settings.prompts.external_signature = signature;
+                } else {
+                    let preferred_id = self.selected_prompt_id();
+                    self.apply_reloaded_prompt_catalog(
+                        *catalog,
+                        signature,
+                        preferred_id.as_deref(),
+                    );
                 }
-                if generation != self.settings.prompts.generation {
-                    return;
-                }
-                match result {
-                    Ok((catalog, signature)) => {
-                        self.settings.prompts.catalog = Some(*catalog);
-                        self.settings.prompts.source_template_hash = draft_hash.clone();
-                        self.settings.prompts.acknowledged_warnings.clear();
-                        self.settings.prompts.source_mixed = false;
-                        self.settings.prompts.external_conflict = false;
-                        self.settings.prompts.external_signature = signature;
-                        if prompt_content_hash(&self.settings.prompts.draft) == draft_hash {
-                            self.settings.prompts.last_edit = None;
-                        }
-                        self.status_message = Some(format!("saved prompt override {prompt_id}"));
-                    }
-                    Err(error) => {
-                        self.error_message = Some(format!("Prompt autosave failed: {error}"));
-                    }
-                }
+                true
+            }
+            PromptExternalPollOutcome::Error(error) => {
+                self.error_message = Some(error);
+                true
             }
         }
     }
@@ -407,17 +364,6 @@ impl TuiApp {
             self.tab_by_id(tab_id)
                 .is_some_and(|tab| matches!(tab.kind, MainTabKind::Core(MainView::Settings)))
         })
-    }
-
-    fn prompt_autosave_eligible(&self) -> bool {
-        self.owns_workspace()
-            && self.settings.prompts.last_edit.is_some()
-            && self.settings.prompts.confirmation.is_none()
-            && !self.settings.prompts.external_conflict
-            && !self.settings.prompts.source_mixed
-            && self.settings.prompts.dirty()
-            && self.settings.prompts.validation_error.is_none()
-            && self.settings.prompts.draft_warnings.is_empty()
     }
 
     fn spawn_prompt_external_poll_worker(
@@ -451,46 +397,14 @@ impl TuiApp {
         let tx = app_tx.clone();
         tokio::spawn(async move {
             let outcome = tokio::task::spawn_blocking(move || {
-                let signature = prompt_file_signature_for_path(&path);
-                if signature == previous_signature {
-                    return PromptExternalPollOutcome::Unchanged;
-                }
-                if pending_family_draft {
-                    let Some(id) = selected_id else {
-                        return PromptExternalPollOutcome::Conflict;
-                    };
-                    let changed = current_catalog
-                        .as_ref()
-                        .ok_or_else(|| anyhow!("prompt catalog is not loaded"))
-                        .and_then(|catalog| catalog.family_changed_on_disk(&id));
-                    match changed {
-                        Ok(true) => PromptExternalPollOutcome::Conflict,
-                        Ok(false) => match PromptCatalog::load_from_owner(&owner_root) {
-                            Ok(reloaded) => PromptExternalPollOutcome::Reloaded {
-                                catalog: Box::new(reloaded),
-                                signature,
-                                keep_draft: true,
-                            },
-                            Err(error) => PromptExternalPollOutcome::Error(format!(
-                                "Reloading externally changed prompts failed: {error:#}"
-                            )),
-                        },
-                        Err(error) => PromptExternalPollOutcome::Error(format!(
-                            "Inspecting externally changed prompt failed: {error:#}"
-                        )),
-                    }
-                } else {
-                    match PromptCatalog::load_from_owner(&owner_root) {
-                        Ok(reloaded) => PromptExternalPollOutcome::Reloaded {
-                            signature: prompt_file_signature_for_path(&reloaded.path()),
-                            catalog: Box::new(reloaded),
-                            keep_draft: false,
-                        },
-                        Err(error) => PromptExternalPollOutcome::Error(format!(
-                            "Reloading externally changed prompts failed: {error:#}"
-                        )),
-                    }
-                }
+                poll_external_prompt_change(
+                    &path,
+                    &owner_root,
+                    previous_signature,
+                    pending_family_draft,
+                    selected_id.as_deref(),
+                    current_catalog.as_ref(),
+                )
             })
             .await
             .unwrap_or_else(|error| {
@@ -507,289 +421,18 @@ impl TuiApp {
         });
     }
 
-    fn spawn_prompt_autosave_worker(&mut self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
-        use super::super::messages::PromptSettingsMessage;
-
-        if !self.prompt_autosave_eligible() {
-            return;
-        }
-        let Some(last_edit) = self.settings.prompts.last_edit else {
-            return;
-        };
-        if last_edit.elapsed() < PROMPT_AUTOSAVE_DEBOUNCE {
-            return;
-        }
-        let Some(id) = self.selected_prompt_id() else {
-            return;
-        };
-        let draft = self.settings.prompts.draft.clone();
-        let draft_hash = prompt_content_hash(&draft);
-        if self
-            .settings
-            .prompts
-            .autosave_in_flight
-            .as_ref()
-            .is_some_and(|(in_flight_id, in_flight_hash)| {
-                *in_flight_id == id && *in_flight_hash == draft_hash
+    pub(in crate::tui) fn prompt_modal_hit_at(&self, column: u16, row: u16) -> Option<PromptHit> {
+        self.layout
+            .prompt_hits
+            .iter()
+            .rev()
+            .find(|hit| {
+                matches!(
+                    hit.kind,
+                    PromptHitKind::ConfirmButton(_) | PromptHitKind::ConfirmBackdrop
+                ) && point_in_rect(column, row, hit.area)
             })
-        {
-            return;
-        }
-        let Some(mut catalog) = self.settings.prompts.catalog.clone() else {
-            return;
-        };
-        self.settings.prompts.autosave_in_flight = Some((id.clone(), draft_hash.clone()));
-        let generation = self.settings.prompts.generation;
-        let tx = app_tx.clone();
-        tokio::spawn(async move {
-            let prompt_id = id.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                catalog
-                    .save_family_override(&prompt_id, draft, Vec::new())
-                    .map_err(|error| format!("{error:#}"))?;
-                let signature = prompt_file_signature_for_path(&catalog.path());
-                Ok((Box::new(catalog), signature))
-            })
-            .await
-            .map_err(|error| format!("{error:#}"))
-            .and_then(|result| result);
-            let _ = tx.send(TuiMessage::PromptSettings(
-                PromptSettingsMessage::Autosave {
-                    generation,
-                    prompt_id: id,
-                    draft_hash,
-                    result,
-                },
-            ));
-        });
-    }
-
-    pub(in crate::tui) fn render_prompt_settings(
-        &mut self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        pane_id: u64,
-        tab_id: u64,
-        pane_focused: bool,
-    ) {
-        if self.settings.prompts.catalog.is_none() {
-            frame.render_widget(
-                Paragraph::new("Prompt catalog unavailable. Press g to return to General.")
-                    .block(focused_panel_block("Prompts", pane_focused, self.palette)),
-                area,
-            );
-            return;
-        }
-        let status = soft_wrap_line(&self.prompt_settings_status_line(), area.width);
-        let (min_content, status_height) = if self.settings.prompts.confirmation.is_some() {
-            (0, status.len() as u16)
-        } else {
-            (4, 2)
-        };
-        let vertical = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(min_content),
-                Constraint::Length(status_height),
-            ])
-            .split(area);
-        let content = vertical[0];
-        let wide = content.width >= 112 && content.height >= 14;
-        if wide {
-            let panes = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Percentage(28),
-                    Constraint::Percentage(44),
-                    Constraint::Percentage(28),
-                ])
-                .split(content);
-            self.render_prompt_catalog_list(frame, panes[0], pane_id, tab_id, pane_focused);
-            self.render_prompt_editor(frame, panes[1], pane_id, tab_id, pane_focused);
-            self.render_prompt_inspector(frame, panes[2], pane_id, tab_id, pane_focused);
-        } else {
-            match self.settings.prompts.region {
-                PromptSettingsRegion::List => {
-                    self.render_prompt_catalog_list(frame, content, pane_id, tab_id, pane_focused)
-                }
-                PromptSettingsRegion::Editor => {
-                    self.render_prompt_editor(frame, content, pane_id, tab_id, pane_focused)
-                }
-                PromptSettingsRegion::Inspector => {
-                    self.render_prompt_inspector(frame, content, pane_id, tab_id, pane_focused)
-                }
-            }
-        }
-        frame.render_widget(Paragraph::new(status), vertical[1]);
-    }
-
-    fn handle_prompt_list_key(&mut self, key: KeyEvent) {
-        let count = self.filtered_prompt_entries().len();
-        let next = match key.code {
-            KeyCode::Down => Some(next_index(self.settings.prompts.selected, count)),
-            KeyCode::Up => Some(previous_index(self.settings.prompts.selected, count)),
-            KeyCode::Home => Some(0),
-            KeyCode::End => Some(count.saturating_sub(1)),
-            KeyCode::Enter => {
-                self.settings.prompts.region = PromptSettingsRegion::Editor;
-                None
-            }
-            _ => None,
-        };
-        if let Some(next) = next {
-            self.request_prompt_selection(next);
-            self.ensure_prompt_list_selection_visible();
-        }
-    }
-
-    fn handle_prompt_editor_key(&mut self, key: KeyEvent) {
-        let mut reveal_cursor = true;
-        match key.code {
-            KeyCode::Esc => self.settings.prompts.region = PromptSettingsRegion::List,
-            KeyCode::Left => {
-                self.settings.prompts.cursor = self.settings.prompts.cursor.saturating_sub(1);
-            }
-            KeyCode::Right => {
-                self.settings.prompts.cursor = self
-                    .settings
-                    .prompts
-                    .cursor
-                    .saturating_add(1)
-                    .min(self.settings.prompts.draft.chars().count());
-            }
-            KeyCode::Home => self.move_prompt_cursor_to_line_start(),
-            KeyCode::End => self.move_prompt_cursor_to_line_end(),
-            KeyCode::Up => self.move_prompt_cursor_vertical(-1),
-            KeyCode::Down => self.move_prompt_cursor_vertical(1),
-            KeyCode::Backspace => {
-                if self.ensure_workspace_owner("update prompt overrides") {
-                    self.backspace_prompt_char();
-                }
-            }
-            KeyCode::Delete => {
-                if self.ensure_workspace_owner("update prompt overrides") {
-                    self.delete_prompt_char();
-                }
-            }
-            KeyCode::Enter => {
-                if self.ensure_workspace_owner("update prompt overrides") {
-                    self.insert_prompt_text("\n");
-                }
-            }
-            KeyCode::Char(ch) if composer_text_char(key).is_some() => {
-                if self.ensure_workspace_owner("update prompt overrides") {
-                    self.insert_prompt_text(&ch.to_string());
-                }
-            }
-            _ => reveal_cursor = false,
-        }
-        if reveal_cursor && self.settings.prompts.region == PromptSettingsRegion::Editor {
-            self.ensure_prompt_editor_cursor_visible();
-        }
-    }
-
-    fn handle_prompt_inspector_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Left => {
-                self.settings.prompts.inspector_tab =
-                    self.settings.prompts.inspector_tab.previous();
-            }
-            KeyCode::Right => {
-                self.settings.prompts.inspector_tab = self.settings.prompts.inspector_tab.next();
-            }
-            KeyCode::Up => {
-                if self.settings.prompts.inspector_tab == PromptInspectorTab::Members {
-                    let next = self.settings.prompts.member_selected.saturating_sub(1);
-                    self.request_prompt_member_selection(next);
-                } else {
-                    self.settings.prompts.variable_selected =
-                        self.settings.prompts.variable_selected.saturating_sub(1);
-                    self.ensure_prompt_variable_selection_visible();
-                }
-            }
-            KeyCode::Down => {
-                if self.settings.prompts.inspector_tab == PromptInspectorTab::Members {
-                    let count = self
-                        .selected_prompt_family_definition()
-                        .map(|family| family.member_ids.len())
-                        .unwrap_or_default();
-                    let next = next_index(self.settings.prompts.member_selected, count);
-                    self.request_prompt_member_selection(next);
-                } else {
-                    let count = self
-                        .selected_prompt_definition()
-                        .map(|definition| definition.supported_variables.len())
-                        .unwrap_or_default();
-                    self.settings.prompts.variable_selected =
-                        next_index(self.settings.prompts.variable_selected, count);
-                    self.ensure_prompt_variable_selection_visible();
-                }
-            }
-            KeyCode::Enter
-                if self.settings.prompts.inspector_tab == PromptInspectorTab::Variables =>
-            {
-                self.insert_selected_prompt_variable();
-            }
-            _ => {}
-        }
-    }
-
-    pub(in crate::tui) fn render_settings_navigation(
-        &mut self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        pane_id: u64,
-        tab_id: u64,
-    ) {
-        let mut tabs = vec![
-            PromptTabSpec {
-                full: "General [g]",
-                compact: "Gen",
-                single: "G",
-                active: self.settings.page == SettingsPage::General,
-                kind: PromptHitKind::Page(SettingsPage::General),
-            },
-            PromptTabSpec {
-                full: "Git & GitHub [h]",
-                compact: "Git",
-                single: "H",
-                active: self.settings.page == SettingsPage::GitHub,
-                kind: PromptHitKind::Page(SettingsPage::GitHub),
-            },
-            PromptTabSpec {
-                full: "Prompts [p]",
-                compact: "Prm",
-                single: "P",
-                active: self.settings.page == SettingsPage::Prompts,
-                kind: PromptHitKind::Page(SettingsPage::Prompts),
-            },
-        ];
-        if self.settings.page == SettingsPage::Prompts {
-            tabs.extend([
-                PromptTabSpec {
-                    full: "List",
-                    compact: "Lst",
-                    single: "L",
-                    active: self.settings.prompts.region == PromptSettingsRegion::List,
-                    kind: PromptHitKind::Region(PromptSettingsRegion::List),
-                },
-                PromptTabSpec {
-                    full: "Editor",
-                    compact: "Edt",
-                    single: "E",
-                    active: self.settings.prompts.region == PromptSettingsRegion::Editor,
-                    kind: PromptHitKind::Region(PromptSettingsRegion::Editor),
-                },
-                PromptTabSpec {
-                    full: "Inspector",
-                    compact: "Ins",
-                    single: "I",
-                    active: self.settings.prompts.region == PromptSettingsRegion::Inspector,
-                    kind: PromptHitKind::Region(PromptSettingsRegion::Inspector),
-                },
-            ]);
-        }
-        self.render_prompt_tab_strip(frame, area, pane_id, tab_id, &tabs);
+            .copied()
     }
 
     pub(in crate::tui) fn handle_prompt_mouse_down(
@@ -798,10 +441,42 @@ impl TuiApp {
         column: u16,
         row: u16,
     ) {
-        self.activate_tab_by_id(hit.tab_id);
-        if self.settings.prompts.confirmation.is_some() || self.settings.prompts.external_conflict {
+        if self.settings.prompts.confirmation.is_some() {
+            if let PromptHitKind::ConfirmButton(index) = hit.kind {
+                self.activate_prompt_confirmation_button(index);
+            }
             return;
         }
+        self.activate_tab_by_id(hit.tab_id);
+        if self.settings.prompts.external_conflict {
+            match hit.kind {
+                PromptHitKind::HeaderAction(PromptHeaderAction::ReloadExternal) => {
+                    let id = self.selected_prompt_id();
+                    if let Err(error) = self.reload_prompt_catalog(id.as_deref()) {
+                        self.error_message =
+                            Some(format!("Reloading prompt catalog failed: {error:#}"));
+                    }
+                }
+                PromptHitKind::HeaderAction(PromptHeaderAction::OverwriteExternal) => {
+                    if let Err(error) = self.save_prompt_draft(PromptSave::OverwriteExternal) {
+                        self.error_message = Some(format!("Saving prompt failed: {error:#}"));
+                    }
+                }
+                PromptHitKind::NarrowRegion(show_workspace) => {
+                    if show_workspace {
+                        self.focus_prompt_workspace();
+                    } else {
+                        self.settings.prompts.region = PromptSettingsRegion::List;
+                    }
+                }
+                PromptHitKind::Page(page @ (SettingsPage::General | SettingsPage::GitHub)) => {
+                    self.request_leave_prompt_settings(page);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         let double_click = self.record_click(ClickTarget::Prompt {
             pane_id: hit.pane_id,
             tab_id: hit.tab_id,
@@ -809,62 +484,148 @@ impl TuiApp {
         });
         match hit.kind {
             PromptHitKind::Page(page @ (SettingsPage::General | SettingsPage::GitHub)) => {
-                self.request_leave_prompt_settings(page)
+                self.request_leave_prompt_settings(page);
             }
             PromptHitKind::Page(SettingsPage::Prompts) => self.open_prompt_settings(),
-            PromptHitKind::Region(region) => self.settings.prompts.region = region,
+            PromptHitKind::NarrowRegion(show_workspace) => {
+                self.settings.prompts.search_editing = false;
+                if show_workspace {
+                    self.focus_prompt_workspace();
+                } else {
+                    self.settings.prompts.region = PromptSettingsRegion::List;
+                }
+            }
             PromptHitKind::Search => {
                 self.settings.prompts.region = PromptSettingsRegion::List;
-                if self.settings.prompts.pending_family_draft() {
-                    self.status_message = Some(
-                        "unify, reset, or abandon the mixed family draft before searching"
-                            .to_owned(),
-                    );
+                self.request_start_prompt_search();
+            }
+            PromptHitKind::SearchClear => {
+                self.settings.prompts.region = PromptSettingsRegion::List;
+                self.settings.prompts.search_editing = false;
+                if self.has_pending_prompt_draft() {
+                    self.open_unsaved_changes_modal(PromptUnsavedAction::ClearSearch);
                 } else {
-                    self.settings.prompts.search_editing = true;
+                    self.settings.prompts.filter.clear();
+                    self.sync_selection_after_filter_change();
+                }
+            }
+            PromptHitKind::FilterChip(mode) => {
+                self.settings.prompts.region = PromptSettingsRegion::List;
+                self.settings.prompts.search_editing = false;
+                if mode != self.settings.prompts.filter_mode {
+                    if self.has_pending_prompt_draft() {
+                        self.open_unsaved_changes_modal(PromptUnsavedAction::ChangeFilter(mode));
+                    } else {
+                        self.apply_prompt_filter_mode(mode);
+                    }
                 }
             }
             PromptHitKind::ListViewport => {
                 self.settings.prompts.region = PromptSettingsRegion::List;
+                self.settings.prompts.search_editing = false;
             }
-            PromptHitKind::PromptRow(index) => {
+            PromptHitKind::GroupHeader(visible_index) => {
                 self.settings.prompts.region = PromptSettingsRegion::List;
-                if index != self.settings.prompts.selected {
-                    self.request_prompt_selection(index);
-                }
-                if double_click
-                    && self.settings.prompts.confirmation.is_none()
-                    && self.settings.prompts.selected == index
+                self.settings.prompts.search_editing = false;
+                let presentation = self.prompt_presentation();
+                if let Some(catalog_list::PromptVisibleRow::Group { category, .. }) =
+                    presentation.visible_rows.get(visible_index)
                 {
-                    self.settings.prompts.region = PromptSettingsRegion::Editor;
-                    self.ensure_prompt_editor_cursor_visible();
+                    let category = category.clone();
+                    let target = PromptListItem::Group(category.clone());
+                    if self.settings.prompts.selected_item.as_ref() != Some(&target)
+                        && self.has_pending_prompt_draft()
+                    {
+                        self.open_unsaved_changes_modal(PromptUnsavedAction::ToggleGroup(category));
+                    } else {
+                        self.toggle_prompt_group_fold(&category);
+                        let _ = self.load_selected_prompt_item(Some(target));
+                        self.ensure_prompt_list_selection_visible();
+                    }
                 }
+            }
+            PromptHitKind::PromptRow(visible_index) => {
+                self.settings.prompts.region = PromptSettingsRegion::List;
+                self.settings.prompts.search_editing = false;
+                let presentation = self.prompt_presentation();
+                if let Some(catalog_list::PromptVisibleRow::Entry { row_id, .. }) =
+                    presentation.visible_rows.get(visible_index)
+                {
+                    let target = PromptListItem::Entry(row_id.clone());
+                    if self.settings.prompts.selected_item.as_ref() != Some(&target) {
+                        self.request_prompt_item_selection(target.clone());
+                    }
+                    if double_click
+                        && self.settings.prompts.confirmation.is_none()
+                        && self.settings.prompts.selected_item.as_ref() == Some(&target)
+                    {
+                        self.settings.prompts.workspace_tab = PromptWorkspaceTab::Template;
+                        self.settings.prompts.region = PromptSettingsRegion::Editor;
+                        self.ensure_prompt_editor_cursor_visible();
+                    }
+                }
+            }
+            PromptHitKind::WorkspaceTab(tab) => {
+                self.settings.prompts.search_editing = false;
+                self.settings.prompts.workspace_tab = tab;
+                if let Some(ref_tab) = tab.to_reference_tab() {
+                    self.settings.prompts.reference_tab = ref_tab;
+                    self.settings.prompts.region = PromptSettingsRegion::Reference;
+                } else {
+                    self.settings.prompts.region = PromptSettingsRegion::Editor;
+                }
+            }
+            PromptHitKind::ReferenceTab(tab) => {
+                self.settings.prompts.search_editing = false;
+                self.settings.prompts.reference_tab = tab;
+                self.settings.prompts.region = PromptSettingsRegion::Reference;
+            }
+            PromptHitKind::HeaderAction(action) => {
+                self.settings.prompts.search_editing = false;
+                self.handle_prompt_header_action(action);
             }
             PromptHitKind::EditorBody => {
+                self.settings.prompts.search_editing = false;
+                self.settings.prompts.workspace_tab = PromptWorkspaceTab::Template;
                 self.settings.prompts.region = PromptSettingsRegion::Editor;
                 self.settings.prompts.cursor =
                     self.prompt_editor_cursor_from_mouse(hit.area, column, row);
             }
-            PromptHitKind::InspectorTab(tab) => {
-                self.settings.prompts.region = PromptSettingsRegion::Inspector;
-                self.settings.prompts.inspector_tab = tab;
+            PromptHitKind::VariableChip(index) | PromptHitKind::VariableInsert(index) => {
+                self.settings.prompts.search_editing = false;
+                self.insert_prompt_variable_at(index);
             }
-            PromptHitKind::InspectorViewport => {
-                self.settings.prompts.region = PromptSettingsRegion::Inspector;
+            PromptHitKind::ReferenceViewport => {
+                self.settings.prompts.search_editing = false;
+                self.settings.prompts.region = PromptSettingsRegion::Reference;
             }
             PromptHitKind::VariableRow(index) => {
-                self.settings.prompts.region = PromptSettingsRegion::Inspector;
-                self.settings.prompts.inspector_tab = PromptInspectorTab::Variables;
+                self.settings.prompts.search_editing = false;
+                self.settings.prompts.region = PromptSettingsRegion::Reference;
+                self.settings.prompts.reference_tab = PromptReferenceTab::Variables;
+                if self.settings.prompts.layout_mode != PromptLayoutMode::Wide {
+                    self.settings.prompts.workspace_tab = PromptWorkspaceTab::Variables;
+                }
                 self.settings.prompts.variable_selected = index;
                 if double_click {
                     self.insert_selected_prompt_variable();
                 }
             }
+            PromptHitKind::PreviewMemberCycle => {
+                self.settings.prompts.search_editing = false;
+                self.settings.prompts.region = PromptSettingsRegion::Reference;
+                self.cycle_preview_member(1);
+            }
             PromptHitKind::MemberRow(index) => {
-                self.settings.prompts.region = PromptSettingsRegion::Inspector;
-                self.settings.prompts.inspector_tab = PromptInspectorTab::Members;
+                self.settings.prompts.search_editing = false;
+                self.settings.prompts.region = PromptSettingsRegion::Reference;
+                self.settings.prompts.reference_tab = PromptReferenceTab::Uses;
+                if self.settings.prompts.layout_mode != PromptLayoutMode::Wide {
+                    self.settings.prompts.workspace_tab = PromptWorkspaceTab::Uses;
+                }
                 self.request_prompt_member_selection(index);
             }
+            PromptHitKind::ConfirmButton(_) | PromptHitKind::ConfirmBackdrop => {}
         }
     }
 
@@ -873,74 +634,518 @@ impl TuiApp {
         hit: PromptHit,
         delta: isize,
     ) -> bool {
+        if self.settings.prompts.confirmation.is_some() {
+            self.scroll_prompt_confirmation_modal(delta);
+            return true;
+        }
         match hit.kind {
-            PromptHitKind::ListViewport | PromptHitKind::PromptRow(_) => {
+            PromptHitKind::ListViewport
+            | PromptHitKind::GroupHeader(_)
+            | PromptHitKind::PromptRow(_) => {
                 let area = self
                     .related_prompt_hit_area(&hit, PromptHitKind::ListViewport)
                     .unwrap_or(hit.area);
                 self.scroll_prompt_list(area, delta);
                 true
             }
-            PromptHitKind::EditorBody => {
-                self.scroll_prompt_editor(
-                    hit.area,
-                    delta.saturating_mul(PROMPT_VIEWPORT_WHEEL_ROWS),
-                );
+            PromptHitKind::EditorBody | PromptHitKind::VariableChip(_) => {
+                let area = self
+                    .related_prompt_hit_area(&hit, PromptHitKind::EditorBody)
+                    .unwrap_or(hit.area);
+                self.scroll_prompt_editor(area, delta.saturating_mul(PROMPT_VIEWPORT_WHEEL_ROWS));
                 true
             }
-            PromptHitKind::InspectorViewport
+            PromptHitKind::ReferenceViewport
             | PromptHitKind::VariableRow(_)
-            | PromptHitKind::MemberRow(_) => {
+            | PromptHitKind::VariableInsert(_)
+            | PromptHitKind::MemberRow(_)
+            | PromptHitKind::PreviewMemberCycle => {
                 let area = self
-                    .related_prompt_hit_area(&hit, PromptHitKind::InspectorViewport)
+                    .related_prompt_hit_area(&hit, PromptHitKind::ReferenceViewport)
                     .unwrap_or(hit.area);
-                self.scroll_prompt_inspector(
+                self.scroll_prompt_reference(
                     area,
                     delta.saturating_mul(PROMPT_VIEWPORT_WHEEL_ROWS),
                 );
                 true
             }
             PromptHitKind::Page(_)
-            | PromptHitKind::Region(_)
+            | PromptHitKind::NarrowRegion(_)
             | PromptHitKind::Search
-            | PromptHitKind::InspectorTab(_) => true,
+            | PromptHitKind::SearchClear
+            | PromptHitKind::FilterChip(_)
+            | PromptHitKind::WorkspaceTab(_)
+            | PromptHitKind::ReferenceTab(_)
+            | PromptHitKind::HeaderAction(_)
+            | PromptHitKind::ConfirmButton(_)
+            | PromptHitKind::ConfirmBackdrop => true,
         }
     }
 
-    fn handle_prompt_confirmation_key(&mut self, key: KeyEvent) -> bool {
-        let Some(confirmation) = self.settings.prompts.confirmation.clone() else {
-            return false;
-        };
-        match key.code {
-            KeyCode::Char('n') | KeyCode::Esc => {
-                self.settings.prompts.confirmation = None;
-            }
-            KeyCode::Char('y') | KeyCode::Enter => {
-                self.settings.prompts.confirmation = None;
-                let result = match confirmation {
-                    PromptSettingsConfirmation::ApplyWarnings => {
-                        self.save_prompt_draft(PromptSave::AcceptWarnings)
-                    }
-                    PromptSettingsConfirmation::ResetCurrent => self.reset_current_prompt(),
-                    PromptSettingsConfirmation::ResetCategory => self.reset_prompt_category(),
-                    PromptSettingsConfirmation::ResetAll => self.reset_all_prompts(),
-                    PromptSettingsConfirmation::AbandonAndContinue(continuation) => self
-                        .load_selected_prompt_draft(self.settings.prompts.selected)
-                        .map(|()| self.execute_prompt_settings_continuation(continuation)),
-                    PromptSettingsConfirmation::SelectEntry(index) => {
-                        self.load_selected_prompt_draft(index)
-                    }
-                    PromptSettingsConfirmation::SelectMember(index) => {
-                        self.load_selected_prompt_member_draft(index)
-                    }
-                };
-                if let Err(error) = result {
-                    self.error_message = Some(format!("Prompt action failed: {error:#}"));
+    fn handle_prompt_header_action(&mut self, action: PromptHeaderAction) {
+        match action {
+            PromptHeaderAction::Save => {
+                if let Err(error) = self.save_prompt_draft(PromptSave::Normal) {
+                    self.error_message = Some(format!("Saving prompt failed: {error:#}"));
                 }
+            }
+            PromptHeaderAction::Discard => self.discard_current_prompt_draft(),
+            PromptHeaderAction::Reset => self.request_reset_current_prompt(),
+            PromptHeaderAction::KeepDrift => self.acknowledge_current_prompt_drift(),
+            PromptHeaderAction::CompareDiff => {
+                self.settings.prompts.reference_tab = PromptReferenceTab::Diff;
+                if self.settings.prompts.layout_mode != PromptLayoutMode::Wide {
+                    self.settings.prompts.workspace_tab = PromptWorkspaceTab::Diff;
+                }
+                self.settings.prompts.region = PromptSettingsRegion::Reference;
+            }
+            PromptHeaderAction::InspectUses => {
+                if self
+                    .selected_prompt_family_entry()
+                    .is_some_and(|e| e.members.len() > 1)
+                {
+                    self.settings.prompts.reference_tab = PromptReferenceTab::Uses;
+                    if self.settings.prompts.layout_mode != PromptLayoutMode::Wide {
+                        self.settings.prompts.workspace_tab = PromptWorkspaceTab::Uses;
+                    }
+                    self.settings.prompts.region = PromptSettingsRegion::Reference;
+                }
+            }
+            PromptHeaderAction::ReloadExternal => {
+                let id = self.selected_prompt_id();
+                if let Err(error) = self.reload_prompt_catalog(id.as_deref()) {
+                    self.error_message =
+                        Some(format!("Reloading prompt catalog failed: {error:#}"));
+                }
+            }
+            PromptHeaderAction::OverwriteExternal => {
+                if let Err(error) = self.save_prompt_draft(PromptSave::OverwriteExternal) {
+                    self.error_message = Some(format!("Saving prompt failed: {error:#}"));
+                }
+            }
+            PromptHeaderAction::ToggleSelectedGroup => {
+                if let Some(category) = self
+                    .settings
+                    .prompts
+                    .selected_group_name()
+                    .map(str::to_owned)
+                {
+                    self.toggle_prompt_group_fold(&category);
+                }
+            }
+            PromptHeaderAction::ResetSelectedGroup => self.request_reset_group_prompt(),
+        }
+    }
+
+    fn cycle_prompt_region(&mut self, forward: bool) {
+        if self.settings.prompts.selected_group_name().is_some() {
+            self.settings.prompts.region = match self.settings.prompts.region {
+                PromptSettingsRegion::List => PromptSettingsRegion::Reference,
+                PromptSettingsRegion::Editor | PromptSettingsRegion::Reference => {
+                    PromptSettingsRegion::List
+                }
+            };
+            return;
+        }
+        let next = if forward {
+            self.settings.prompts.region.next()
+        } else {
+            self.settings.prompts.region.previous()
+        };
+        self.settings.prompts.region = next;
+        if self.settings.prompts.layout_mode != PromptLayoutMode::Wide {
+            match next {
+                PromptSettingsRegion::Editor => {
+                    self.settings.prompts.workspace_tab = PromptWorkspaceTab::Template;
+                }
+                PromptSettingsRegion::Reference => {
+                    self.settings.prompts.workspace_tab =
+                        PromptWorkspaceTab::from_reference_tab(self.settings.prompts.reference_tab);
+                }
+                PromptSettingsRegion::List => {}
+            }
+        }
+    }
+
+    fn focus_prompt_workspace(&mut self) {
+        if self.settings.prompts.selected_group_name().is_some() {
+            self.settings.prompts.region = PromptSettingsRegion::Reference;
+        } else if self.settings.prompts.workspace_tab == PromptWorkspaceTab::Template {
+            self.settings.prompts.region = PromptSettingsRegion::Editor;
+        } else {
+            self.settings.prompts.region = PromptSettingsRegion::Reference;
+        }
+    }
+
+    fn handle_prompt_list_key(&mut self, key: KeyEvent) {
+        let presentation = self.prompt_presentation();
+        if presentation.visible_rows.is_empty() {
+            return;
+        }
+        let current = presentation
+            .visible_index_for_item(self.settings.prompts.selected_item.as_ref())
+            .unwrap_or(0);
+        let current_row = presentation.visible_rows.get(current).cloned();
+
+        match key.code {
+            KeyCode::Down => {
+                let next = next_index(current, presentation.visible_rows.len());
+                if let Some(row) = presentation.visible_rows.get(next) {
+                    self.request_prompt_item_selection(row.to_list_item());
+                    self.ensure_prompt_list_selection_visible();
+                }
+            }
+            KeyCode::Up => {
+                let prev = previous_index(current, presentation.visible_rows.len());
+                if let Some(row) = presentation.visible_rows.get(prev) {
+                    self.request_prompt_item_selection(row.to_list_item());
+                    self.ensure_prompt_list_selection_visible();
+                }
+            }
+            KeyCode::Home => {
+                if let Some(row) = presentation.visible_rows.first() {
+                    self.request_prompt_item_selection(row.to_list_item());
+                    self.ensure_prompt_list_selection_visible();
+                }
+            }
+            KeyCode::End => {
+                if let Some(row) = presentation.visible_rows.last() {
+                    self.request_prompt_item_selection(row.to_list_item());
+                    self.ensure_prompt_list_selection_visible();
+                }
+            }
+            KeyCode::PageUp => {
+                let page = self
+                    .active_prompt_hit_area(PromptHitKind::ListViewport)
+                    .map(|area| usize::from(area.height).saturating_sub(1).max(1))
+                    .unwrap_or(8);
+                let next = current.saturating_sub(page);
+                if let Some(row) = presentation.visible_rows.get(next) {
+                    self.request_prompt_item_selection(row.to_list_item());
+                    self.ensure_prompt_list_selection_visible();
+                }
+            }
+            KeyCode::PageDown => {
+                let page = self
+                    .active_prompt_hit_area(PromptHitKind::ListViewport)
+                    .map(|area| usize::from(area.height).saturating_sub(1).max(1))
+                    .unwrap_or(8);
+                let next = current
+                    .saturating_add(page)
+                    .min(presentation.visible_rows.len().saturating_sub(1));
+                if let Some(row) = presentation.visible_rows.get(next) {
+                    self.request_prompt_item_selection(row.to_list_item());
+                    self.ensure_prompt_list_selection_visible();
+                }
+            }
+            KeyCode::Enter => match current_row {
+                Some(catalog_list::PromptVisibleRow::Group { category, .. }) => {
+                    self.toggle_prompt_group_fold(&category);
+                }
+                Some(catalog_list::PromptVisibleRow::Entry { .. }) => {
+                    self.settings.prompts.workspace_tab = PromptWorkspaceTab::Template;
+                    self.settings.prompts.region = PromptSettingsRegion::Editor;
+                    self.ensure_prompt_editor_cursor_visible();
+                }
+                None => {}
+            },
+            KeyCode::Char(' ') => {
+                if let Some(catalog_list::PromptVisibleRow::Group { category, .. }) = current_row {
+                    self.toggle_prompt_group_fold(&category);
+                }
+            }
+            KeyCode::Right => match current_row {
+                Some(catalog_list::PromptVisibleRow::Group {
+                    category,
+                    expanded,
+                    group_index,
+                }) => {
+                    if !expanded && !self.settings.prompts.auto_expand_groups() {
+                        self.settings.prompts.collapsed_groups.remove(&category);
+                    } else if let Some((first_id, _)) = presentation
+                        .groups
+                        .get(group_index)
+                        .and_then(|g| g.entries.first())
+                    {
+                        self.request_prompt_item_selection(PromptListItem::Entry(first_id.clone()));
+                        self.ensure_prompt_list_selection_visible();
+                    }
+                }
+                Some(catalog_list::PromptVisibleRow::Entry { .. }) => {
+                    self.settings.prompts.workspace_tab = PromptWorkspaceTab::Template;
+                    self.settings.prompts.region = PromptSettingsRegion::Editor;
+                    self.ensure_prompt_editor_cursor_visible();
+                }
+                None => {}
+            },
+            KeyCode::Left => match current_row {
+                Some(catalog_list::PromptVisibleRow::Group {
+                    category, expanded, ..
+                }) => {
+                    if expanded && !self.settings.prompts.auto_expand_groups() {
+                        self.settings.prompts.collapsed_groups.insert(category);
+                    }
+                }
+                Some(catalog_list::PromptVisibleRow::Entry { row_id, .. }) => {
+                    if let Some(category) = presentation.group_for_entry(&row_id) {
+                        self.request_prompt_item_selection(PromptListItem::Group(
+                            category.to_owned(),
+                        ));
+                        self.ensure_prompt_list_selection_visible();
+                    }
+                }
+                None => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn handle_prompt_reference_key(&mut self, key: KeyEvent) {
+        if let Some(category) = self
+            .settings
+            .prompts
+            .selected_group_name()
+            .map(str::to_owned)
+        {
+            match key.code {
+                KeyCode::Esc => self.settings.prompts.region = PromptSettingsRegion::List,
+                KeyCode::Up => {
+                    self.settings.prompts.group_overview_scroll = self
+                        .settings
+                        .prompts
+                        .group_overview_scroll
+                        .saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    self.settings.prompts.group_overview_scroll = self
+                        .settings
+                        .prompts
+                        .group_overview_scroll
+                        .saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.settings.prompts.group_overview_scroll = self
+                        .settings
+                        .prompts
+                        .group_overview_scroll
+                        .saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    self.settings.prompts.group_overview_scroll = self
+                        .settings
+                        .prompts
+                        .group_overview_scroll
+                        .saturating_add(8);
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => self.toggle_prompt_group_fold(&category),
+                _ => {}
+            }
+            return;
+        }
+
+        let has_multi = self
+            .selected_prompt_family_entry()
+            .is_some_and(|e| e.members.len() > 1);
+        let active_tab = self.active_reference_tab();
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        match key.code {
+            KeyCode::Esc => self.settings.prompts.region = PromptSettingsRegion::List,
+            KeyCode::Char('[') => self.switch_reference_tab(false, has_multi),
+            KeyCode::Char(']') => self.switch_reference_tab(true, has_multi),
+            KeyCode::Left if shift => self.switch_reference_tab(false, has_multi),
+            KeyCode::Right if shift => self.switch_reference_tab(true, has_multi),
+            KeyCode::Left => {
+                if active_tab == PromptReferenceTab::Preview && has_multi {
+                    self.cycle_preview_member(-1);
+                } else {
+                    self.switch_reference_tab(false, has_multi);
+                }
+            }
+            KeyCode::Right => {
+                if active_tab == PromptReferenceTab::Preview && has_multi {
+                    self.cycle_preview_member(1);
+                } else {
+                    self.switch_reference_tab(true, has_multi);
+                }
+            }
+            KeyCode::Up => match active_tab {
+                PromptReferenceTab::Uses => {
+                    let next = self.settings.prompts.member_selected.saturating_sub(1);
+                    self.request_prompt_member_selection(next);
+                }
+                PromptReferenceTab::Variables => {
+                    self.settings.prompts.variable_selected =
+                        self.settings.prompts.variable_selected.saturating_sub(1);
+                    self.ensure_prompt_variable_selection_visible();
+                }
+                _ => {
+                    let mode = active_tab.index();
+                    self.settings.prompts.reference_scrolls[mode] =
+                        self.settings.prompts.reference_scrolls[mode].saturating_sub(1);
+                }
+            },
+            KeyCode::Down => match active_tab {
+                PromptReferenceTab::Uses => {
+                    let count = self
+                        .selected_prompt_family_definition()
+                        .map(|family| family.member_ids.len())
+                        .unwrap_or_default();
+                    let next = next_index(self.settings.prompts.member_selected, count);
+                    self.request_prompt_member_selection(next);
+                }
+                PromptReferenceTab::Variables => {
+                    let count = self
+                        .selected_prompt_definition()
+                        .map(|definition| definition.supported_variables.len())
+                        .unwrap_or_default();
+                    self.settings.prompts.variable_selected =
+                        next_index(self.settings.prompts.variable_selected, count);
+                    self.ensure_prompt_variable_selection_visible();
+                }
+                _ => {
+                    let area = self.active_prompt_hit_area(PromptHitKind::ReferenceViewport);
+                    if let Some(area) = area {
+                        self.scroll_prompt_reference(area, 1);
+                    } else {
+                        let mode = active_tab.index();
+                        self.settings.prompts.reference_scrolls[mode] =
+                            self.settings.prompts.reference_scrolls[mode].saturating_add(1);
+                    }
+                }
+            },
+            KeyCode::PageUp => {
+                let area = self.active_prompt_hit_area(PromptHitKind::ReferenceViewport);
+                let step = area
+                    .map(|a| a.height.saturating_sub(1).max(1) as isize)
+                    .unwrap_or(8);
+                if let Some(area) = area {
+                    self.scroll_prompt_reference(area, -step);
+                } else {
+                    let mode = active_tab.index();
+                    self.settings.prompts.reference_scrolls[mode] =
+                        self.settings.prompts.reference_scrolls[mode].saturating_sub(step as usize);
+                }
+            }
+            KeyCode::PageDown => {
+                let area = self.active_prompt_hit_area(PromptHitKind::ReferenceViewport);
+                let step = area
+                    .map(|a| a.height.saturating_sub(1).max(1) as isize)
+                    .unwrap_or(8);
+                if let Some(area) = area {
+                    self.scroll_prompt_reference(area, step);
+                } else {
+                    let mode = active_tab.index();
+                    self.settings.prompts.reference_scrolls[mode] =
+                        self.settings.prompts.reference_scrolls[mode].saturating_add(step as usize);
+                }
+            }
+            KeyCode::Enter => match active_tab {
+                PromptReferenceTab::Variables => self.insert_selected_prompt_variable(),
+                PromptReferenceTab::Preview if has_multi => self.cycle_preview_member(1),
+                _ => {}
+            },
+            KeyCode::Char(' ') if active_tab == PromptReferenceTab::Preview && has_multi => {
+                self.cycle_preview_member(1);
             }
             _ => {}
         }
-        true
+    }
+
+    fn switch_reference_tab(&mut self, forward: bool, has_multi: bool) {
+        let current = self.active_reference_tab();
+        let next = if forward {
+            current.next(has_multi)
+        } else {
+            current.previous(has_multi)
+        };
+        self.settings.prompts.reference_tab = next;
+        if self.settings.prompts.layout_mode != PromptLayoutMode::Wide {
+            self.settings.prompts.workspace_tab = PromptWorkspaceTab::from_reference_tab(next);
+        }
+    }
+
+    fn active_reference_tab(&self) -> PromptReferenceTab {
+        if self.settings.prompts.layout_mode == PromptLayoutMode::Wide {
+            self.settings.prompts.reference_tab
+        } else {
+            self.settings
+                .prompts
+                .workspace_tab
+                .to_reference_tab()
+                .unwrap_or(self.settings.prompts.reference_tab)
+        }
+    }
+
+    fn sanitize_prompt_tabs(&mut self) {
+        let has_multi = self
+            .selected_prompt_family_entry()
+            .is_some_and(|e| e.members.len() > 1);
+        if !has_multi {
+            if self.settings.prompts.reference_tab == PromptReferenceTab::Uses {
+                self.settings.prompts.reference_tab = PromptReferenceTab::Variables;
+            }
+            if self.settings.prompts.workspace_tab == PromptWorkspaceTab::Uses {
+                self.settings.prompts.workspace_tab = PromptWorkspaceTab::Variables;
+            }
+        }
+    }
+
+    fn toggle_prompt_group_fold(&mut self, category: &str) {
+        if self.settings.prompts.auto_expand_groups() {
+            return;
+        }
+        if !self.settings.prompts.collapsed_groups.remove(category) {
+            self.settings
+                .prompts
+                .collapsed_groups
+                .insert(category.to_owned());
+        }
+    }
+
+    fn has_pending_prompt_draft(&self) -> bool {
+        self.owns_workspace() && self.settings.prompts.pending_family_draft()
+    }
+
+    fn request_start_prompt_search(&mut self) {
+        if self.has_pending_prompt_draft() {
+            self.open_unsaved_changes_modal(PromptUnsavedAction::StartSearch);
+        } else {
+            self.settings.prompts.search_editing = true;
+            self.settings.prompts.region = PromptSettingsRegion::List;
+        }
+    }
+
+    fn apply_prompt_filter_mode(&mut self, mode: PromptFilterMode) {
+        self.settings.prompts.filter_mode = mode;
+        self.sync_selection_after_filter_change();
+    }
+
+    fn sync_selection_after_filter_change(&mut self) {
+        let presentation = self.prompt_presentation();
+        self.settings.prompts.list_scroll = 0;
+        let current_still_visible =
+            self.settings
+                .prompts
+                .selected_entry_row_id()
+                .is_some_and(|id| {
+                    presentation
+                        .visible_index_for_item(Some(&PromptListItem::Entry(id.clone())))
+                        .is_some()
+                });
+        if !current_still_visible {
+            let next = presentation
+                .first_visible_entry_row_id()
+                .map(PromptListItem::Entry)
+                .or_else(|| {
+                    presentation
+                        .visible_rows
+                        .first()
+                        .map(catalog_list::PromptVisibleRow::to_list_item)
+                });
+            let _ = self.load_selected_prompt_item(next);
+        }
+        self.ensure_prompt_list_selection_visible();
     }
 
     fn request_leave_prompt_settings(&mut self, page: SettingsPage) {
@@ -958,18 +1163,87 @@ impl TuiApp {
             .is_some_and(|tab| matches!(tab.kind, MainTabKind::Core(MainView::Settings)));
         if (active_settings || matches!(continuation, PromptSettingsContinuation::Page(_)))
             && self.settings.page == SettingsPage::Prompts
-            && self.settings.prompts.pending_family_draft()
+            && self.has_pending_prompt_draft()
         {
-            self.settings.prompts.confirmation =
-                Some(PromptSettingsConfirmation::AbandonAndContinue(continuation));
+            self.open_unsaved_changes_modal(PromptUnsavedAction::Continue(continuation));
             true
         } else {
             false
         }
     }
 
+    fn open_unsaved_changes_modal(&mut self, action: PromptUnsavedAction) {
+        let title = self
+            .selected_prompt_family_entry()
+            .map(|entry| catalog_list::prompt_entry_title(&entry).to_owned())
+            .unwrap_or_else(|| "Selected prompt".to_owned());
+        let has_warnings = !self.settings.prompts.draft_warnings.is_empty()
+            && !warnings_are_acknowledged(
+                &self.settings.prompts.draft,
+                &self.settings.prompts.draft_warnings,
+                &self.settings.prompts.acknowledged_warnings,
+            );
+        let save_state = if self.settings.prompts.external_conflict {
+            PromptUnsavedSaveState::BlockedExternalConflict
+        } else if self.settings.prompts.validation_error.is_some() {
+            PromptUnsavedSaveState::BlockedError
+        } else if self.settings.prompts.source_mixed {
+            PromptUnsavedSaveState::BlockedMixed
+        } else if has_warnings {
+            PromptUnsavedSaveState::WithWarnings
+        } else if self.owns_workspace() && self.selected_prompt_id().is_some() {
+            PromptUnsavedSaveState::Clean
+        } else {
+            PromptUnsavedSaveState::BlockedError
+        };
+        self.settings.prompts.confirmation = Some(PromptConfirmationModal::new(
+            PromptConfirmationKind::UnsavedChanges {
+                title,
+                save_state,
+                action,
+            },
+        ));
+    }
+
+    fn execute_prompt_unsaved_action(&mut self, action: PromptUnsavedAction) -> Result<()> {
+        match action {
+            PromptUnsavedAction::Continue(continuation) => {
+                self.execute_prompt_settings_continuation(continuation);
+                Ok(())
+            }
+            PromptUnsavedAction::SelectItem(item) => {
+                self.load_selected_prompt_item(Some(item))?;
+                self.ensure_prompt_list_selection_visible();
+                Ok(())
+            }
+            PromptUnsavedAction::ToggleGroup(category) => {
+                self.toggle_prompt_group_fold(&category);
+                self.load_selected_prompt_item(Some(PromptListItem::Group(category)))?;
+                self.ensure_prompt_list_selection_visible();
+                Ok(())
+            }
+            PromptUnsavedAction::SelectMember(index) => {
+                self.load_selected_prompt_member_draft(index)
+            }
+            PromptUnsavedAction::StartSearch => {
+                self.settings.prompts.search_editing = true;
+                self.settings.prompts.region = PromptSettingsRegion::List;
+                Ok(())
+            }
+            PromptUnsavedAction::ClearSearch => {
+                self.settings.prompts.filter.clear();
+                self.settings.prompts.search_editing = false;
+                self.sync_selection_after_filter_change();
+                Ok(())
+            }
+            PromptUnsavedAction::ChangeFilter(mode) => {
+                self.apply_prompt_filter_mode(mode);
+                Ok(())
+            }
+        }
+    }
+
     fn execute_prompt_settings_continuation(&mut self, continuation: PromptSettingsContinuation) {
-        self.settings.page = SettingsPage::General;
         match continuation {
             PromptSettingsContinuation::Page(page) => self.settings.page = page,
             PromptSettingsContinuation::ActivateTab(tab_id) => self.activate_tab_by_id(tab_id),
@@ -989,57 +1263,83 @@ impl TuiApp {
         }
     }
 
-    fn request_prompt_selection(&mut self, index: usize) {
-        if self.settings.prompts.pending_family_draft() {
-            self.maybe_autosave_prompt_draft();
+    fn request_prompt_item_selection(&mut self, item: PromptListItem) {
+        if self.settings.prompts.selected_item.as_ref() == Some(&item) {
+            return;
         }
-        if self.settings.prompts.pending_family_draft() {
-            self.settings.prompts.confirmation =
-                Some(PromptSettingsConfirmation::SelectEntry(index));
-        } else if let Err(error) = self.load_selected_prompt_draft(index) {
+        if self.has_pending_prompt_draft() {
+            self.open_unsaved_changes_modal(PromptUnsavedAction::SelectItem(item));
+        } else if let Err(error) = self.load_selected_prompt_item(Some(item)) {
             self.error_message = Some(format!("Selecting prompt failed: {error:#}"));
         }
     }
 
     fn request_prompt_member_selection(&mut self, index: usize) {
-        if index == self.settings.prompts.member_selected {
+        let Some(entry) = self.selected_prompt_family_entry() else {
+            return;
+        };
+        if index >= entry.members.len() || index == self.settings.prompts.member_selected {
             return;
         }
-        if self.settings.prompts.pending_family_draft() {
-            self.settings.prompts.confirmation =
-                Some(PromptSettingsConfirmation::SelectMember(index));
+        if !entry.mixed {
+            // Non-mixed shared family: all members share the exact same template, so switching
+            // member only updates Preview context without altering or losing the draft.
+            self.settings.prompts.member_selected = index;
+            self.settings.prompts.reference_scrolls[PromptReferenceTab::Preview.index()] = 0;
+            return;
+        }
+        if self.has_pending_prompt_draft() {
+            self.open_unsaved_changes_modal(PromptUnsavedAction::SelectMember(index));
         } else if let Err(error) = self.load_selected_prompt_member_draft(index) {
             self.error_message = Some(format!("Selecting prompt member failed: {error:#}"));
         }
     }
 
+    fn cycle_preview_member(&mut self, delta: isize) {
+        let count = self
+            .selected_prompt_family_entry()
+            .map(|e| e.members.len())
+            .unwrap_or(0);
+        if count <= 1 {
+            return;
+        }
+        let next = ((self.settings.prompts.member_selected as isize + delta)
+            .rem_euclid(count as isize)) as usize;
+        self.settings.prompts.member_selected = next;
+        self.settings.prompts.reference_scrolls[PromptReferenceTab::Preview.index()] = 0;
+    }
+
     fn load_selected_prompt_member_draft(&mut self, index: usize) -> Result<()> {
-        let entries = self.filtered_prompt_entries();
-        let (_, entry) = entries
-            .get(self.settings.prompts.selected)
+        let entry = self
+            .selected_prompt_family_entry()
             .ok_or_else(|| anyhow!("no prompt family is selected"))?;
-        let member = entry
-            .members
-            .get(index)
-            .ok_or_else(|| anyhow!("prompt family member index {index} is unavailable"))?;
+        if index >= entry.members.len() {
+            bail!("prompt family member index {index} is unavailable");
+        }
         self.settings.prompts.member_selected = index;
-        self.settings.prompts.draft = member.entry.effective_template.clone();
+        self.settings.prompts.editor_scroll = 0;
+        self.reset_prompt_reference_offsets();
+        self.apply_prompt_draft_from_entry(&entry, true);
+        Ok(())
+    }
+
+    fn apply_prompt_draft_from_entry(&mut self, entry: &PromptFamilyEntry, preserve_mixed: bool) {
+        let selected_member = entry.members.get(self.settings.prompts.member_selected);
+        self.settings.prompts.draft = selected_member
+            .map(|member| member.entry.effective_template.clone())
+            .unwrap_or_else(|| entry.effective_template.clone());
         self.settings.prompts.cursor = self.settings.prompts.draft.chars().count();
         self.settings.prompts.source_template_hash =
             prompt_content_hash(&self.settings.prompts.draft);
-        self.settings.prompts.acknowledged_warnings = member
-            .entry
-            .override_value
-            .as_ref()
+        self.settings.prompts.acknowledged_warnings = selected_member
+            .and_then(|member| member.entry.override_value.as_ref())
             .map(|value| value.acknowledged_warnings.clone())
             .unwrap_or_default();
         self.settings.prompts.undo.clear();
-        self.settings.prompts.last_edit = None;
-        self.settings.prompts.source_mixed = entry.mixed;
-        self.settings.prompts.editor_scroll = 0;
-        self.reset_prompt_inspector_offsets();
+        self.settings.prompts.redo.clear();
+        self.settings.prompts.source_mixed = preserve_mixed && entry.mixed;
+        self.settings.prompts.external_conflict = false;
         self.validate_prompt_draft();
-        Ok(())
     }
 
     fn reload_prompt_catalog(&mut self, preferred_id: Option<&str>) -> Result<()> {
@@ -1057,141 +1357,201 @@ impl TuiApp {
     ) {
         self.settings.prompts.generation = self.settings.prompts.generation.wrapping_add(1);
         self.settings.prompts.external_poll_in_flight = false;
-        self.settings.prompts.autosave_in_flight = None;
         self.settings.prompts.catalog = Some(catalog);
-        self.reset_prompt_inspector_offsets();
+        self.reset_prompt_reference_offsets();
         self.settings.prompts.external_signature = signature;
-        let entries = self.filtered_prompt_entries();
-        let index = preferred_id
+        let presentation = self.prompt_presentation();
+
+        let target = preferred_id
             .and_then(|id| {
-                entries.iter().position(|(entry_id, _)| {
-                    matches!(entry_id, PromptFamilyRowId::Family(_))
-                        && entry_id.persisted_id() == id
-                })
+                let family = PromptFamilyRowId::Family(id.to_owned());
+                if presentation.entry(&family).is_some() {
+                    return Some(PromptListItem::Entry(family));
+                }
+                let orphan = PromptFamilyRowId::Orphan(id.to_owned());
+                if presentation.entry(&orphan).is_some() {
+                    return Some(PromptListItem::Entry(orphan));
+                }
+                None
             })
-            .unwrap_or_else(|| {
-                self.settings
-                    .prompts
-                    .selected
-                    .min(entries.len().saturating_sub(1))
+            .or_else(|| {
+                let existing = self.settings.prompts.selected_item.as_ref()?;
+                match existing {
+                    PromptListItem::Group(cat) if presentation.group(cat).is_some() => {
+                        Some(existing.clone())
+                    }
+                    PromptListItem::Entry(row_id) if presentation.entry(row_id).is_some() => {
+                        Some(existing.clone())
+                    }
+                    _ => None,
+                }
+            })
+            .or_else(|| {
+                let plan = PromptFamilyRowId::Family("shared.plan".to_owned());
+                presentation
+                    .entry(&plan)
+                    .map(|_| PromptListItem::Entry(plan))
+            })
+            .or_else(|| {
+                presentation
+                    .first_visible_entry_row_id()
+                    .map(PromptListItem::Entry)
+            })
+            .or_else(|| {
+                presentation
+                    .visible_rows
+                    .first()
+                    .map(catalog_list::PromptVisibleRow::to_list_item)
             });
-        let _ = self.load_selected_prompt_draft(index);
+
+        let _ = self.load_selected_prompt_item(target);
     }
 
-    fn load_selected_prompt_draft(&mut self, index: usize) -> Result<()> {
+    fn load_selected_prompt_item(&mut self, item: Option<PromptListItem>) -> Result<()> {
+        let same_item = self.settings.prompts.selected_item == item;
         self.settings.prompts.generation = self.settings.prompts.generation.wrapping_add(1);
-        self.settings.prompts.autosave_in_flight = None;
-        let entries = self.filtered_prompt_entries();
-        let Some((_, entry)) = entries.get(index) else {
-            self.settings.prompts.last_edit = None;
-            self.settings.prompts.selected = 0;
+        self.settings.prompts.selected_item = item.clone();
+        self.settings.prompts.editor_scroll = 0;
+        self.settings.prompts.group_overview_scroll = 0;
+        self.reset_prompt_reference_offsets();
+        self.settings.prompts.undo.clear();
+        self.settings.prompts.redo.clear();
+        self.settings.prompts.variable_selected = 0;
+        self.settings.prompts.external_conflict = false;
+
+        let Some(PromptListItem::Entry(row_id)) = item else {
+            self.settings.prompts.member_selected = 0;
             self.settings.prompts.draft.clear();
+            self.settings.prompts.cursor = 0;
             self.settings.prompts.source_template_hash.clear();
-            self.settings.prompts.editor_scroll = 0;
+            self.settings.prompts.acknowledged_warnings.clear();
             self.settings.prompts.source_mixed = false;
-            self.reset_prompt_inspector_offsets();
+            self.settings.prompts.validation_error = None;
+            self.settings.prompts.draft_warnings.clear();
+            if self.settings.prompts.region == PromptSettingsRegion::Editor {
+                self.settings.prompts.region = PromptSettingsRegion::List;
+            }
             return Ok(());
         };
-        self.settings.prompts.selected = index;
-        self.settings.prompts.member_selected = self
-            .settings
-            .prompts
-            .member_selected
-            .min(entry.members.len().saturating_sub(1));
-        let selected_member = entry.members.get(self.settings.prompts.member_selected);
-        self.settings.prompts.draft = selected_member
-            .map(|member| member.entry.effective_template.clone())
-            .unwrap_or_else(|| entry.effective_template.clone());
-        self.settings.prompts.cursor = self.settings.prompts.draft.chars().count();
-        self.settings.prompts.editor_scroll = 0;
-        self.reset_prompt_inspector_offsets();
-        self.settings.prompts.undo.clear();
-        self.settings.prompts.source_template_hash =
-            prompt_content_hash(&self.settings.prompts.draft);
-        self.settings.prompts.acknowledged_warnings = selected_member
-            .and_then(|member| member.entry.override_value.as_ref())
-            .as_ref()
-            .map(|value| value.acknowledged_warnings.clone())
-            .unwrap_or_default();
-        self.settings.prompts.variable_selected = 0;
-        self.settings.prompts.source_mixed = entry.mixed;
-        self.settings.prompts.last_edit = None;
-        self.settings.prompts.external_conflict = false;
-        self.validate_prompt_draft();
+
+        let Some(entry) = self.catalog_entry_for_row_id(&row_id) else {
+            self.settings.prompts.member_selected = 0;
+            self.settings.prompts.draft.clear();
+            self.settings.prompts.cursor = 0;
+            self.settings.prompts.source_template_hash.clear();
+            self.settings.prompts.acknowledged_warnings.clear();
+            self.settings.prompts.source_mixed = false;
+            self.settings.prompts.validation_error = None;
+            self.settings.prompts.draft_warnings.clear();
+            return Ok(());
+        };
+
+        self.settings.prompts.member_selected = if same_item {
+            self.settings
+                .prompts
+                .member_selected
+                .min(entry.members.len().saturating_sub(1))
+        } else {
+            0
+        };
+        self.apply_prompt_draft_from_entry(&entry, true);
+        self.sanitize_prompt_tabs();
         Ok(())
     }
 
-    fn filtered_prompt_entries(&self) -> Vec<(PromptFamilyRowId, PromptFamilyEntry)> {
-        self.prompt_presentation().entries()
+    fn catalog_entry_for_row_id(&self, row_id: &PromptFamilyRowId) -> Option<PromptFamilyEntry> {
+        let catalog = self.settings.prompts.catalog.as_ref()?;
+        match row_id {
+            PromptFamilyRowId::Family(id) => catalog.family_entry(id),
+            PromptFamilyRowId::Orphan(id) => catalog.entry(id).and_then(|entry| {
+                (entry.status == PromptEntryStatus::Orphaned).then_some(PromptFamilyEntry {
+                    definition: None,
+                    members: Vec::new(),
+                    effective_template: entry.effective_template,
+                    status: entry.status,
+                    mixed: false,
+                    warning: entry.warning,
+                })
+            }),
+        }
     }
 
-    fn prompt_presentation(&self) -> PromptPresentation {
+    fn prompt_presentation(&self) -> catalog_list::PromptPresentation {
         let Some(catalog) = &self.settings.prompts.catalog else {
-            return PromptPresentation { groups: Vec::new() };
+            return catalog_list::PromptPresentation::build(
+                Vec::new(),
+                "",
+                self.settings.prompts.filter_mode,
+                &self.settings.prompts.collapsed_groups,
+                None,
+            );
         };
-        let filter = self.settings.prompts.filter.trim().to_lowercase();
-        let entries = catalog
-            .family_entries()
-            .into_iter()
+        let unsaved = self
+            .settings
+            .prompts
+            .dirty()
+            .then(|| self.settings.prompts.selected_entry_row_id())
+            .flatten();
+        catalog_list::PromptPresentation::build(
+            catalog.family_entries(),
+            &self.settings.prompts.filter,
+            self.settings.prompts.filter_mode,
+            &self.settings.prompts.collapsed_groups,
+            unsaved,
+        )
+    }
+
+    fn prompt_catalog_summary_counts(&self) -> Option<(usize, usize)> {
+        let catalog = self.settings.prompts.catalog.as_ref()?;
+        let unsaved = self
+            .settings
+            .prompts
+            .dirty()
+            .then(|| self.settings.prompts.selected_entry_row_id())
+            .flatten();
+        let entries = catalog.family_entries();
+        let total = entries.len();
+        let customized = entries
+            .iter()
             .filter(|(id, entry)| {
-                if filter.is_empty() {
-                    return true;
-                }
-                let definition = entry.definition.as_ref();
-                id.persisted_id().to_lowercase().contains(&filter)
-                    || definition.is_some_and(|definition| {
-                        definition.title.to_lowercase().contains(&filter)
-                            || definition.category.to_lowercase().contains(&filter)
-                            || definition.description.to_lowercase().contains(&filter)
-                            || definition
-                                .call_sites
-                                .iter()
-                                .any(|site| site.to_lowercase().contains(&filter))
-                            || entry.members.iter().any(|member| {
-                                member.definition.id.to_lowercase().contains(&filter)
-                                    || member.definition.title.to_lowercase().contains(&filter)
-                                    || member.definition.category.to_lowercase().contains(&filter)
-                                    || member
-                                        .definition
-                                        .description
-                                        .to_lowercase()
-                                        .contains(&filter)
-                                    || member
-                                        .definition
-                                        .call_sites
-                                        .iter()
-                                        .any(|site| site.to_lowercase().contains(&filter))
-                            })
-                    })
+                catalog_list::prompt_entry_is_customized(entry) || unsaved.is_some_and(|u| u == id)
             })
-            .collect::<Vec<_>>();
-        PromptPresentation::new(entries)
+            .count();
+        Some((total, customized))
     }
 
     fn selected_prompt_id(&self) -> Option<String> {
-        self.filtered_prompt_entries()
-            .get(self.settings.prompts.selected)
-            .and_then(|(id, _)| match id {
-                PromptFamilyRowId::Family(id) => Some(id.clone()),
-                PromptFamilyRowId::Orphan(_) => None,
-            })
+        match self.settings.prompts.selected_entry_row_id()? {
+            PromptFamilyRowId::Family(id) => Some(id.clone()),
+            PromptFamilyRowId::Orphan(_) => None,
+        }
+    }
+
+    fn selected_prompt_family_entry(&self) -> Option<PromptFamilyEntry> {
+        let row_id = self.settings.prompts.selected_entry_row_id()?;
+        self.catalog_entry_for_row_id(row_id)
     }
 
     fn selected_prompt_family_definition(&self) -> Option<PromptFamilyDefinition> {
-        self.filtered_prompt_entries()
-            .get(self.settings.prompts.selected)
-            .and_then(|(_, entry)| entry.definition.clone())
+        self.selected_prompt_family_entry()
+            .and_then(|entry| entry.definition)
     }
 
     fn selected_prompt_definition(&self) -> Option<crate::prompt_catalog::PromptDefinition> {
-        self.filtered_prompt_entries()
-            .get(self.settings.prompts.selected)
-            .and_then(|(_, entry)| entry.members.get(self.settings.prompts.member_selected))
-            .map(|member| member.definition.clone())
+        self.selected_prompt_family_entry()
+            .and_then(|entry| {
+                entry
+                    .members
+                    .get(self.settings.prompts.member_selected)
+                    .cloned()
+            })
+            .map(|member| member.definition)
     }
 
     fn validate_prompt_draft(&mut self) {
         let Some(id) = self.selected_prompt_id() else {
+            self.settings.prompts.validation_error = None;
+            self.settings.prompts.draft_warnings.clear();
             return;
         };
         let result = self
@@ -1213,127 +1573,16 @@ impl TuiApp {
         }
     }
 
-    fn record_prompt_undo(&mut self) {
-        if self.settings.prompts.undo.last() != Some(&self.settings.prompts.draft) {
-            self.settings
-                .prompts
-                .undo
-                .push(self.settings.prompts.draft.clone());
-            if self.settings.prompts.undo.len() > PROMPT_UNDO_LIMIT {
-                self.settings.prompts.undo.remove(0);
-            }
-        }
-    }
-
-    fn mark_prompt_edited(&mut self) {
-        self.settings.prompts.last_edit = Some(Instant::now());
-        self.settings.prompts.acknowledged_warnings.clear();
-        self.validate_prompt_draft();
-    }
-
-    fn insert_prompt_text(&mut self, text: &str) {
-        if self.selected_prompt_definition().is_none() {
-            return;
-        }
-        self.record_prompt_undo();
-        let byte = char_to_byte_index(&self.settings.prompts.draft, self.settings.prompts.cursor);
-        self.settings.prompts.draft.insert_str(byte, text);
-        self.settings.prompts.cursor += text.chars().count();
-        self.mark_prompt_edited();
-    }
-
-    fn backspace_prompt_char(&mut self) {
-        if self.settings.prompts.cursor == 0 {
-            return;
-        }
-        self.record_prompt_undo();
-        let end = char_to_byte_index(&self.settings.prompts.draft, self.settings.prompts.cursor);
-        let start = char_to_byte_index(
-            &self.settings.prompts.draft,
-            self.settings.prompts.cursor - 1,
-        );
-        self.settings.prompts.draft.replace_range(start..end, "");
-        self.settings.prompts.cursor -= 1;
-        self.mark_prompt_edited();
-    }
-
-    fn delete_prompt_char(&mut self) {
-        if self.settings.prompts.cursor >= self.settings.prompts.draft.chars().count() {
-            return;
-        }
-        self.record_prompt_undo();
-        let start = char_to_byte_index(&self.settings.prompts.draft, self.settings.prompts.cursor);
-        let end = char_to_byte_index(
-            &self.settings.prompts.draft,
-            self.settings.prompts.cursor + 1,
-        );
-        self.settings.prompts.draft.replace_range(start..end, "");
-        self.mark_prompt_edited();
-    }
-
-    fn undo_prompt_edit(&mut self) {
-        if !self.ensure_workspace_owner("update prompt overrides") {
-            return;
-        }
-        if let Some(previous) = self.settings.prompts.undo.pop() {
-            self.settings.prompts.draft = previous;
-            self.settings.prompts.cursor = self.settings.prompts.draft.chars().count();
-            self.mark_prompt_edited();
-        }
-    }
-
-    fn move_prompt_cursor_to_line_start(&mut self) {
-        let before = self
-            .settings
-            .prompts
-            .draft
-            .chars()
-            .take(self.settings.prompts.cursor)
-            .collect::<String>();
-        self.settings.prompts.cursor = before
-            .rfind('\n')
-            .map(|byte| before[..=byte].chars().count())
-            .unwrap_or(0);
-    }
-
-    fn move_prompt_cursor_to_line_end(&mut self) {
-        let byte = char_to_byte_index(&self.settings.prompts.draft, self.settings.prompts.cursor);
-        let tail = &self.settings.prompts.draft[byte..];
-        self.settings.prompts.cursor += tail
-            .find('\n')
-            .map(|end| tail[..end].chars().count())
-            .unwrap_or_else(|| tail.chars().count());
-    }
-
-    fn move_prompt_cursor_vertical(&mut self, delta: isize) {
-        let (line, column) =
-            prompt_cursor_line_column(&self.settings.prompts.draft, self.settings.prompts.cursor);
-        let lines = self.settings.prompts.draft.split('\n').collect::<Vec<_>>();
-        let target = if delta < 0 {
-            line.saturating_sub(1)
-        } else {
-            (line + 1).min(lines.len().saturating_sub(1))
-        };
-        self.settings.prompts.cursor = lines
-            .iter()
-            .take(target)
-            .map(|line| line.chars().count() + 1)
-            .sum::<usize>()
-            + column.min(
-                lines
-                    .get(target)
-                    .map(|line| line.chars().count())
-                    .unwrap_or(0),
-            );
-    }
-
     fn save_prompt_draft(&mut self, action: PromptSave) -> Result<()> {
         if !self.ensure_workspace_owner("update prompt overrides") {
             return Ok(());
         }
-        let id = self
-            .selected_prompt_id()
-            .ok_or_else(|| anyhow!("no prompt is selected"))?;
+        let Some(id) = self.selected_prompt_id() else {
+            if self.settings.prompts.selected_entry_row_id().is_some() {
+                bail!("orphaned prompt overrides are read-only");
+            }
+            return Ok(());
+        };
         if !self.settings.prompts.pending_family_draft() {
             return Ok(());
         }
@@ -1350,7 +1599,35 @@ impl TuiApp {
         if action == PromptSave::Normal
             && (self.settings.prompts.source_mixed || warnings_need_confirmation)
         {
-            self.settings.prompts.confirmation = Some(PromptSettingsConfirmation::ApplyWarnings);
+            let mixed_members = if self.settings.prompts.source_mixed {
+                self.selected_prompt_family_entry()
+                    .map(|entry| {
+                        entry
+                            .members
+                            .iter()
+                            .map(|member| {
+                                format!(
+                                    "{} ({})",
+                                    inspector::member_call_site_label(member),
+                                    member.definition.id
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            self.settings.prompts.confirmation = Some(PromptConfirmationModal::new(
+                PromptConfirmationKind::ApplyWarnings {
+                    warnings: if warnings_need_confirmation {
+                        warnings
+                    } else {
+                        Vec::new()
+                    },
+                    mixed_members,
+                },
+            ));
             return Ok(());
         }
         let acknowledgments = if warnings.is_empty() {
@@ -1358,6 +1635,10 @@ impl TuiApp {
         } else {
             warning_acknowledgments(&self.settings.prompts.draft, &warnings)
         };
+        let title = self
+            .selected_prompt_family_definition()
+            .map(|def| def.title)
+            .unwrap_or_else(|| id.clone());
         let catalog = self
             .settings
             .prompts
@@ -1378,41 +1659,163 @@ impl TuiApp {
             )?;
         }
         self.settings.prompts.generation = self.settings.prompts.generation.wrapping_add(1);
-        self.settings.prompts.autosave_in_flight = None;
         self.settings.prompts.source_template_hash =
             prompt_content_hash(&self.settings.prompts.draft);
         self.settings.prompts.acknowledged_warnings = acknowledgments;
-        self.settings.prompts.last_edit = None;
         self.settings.prompts.source_mixed = false;
         self.settings.prompts.external_conflict = false;
         self.settings.prompts.external_signature = self.prompt_file_signature();
-        self.status_message = Some(format!("saved prompt override {id}"));
+        self.status_message = Some(format!("Saved prompt '{title}'"));
         Ok(())
     }
 
-    fn maybe_autosave_prompt_draft(&mut self) -> bool {
-        if !self.prompt_autosave_eligible() {
-            return false;
+    fn discard_current_prompt_draft(&mut self) {
+        if !self.ensure_workspace_owner("update prompt overrides") {
+            return;
         }
-        let Some(last_edit) = self.settings.prompts.last_edit else {
-            return false;
+        if !self.settings.prompts.dirty() {
+            return;
+        }
+        if let Some(entry) = self.selected_prompt_family_entry() {
+            self.apply_prompt_draft_from_entry(&entry, true);
+        }
+        self.status_message = Some("Discarded unsaved prompt changes".to_owned());
+    }
+
+    fn discard_pending_prompt_draft_for_continuation(&mut self) {
+        if let Some(entry) = self.selected_prompt_family_entry() {
+            self.apply_prompt_draft_from_entry(&entry, false);
+        } else {
+            self.settings.prompts.source_mixed = false;
+        }
+    }
+
+    fn request_reset_current_prompt(&mut self) {
+        if !self.ensure_workspace_owner("update prompt overrides") {
+            return;
+        }
+        let Some(entry) = self.selected_prompt_family_entry() else {
+            return;
         };
-        if last_edit.elapsed() < PROMPT_AUTOSAVE_DEBOUNCE {
-            return false;
+        let Some(family) = entry.definition.as_ref() else {
+            self.status_message = Some("Orphaned prompt overrides cannot be reset".to_owned());
+            return;
+        };
+        if family.configured {
+            self.status_message =
+                Some("Configured automation prompts have no compiled reset target".to_owned());
+            return;
         }
-        if let Err(error) = self.save_prompt_draft(PromptSave::Normal) {
-            self.error_message = Some(format!("Prompt autosave failed: {error:#}"));
+        if !catalog_list::prompt_entry_is_resettable_override(&entry)
+            && !self.settings.prompts.dirty()
+        {
+            self.status_message = Some(format!(
+                "Prompt '{}' already matches its built-in default",
+                family.title
+            ));
+            return;
         }
-        true
+        self.settings.prompts.confirmation = Some(PromptConfirmationModal::new(
+            PromptConfirmationKind::ResetCurrent {
+                title: family.title.clone(),
+                member_count: family.member_ids.len(),
+            },
+        ));
+    }
+
+    fn request_reset_group_prompt(&mut self) {
+        if !self.ensure_workspace_owner("update prompt overrides") {
+            return;
+        }
+        let category = self
+            .settings
+            .prompts
+            .selected_group_name()
+            .map(str::to_owned)
+            .or_else(|| {
+                self.selected_prompt_family_definition()
+                    .map(|def| def.category)
+            });
+        let Some(category) = category else {
+            self.status_message = Some("Orphaned prompts have no group reset".to_owned());
+            return;
+        };
+        if category == "Orphaned" || category == "Automation" {
+            self.status_message = Some(format!("'{category}' prompts cannot be reset"));
+            return;
+        }
+        let customized_count = self
+            .settings
+            .prompts
+            .catalog
+            .as_ref()
+            .map(|catalog| {
+                catalog
+                    .family_entries()
+                    .into_iter()
+                    .filter(|(_, entry)| {
+                        entry
+                            .definition
+                            .as_ref()
+                            .is_some_and(|def| def.category == category)
+                            && catalog_list::prompt_entry_is_resettable_override(entry)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        if customized_count == 0 {
+            self.status_message = Some(format!("No customized overrides to reset in {category}"));
+            return;
+        }
+        self.settings.prompts.confirmation = Some(PromptConfirmationModal::new(
+            PromptConfirmationKind::ResetGroup {
+                category,
+                customized_count,
+            },
+        ));
+    }
+
+    fn request_reset_all_prompts(&mut self) {
+        if !self.ensure_workspace_owner("update prompt overrides") {
+            return;
+        }
+        let customized_count = self
+            .settings
+            .prompts
+            .catalog
+            .as_ref()
+            .map(|catalog| {
+                catalog
+                    .family_entries()
+                    .into_iter()
+                    .filter(|(_, entry)| catalog_list::prompt_entry_is_resettable_override(entry))
+                    .count()
+            })
+            .unwrap_or(0);
+        if customized_count == 0 {
+            self.status_message = Some("No customized prompt overrides to reset".to_owned());
+            return;
+        }
+        self.settings.prompts.confirmation = Some(PromptConfirmationModal::new(
+            PromptConfirmationKind::ResetAll { customized_count },
+        ));
     }
 
     fn reset_current_prompt(&mut self) -> Result<()> {
         if !self.ensure_workspace_owner("update prompt overrides") {
             return Ok(());
         }
+        let entry = self
+            .selected_prompt_family_entry()
+            .ok_or_else(|| anyhow!("no prompt is selected"))?;
         let id = self
             .selected_prompt_id()
             .ok_or_else(|| anyhow!("no prompt is selected"))?;
+        if !catalog_list::prompt_entry_is_resettable_override(&entry) {
+            self.apply_prompt_draft_from_entry(&entry, true);
+            self.status_message = Some(format!("Reset prompt {id}"));
+            return Ok(());
+        }
         self.settings
             .prompts
             .catalog
@@ -1420,29 +1823,24 @@ impl TuiApp {
             .ok_or_else(|| anyhow!("prompt catalog is not loaded"))?
             .reset_family(&id)?;
         self.reload_prompt_catalog(Some(&id))?;
-        self.status_message = Some(format!("reset prompt {id}"));
+        self.status_message = Some(format!("Reset prompt {id}"));
         Ok(())
     }
 
-    fn reset_prompt_category(&mut self) -> Result<()> {
+    fn reset_prompt_group(&mut self, category: &str) -> Result<()> {
         if !self.ensure_workspace_owner("update prompt overrides") {
             return Ok(());
         }
-        let definition = self
-            .selected_prompt_family_definition()
-            .ok_or_else(|| anyhow!("orphaned prompts have no category reset"))?;
+        let preferred = self.selected_prompt_id();
         let count = self
             .settings
             .prompts
             .catalog
             .as_mut()
             .ok_or_else(|| anyhow!("prompt catalog is not loaded"))?
-            .reset_family_category(&definition.category)?;
-        self.reload_prompt_catalog(Some(&definition.id))?;
-        self.status_message = Some(format!(
-            "reset {count} prompt override(s) in {}",
-            definition.category
-        ));
+            .reset_family_category(category)?;
+        self.reload_prompt_catalog(preferred.as_deref())?;
+        self.status_message = Some(format!("Reset {count} prompt override(s) in {category}"));
         Ok(())
     }
 
@@ -1459,8 +1857,43 @@ impl TuiApp {
             .ok_or_else(|| anyhow!("prompt catalog is not loaded"))?
             .reset_all()?;
         self.reload_prompt_catalog(id.as_deref())?;
-        self.status_message = Some(format!("reset {count} prompt override(s)"));
+        self.status_message = Some(format!("Reset {count} prompt override(s)"));
         Ok(())
+    }
+
+    fn acknowledge_current_prompt_drift(&mut self) {
+        if !self.ensure_workspace_owner("update prompt overrides") {
+            return;
+        }
+        if self.settings.prompts.dirty() {
+            self.status_message =
+                Some("Save or discard unsaved edits before clearing drift".to_owned());
+            return;
+        }
+        let Some(id) = self.selected_prompt_id() else {
+            return;
+        };
+        let title = self
+            .selected_prompt_family_definition()
+            .map(|def| def.title)
+            .unwrap_or_else(|| id.clone());
+        let result = self
+            .settings
+            .prompts
+            .catalog
+            .as_mut()
+            .ok_or_else(|| anyhow!("prompt catalog is not loaded"))
+            .and_then(|catalog| catalog.acknowledge_family_drift(&id));
+        match result {
+            Ok(()) => {
+                self.settings.prompts.generation = self.settings.prompts.generation.wrapping_add(1);
+                self.settings.prompts.external_signature = self.prompt_file_signature();
+                self.status_message = Some(format!("Cleared drift for '{title}'"));
+            }
+            Err(error) => {
+                self.error_message = Some(format!("Clearing prompt drift failed: {error:#}"));
+            }
+        }
     }
 
     fn prompt_file_signature(&self) -> Option<(u64, u64)> {
@@ -1469,422 +1902,21 @@ impl TuiApp {
     }
 
     fn detect_external_prompt_change(&mut self) -> bool {
-        let signature = self.prompt_file_signature();
-        if signature == self.settings.prompts.external_signature {
+        let Some(catalog) = self.settings.prompts.catalog.as_ref() else {
             return false;
-        }
-        if self.settings.prompts.pending_family_draft() {
-            let Some(id) = self.selected_prompt_id() else {
-                self.settings.prompts.external_conflict = true;
-                return true;
-            };
-            let changed = self
-                .settings
-                .prompts
-                .catalog
-                .as_ref()
-                .ok_or_else(|| anyhow!("prompt catalog is not loaded"))
-                .and_then(|catalog| catalog.family_changed_on_disk(&id));
-            match changed {
-                Ok(true) => self.settings.prompts.external_conflict = true,
-                Ok(false) => {
-                    let refreshed = self
-                        .settings
-                        .prompts
-                        .catalog
-                        .as_ref()
-                        .map(|catalog| PromptCatalog::load_from_owner(catalog.owner_root()))
-                        .transpose();
-                    match refreshed {
-                        Ok(Some(catalog)) => {
-                            self.settings.prompts.catalog = Some(catalog);
-                            self.reset_prompt_inspector_offsets();
-                            self.settings.prompts.external_signature = signature;
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            self.error_message = Some(format!(
-                                "Reloading externally changed prompts failed: {error:#}"
-                            ));
-                        }
-                    }
-                }
-                Err(error) => {
-                    self.error_message = Some(format!(
-                        "Inspecting externally changed prompt failed: {error:#}"
-                    ));
-                }
-            }
-        } else {
-            let id = self.selected_prompt_id();
-            if let Err(error) = self.reload_prompt_catalog(id.as_deref()) {
-                self.error_message = Some(format!(
-                    "Reloading externally changed prompts failed: {error:#}"
-                ));
-            }
-        }
-        true
-    }
-
-    fn render_prompt_catalog_list(
-        &mut self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        pane_id: u64,
-        tab_id: u64,
-        pane_focused: bool,
-    ) {
-        let presentation = self.prompt_presentation();
-        let search = if self.settings.prompts.search_editing {
-            format!("Search: {}_", self.settings.prompts.filter)
-        } else if self.settings.prompts.filter.is_empty() {
-            "Prompts · / search".to_owned()
-        } else {
-            format!("Prompts · filter: {}", self.settings.prompts.filter)
         };
-        let block = focused_panel_block(
-            search.clone(),
-            pane_focused && self.settings.prompts.region == PromptSettingsRegion::List,
-            self.palette,
+        let path = catalog.path();
+        let owner_root = catalog.owner_root().to_path_buf();
+        let selected_id = self.selected_prompt_id();
+        let outcome = poll_external_prompt_change(
+            &path,
+            &owner_root,
+            self.settings.prompts.external_signature,
+            self.settings.prompts.pending_family_draft(),
+            selected_id.as_deref(),
+            Some(catalog),
         );
-        let inner = block.inner(area);
-        let max_scroll = presentation.max_scroll(inner.height);
-        self.settings.prompts.list_scroll = self.settings.prompts.list_scroll.min(max_scroll);
-        let visual_start = presentation.scroll_visual_start(self.settings.prompts.list_scroll);
-        let mut logical_index = 0_usize;
-        let mut visual_rows: Vec<(Line<'static>, Option<usize>)> = Vec::new();
-        for group in &presentation.groups {
-            visual_rows.push((
-                Line::from(Span::styled(
-                    format!("{} ({})", group.category, group.entries.len()),
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                None,
-            ));
-            for (id, entry) in &group.entries {
-                let (title, risk) = entry
-                    .definition
-                    .as_ref()
-                    .map(|definition| (definition.title.as_str(), definition.risk_level))
-                    .unwrap_or(("Orphaned override", PromptRiskLevel::Elevated));
-                let selected = logical_index == self.settings.prompts.selected;
-                let row_style = if selected {
-                    self.palette.selection_style()
-                } else {
-                    Style::default()
-                };
-                visual_rows.extend(
-                    [
-                        Line::from(vec![
-                            Span::styled(
-                                title.to_owned(),
-                                Style::default().add_modifier(Modifier::BOLD),
-                            ),
-                            Span::raw("  "),
-                            Span::styled(entry.status.label(), prompt_status_style(entry.status)),
-                            if entry.mixed {
-                                Span::styled(
-                                    "  Mixed",
-                                    Style::default()
-                                        .fg(Color::Yellow)
-                                        .add_modifier(Modifier::BOLD),
-                                )
-                            } else {
-                                Span::raw("")
-                            },
-                            Span::raw("  "),
-                            Span::styled(risk.label(), prompt_risk_style(risk)),
-                        ])
-                        .style(row_style),
-                        Line::from(vec![
-                            Span::styled(id.display_id(), self.palette.muted_style()),
-                            if entry
-                                .definition
-                                .as_ref()
-                                .is_some_and(|family| family.call_sites.len() > 1)
-                            {
-                                Span::styled(
-                                    format!(
-                                        " · {} call sites",
-                                        entry.definition.as_ref().unwrap().call_sites.len()
-                                    ),
-                                    self.palette.muted_style(),
-                                )
-                            } else {
-                                Span::raw("")
-                            },
-                        ])
-                        .style(row_style),
-                    ]
-                    .into_iter()
-                    .map(|line| (line, Some(logical_index))),
-                );
-                logical_index = logical_index.saturating_add(1);
-            }
-        }
-        let visible_rows = visual_rows
-            .into_iter()
-            .skip(visual_start)
-            .take(usize::from(inner.height))
-            .collect::<Vec<_>>();
-        frame.render_widget(
-            Paragraph::new(
-                visible_rows
-                    .iter()
-                    .map(|(line, _)| line.clone())
-                    .collect::<Vec<_>>(),
-            )
-            .block(block),
-            area,
-        );
-        self.push_prompt_hit(pane_id, tab_id, inner, PromptHitKind::ListViewport);
-        let mut visible_index = 0_usize;
-        while visible_index < visible_rows.len() {
-            let Some(prompt_index) = visible_rows[visible_index].1 else {
-                visible_index += 1;
-                continue;
-            };
-            let first_row = visible_index;
-            while visible_index < visible_rows.len()
-                && visible_rows[visible_index].1 == Some(prompt_index)
-            {
-                visible_index += 1;
-            }
-            self.push_prompt_hit(
-                pane_id,
-                tab_id,
-                Rect {
-                    x: inner.x,
-                    y: inner.y.saturating_add(first_row as u16),
-                    width: inner.width,
-                    height: (visible_index - first_row) as u16,
-                },
-                PromptHitKind::PromptRow(prompt_index),
-            );
-        }
-        let search_width = display_width(&search)
-            .min(usize::from(area.width.saturating_sub(2)))
-            .min(usize::from(u16::MAX)) as u16;
-        self.push_prompt_hit(
-            pane_id,
-            tab_id,
-            Rect {
-                x: area.x.saturating_add(1),
-                y: area.y,
-                width: search_width,
-                height: u16::from(search_width > 0),
-            },
-            PromptHitKind::Search,
-        );
-    }
-
-    fn render_prompt_editor(
-        &mut self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        pane_id: u64,
-        tab_id: u64,
-        pane_focused: bool,
-    ) {
-        let selected = self.filtered_prompt_entries();
-        let title = selected
-            .get(self.settings.prompts.selected)
-            .map(|(id, _)| format!("Template · {}", id.display_id()))
-            .unwrap_or_else(|| "Template".to_owned());
-        let block = focused_panel_block(
-            title,
-            pane_focused && self.settings.prompts.region == PromptSettingsRegion::Editor,
-            self.palette,
-        );
-        let inner = block.inner(area);
-        let layout = prompt_visual_layout(&self.settings.prompts.draft, inner.width);
-        let syntax_styles = prompt_syntax_styles(&self.settings.prompts.draft);
-        let max_scroll = layout.rows.len().saturating_sub(inner.height as usize);
-        self.settings.prompts.editor_scroll = self.settings.prompts.editor_scroll.min(max_scroll);
-        let lines = layout
-            .rows
-            .iter()
-            .skip(self.settings.prompts.editor_scroll)
-            .take(inner.height as usize)
-            .map(|row| prompt_syntax_visual_line(row, &syntax_styles))
-            .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(lines).block(block), area);
-        self.push_prompt_hit(pane_id, tab_id, inner, PromptHitKind::EditorBody);
-        if pane_focused && self.settings.prompts.region == PromptSettingsRegion::Editor {
-            let (line, column) =
-                layout.caret_position(&self.settings.prompts.draft, self.settings.prompts.cursor);
-            let visible_line = line.saturating_sub(self.settings.prompts.editor_scroll);
-            let target = if visible_line < inner.height as usize && inner.width > 0 {
-                Some(Position::new(
-                    inner
-                        .x
-                        .saturating_add(column.min(inner.width.saturating_sub(1) as usize) as u16),
-                    inner.y.saturating_add(visible_line as u16),
-                ))
-            } else {
-                None
-            };
-            self.set_cursor_target(target);
-        }
-    }
-
-    fn render_prompt_inspector(
-        &mut self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        pane_id: u64,
-        tab_id: u64,
-        pane_focused: bool,
-    ) {
-        let block = focused_panel_block(
-            "Inspector",
-            pane_focused && self.settings.prompts.region == PromptSettingsRegion::Inspector,
-            self.palette,
-        );
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        let tab_area = Rect {
-            x: inner.x,
-            y: inner.y,
-            width: inner.width,
-            height: inner.height.min(1),
-        };
-        let body = Rect {
-            x: inner.x,
-            y: inner.y.saturating_add(tab_area.height),
-            width: inner.width,
-            height: inner.height.saturating_sub(tab_area.height),
-        };
-        let tabs = [
-            PromptTabSpec {
-                full: "Members",
-                compact: "Mem",
-                single: "M",
-                active: self.settings.prompts.inspector_tab == PromptInspectorTab::Members,
-                kind: PromptHitKind::InspectorTab(PromptInspectorTab::Members),
-            },
-            PromptTabSpec {
-                full: "Variables",
-                compact: "Vars",
-                single: "V",
-                active: self.settings.prompts.inspector_tab == PromptInspectorTab::Variables,
-                kind: PromptHitKind::InspectorTab(PromptInspectorTab::Variables),
-            },
-            PromptTabSpec {
-                full: "Preview",
-                compact: "Prev",
-                single: "P",
-                active: self.settings.prompts.inspector_tab == PromptInspectorTab::Preview,
-                kind: PromptHitKind::InspectorTab(PromptInspectorTab::Preview),
-            },
-            PromptTabSpec {
-                full: "Default",
-                compact: "Def",
-                single: "D",
-                active: self.settings.prompts.inspector_tab == PromptInspectorTab::Default,
-                kind: PromptHitKind::InspectorTab(PromptInspectorTab::Default),
-            },
-            PromptTabSpec {
-                full: "Info",
-                compact: "Info",
-                single: "I",
-                active: self.settings.prompts.inspector_tab == PromptInspectorTab::Info,
-                kind: PromptHitKind::InspectorTab(PromptInspectorTab::Info),
-            },
-        ];
-        self.render_prompt_tab_strip(frame, tab_area, pane_id, tab_id, &tabs);
-        let visual_lines = self.prompt_inspector_visual_lines(body.width);
-        let mode = self.settings.prompts.inspector_tab.index();
-        let max_scroll = visual_lines.len().saturating_sub(body.height as usize);
-        self.settings.prompts.inspector_scrolls[mode] =
-            self.settings.prompts.inspector_scrolls[mode].min(max_scroll);
-        let offset = self.settings.prompts.inspector_scrolls[mode];
-        let lines = visual_lines
-            .iter()
-            .skip(offset)
-            .take(body.height as usize)
-            .map(|(line, _)| line.clone())
-            .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(lines), body);
-        self.push_prompt_hit(pane_id, tab_id, body, PromptHitKind::InspectorViewport);
-        for (visible_row, (_, variable)) in visual_lines
-            .iter()
-            .skip(offset)
-            .take(body.height as usize)
-            .enumerate()
-        {
-            if let Some(index) = variable {
-                self.push_prompt_hit(
-                    pane_id,
-                    tab_id,
-                    Rect {
-                        x: body.x,
-                        y: body.y.saturating_add(visible_row as u16),
-                        width: body.width,
-                        height: 1,
-                    },
-                    if self.settings.prompts.inspector_tab == PromptInspectorTab::Members {
-                        PromptHitKind::MemberRow(*index)
-                    } else {
-                        PromptHitKind::VariableRow(*index)
-                    },
-                );
-            }
-        }
-    }
-
-    fn render_prompt_tab_strip(
-        &mut self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        pane_id: u64,
-        tab_id: u64,
-        tabs: &[PromptTabSpec],
-    ) {
-        if area.width == 0 || area.height == 0 || tabs.is_empty() {
-            return;
-        }
-        let (labels, gap) = prompt_tab_labels(area.width, tabs);
-        let required_width = labels
-            .iter()
-            .map(|label| display_width(label))
-            .sum::<usize>()
-            .saturating_add(gap.saturating_mul(labels.len().saturating_sub(1)));
-        if required_width > usize::from(area.width) {
-            return;
-        }
-        let mut spans = Vec::new();
-        let mut x = area.x;
-        for (index, (label, tab)) in labels.iter().zip(tabs).enumerate() {
-            if index > 0 && gap > 0 {
-                spans.push(Span::raw(" ".repeat(gap)));
-                x = x.saturating_add(gap.min(usize::from(u16::MAX)) as u16);
-            }
-            let width = display_width(label).min(usize::from(u16::MAX)) as u16;
-            spans.push(Span::styled(
-                (*label).to_owned(),
-                if tab.active {
-                    self.palette.selection_style()
-                } else {
-                    self.palette.muted_style()
-                },
-            ));
-            self.push_prompt_hit(
-                pane_id,
-                tab_id,
-                Rect {
-                    x,
-                    y: area.y,
-                    width,
-                    height: 1,
-                },
-                tab.kind,
-            );
-            x = x.saturating_add(width);
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        self.apply_prompt_external_poll_outcome(outcome)
     }
 
     fn push_prompt_hit(&mut self, pane_id: u64, tab_id: u64, area: Rect, kind: PromptHitKind) {
@@ -1927,19 +1959,21 @@ impl TuiApp {
             scrolled_prompt_offset(self.settings.prompts.list_scroll, max_scroll, delta);
     }
 
-    fn scroll_prompt_editor(&mut self, area: Rect, delta: isize) {
-        let layout = prompt_visual_layout(&self.settings.prompts.draft, area.width);
-        let max_scroll = layout.rows.len().saturating_sub(area.height as usize);
-        self.settings.prompts.editor_scroll =
-            scrolled_prompt_offset(self.settings.prompts.editor_scroll, max_scroll, delta);
-    }
-
-    fn scroll_prompt_inspector(&mut self, area: Rect, delta: isize) {
-        let count = self.prompt_inspector_visual_lines(area.width).len();
+    fn scroll_prompt_reference(&mut self, area: Rect, delta: isize) {
+        if self.settings.prompts.selected_group_name().is_some() {
+            self.settings.prompts.group_overview_scroll = self
+                .settings
+                .prompts
+                .group_overview_scroll
+                .saturating_add_signed(delta);
+            return;
+        }
+        let tab = self.active_reference_tab();
+        let count = self.prompt_reference_visual_lines(tab, area.width).len();
         let max_scroll = count.saturating_sub(area.height as usize);
-        let mode = self.settings.prompts.inspector_tab.index();
-        self.settings.prompts.inspector_scrolls[mode] = scrolled_prompt_offset(
-            self.settings.prompts.inspector_scrolls[mode],
+        let mode = tab.index();
+        self.settings.prompts.reference_scrolls[mode] = scrolled_prompt_offset(
+            self.settings.prompts.reference_scrolls[mode],
             max_scroll,
             delta,
         );
@@ -1950,53 +1984,31 @@ impl TuiApp {
             return;
         };
         let presentation = self.prompt_presentation();
-        let selected = self
-            .settings
-            .prompts
-            .selected
-            .min(presentation.len().saturating_sub(1));
-        let mut scroll = self.settings.prompts.list_scroll;
-        let visual_start = presentation.scroll_visual_start(scroll);
-        let visible_end = visual_start.saturating_add(usize::from(area.height));
-        let Some((selected_start, selected_end)) = presentation.prompt_visual_range(selected)
+        let Some(selected) =
+            presentation.visible_index_for_item(self.settings.prompts.selected_item.as_ref())
         else {
             self.settings.prompts.list_scroll = 0;
             return;
         };
-        if selected_start < visual_start {
+        let height = usize::from(area.height).max(1);
+        let mut scroll = self.settings.prompts.list_scroll;
+        if selected < scroll {
             scroll = selected;
-        } else if selected_end > visible_end {
-            scroll = presentation.scroll_for_selection(selected, area.height);
+        } else if selected >= scroll.saturating_add(height) {
+            scroll = selected.saturating_add(1).saturating_sub(height);
         }
         self.settings.prompts.list_scroll = scroll.min(presentation.max_scroll(area.height));
     }
 
-    fn ensure_prompt_editor_cursor_visible(&mut self) {
-        let Some(area) = self.active_prompt_hit_area(PromptHitKind::EditorBody) else {
-            return;
-        };
-        let layout = prompt_visual_layout(&self.settings.prompts.draft, area.width);
-        let (row, _) =
-            layout.caret_position(&self.settings.prompts.draft, self.settings.prompts.cursor);
-        let height = usize::from(area.height).max(1);
-        let mut scroll = self.settings.prompts.editor_scroll;
-        if row < scroll {
-            scroll = row;
-        } else if row >= scroll.saturating_add(height) {
-            scroll = row.saturating_add(1).saturating_sub(height);
-        }
-        self.settings.prompts.editor_scroll = scroll.min(layout.rows.len().saturating_sub(height));
-    }
-
     fn ensure_prompt_variable_selection_visible(&mut self) {
-        if self.settings.prompts.inspector_tab != PromptInspectorTab::Variables {
+        if self.active_reference_tab() != PromptReferenceTab::Variables {
             return;
         }
-        let Some(area) = self.active_prompt_hit_area(PromptHitKind::InspectorViewport) else {
+        let Some(area) = self.active_prompt_hit_area(PromptHitKind::ReferenceViewport) else {
             return;
         };
         let selected = self.settings.prompts.variable_selected;
-        let lines = self.prompt_inspector_visual_lines(area.width);
+        let lines = self.prompt_reference_visual_lines(PromptReferenceTab::Variables, area.width);
         let Some(first) = lines
             .iter()
             .position(|(_, variable)| *variable == Some(selected))
@@ -2008,1501 +2020,41 @@ impl TuiApp {
             .rposition(|(_, variable)| *variable == Some(selected))
             .unwrap_or(first);
         let height = usize::from(area.height).max(1);
-        let mode = PromptInspectorTab::Variables.index();
-        let mut scroll = self.settings.prompts.inspector_scrolls[mode];
+        let mode = PromptReferenceTab::Variables.index();
+        let mut scroll = self.settings.prompts.reference_scrolls[mode];
         if first < scroll {
             scroll = first;
         } else if last >= scroll.saturating_add(height) {
             scroll = last.saturating_add(1).saturating_sub(height);
         }
-        self.settings.prompts.inspector_scrolls[mode] =
+        self.settings.prompts.reference_scrolls[mode] =
             scroll.min(lines.len().saturating_sub(height));
     }
 
-    fn prompt_editor_cursor_from_mouse(&self, area: Rect, column: u16, row: u16) -> usize {
-        let layout = prompt_visual_layout(&self.settings.prompts.draft, area.width);
-        let visual_row = self
-            .settings
-            .prompts
-            .editor_scroll
-            .saturating_add(usize::from(row.saturating_sub(area.y)))
-            .min(layout.rows.len().saturating_sub(1));
-        let display_column = usize::from(column.saturating_sub(area.x));
-        layout.cursor_for_display_column(&self.settings.prompts.draft, visual_row, display_column)
-    }
-
-    fn prompt_inspector_visual_lines(&self, width: u16) -> Vec<(Line<'static>, Option<usize>)> {
-        let lines = self.prompt_inspector_lines();
-        let selectable = matches!(
-            self.settings.prompts.inspector_tab,
-            PromptInspectorTab::Members | PromptInspectorTab::Variables
-        );
-        lines
-            .into_iter()
-            .enumerate()
-            .flat_map(|(index, line)| {
-                soft_wrap_line(&line, width)
-                    .into_iter()
-                    .map(move |line| (line, selectable.then_some(index)))
-            })
-            .collect()
-    }
-
     fn insert_selected_prompt_variable(&mut self) {
+        let index = self.settings.prompts.variable_selected;
+        self.insert_prompt_variable_at(index);
+    }
+
+    fn insert_prompt_variable_at(&mut self, index: usize) {
         let token = self.selected_prompt_definition().and_then(|definition| {
             definition
                 .supported_variables
-                .get(self.settings.prompts.variable_selected)
+                .get(index)
                 .map(|variable| format!("{{{{{}}}}}", variable.name))
         });
         if let Some(token) = token {
-            if !self.ensure_workspace_owner("update prompt overrides") {
+            if !self.ensure_prompt_editable() {
                 return;
             }
             self.insert_prompt_text(&token);
+            self.settings.prompts.workspace_tab = PromptWorkspaceTab::Template;
             self.settings.prompts.region = PromptSettingsRegion::Editor;
             self.ensure_prompt_editor_cursor_visible();
         }
     }
 
-    fn reset_prompt_inspector_offsets(&mut self) {
-        self.settings.prompts.inspector_scrolls = [0; 5];
-    }
-
-    fn prompt_inspector_lines(&self) -> Vec<Line<'static>> {
-        let Some(family) = self.selected_prompt_family_definition() else {
-            return vec![Line::from(
-                "This orphaned override is preserved but cannot be edited or reset.",
-            )];
-        };
-        let Some(definition) = self.selected_prompt_definition() else {
-            return vec![Line::from("This prompt family has no available members.")];
-        };
-        match self.settings.prompts.inspector_tab {
-            PromptInspectorTab::Members => self
-                .filtered_prompt_entries()
-                .get(self.settings.prompts.selected)
-                .map(|(_, entry)| {
-                    entry
-                        .members
-                        .iter()
-                        .enumerate()
-                        .map(|(index, member)| {
-                            let marker = if index == self.settings.prompts.member_selected {
-                                ">"
-                            } else {
-                                " "
-                            };
-                            Line::from(vec![
-                                Span::styled(
-                                    format!("{marker} {}", member.definition.id),
-                                    if index == self.settings.prompts.member_selected {
-                                        self.palette.selection_style()
-                                    } else {
-                                        Style::default()
-                                    },
-                                ),
-                                Span::raw(format!(
-                                    " · {} · {} · {}",
-                                    member.definition.category,
-                                    member.entry.status.label(),
-                                    prompt_content_hash(&member.entry.effective_template)
-                                )),
-                            ])
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            PromptInspectorTab::Variables => definition
-                .supported_variables
-                .iter()
-                .enumerate()
-                .map(|(index, variable)| {
-                    let selected = index == self.settings.prompts.variable_selected;
-                    Line::from(vec![
-                        Span::styled(
-                            format!("{{{{{}}}}}", variable.name),
-                            if selected {
-                                self.palette.selection_style()
-                            } else {
-                                Style::default().fg(Color::Cyan)
-                            },
-                        ),
-                        Span::raw(format!("  ≤{} chars", variable.max_chars)),
-                    ])
-                })
-                .collect(),
-            PromptInspectorTab::Preview => {
-                let preview = self
-                    .settings
-                    .prompts
-                    .catalog
-                    .as_ref()
-                    .and_then(|catalog| {
-                        catalog
-                            .render_family_preview(
-                                &family.id,
-                                &definition.id,
-                                &self.settings.prompts.draft,
-                            )
-                            .ok()
-                    })
-                    .unwrap_or_else(|| {
-                        self.settings
-                            .prompts
-                            .validation_error
-                            .clone()
-                            .unwrap_or_else(|| "Preview unavailable".to_owned())
-                    });
-                preview
-                    .lines()
-                    .map(|line| Line::from(line.to_owned()))
-                    .collect()
-            }
-            PromptInspectorTab::Default => {
-                let diff = similar::TextDiff::from_lines(
-                    &family.default_template,
-                    &self.settings.prompts.draft,
-                );
-                diff.iter_all_changes()
-                    .map(|change| {
-                        let (prefix, style) = match change.tag() {
-                            similar::ChangeTag::Delete => ("- ", Style::default().fg(Color::Red)),
-                            similar::ChangeTag::Insert => ("+ ", Style::default().fg(Color::Green)),
-                            similar::ChangeTag::Equal => ("  ", self.palette.muted_style()),
-                        };
-                        Line::from(Span::styled(
-                            format!("{prefix}{}", change.to_string().trim_end()),
-                            style,
-                        ))
-                    })
-                    .collect()
-            }
-            PromptInspectorTab::Info => {
-                let mut lines = vec![
-                    Line::from(Span::styled(
-                        family.description.clone(),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(format!("Family: {}", family.id)),
-                    Line::from(format!("Category: {}", family.category)),
-                    Line::from(format!("Risk: {}", family.risk_level.label())),
-                    Line::from(format!("Default hash: {}", family.default_hash)),
-                    Line::from(format!("Preview member: {}", definition.id)),
-                    Line::from(""),
-                    Line::from("Call sites:"),
-                ];
-                lines.extend(
-                    family
-                        .call_sites
-                        .into_iter()
-                        .map(|site| Line::from(format!("- {site}"))),
-                );
-                if let Some((_, entry)) = self
-                    .filtered_prompt_entries()
-                    .get(self.settings.prompts.selected)
-                    && let Some(warning) = &entry.warning
-                {
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(Span::styled(
-                        warning.clone(),
-                        Style::default().fg(Color::Yellow),
-                    )));
-                }
-                lines
-            }
-        }
-    }
-
-    fn prompt_settings_status_line(&self) -> Line<'static> {
-        let mut spans = vec![Span::styled(
-            "g General  h Git & GitHub  Tab region  Ctrl+S save  Ctrl+R reset  Alt+R category  R all",
-            self.palette.muted_style(),
-        )];
-        if let Some(confirmation) = &self.settings.prompts.confirmation {
-            return Line::styled(
-                format!("Confirm {}? y/n", prompt_confirmation_label(confirmation)),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            );
-        } else if self.settings.prompts.external_conflict {
-            spans.push(Span::styled(
-                "  External change: l reload / o overwrite",
-                Style::default().fg(Color::Yellow),
-            ));
-        } else if let Some(error) = &self.settings.prompts.validation_error {
-            spans.push(Span::styled(
-                format!("  Invalid: {error}"),
-                Style::default().fg(Color::Red),
-            ));
-        } else if !self.settings.prompts.draft_warnings.is_empty() {
-            spans.push(Span::styled(
-                format!(
-                    "  Apply anyway required: {}",
-                    self.settings.prompts.draft_warnings.join("; ")
-                ),
-                Style::default().fg(Color::Yellow),
-            ));
-        } else if self.settings.prompts.source_mixed {
-            spans.push(Span::styled(
-                "  Mixed family · Ctrl+S to unify, or reset/abandon",
-                Style::default().fg(Color::Yellow),
-            ));
-        } else if self.settings.prompts.dirty() {
-            spans.push(Span::styled(
-                "  Draft · autosave pending",
-                Style::default().fg(Color::Cyan),
-            ));
-        }
-        Line::from(spans)
-    }
-}
-
-fn char_to_byte_index(text: &str, character: usize) -> usize {
-    text.char_indices()
-        .nth(character)
-        .map(|(index, _)| index)
-        .unwrap_or(text.len())
-}
-
-fn prompt_cursor_line_column(text: &str, cursor: usize) -> (usize, usize) {
-    let before = text.chars().take(cursor).collect::<String>();
-    let line = before.chars().filter(|ch| *ch == '\n').count();
-    let column = before
-        .rsplit_once('\n')
-        .map(|(_, tail)| tail.chars().count())
-        .unwrap_or_else(|| before.chars().count());
-    (line, column)
-}
-
-fn prompt_tab_labels(width: u16, tabs: &[PromptTabSpec]) -> (Vec<&'static str>, usize) {
-    let candidates = [
-        (tabs.iter().map(|tab| tab.full).collect::<Vec<_>>(), 2_usize),
-        (
-            tabs.iter().map(|tab| tab.compact).collect::<Vec<_>>(),
-            1_usize,
-        ),
-        (
-            tabs.iter().map(|tab| tab.single).collect::<Vec<_>>(),
-            1_usize,
-        ),
-        (
-            tabs.iter().map(|tab| tab.single).collect::<Vec<_>>(),
-            0_usize,
-        ),
-    ];
-    candidates
-        .into_iter()
-        .find(|(labels, gap)| {
-            labels
-                .iter()
-                .map(|label| display_width(label))
-                .sum::<usize>()
-                .saturating_add((*gap).saturating_mul(labels.len().saturating_sub(1)))
-                <= usize::from(width)
-        })
-        .unwrap_or_else(|| {
-            (
-                tabs.iter().map(|tab| tab.single).collect::<Vec<_>>(),
-                0_usize,
-            )
-        })
-}
-
-impl PromptPresentation {
-    fn new(entries: Vec<(PromptFamilyRowId, PromptFamilyEntry)>) -> Self {
-        let mut groups: Vec<PromptPresentationGroup> = Vec::new();
-        for (id, entry) in entries {
-            let category = entry
-                .definition
-                .as_ref()
-                .map(|definition| definition.category.clone())
-                .unwrap_or_else(|| "Orphaned".to_owned());
-            if let Some(group) = groups.iter_mut().find(|group| group.category == category) {
-                group.entries.push((id, entry));
-            } else {
-                groups.push(PromptPresentationGroup {
-                    category,
-                    entries: vec![(id, entry)],
-                });
-            }
-        }
-        groups.sort_by(|left, right| prompt_category_cmp(&left.category, &right.category));
-        for group in &mut groups {
-            group.entries.sort_by(|(left_id, left), (right_id, right)| {
-                prompt_entry_cmp(&group.category, left_id, left, right_id, right)
-            });
-        }
-        Self { groups }
-    }
-
-    fn entries(&self) -> Vec<(PromptFamilyRowId, PromptFamilyEntry)> {
-        self.groups
-            .iter()
-            .flat_map(|group| group.entries.iter().cloned())
-            .collect()
-    }
-
-    fn len(&self) -> usize {
-        self.groups.iter().map(|group| group.entries.len()).sum()
-    }
-
-    fn visual_row_count(&self) -> usize {
-        self.groups
-            .iter()
-            .map(|group| 1 + group.entries.len() * PROMPT_LIST_ITEM_HEIGHT)
-            .sum()
-    }
-
-    fn prompt_visual_range(&self, prompt_index: usize) -> Option<(usize, usize)> {
-        let mut logical = 0_usize;
-        let mut visual = 0_usize;
-        for group in &self.groups {
-            visual = visual.saturating_add(1);
-            for _ in &group.entries {
-                if logical == prompt_index {
-                    return Some((visual, visual.saturating_add(PROMPT_LIST_ITEM_HEIGHT)));
-                }
-                logical = logical.saturating_add(1);
-                visual = visual.saturating_add(PROMPT_LIST_ITEM_HEIGHT);
-            }
-        }
-        None
-    }
-
-    fn scroll_visual_start(&self, prompt_offset: usize) -> usize {
-        let mut logical = 0_usize;
-        let mut visual = 0_usize;
-        for group in &self.groups {
-            if logical == prompt_offset {
-                return visual;
-            }
-            visual = visual.saturating_add(1);
-            for _ in &group.entries {
-                if logical == prompt_offset {
-                    return visual;
-                }
-                logical = logical.saturating_add(1);
-                visual = visual.saturating_add(PROMPT_LIST_ITEM_HEIGHT);
-            }
-        }
-        visual
-    }
-
-    fn max_scroll(&self, height: u16) -> usize {
-        if self.len() == 0 || self.visual_row_count() <= usize::from(height) {
-            return 0;
-        }
-        (0..self.len())
-            .find(|offset| {
-                self.visual_row_count()
-                    .saturating_sub(self.scroll_visual_start(*offset))
-                    <= usize::from(height)
-            })
-            .unwrap_or_else(|| self.len().saturating_sub(1))
-    }
-
-    fn scroll_for_selection(&self, selected: usize, height: u16) -> usize {
-        let Some((_, selected_end)) = self.prompt_visual_range(selected) else {
-            return 0;
-        };
-        let mut offset = selected;
-        while offset > 0 {
-            let previous = offset - 1;
-            if selected_end.saturating_sub(self.scroll_visual_start(previous)) > usize::from(height)
-            {
-                break;
-            }
-            offset = previous;
-        }
-        offset.min(self.max_scroll(height))
-    }
-}
-
-fn prompt_category_cmp(left: &str, right: &str) -> std::cmp::Ordering {
-    let key = |category: &str| {
-        if category == "Orphaned" {
-            (2_usize, usize::MAX)
-        } else if let Some(rank) = PROMPT_CATEGORY_ORDER
-            .iter()
-            .position(|known| *known == category)
-        {
-            (0, rank)
-        } else {
-            (1, 0)
-        }
-    };
-    key(left).cmp(&key(right)).then_with(|| {
-        left.to_lowercase()
-            .cmp(&right.to_lowercase())
-            .then_with(|| left.cmp(right))
-    })
-}
-
-fn prompt_runtime_order(category: &str) -> &'static [&'static str] {
-    match category {
-        "Workflows" => WORKFLOW_PROMPT_ORDER,
-        "Shared" => SHARED_PROMPT_ORDER,
-        "Task lifecycle" => TASK_LIFECYCLE_PROMPT_ORDER,
-        "Context" => CONTEXT_PROMPT_ORDER,
-        "Transport" => TRANSPORT_PROMPT_ORDER,
-        "TUI" => TUI_PROMPT_ORDER,
-        _ => &[],
-    }
-}
-
-fn prompt_entry_cmp(
-    category: &str,
-    left_id: &PromptFamilyRowId,
-    left: &PromptFamilyEntry,
-    right_id: &PromptFamilyRowId,
-    right: &PromptFamilyEntry,
-) -> std::cmp::Ordering {
-    let order = prompt_runtime_order(category);
-    let rank = |id: &PromptFamilyRowId| {
-        order
-            .iter()
-            .position(|ranked_id| *ranked_id == id.persisted_id())
-    };
-    match (rank(left_id), rank(right_id)) {
-        (Some(left), Some(right)) => left.cmp(&right),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => prompt_entry_title(left)
-            .to_lowercase()
-            .cmp(&prompt_entry_title(right).to_lowercase())
-            .then_with(|| prompt_entry_title(left).cmp(prompt_entry_title(right)))
-            .then_with(|| left_id.persisted_id().cmp(right_id.persisted_id())),
-    }
-}
-
-fn prompt_entry_title(entry: &PromptFamilyEntry) -> &str {
-    entry
-        .definition
-        .as_ref()
-        .map(|definition| definition.title.as_str())
-        .unwrap_or("Orphaned override")
-}
-
-fn scrolled_prompt_offset(offset: usize, max_scroll: usize, delta: isize) -> usize {
-    if delta >= 0 {
-        offset.saturating_add(delta as usize).min(max_scroll)
-    } else {
-        offset.saturating_sub(delta.saturating_abs() as usize)
-    }
-}
-
-fn prompt_rendered_grapheme(grapheme: &str) -> String {
-    if grapheme == "\t" {
-        "    ".to_owned()
-    } else {
-        grapheme.to_owned()
-    }
-}
-
-fn prompt_visual_layout(text: &str, width: u16) -> PromptVisualLayout {
-    let max_width = usize::from(width).max(1);
-    let mut rows = Vec::new();
-    let mut row_start = 0_usize;
-    let mut row_width = 0_usize;
-    let mut row_graphemes = Vec::new();
-    let mut character = 0_usize;
-    for grapheme in UnicodeSegmentation::graphemes(text, true) {
-        let start = character;
-        character = character.saturating_add(grapheme.chars().count());
-        if grapheme == "\n" || grapheme == "\r\n" {
-            rows.push(PromptVisualRow {
-                start: row_start,
-                end: start,
-                width: row_width,
-                ends_with_newline: true,
-                graphemes: std::mem::take(&mut row_graphemes),
-            });
-            row_start = character;
-            row_width = 0;
-            continue;
-        }
-        let rendered = prompt_rendered_grapheme(grapheme);
-        let grapheme_width = UnicodeWidthStr::width(rendered.as_str());
-        if !row_graphemes.is_empty() && row_width.saturating_add(grapheme_width) > max_width {
-            rows.push(PromptVisualRow {
-                start: row_start,
-                end: start,
-                width: row_width,
-                ends_with_newline: false,
-                graphemes: std::mem::take(&mut row_graphemes),
-            });
-            row_start = start;
-            row_width = 0;
-        }
-        row_width = row_width.saturating_add(grapheme_width);
-        row_graphemes.push(PromptVisualGrapheme {
-            start,
-            end: character,
-            width: grapheme_width,
-            rendered,
-        });
-    }
-    rows.push(PromptVisualRow {
-        start: row_start,
-        end: character,
-        width: row_width,
-        ends_with_newline: false,
-        graphemes: row_graphemes,
-    });
-    PromptVisualLayout { rows }
-}
-
-impl PromptVisualLayout {
-    fn caret_position(&self, text: &str, cursor: usize) -> (usize, usize) {
-        let cursor = cursor.min(text.chars().count());
-        for (index, row) in self.rows.iter().enumerate() {
-            if cursor < row.end
-                || (cursor == row.end
-                    && (row.ends_with_newline
-                        || index + 1 == self.rows.len()
-                        || self.rows[index + 1].start > cursor))
-            {
-                return (index, row.display_width_to(cursor));
-            }
-        }
-        let last = self.rows.len().saturating_sub(1);
-        let row = &self.rows[last];
-        (last, row.width)
-    }
-
-    fn cursor_for_display_column(&self, text: &str, row: usize, column: usize) -> usize {
-        let Some(row) = self.rows.get(row) else {
-            return text.chars().count();
-        };
-        let mut cursor = row.start;
-        let mut display = 0_usize;
-        let mut best_cursor = cursor;
-        let mut best_distance = column;
-        for grapheme in &row.graphemes {
-            display = display.saturating_add(grapheme.width);
-            cursor = grapheme.end;
-            let distance = display.abs_diff(column);
-            if distance <= best_distance {
-                best_distance = distance;
-                best_cursor = cursor;
-            }
-        }
-        best_cursor
-    }
-}
-
-impl PromptVisualRow {
-    fn display_width_to(&self, cursor: usize) -> usize {
-        let mut display = 0_usize;
-        for grapheme in &self.graphemes {
-            if cursor <= grapheme.start {
-                break;
-            }
-            if cursor < grapheme.end {
-                if cursor.saturating_sub(grapheme.start) >= grapheme.end.saturating_sub(cursor) {
-                    display = display.saturating_add(grapheme.width);
-                }
-                break;
-            }
-            display = display.saturating_add(grapheme.width);
-        }
-        display
-    }
-}
-
-fn prompt_syntax_styles(text: &str) -> Vec<Style> {
-    let chars = text.chars().collect::<Vec<_>>();
-    let mut styles = vec![Style::default(); chars.len()];
-    let mut line_start = 0_usize;
-    while line_start < chars.len() {
-        let line_end = chars[line_start..]
-            .iter()
-            .position(|ch| *ch == '\n')
-            .map(|offset| line_start + offset)
-            .unwrap_or(chars.len());
-        let mut cursor = line_start;
-        while cursor + 1 < line_end {
-            if chars[cursor] != '{' || chars[cursor + 1] != '{' {
-                cursor += 1;
-                continue;
-            }
-            let close = (cursor + 2..line_end).find(|index| {
-                *index + 1 < line_end && chars[*index] == '}' && chars[*index + 1] == '}'
-            });
-            let (end, style) = if let Some(close) = close {
-                (
-                    close + 2,
-                    Style::default()
-                        .fg(Color::Magenta)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                (line_end, Style::default().fg(Color::Red))
-            };
-            styles[cursor..end].fill(style);
-            cursor = end;
-        }
-        line_start = line_end.saturating_add(1);
-    }
-    styles
-}
-
-fn prompt_syntax_visual_line(row: &PromptVisualRow, styles: &[Style]) -> Line<'static> {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    for grapheme in &row.graphemes {
-        let style = styles.get(grapheme.start).copied().unwrap_or_default();
-        if let Some(last) = spans.last_mut()
-            && last.style == style
-        {
-            last.content.to_mut().push_str(&grapheme.rendered);
-        } else {
-            spans.push(Span::styled(grapheme.rendered.clone(), style));
-        }
-    }
-    Line::from(spans)
-}
-
-fn prompt_status_style(status: PromptEntryStatus) -> Style {
-    match status {
-        PromptEntryStatus::Default => Style::default().fg(Color::DarkGray),
-        PromptEntryStatus::Modified | PromptEntryStatus::Configured => {
-            Style::default().fg(Color::Green)
-        }
-        PromptEntryStatus::Drifted => Style::default().fg(Color::Yellow),
-        PromptEntryStatus::InvalidFallback | PromptEntryStatus::Orphaned => {
-            Style::default().fg(Color::Red)
-        }
-    }
-}
-
-fn prompt_risk_style(risk: PromptRiskLevel) -> Style {
-    match risk {
-        PromptRiskLevel::Low => Style::default().fg(Color::DarkGray),
-        PromptRiskLevel::Elevated => Style::default().fg(Color::Yellow),
-        PromptRiskLevel::Critical => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-    }
-}
-
-fn prompt_confirmation_label(confirmation: &PromptSettingsConfirmation) -> &'static str {
-    match confirmation {
-        PromptSettingsConfirmation::ApplyWarnings => "apply warnings and/or unify family",
-        PromptSettingsConfirmation::ResetCurrent => "reset current",
-        PromptSettingsConfirmation::ResetCategory => "reset category",
-        PromptSettingsConfirmation::ResetAll => "reset all",
-        PromptSettingsConfirmation::AbandonAndContinue(_) => "abandon pending family draft",
-        PromptSettingsConfirmation::SelectEntry(_) => "abandon unsaved draft",
-        PromptSettingsConfirmation::SelectMember(_) => "abandon pending family draft",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ratatui::backend::TestBackend;
-
-    use super::*;
-    use crate::test_support::temp_git_repo;
-
-    fn render_settings_for_test(
-        app: &mut TuiApp,
-        width: u16,
-        height: u16,
-        pane_id: u64,
-        tab_id: u64,
-    ) {
-        app.layout = UiLayout::default();
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| {
-                let area = frame.area();
-                app.render_settings(frame, area, pane_id, tab_id, true);
-            })
-            .unwrap();
-    }
-
-    fn render_prompt_settings_text(
-        app: &mut TuiApp,
-        width: u16,
-        height: u16,
-        pane_id: u64,
-        tab_id: u64,
-    ) -> String {
-        app.layout = UiLayout::default();
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| {
-                app.render_prompt_settings(frame, frame.area(), pane_id, tab_id, true);
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        let mut text = String::new();
-        for y in 0..buffer.area.height {
-            for x in 0..buffer.area.width {
-                text.push_str(buffer[(x, y)].symbol());
-            }
-            text.push('\n');
-        }
-        text
-    }
-
-    fn presentation_entry(
-        id: &str,
-        title: &str,
-        category: &str,
-    ) -> (PromptFamilyRowId, PromptFamilyEntry) {
-        (
-            PromptFamilyRowId::Family(id.to_owned()),
-            PromptFamilyEntry {
-                definition: Some(PromptFamilyDefinition {
-                    id: id.to_owned(),
-                    title: title.to_owned(),
-                    description: String::new(),
-                    category: category.to_owned(),
-                    member_ids: vec![id.to_owned()],
-                    risk_level: PromptRiskLevel::Low,
-                    call_sites: vec![id.to_owned()],
-                    default_template: String::new(),
-                    default_hash: String::new(),
-                    supported_variables: Vec::new(),
-                    recommended_variables: Vec::new(),
-                    required_structural_variables: Vec::new(),
-                    configured: false,
-                }),
-                members: Vec::new(),
-                effective_template: String::new(),
-                status: PromptEntryStatus::Default,
-                mixed: false,
-                warning: None,
-            },
-        )
-    }
-
-    fn orphan_presentation_entry(id: &str) -> (PromptFamilyRowId, PromptFamilyEntry) {
-        (
-            PromptFamilyRowId::Orphan(id.to_owned()),
-            PromptFamilyEntry {
-                definition: None,
-                members: Vec::new(),
-                effective_template: String::new(),
-                status: PromptEntryStatus::Orphaned,
-                mixed: false,
-                warning: None,
-            },
-        )
-    }
-
-    fn prompt_hit(app: &TuiApp, kind: PromptHitKind) -> PromptHit {
-        app.layout
-            .prompt_hits
-            .iter()
-            .find(|hit| hit.kind == kind)
-            .copied()
-            .unwrap_or_else(|| panic!("missing prompt hit {kind:?}"))
-    }
-
-    #[test]
-    fn prompt_presentation_orders_known_unknown_and_orphaned_categories() {
-        let presentation = PromptPresentation::new(vec![
-            orphan_presentation_entry("retired.prompt"),
-            presentation_entry("custom.zeta", "Zeta", "Zeta custom"),
-            presentation_entry("transport.skill", "Skill", "Transport"),
-            presentation_entry("custom.alpha", "Alpha", "alpha custom"),
-            presentation_entry("workflow.ask.ask", "Ask", "Workflows"),
-            presentation_entry("shared.plan", "Plan", "Shared"),
-        ]);
-
-        assert_eq!(
-            presentation
-                .groups
-                .iter()
-                .map(|group| group.category.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "Workflows",
-                "Shared",
-                "Transport",
-                "alpha custom",
-                "Zeta custom",
-                "Orphaned",
-            ]
-        );
-    }
-
-    #[test]
-    fn prompt_presentation_applies_runtime_ranks_then_title_and_stable_id() {
-        let presentation = PromptPresentation::new(vec![
-            presentation_entry(
-                "callsite.task.retry_feedback",
-                "A first title",
-                "Task lifecycle",
-            ),
-            presentation_entry("custom.same.b", "Same", "Task lifecycle"),
-            presentation_entry(
-                "callsite.task.plan_revision",
-                "Z last title",
-                "Task lifecycle",
-            ),
-            presentation_entry("custom.alpha", "Alpha", "Task lifecycle"),
-            presentation_entry("custom.same.a", "Same", "Task lifecycle"),
-            presentation_entry(
-                "callsite.task.implementation_retry",
-                "Middle",
-                "Task lifecycle",
-            ),
-        ]);
-
-        assert_eq!(
-            presentation.groups[0]
-                .entries
-                .iter()
-                .map(|(id, _)| id.persisted_id())
-                .collect::<Vec<_>>(),
-            [
-                "callsite.task.plan_revision",
-                "callsite.task.implementation_retry",
-                "callsite.task.retry_feedback",
-                "custom.alpha",
-                "custom.same.a",
-                "custom.same.b",
-            ]
-        );
-    }
-
-    #[test]
-    fn prompt_presentation_applies_each_explicit_runtime_phase_order() {
-        for (category, expected) in [
-            ("Workflows", WORKFLOW_PROMPT_ORDER),
-            ("Shared", SHARED_PROMPT_ORDER),
-            ("Task lifecycle", TASK_LIFECYCLE_PROMPT_ORDER),
-            ("Context", CONTEXT_PROMPT_ORDER),
-            ("Transport", TRANSPORT_PROMPT_ORDER),
-            ("TUI", TUI_PROMPT_ORDER),
-        ] {
-            let presentation = PromptPresentation::new(
-                expected
-                    .iter()
-                    .rev()
-                    .map(|id| presentation_entry(id, id, category))
-                    .collect(),
-            );
-            assert_eq!(
-                presentation.groups[0]
-                    .entries
-                    .iter()
-                    .map(|(id, _)| id.persisted_id())
-                    .collect::<Vec<_>>(),
-                expected,
-                "{category}"
-            );
-        }
-    }
-
-    #[test]
-    fn prompt_presentation_maps_headers_and_prompt_rows_across_groups() {
-        let presentation = PromptPresentation::new(vec![
-            presentation_entry("workflow.ask.ask", "Ask", "Workflows"),
-            presentation_entry("shared.plan", "Plan", "Shared"),
-        ]);
-
-        assert_eq!(presentation.visual_row_count(), 6);
-        assert_eq!(presentation.prompt_visual_range(0), Some((1, 3)));
-        assert_eq!(presentation.prompt_visual_range(1), Some((4, 6)));
-        assert_eq!(presentation.scroll_visual_start(0), 0);
-        assert_eq!(presentation.scroll_visual_start(1), 3);
-        assert_eq!(presentation.max_scroll(3), 1);
-        assert_eq!(presentation.scroll_for_selection(1, 3), 1);
-    }
-
-    #[test]
-    fn grouped_search_uses_member_metadata_and_omits_empty_groups() {
-        let (_temp, root) = temp_git_repo();
-        let mut app = TuiApp::new(root).unwrap();
-        app.open_prompt_settings();
-        app.settings.prompts.filter = "workflow.plan_implement_review.plan".to_owned();
-        app.load_selected_prompt_draft(0).unwrap();
-
-        let presentation = app.prompt_presentation();
-        assert_eq!(presentation.groups.len(), 1);
-        assert_eq!(presentation.groups[0].category, "Shared");
-        assert_eq!(presentation.groups[0].entries.len(), 1);
-        assert_eq!(
-            presentation.groups[0].entries[0].0.persisted_id(),
-            "shared.plan"
-        );
-        let text = render_prompt_settings_text(&mut app, 72, 18, 1, 1);
-        assert!(text.contains("Shared (1)"));
-        assert!(!text.contains("Workflows ("));
-    }
-
-    #[test]
-    fn prompt_settings_omit_retired_prompts_and_surface_their_overrides_as_orphaned() {
-        use crate::prompt_catalog::{
-            PROMPT_OVERRIDES_VERSION, PromptOverride, PromptOverridesFile,
-        };
-
-        let (_temp, root) = temp_git_repo();
-        let retired = [
-            "context.required_artifacts",
-            "callsite.task.mutating_no_diff_retry",
-            "tui.task.repair",
-        ];
-
-        let mut default_app = TuiApp::new(root.clone()).unwrap();
-        default_app.open_prompt_settings();
-        assert!(
-            default_app.error_message.is_none(),
-            "{:?}",
-            default_app.error_message
-        );
-        let default_presentation = default_app.prompt_presentation();
-        let context = default_presentation
-            .groups
-            .iter()
-            .find(|group| group.category == "Context")
-            .expect("Context group");
-        assert_eq!(
-            context
-                .entries
-                .iter()
-                .map(|(id, _)| id.persisted_id())
-                .collect::<Vec<_>>(),
-            ["context.remote_tracker"]
-        );
-        let tui = default_presentation
-            .groups
-            .iter()
-            .find(|group| group.category == "TUI")
-            .expect("TUI group");
-        assert!(
-            tui.entries
-                .iter()
-                .any(|(id, _)| id.persisted_id() == "tui.task.why"),
-            "TUI should expose tui.task.why"
-        );
-        assert!(
-            default_presentation
-                .groups
-                .iter()
-                .all(|group| group.category != "Orphaned"),
-            "default catalog should have no Orphaned group"
-        );
-        for id in retired {
-            assert!(
-                default_presentation.groups.iter().all(|group| {
-                    group
-                        .entries
-                        .iter()
-                        .all(|(row_id, _)| row_id.persisted_id() != id)
-                }),
-                "{id} must not appear in default Prompt Settings"
-            );
-        }
-
-        let path = PromptCatalog::load_for_target(&root).unwrap().path();
-        let overrides = retired
-            .iter()
-            .map(|id| {
-                (
-                    (*id).to_owned(),
-                    PromptOverride {
-                        template: format!("retired override for {id}"),
-                        base_hash: "retired-default".to_owned(),
-                        acknowledged_warnings: Vec::new(),
-                    },
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>();
-        crate::artifacts::write_json(
-            &path,
-            &PromptOverridesFile {
-                version: PROMPT_OVERRIDES_VERSION,
-                overrides,
-            },
-        )
-        .unwrap();
-        let raw_before: serde_json::Value = crate::artifacts::read_json(&path).unwrap();
-
-        let mut app = TuiApp::new(root).unwrap();
-        app.open_prompt_settings();
-        assert!(app.error_message.is_none(), "{:?}", app.error_message);
-
-        let presentation = app.prompt_presentation();
-        for id in retired {
-            assert!(
-                presentation.groups.iter().all(|group| {
-                    group.category == "Orphaned"
-                        || group
-                            .entries
-                            .iter()
-                            .all(|(row_id, _)| row_id.persisted_id() != id)
-                }),
-                "{id} must not appear as an active prompt"
-            );
-        }
-        let orphaned = presentation
-            .groups
-            .iter()
-            .find(|group| group.category == "Orphaned")
-            .expect("Orphaned group");
-        for id in retired {
-            assert!(
-                orphaned.entries.iter().any(|(row_id, entry)| {
-                    row_id == &PromptFamilyRowId::Orphan(id.to_owned())
-                        && entry.status == PromptEntryStatus::Orphaned
-                }),
-                "{id} should appear under Orphaned"
-            );
-        }
-        let raw_after: serde_json::Value = crate::artifacts::read_json(&path).unwrap();
-        assert_eq!(
-            raw_after, raw_before,
-            "opening settings must not rewrite prompts.json"
-        );
-    }
-
-    #[test]
-    fn tab_close_guards_pending_family_draft_until_confirmation() {
-        let (_temp, root) = temp_git_repo();
-        let mut app = TuiApp::new(root).unwrap();
-        app.open_core_tab(MainView::Settings);
-        let settings_id = app.active_tab_id().unwrap();
-        app.push_tab(MainTabKind::Core(MainView::Dashboard));
-        app.activate_tab_by_id(settings_id);
-        app.open_prompt_settings();
-        app.settings.prompts.source_mixed = true;
-        assert!(matches!(
-            app.active_pane_tab().map(|tab| &tab.kind),
-            Some(MainTabKind::Core(MainView::Settings))
-        ));
-        app.close_active_tab();
-        assert!(app.tabs.iter().any(|tab| tab.id == settings_id));
-        assert_eq!(
-            app.settings.prompts.confirmation,
-            Some(PromptSettingsConfirmation::AbandonAndContinue(
-                PromptSettingsContinuation::CloseTab(settings_id)
-            ))
-        );
-        app.handle_prompt_confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(!app.tabs.iter().any(|tab| tab.id == settings_id));
-    }
-
-    #[test]
-    fn mouse_tab_switch_and_close_guard_pending_family_draft() {
-        let (_temp, root) = temp_git_repo();
-        let mut app = TuiApp::new(root).unwrap();
-        app.open_core_tab(MainView::Settings);
-        let settings_id = app.active_tab_id().unwrap();
-        let dashboard_id = app.push_tab(MainTabKind::Core(MainView::Dashboard));
-        app.activate_tab_by_id(settings_id);
-        app.open_prompt_settings();
-        app.settings.prompts.source_mixed = true;
-        assert!(matches!(
-            app.active_pane_tab().map(|tab| &tab.kind),
-            Some(MainTabKind::Core(MainView::Settings))
-        ));
-
-        let backend = TestBackend::new(120, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| app.render_shell(frame, frame.area()))
-            .unwrap();
-        let dashboard_hit = app
-            .layout
-            .tab_hits
-            .iter()
-            .find(|hit| hit.id == dashboard_id)
-            .cloned()
-            .unwrap();
-        let tab_strip_y = app
-            .layout
-            .pane_hits
-            .iter()
-            .find(|pane| pane.id == dashboard_hit.pane_id)
-            .unwrap()
-            .tab_strip
-            .y;
-        assert!(app.handle_tab_strip_mouse_down(
-            dashboard_hit.x_start + (dashboard_hit.x_end - dashboard_hit.x_start) / 2,
-            tab_strip_y,
-        ));
-        assert_eq!(app.active_tab_id(), Some(settings_id));
-        assert_eq!(
-            app.settings.prompts.confirmation,
-            Some(PromptSettingsConfirmation::AbandonAndContinue(
-                PromptSettingsContinuation::ActivateTab(dashboard_id)
-            ))
-        );
-        app.handle_prompt_confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.active_tab_id(), Some(dashboard_id));
-
-        app.activate_tab_by_id(settings_id);
-        app.open_prompt_settings();
-        app.settings.prompts.source_mixed = true;
-        assert!(matches!(
-            app.active_pane_tab().map(|tab| &tab.kind),
-            Some(MainTabKind::Core(MainView::Settings))
-        ));
-        assert!(app.settings.prompts.pending_family_draft());
-        terminal
-            .draw(|frame| app.render_shell(frame, frame.area()))
-            .unwrap();
-        let settings_hit = app
-            .layout
-            .tab_hits
-            .iter()
-            .find(|hit| hit.id == settings_id)
-            .cloned()
-            .unwrap();
-        let tab_strip_y = app
-            .layout
-            .pane_hits
-            .iter()
-            .find(|pane| pane.id == settings_hit.pane_id)
-            .unwrap()
-            .tab_strip
-            .y;
-        assert!(app.handle_tab_strip_mouse_down(settings_hit.close_x, tab_strip_y));
-        assert!(app.tabs.iter().any(|tab| tab.id == settings_id));
-        assert_eq!(
-            app.settings.prompts.confirmation,
-            Some(PromptSettingsConfirmation::AbandonAndContinue(
-                PromptSettingsContinuation::CloseTab(settings_id)
-            ))
-        );
-        app.handle_prompt_confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(!app.tabs.iter().any(|tab| tab.id == settings_id));
-    }
-
-    #[test]
-    fn inspector_renders_five_tabs_and_member_rows() {
-        let (_temp, root) = temp_git_repo();
-        let mut app = TuiApp::new(root).unwrap();
-        app.open_prompt_settings();
-        app.settings.prompts.filter = "shared.commit_message".to_owned();
-        app.load_selected_prompt_draft(0).unwrap();
-        app.settings.prompts.region = PromptSettingsRegion::Inspector;
-        app.settings.prompts.inspector_tab = PromptInspectorTab::Members;
-        for (width, height) in [(140, 32), (72, 18)] {
-            render_settings_for_test(&mut app, width, height, 3, 5);
-            for tab in [
-                PromptInspectorTab::Members,
-                PromptInspectorTab::Variables,
-                PromptInspectorTab::Preview,
-                PromptInspectorTab::Default,
-                PromptInspectorTab::Info,
-            ] {
-                assert!(
-                    app.layout
-                        .prompt_hits
-                        .iter()
-                        .any(|hit| hit.kind == PromptHitKind::InspectorTab(tab)),
-                    "missing {tab:?} at {width}x{height}"
-                );
-            }
-            if width == 140 {
-                assert!(
-                    app.layout
-                        .prompt_hits
-                        .iter()
-                        .any(|hit| hit.kind == PromptHitKind::MemberRow(2))
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn prompt_navigation_labels_adapt_without_clipping_tabs() {
-        let tabs = [
-            PromptTabSpec {
-                full: "General",
-                compact: "Gen",
-                single: "G",
-                active: true,
-                kind: PromptHitKind::Page(SettingsPage::General),
-            },
-            PromptTabSpec {
-                full: "Prompts",
-                compact: "Prm",
-                single: "P",
-                active: false,
-                kind: PromptHitKind::Page(SettingsPage::Prompts),
-            },
-            PromptTabSpec {
-                full: "Inspector",
-                compact: "Ins",
-                single: "I",
-                active: false,
-                kind: PromptHitKind::Region(PromptSettingsRegion::Inspector),
-            },
-        ];
-        assert_eq!(
-            prompt_tab_labels(40, &tabs).0,
-            ["General", "Prompts", "Inspector"]
-        );
-        assert_eq!(prompt_tab_labels(13, &tabs).0, ["Gen", "Prm", "Ins"]);
-        assert_eq!(prompt_tab_labels(5, &tabs).0, ["G", "P", "I"]);
-
-        let (_temp, root) = temp_git_repo();
-        let mut app = TuiApp::new(root).unwrap();
-        app.settings.page = SettingsPage::Prompts;
-        app.settings.prompts.catalog = None;
-        render_settings_for_test(&mut app, 9, 12, 17, 23);
-        let hits = &app.layout.prompt_hits;
-        assert_eq!(hits.len(), 6);
-        assert!(
-            hits.iter()
-                .any(|hit| hit.kind == PromptHitKind::Page(SettingsPage::GitHub))
-        );
-        assert!(hits.iter().all(|hit| hit.pane_id == 17 && hit.tab_id == 23));
-        assert!(
-            hits.iter()
-                .all(|hit| hit.area.x.saturating_add(hit.area.width) <= 9)
-        );
-        assert!(
-            hits.iter()
-                .any(|hit| hit.kind == PromptHitKind::Page(SettingsPage::General))
-        );
-        assert!(
-            hits.iter()
-                .any(|hit| hit.kind == PromptHitKind::Page(SettingsPage::Prompts))
-        );
-    }
-
-    #[test]
-    fn general_settings_navigation_reserves_its_own_row() {
-        let (_temp, root) = temp_git_repo();
-        let mut app = TuiApp::new(root).unwrap();
-        render_settings_for_test(&mut app, 100, 24, 17, 23);
-
-        assert_eq!(
-            prompt_hit(&app, PromptHitKind::Page(SettingsPage::General))
-                .area
-                .y,
-            0
-        );
-        let first_settings_row = app
-            .layout
-            .main_content_hits
-            .iter()
-            .filter(|hit| matches!(hit.kind, MainContentHitKind::SettingsCell { .. }))
-            .map(|hit| hit.area.y)
-            .min();
-        assert_eq!(first_settings_row, Some(3));
-    }
-
-    #[test]
-    fn prompt_abandon_to_github_prevents_debounced_save() {
-        let (_temp, root) = temp_git_repo();
-        let mut app = TuiApp::new(root).unwrap();
-        app.open_prompt_settings();
-        let original = app.settings.prompts.draft.clone();
-        app.insert_prompt_text(" local edit");
-        assert!(app.settings.prompts.validation_error.is_none());
-        app.request_leave_prompt_settings(SettingsPage::GitHub);
-        app.settings.prompts.last_edit = Some(Instant::now() - PROMPT_AUTOSAVE_DEBOUNCE);
-        let text = render_prompt_settings_text(&mut app, 48, 16, 1, 1);
-        assert!(
-            text.contains("Confirm abandon pending family draft? y/n"),
-            "{text}"
-        );
-        assert!(app.settings.prompts.dirty());
-        app.handle_settings_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert_eq!(app.settings.page, SettingsPage::GitHub);
-        app.open_prompt_settings();
-        assert!(app.settings.prompts.last_edit.is_none());
-        assert_eq!(app.settings.prompts.draft, original);
-        assert!(!app.settings.prompts.pending_family_draft());
-    }
-
-    #[test]
-    fn prompt_editor_visual_layout_maps_ascii_unicode_and_soft_wraps() {
-        let ascii = prompt_visual_layout("abcdef", 4);
-        assert_eq!(ascii.rows.len(), 2);
-        assert_eq!(ascii.caret_position("abcdef", 4), (1, 0));
-        assert_eq!(ascii.cursor_for_display_column("abcdef", 0, 2), 2);
-
-        let wide = prompt_visual_layout("a界b", 3);
-        assert_eq!(wide.rows.len(), 2);
-        assert_eq!(wide.rows[0].width, 3);
-        assert_eq!(wide.caret_position("a界b", 2), (1, 0));
-        assert_eq!(wide.cursor_for_display_column("a界b", 0, 2), 2);
-
-        let hard = prompt_visual_layout("ab\n界", 4);
-        assert_eq!(hard.caret_position("ab\n界", 2), (0, 2));
-        assert_eq!(hard.caret_position("ab\n界", 3), (1, 0));
-
-        for grapheme in ["👩‍💻", "👍🏽"] {
-            let text = format!("{grapheme}x");
-            let grapheme_end = grapheme.chars().count();
-            let layout = prompt_visual_layout(&text, 2);
-            assert_eq!(layout.rows.len(), 2);
-            assert_eq!(layout.rows[0].start, 0);
-            assert_eq!(layout.rows[0].end, grapheme_end);
-            assert_eq!(layout.rows[0].width, 2);
-            assert_eq!(layout.rows[0].graphemes.len(), 1);
-            assert_eq!(layout.caret_position(&text, grapheme_end), (1, 0));
-            assert_eq!(layout.cursor_for_display_column(&text, 0, 1), grapheme_end);
-        }
-
-        let tabbed = prompt_visual_layout("\tx", 4);
-        assert_eq!(tabbed.rows.len(), 2);
-        assert_eq!(tabbed.rows[0].width, 4);
-        assert_eq!(tabbed.cursor_for_display_column("\tx", 0, 2), 1);
-        let tab_line = prompt_syntax_visual_line(&tabbed.rows[0], &prompt_syntax_styles("\tx"));
-        assert_eq!(
-            tab_line
-                .spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>(),
-            "    "
-        );
-
-        let (_temp, root) = temp_git_repo();
-        let mut app = TuiApp::new(root).unwrap();
-        app.open_prompt_settings();
-        app.settings.prompts.draft = "abcdefgh".to_owned();
-        app.settings.prompts.editor_scroll = 1;
-        let body = PromptHit {
-            pane_id: 1,
-            tab_id: 1,
-            area: Rect::new(4, 6, 4, 2),
-            kind: PromptHitKind::EditorBody,
-        };
-        app.handle_prompt_mouse_down(body, 6, 6);
-        assert_eq!(app.settings.prompts.cursor, 6);
-        assert_eq!(app.settings.prompts.region, PromptSettingsRegion::Editor);
-    }
-
-    #[test]
-    fn passive_prompt_settings_is_strictly_read_only_and_guards_all_mutations() {
-        let (_temp, root) = temp_git_repo();
-        let prompts_path = crate::prompt_catalog::prompts_path(&root);
-        let mut app = TuiApp::new(root.clone()).unwrap();
-        app.workspace_owner = None;
-        assert!(!app.owns_workspace());
-        app.open_prompt_settings();
-
-        // Navigation, search, and inspector scrolling remain available in passive windows.
-        app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
-        assert!(app.settings.prompts.search_editing);
-        app.handle_prompt_settings_paste("plan\nfilter");
-        assert_eq!(app.settings.prompts.filter, "plan filter");
-        app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        app.settings.prompts.filter.clear();
-        let _ = app.load_selected_prompt_draft(0);
-        let original_draft = app.settings.prompts.draft.clone();
-
-        // Editor typing, backspace, delete, enter, paste, Ctrl+S, Ctrl+R, Alt+R, R,
-        // variable insert (Enter & double-click), and debounced autosave are all blocked.
-        app.settings.prompts.region = PromptSettingsRegion::Editor;
-        for key in [
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
-            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
-            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
-            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
-            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
-        ] {
-            app.error_message = None;
-            app.handle_prompt_settings_key(key);
-            assert_eq!(app.settings.prompts.draft, original_draft, "{key:?}");
-            assert!(app.settings.prompts.confirmation.is_none(), "{key:?}");
-            assert!(
-                app.error_message.is_some(),
-                "expected passive notice for {key:?}"
-            );
-        }
-        app.error_message = None;
-        app.handle_prompt_settings_paste("pasted text");
-        assert_eq!(app.settings.prompts.draft, original_draft);
-        assert!(app.error_message.is_some());
-
-        app.settings.prompts.region = PromptSettingsRegion::List;
-        app.error_message = None;
-        app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT));
-        assert!(app.settings.prompts.confirmation.is_none());
-        assert!(app.error_message.is_some());
-
-        app.settings.prompts.region = PromptSettingsRegion::Inspector;
-        app.settings.prompts.inspector_tab = PromptInspectorTab::Variables;
-        if app
-            .selected_prompt_definition()
-            .is_some_and(|def| !def.supported_variables.is_empty())
-        {
-            app.error_message = None;
-            app.insert_selected_prompt_variable();
-            assert_eq!(app.settings.prompts.draft, original_draft);
-            assert!(app.error_message.is_some());
-        }
-
-        // Even if `last_edit` were somehow set past debounce, autosave does not write.
-        app.settings.prompts.last_edit = Some(Instant::now() - PROMPT_AUTOSAVE_DEBOUNCE);
-        let _ = render_prompt_settings_text(&mut app, 120, 24, 1, 1);
-        assert!(!prompts_path.exists());
-    }
-
-    #[test]
-    fn prompt_settings_paste_blocked_behind_confirmation_and_conflict_and_works_in_search() {
-        let (_temp, root) = temp_git_repo();
-        let mut app = TuiApp::new(root).unwrap();
-        app.open_prompt_settings();
-        let original = app.settings.prompts.draft.clone();
-
-        app.settings.prompts.region = PromptSettingsRegion::Editor;
-        app.settings.prompts.confirmation = Some(PromptSettingsConfirmation::ResetCurrent);
-        app.handle_prompt_settings_paste("should not insert");
-        assert_eq!(app.settings.prompts.draft, original);
-        app.settings.prompts.confirmation = None;
-
-        app.settings.prompts.external_conflict = true;
-        app.handle_prompt_settings_paste("should not insert");
-        assert_eq!(app.settings.prompts.draft, original);
-        app.settings.prompts.external_conflict = false;
-
-        app.settings.prompts.region = PromptSettingsRegion::List;
-        app.settings.prompts.search_editing = true;
-        app.handle_prompt_settings_paste("plan\r\nreview");
-        assert_eq!(app.settings.prompts.filter, "plan review");
-    }
-
-    #[tokio::test]
-    async fn prompt_settings_render_and_typing_perform_no_ui_thread_disk_io() {
-        let (_temp, root) = temp_git_repo();
-        let mut app = TuiApp::new(root).unwrap();
-        app.open_core_tab(MainView::Settings);
-        app.open_prompt_settings();
-        app.settings.prompts.region = PromptSettingsRegion::Editor;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        {
-            let _guard = crate::tui::guarded_fs::forbid_io();
-            let _ = render_prompt_settings_text(&mut app, 120, 24, 1, 1);
-            app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
-            app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
-            let _ = render_prompt_settings_text(&mut app, 120, 24, 1, 1);
-            let now = Instant::now();
-            assert!(app.prompt_settings_service_deadline(now).is_some());
-            // Service hook with an active Tokio runtime spawns background workers without UI-thread I/O.
-            app.settings.prompts.last_edit = Some(now - PROMPT_AUTOSAVE_DEBOUNCE);
-            assert!(!app.service_prompt_settings(now, Some(&tx)));
-        }
-
-        // Background workers publish their results back over the TUI message channel.
-        let mut received = 0usize;
-        while received < 2 {
-            let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                .await
-                .expect("prompt settings worker should respond")
-                .expect("channel open");
-            assert!(matches!(msg, TuiMessage::PromptSettings(_)));
-            app.handle_tui_message(msg);
-            received += 1;
-        }
+    fn reset_prompt_reference_offsets(&mut self) {
+        self.settings.prompts.reference_scrolls = [0; 5];
     }
 }

@@ -204,17 +204,26 @@ impl TuiApp {
             self.handle_composer_popover_key(key);
             return Ok(false);
         }
+        if self.prompt_confirmation_open() {
+            if key.kind == KeyEventKind::Press {
+                self.handle_prompt_settings_key(key);
+            }
+            return Ok(false);
+        }
         if self.focus_pane == FocusPane::Main
             && self.active_core_view() == Some(MainView::Settings)
             && matches!(key.code, KeyCode::Char(_))
-            && !key
+            && (!key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                || key
+                    .modifiers
+                    .contains(KeyModifiers::CONTROL | KeyModifiers::ALT))
             && (self.settings.popover.is_some()
                 || self.settings.page == SettingsPage::Prompts
                     && (self.settings.prompts.search_editing
                         || self.settings.prompts.region == PromptSettingsRegion::Editor
-                        || self.settings.prompts.confirmation.is_some()))
+                        || self.settings.prompts.external_conflict))
         {
             self.handle_settings_key_with_tx(key, app_tx);
             return Ok(false);
@@ -361,6 +370,7 @@ impl TuiApp {
         if self.charts.picker.is_some()
             || self.harness_limits_overlay.is_some()
             || self.recovery_picker.is_some()
+            || self.prompt_confirmation_open()
         {
             return Ok(());
         }
@@ -1406,6 +1416,12 @@ impl TuiApp {
         if let Some(should_quit) = self.handle_visible_modal_mouse_down(mouse, app_tx, log_tx)? {
             return Ok(should_quit);
         }
+        if self.prompt_confirmation_open() {
+            if let Some(hit) = self.prompt_modal_hit_at(column, row) {
+                self.handle_prompt_mouse_down(hit, column, row);
+            }
+            return Ok(false);
+        }
         if self.handle_composer_workflow_profiles_mouse_down(column, row) {
             return Ok(false);
         }
@@ -2160,6 +2176,10 @@ impl TuiApp {
             }
         }
         if self.handle_composer_workflow_profiles_wheel(delta) {
+            return;
+        }
+        if self.prompt_confirmation_open() {
+            self.scroll_prompt_confirmation_modal(delta);
             return;
         }
         if let Some(confirmation) = self

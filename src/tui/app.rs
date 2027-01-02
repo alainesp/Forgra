@@ -124,6 +124,8 @@ pub struct TuiApp {
     pub(super) github_sync_feedback: Option<TrackerSyncFeedback>,
     pub(super) last_tracker_sync_error: Option<String>,
     pub(super) last_tracker_sync_status: Option<String>,
+    pub(super) manual_tracker_sync_reset_epoch: u64,
+    pub(super) manual_tracker_sync_reset_at: Option<Instant>,
     pub(super) side_panel_visible: bool,
     pub(super) side_panel_drag_reveal: bool,
     pub(super) side_panel_override: Option<bool>,
@@ -734,6 +736,8 @@ impl TuiApp {
             github_sync_feedback: None,
             last_tracker_sync_error: None,
             last_tracker_sync_status: None,
+            manual_tracker_sync_reset_epoch: 0,
+            manual_tracker_sync_reset_at: None,
             side_panel_visible: false,
             side_panel_drag_reveal: false,
             side_panel_override: ui_state.side_panel_override.or_else(|| {
@@ -976,6 +980,11 @@ impl TuiApp {
 
     pub(in crate::tui) fn cursor_target(&self) -> Option<Position> {
         self.cursor_target
+    }
+
+    pub(in crate::tui) fn record_manual_tracker_sync_reset(&mut self, now: Instant) {
+        self.manual_tracker_sync_reset_epoch = self.manual_tracker_sync_reset_epoch.wrapping_add(1);
+        self.manual_tracker_sync_reset_at = Some(now);
     }
 
     pub(super) fn owns_workspace(&self) -> bool {

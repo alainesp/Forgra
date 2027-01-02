@@ -20,6 +20,7 @@ pub(in crate::tui) enum PaletteEntryKind {
     Handoff,
     ReviewPlan,
     RefreshProviders,
+    SyncTrackers,
     Core(MainView),
     HarnessLimits,
     File(Utf8PathBuf),
@@ -125,6 +126,13 @@ impl TuiApp {
     pub(in crate::tui) fn palette_entries(&self, query: &str) -> Vec<PaletteEntry> {
         let query = normalize_palette_query(query);
         let mut entries = self.default_palette_entries();
+        if self.has_enabled_trackers() && !self.github_sync_pending {
+            entries.push(PaletteEntry::with_search_terms(
+                "Sync trackers",
+                PaletteEntryKind::SyncTrackers,
+                ["backlog", "sync now", "github", "linear", "jira"],
+            ));
+        }
         if self.can_handoff() {
             entries.push(PaletteEntry::new(
                 "Continue with saved chat context",
@@ -313,20 +321,23 @@ impl TuiApp {
     pub(in crate::tui) fn execute_palette_entry(
         &mut self,
         entry: PaletteEntry,
-        _app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         match entry.kind {
-            PaletteEntryKind::Handoff => self.offer_handoff(_app_tx),
-            PaletteEntryKind::ChatTree => self.open_tree(_app_tx),
+            PaletteEntryKind::Handoff => self.offer_handoff(app_tx),
+            PaletteEntryKind::ChatTree => self.open_tree(app_tx),
             PaletteEntryKind::RefreshProviders => {
                 self.invalidate_opencode_limits();
                 if self.ensure_workspace_owner("refresh providers")
                     && tokio::runtime::Handle::try_current().is_ok()
                 {
-                    self.start_model_catalog_refresh(_app_tx);
-                    self.refresh_provider_account(_app_tx, &CancellationToken::new());
-                    self.start_full_doctor(_app_tx);
+                    self.start_model_catalog_refresh(app_tx);
+                    self.refresh_provider_account(app_tx, &CancellationToken::new());
+                    self.start_full_doctor(app_tx);
                 }
+            }
+            PaletteEntryKind::SyncTrackers => {
+                let _started = self.start_github_sync(app_tx);
             }
             PaletteEntryKind::HarnessLimits => {
                 let anchor = self

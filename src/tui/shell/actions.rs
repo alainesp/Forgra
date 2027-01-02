@@ -865,6 +865,7 @@ impl TuiApp {
         let manual = connector_ids.is_none();
         if manual {
             self.dismissed_warnings.remove(&WarningSource::TrackerSync);
+            self.record_manual_tracker_sync_reset(Instant::now());
         }
         self.github_sync_pending = true;
         let base = self.state_dir.clone();

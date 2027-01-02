@@ -25,10 +25,61 @@ impl TuiApp {
     pub(in crate::tui) fn render_backlog_panel(&mut self, frame: &mut Frame<'_>, area: Rect) {
         self.layout.backlog_row_hits.clear();
         self.layout.backlog_action_hits.clear();
+        self.layout.backlog_sync_hit = None;
         self.clamp_backlog_selection();
 
-        let block =
+        let mut block =
             focused_panel_block("Backlog", self.focus_pane == FocusPane::Side, self.palette);
+        if area.height >= 2 {
+            let available = usize::from(area.width).saturating_sub(display_width("Backlog") + 3);
+            if self.github_sync_pending {
+                let spinner = tui_running_status_icon(self.icon_mode, tui_running_status_frame());
+                let ellipsis = if self.icon_mode == IconMode::Ascii {
+                    "..."
+                } else {
+                    "…"
+                };
+                let candidates = [
+                    format!(" Syncing{ellipsis}"),
+                    format!(" Sync{ellipsis}"),
+                    " Sync".to_owned(),
+                    String::new(),
+                ];
+                let spinner_width = display_width(spinner);
+                if let Some(suffix) = candidates
+                    .into_iter()
+                    .find(|suffix| spinner_width + display_width(suffix) <= available)
+                {
+                    let mut spans = vec![Span::styled(
+                        spinner,
+                        Style::default().fg(self.palette.accent),
+                    )];
+                    if !suffix.is_empty() {
+                        spans.push(Span::styled(suffix, self.palette.muted_style()));
+                    }
+                    block = block.title_top(Line::from(spans).right_aligned());
+                }
+            } else if self.has_enabled_trackers()
+                && let Some(label) = ["[Sync now]", "[Sync]"]
+                    .into_iter()
+                    .find(|label| display_width(label) <= available)
+            {
+                let width = display_width(label) as u16;
+                block = block.title_top(
+                    Line::from(Span::styled(
+                        label,
+                        Style::default().fg(self.palette.accent),
+                    ))
+                    .right_aligned(),
+                );
+                self.layout.backlog_sync_hit = Some(Rect::new(
+                    area.right().saturating_sub(1).saturating_sub(width),
+                    area.y,
+                    width,
+                    1,
+                ));
+            }
+        }
         frame.render_widget(Paragraph::new("").block(block), area);
 
         let inner = inner_panel_rect(area);
@@ -205,6 +256,12 @@ impl TuiApp {
             .min(self.backlog_items.len().saturating_sub(1));
         self.clamp_backlog_selection();
         self.open_selected_backlog_detail();
+    }
+
+    pub(in crate::tui) fn backlog_sync_hit_at(&self, column: u16, row: u16) -> bool {
+        self.layout
+            .backlog_sync_hit
+            .is_some_and(|hit| point_in_area(Some(hit), column, row))
     }
 
     pub(in crate::tui) fn backlog_action_hit_at(

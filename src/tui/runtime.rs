@@ -24,6 +24,7 @@ impl TuiApp {
             || self.explanations.values().any(explain::Panel::loading)
             || !self.ui_preview_jobs.is_empty()
             || self.has_running_dashboard_animation()
+            || self.has_backlog_sync_animation()
             || (self.dashboard_empty_wordmark_animating && self.dashboard_pane_visible())
         {
             merge_deadline(
@@ -80,6 +81,12 @@ impl TuiApp {
             );
         }
         deadline
+    }
+
+    fn has_backlog_sync_animation(&self) -> bool {
+        self.github_sync_pending
+            && self.side_panel_visible
+            && self.active_side_panel == SidePanel::Backlog
     }
 
     fn has_running_dashboard_animation(&self) -> bool {
@@ -1207,41 +1214,51 @@ struct ConnectorSyncDeadline {
 #[derive(Debug, Default)]
 struct ConnectorSyncSchedule {
     config_generation: Option<u64>,
+    last_manual_reset_epoch: u64,
     deadlines: BTreeMap<String, ConnectorSyncDeadline>,
 }
 
 impl ConnectorSyncSchedule {
     fn new(app: &TuiApp, now: Instant) -> Self {
-        let mut schedule = Self::default();
+        let mut schedule = Self {
+            last_manual_reset_epoch: app.manual_tracker_sync_reset_epoch,
+            ..Self::default()
+        };
         schedule.refresh_from_config(app, now);
         schedule
     }
 
     fn refresh_from_config(&mut self, app: &TuiApp, now: Instant) {
         let generation = app.connector_config_projection.published_generation();
-        if self.config_generation == Some(generation) {
-            return;
+        if self.config_generation != Some(generation) {
+            self.config_generation = Some(generation);
+            let intervals = enabled_connector_sync_intervals(app);
+            self.deadlines
+                .retain(|connector_id, _| intervals.contains_key(connector_id));
+            for (connector_id, interval) in intervals {
+                match self.deadlines.get_mut(&connector_id) {
+                    Some(deadline) if deadline.interval == interval => {}
+                    Some(deadline) => {
+                        deadline.interval = interval;
+                        deadline.due_at = now + interval;
+                    }
+                    None => {
+                        self.deadlines.insert(
+                            connector_id,
+                            ConnectorSyncDeadline {
+                                interval,
+                                due_at: now + interval,
+                            },
+                        );
+                    }
+                }
+            }
         }
-        self.config_generation = Some(generation);
-        let intervals = enabled_connector_sync_intervals(app);
-        self.deadlines
-            .retain(|connector_id, _| intervals.contains_key(connector_id));
-        for (connector_id, interval) in intervals {
-            match self.deadlines.get_mut(&connector_id) {
-                Some(deadline) if deadline.interval == interval => {}
-                Some(deadline) => {
-                    deadline.interval = interval;
-                    deadline.due_at = now + interval;
-                }
-                None => {
-                    self.deadlines.insert(
-                        connector_id,
-                        ConnectorSyncDeadline {
-                            interval,
-                            due_at: now + interval,
-                        },
-                    );
-                }
+        if self.last_manual_reset_epoch != app.manual_tracker_sync_reset_epoch {
+            self.last_manual_reset_epoch = app.manual_tracker_sync_reset_epoch;
+            let reset_at = app.manual_tracker_sync_reset_at.unwrap_or(now);
+            for deadline in self.deadlines.values_mut() {
+                deadline.due_at = reset_at + deadline.interval;
             }
         }
     }
@@ -2359,5 +2376,207 @@ mod redraw_scheduler_tests {
         assert!(!scheduler.request_due_stream(now + Duration::from_millis(10)));
         assert!(scheduler.request_due_stream(now + SESSION_BURST_REDRAW_INTERVAL));
         assert!(scheduler.take_request());
+    }
+
+    fn publish_test_trackers(
+        app: &mut TuiApp,
+        trackers: &[(&str, crate::connectors::TrackerProvider, bool, u64)],
+    ) {
+        let mut config = crate::connectors::ConnectorConfig::default();
+        for &(id, provider, enabled, sync_interval_minutes) in trackers {
+            config.trackers.insert(
+                id.to_owned(),
+                crate::connectors::TrackerConnectorConfig {
+                    enabled,
+                    provider,
+                    sync_interval_minutes,
+                    default_workflow_id: "plan_implement_review".to_owned(),
+                    auto_start_label: None,
+                    repo: None,
+                    team: None,
+                    team_id: None,
+                    default_issue_create_labels: Vec::new(),
+                    default_create_labels: Vec::new(),
+                    site_url: None,
+                    project_key: None,
+                    sync_jql: None,
+                    issue_type: None,
+                    create_fields: BTreeMap::new(),
+                },
+            );
+        }
+        app.connector_config_projection
+            .publish_now(ConnectorConfigProjection { config });
+    }
+
+    #[test]
+    fn backlog_sync_animation_redraw_only_ticks_when_backlog_visible_and_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root).unwrap();
+        app.onboarding = None;
+        app.terminal_focused = false;
+        app.dashboard_empty_wordmark_animating = false;
+        app.active_side_panel = SidePanel::Backlog;
+        app.side_panel_visible = true;
+        app.github_sync_pending = false;
+
+        let now = Instant::now();
+        assert_eq!(app.next_animation_redraw_at(now), None);
+
+        // Pending sync with Backlog visible schedules a 250ms animation tick.
+        app.github_sync_pending = true;
+        assert_eq!(
+            app.next_animation_redraw_at(now),
+            Some(now + RUNNING_ANIMATION_REDRAW_INTERVAL)
+        );
+
+        // Hiding the side panel stops the Backlog animation tick.
+        app.side_panel_visible = false;
+        assert_eq!(app.next_animation_redraw_at(now), None);
+
+        // Switching to Explorer or Git stops the Backlog animation tick.
+        app.side_panel_visible = true;
+        app.active_side_panel = SidePanel::Explorer;
+        assert_eq!(app.next_animation_redraw_at(now), None);
+        app.active_side_panel = SidePanel::Git;
+        assert_eq!(app.next_animation_redraw_at(now), None);
+
+        // Returning to Backlog when sync finishes stops the tick.
+        app.active_side_panel = SidePanel::Backlog;
+        app.github_sync_pending = false;
+        assert_eq!(app.next_animation_redraw_at(now), None);
+    }
+
+    #[test]
+    fn backlog_sync_manual_reset_delays_periodic_connector_sync_schedule() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root).unwrap();
+        publish_test_trackers(
+            &mut app,
+            &[
+                (
+                    "github",
+                    crate::connectors::TrackerProvider::GitHub,
+                    true,
+                    15,
+                ),
+                (
+                    "linear",
+                    crate::connectors::TrackerProvider::Linear,
+                    true,
+                    10,
+                ),
+            ],
+        );
+
+        let t0 = Instant::now();
+        let mut schedule = ConnectorSyncSchedule::new(&app, t0);
+        assert_eq!(
+            schedule.next_due(&app, t0),
+            Some(t0 + Duration::from_secs(10 * 60))
+        );
+
+        // Nearly due at t0 + 9m30s: a manual sync resets all enabled connectors' countdowns
+        // even though connector_config_projection generation did not change.
+        let t1 = t0 + Duration::from_secs(9 * 60 + 30);
+        app.record_manual_tracker_sync_reset(t1);
+        assert_eq!(
+            schedule.next_due(&app, t1),
+            Some(t1 + Duration::from_secs(10 * 60))
+        );
+        assert!(
+            schedule
+                .due_connector_ids(&app, t0 + Duration::from_secs(10 * 60))
+                .is_empty()
+        );
+        assert!(
+            schedule
+                .due_connector_ids(&app, t0 + Duration::from_secs(15 * 60))
+                .is_empty()
+        );
+        assert_eq!(
+            schedule.due_connector_ids(&app, t1 + Duration::from_secs(10 * 60)),
+            vec!["linear".to_owned()]
+        );
+        assert_eq!(
+            schedule.due_connector_ids(&app, t1 + Duration::from_secs(15 * 60)),
+            vec!["github".to_owned()]
+        );
+
+        // Manual reset also applies alongside a config-generation update (new enabled connector).
+        let t2 = t1 + Duration::from_secs(16 * 60);
+        publish_test_trackers(
+            &mut app,
+            &[
+                (
+                    "github",
+                    crate::connectors::TrackerProvider::GitHub,
+                    true,
+                    15,
+                ),
+                (
+                    "linear",
+                    crate::connectors::TrackerProvider::Linear,
+                    true,
+                    10,
+                ),
+                ("jira", crate::connectors::TrackerProvider::Jira, true, 5),
+            ],
+        );
+        app.record_manual_tracker_sync_reset(t2);
+        assert_eq!(
+            schedule.next_due(&app, t2),
+            Some(t2 + Duration::from_secs(5 * 60))
+        );
+        assert!(
+            schedule
+                .due_connector_ids(&app, t2 + Duration::from_secs(5 * 60 - 1))
+                .is_empty()
+        );
+        assert_eq!(
+            schedule.due_connector_ids(&app, t2 + Duration::from_secs(5 * 60)),
+            vec!["jira".to_owned()]
+        );
+
+        // A subsequent config update (disabling linear) preserves github's pushed-out deadline.
+        let t3 = t2 + Duration::from_secs(6 * 60);
+        app.record_manual_tracker_sync_reset(t3);
+        assert_eq!(
+            schedule.next_due(&app, t3),
+            Some(t3 + Duration::from_secs(5 * 60))
+        );
+        let t4 = t3 + Duration::from_secs(2 * 60);
+        publish_test_trackers(
+            &mut app,
+            &[
+                (
+                    "github",
+                    crate::connectors::TrackerProvider::GitHub,
+                    true,
+                    15,
+                ),
+                (
+                    "linear",
+                    crate::connectors::TrackerProvider::Linear,
+                    false,
+                    10,
+                ),
+            ],
+        );
+        assert_eq!(
+            schedule.next_due(&app, t4),
+            Some(t3 + Duration::from_secs(15 * 60))
+        );
+        assert!(
+            schedule
+                .due_connector_ids(&app, t3 + Duration::from_secs(15 * 60 - 1))
+                .is_empty()
+        );
+        assert_eq!(
+            schedule.due_connector_ids(&app, t3 + Duration::from_secs(15 * 60)),
+            vec!["github".to_owned()]
+        );
     }
 }

@@ -1867,6 +1867,11 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> bool {
         if point_in_area(self.layout.side_panel, column, row) {
+            if self.active_side_panel == SidePanel::Backlog && self.backlog_sync_hit_at(column, row)
+            {
+                let _started = self.start_github_sync(app_tx);
+                return true;
+            }
             self.focus_pane = FocusPane::Side;
             match self.active_side_panel {
                 SidePanel::Explorer => self.handle_explorer_row_click(row),

@@ -1583,6 +1583,7 @@ impl TuiApp {
                 self.github_sync_pending = false;
                 if manual {
                     self.dismissed_warnings.remove(&WarningSource::TrackerSync);
+                    self.record_manual_tracker_sync_reset(Instant::now());
                 }
                 match result {
                     Ok(report) => {
@@ -1597,6 +1598,11 @@ impl TuiApp {
                             self.enqueue_connector_auto_started_tasks(&report.auto_started_tasks());
                         }
                         self.request_workflow_refresh(true);
+                        if !self.terminal_focused
+                            && let Some(tx) = self.runtime_tx.clone()
+                        {
+                            self.start_project_refresh_worker_if_needed(&tx, Instant::now());
+                        }
                         let summary = format!(
                             "{} imported, {} updated, {} auto-started",
                             totals.imported, totals.updated, totals.auto_started

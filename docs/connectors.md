@@ -80,7 +80,7 @@ GitHub instead uses bounded, non-interactive GitHub CLI (`gh api`) subprocesses:
 
 ## Synchronization
 
-`forgra github sync` operates only on the configured GitHub tracker. TUI manual and periodic sync operate on every enabled tracker and continue after a connector failure, preserving per-connector reports and warnings. In the TUI, sync failures and warnings surface in the dismissible Warnings banner, in the footer (without being masked by a green success status), and inline on **Settings → Git & GitHub**; see [Git & GitHub settings](tui.md#git--github-settings).
+`forgra github sync` operates only on the configured GitHub tracker. TUI manual and periodic sync operate on every enabled tracker and continue after a connector failure, preserving per-connector reports and warnings. Manual sync can be triggered from the Backlog panel's `[Sync now]` button, the Command Palette's **Sync trackers** entry, or **Settings → Git & GitHub**, and resets the TUI periodic sync countdown for all enabled trackers. In the TUI, sync failures and warnings surface in the dismissible Warnings banner, in the footer (without being masked by a green success status), and inline on **Settings → Git & GitHub**; see [Git & GitHub settings](tui.md#git--github-settings).
 
 Each connector fetches open work in provider pages, then:
 
@@ -125,6 +125,7 @@ Backlog is a filtered view of pending task records under `.forgra/tasks/`; attac
 - Removing a source-backed item records its remote ID as ignored before deleting local task/attachment state, preventing re-import.
 - Starting an item in the TUI prepares the same task ID for execution with tracker source and sanitized labels. The [Backlog row](tui.md#backlog) disappears after queueing.
 - Pressing `g` on a local item creates an issue through `default_tracker`, links the returned issue, and records the mapping. Pressing `g` on an already linked item returns the existing URL.
+- When at least one tracker is enabled, click `[Sync now]` on the [Backlog](tui.md#backlog) top border, run **Sync trackers** from the Command Palette (`Ctrl+P`), or use **Settings → Git & GitHub** to manually sync all enabled trackers and reset the TUI periodic sync countdown.
 - `auto_start_label` is compared to original provider labels case-insensitively. Matching open items may be prepared as detached TUI launches, bounded by the TUI scheduler. Use a label controlled only by trusted maintainers or trusted project automation.
 
 Automatic start never grants remote text authority: prepared prompts retain the untrusted issue framing. Ignored and already-started remote IDs are skipped; preparation failures are recorded in connector state.

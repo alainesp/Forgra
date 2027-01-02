@@ -1171,6 +1171,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) explorer_row_hits: Vec<RowHit>,
     pub(in crate::tui) backlog_row_hits: Vec<RowHit>,
     pub(in crate::tui) backlog_action_hits: Vec<BacklogActionHit>,
+    pub(in crate::tui) backlog_sync_hit: Option<Rect>,
     pub(in crate::tui) git_row_hits: Vec<RowHit>,
     pub(in crate::tui) git_history_row_hits: Vec<(u16, HistorySelection)>,
     pub(in crate::tui) git_history_splitter_y: Option<u16>,

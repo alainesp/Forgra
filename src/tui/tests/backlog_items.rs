@@ -1138,3 +1138,710 @@ fn backlog_detail_repaint_and_typing_are_disk_free() {
         let _ = render_to_text(&mut app, 120, 40);
     }
 }
+
+fn tracker_connector_for_test(
+    provider: crate::connectors::TrackerProvider,
+    enabled: bool,
+    sync_interval_minutes: u64,
+) -> crate::connectors::TrackerConnectorConfig {
+    crate::connectors::TrackerConnectorConfig {
+        enabled,
+        provider,
+        sync_interval_minutes,
+        default_workflow_id: "plan_implement_review".to_owned(),
+        auto_start_label: None,
+        repo: (provider == crate::connectors::TrackerProvider::GitHub).then(|| GitHubRepo {
+            owner: "acme".to_owned(),
+            name: "app".to_owned(),
+        }),
+        team: (provider == crate::connectors::TrackerProvider::Linear).then(|| "ENG".to_owned()),
+        team_id: None,
+        default_issue_create_labels: Vec::new(),
+        default_create_labels: Vec::new(),
+        site_url: (provider == crate::connectors::TrackerProvider::Jira)
+            .then(|| "https://acme.atlassian.net".to_owned()),
+        project_key: (provider == crate::connectors::TrackerProvider::Jira)
+            .then(|| "APP".to_owned()),
+        sync_jql: None,
+        issue_type: None,
+        create_fields: BTreeMap::new(),
+    }
+}
+
+fn publish_tracker_connectors_for_test(
+    app: &mut TuiApp,
+    trackers: &[(&str, crate::connectors::TrackerProvider, bool, u64)],
+) {
+    let mut config = crate::connectors::ConnectorConfig::default();
+    for &(id, provider, enabled, interval) in trackers {
+        config.trackers.insert(
+            id.to_owned(),
+            tracker_connector_for_test(provider, enabled, interval),
+        );
+    }
+    app.connector_config_projection
+        .publish_now(ConnectorConfigProjection { config });
+}
+
+fn render_backlog_panel_only(app: &mut TuiApp, width: u16, height: u16) -> Buffer {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = Rect::new(0, 0, width, height);
+            app.layout.side_panel = Some(area);
+            app.render_backlog_panel(frame, area);
+        })
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn left_mouse_down(column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn backlog_sync_button_visibility_and_hit_coordinates_across_providers_and_empty_state() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.reveal_side_panel(SidePanel::Backlog);
+
+    // No trackers enabled: plain top border, no hit rect.
+    publish_tracker_connectors_for_test(&mut app, &[]);
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let side_panel = app.layout.side_panel.expect("side panel visible");
+    let top_row = buffer_row_text(&buffer, side_panel.y, side_panel.x, side_panel.width);
+    assert!(top_row.contains("Backlog"), "{top_row:?}");
+    assert!(!top_row.contains("[Sync"), "{top_row:?}");
+    assert!(app.layout.backlog_sync_hit.is_none());
+
+    // Disabled tracker only: button remains hidden.
+    publish_tracker_connectors_for_test(
+        &mut app,
+        &[(
+            "github",
+            crate::connectors::TrackerProvider::GitHub,
+            false,
+            15,
+        )],
+    );
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let top_row = buffer_row_text(&buffer, side_panel.y, side_panel.x, side_panel.width);
+    assert!(!top_row.contains("[Sync"), "{top_row:?}");
+    assert!(app.layout.backlog_sync_hit.is_none());
+
+    let sample_item = backlog_detail_test_item(
+        uuid::Uuid::new_v4(),
+        "Imported backlog task",
+        "Investigate regression",
+    );
+    for (id, provider) in [
+        ("github", crate::connectors::TrackerProvider::GitHub),
+        ("linear", crate::connectors::TrackerProvider::Linear),
+        ("jira", crate::connectors::TrackerProvider::Jira),
+    ] {
+        publish_tracker_connectors_for_test(&mut app, &[(id, provider, true, 15)]);
+        for populated in [false, true] {
+            app.backlog_items = if populated {
+                vec![sample_item.clone()]
+            } else {
+                Vec::new()
+            };
+            let buffer = render_to_buffer(&mut app, 120, 30);
+            let panel = app.layout.side_panel.expect("side panel visible");
+            let hit = app
+                .layout
+                .backlog_sync_hit
+                .expect("backlog sync hit recorded");
+            assert_eq!(hit.y, panel.y);
+            assert_eq!(hit.height, 1);
+            let rendered_hit = buffer_row_text(&buffer, hit.y, hit.x, hit.width);
+            assert_eq!(
+                rendered_hit, "[Sync now]",
+                "provider={id}, populated={populated}"
+            );
+            assert_eq!(buffer[(hit.x, hit.y)].fg, app.palette.accent);
+            assert!(app.backlog_sync_hit_at(hit.x, hit.y));
+            assert!(app.backlog_sync_hit_at(hit.right() - 1, hit.y));
+            assert!(!app.backlog_sync_hit_at(hit.x.saturating_sub(1), hit.y));
+            assert!(!app.backlog_sync_hit_at(hit.right(), hit.y));
+            assert!(!app.backlog_sync_hit_at(hit.x, hit.y + 1));
+
+            let panel_body = buffer_row_text(&buffer, panel.y + 1, panel.x + 1, panel.width - 2);
+            if populated {
+                assert!(
+                    panel_body.contains("Imported backlog task"),
+                    "{panel_body:?}"
+                );
+            } else {
+                assert!(panel_body.contains("No backlog items"), "{panel_body:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn backlog_sync_button_narrow_widths_ascii_and_pending_indicator_states() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.active_side_panel = SidePanel::Backlog;
+    app.side_panel_visible = true;
+    publish_tracker_connectors_for_test(
+        &mut app,
+        &[(
+            "github",
+            crate::connectors::TrackerProvider::GitHub,
+            true,
+            15,
+        )],
+    );
+
+    // MIN_SIDE_PANEL_WIDTH = 20 fits "[Sync now]" cleanly.
+    let buf_20 = render_backlog_panel_only(&mut app, MIN_SIDE_PANEL_WIDTH, 6);
+    let hit_20 = app.layout.backlog_sync_hit.expect("hit at width 20");
+    assert_eq!(
+        buffer_row_text(&buf_20, hit_20.y, hit_20.x, hit_20.width),
+        "[Sync now]"
+    );
+    let top_20 = buffer_row_text(&buf_20, 0, 0, MIN_SIDE_PANEL_WIDTH);
+    assert!(
+        top_20.contains("Backlog") && top_20.contains("[Sync now]"),
+        "{top_20:?}"
+    );
+
+    // Width 16 falls back to "[Sync]".
+    let buf_16 = render_backlog_panel_only(&mut app, 16, 6);
+    let hit_16 = app.layout.backlog_sync_hit.expect("hit at width 16");
+    assert_eq!(
+        buffer_row_text(&buf_16, hit_16.y, hit_16.x, hit_16.width),
+        "[Sync]"
+    );
+    assert!(buffer_row_text(&buf_16, 0, 0, 16).contains("Backlog"));
+
+    // Width 15 omits button cleanly without clipping "Backlog".
+    let buf_15 = render_backlog_panel_only(&mut app, 15, 6);
+    assert!(app.layout.backlog_sync_hit.is_none());
+    let top_15 = buffer_row_text(&buf_15, 0, 0, 15);
+    assert!(
+        top_15.contains("Backlog") && !top_15.contains("[Sync"),
+        "{top_15:?}"
+    );
+
+    // Height 1 omits top-border control.
+    let _buf_h1 = render_backlog_panel_only(&mut app, 32, 1);
+    assert!(app.layout.backlog_sync_hit.is_none());
+
+    // Pending indicator in Unicode and Nerd modes with deterministic frame.
+    app.github_sync_pending = true;
+    for mode in [IconMode::Unicode, IconMode::Nerd] {
+        app.icon_mode = mode;
+        let _frame = crate::tui::shared::override_tui_running_status_frame(0);
+
+        let buf_20 = render_backlog_panel_only(&mut app, MIN_SIDE_PANEL_WIDTH, 6);
+        assert!(app.layout.backlog_sync_hit.is_none());
+        let top_20 = buffer_row_text(&buf_20, 0, 0, MIN_SIDE_PANEL_WIDTH);
+        assert!(top_20.contains("◐ Syncing…"), "mode={mode:?}: {top_20:?}");
+        let spinner_x = top_20
+            .char_indices()
+            .find_map(|(byte_idx, ch)| {
+                (ch == '◐').then(|| UnicodeWidthStr::width(&top_20[..byte_idx]) as u16)
+            })
+            .expect("spinner column");
+        assert_eq!(buf_20[(spinner_x, 0)].fg, app.palette.accent);
+        assert_eq!(buf_20[(spinner_x + 2, 0)].fg, app.palette.muted);
+
+        let buf_17 = render_backlog_panel_only(&mut app, 17, 6);
+        assert!(app.layout.backlog_sync_hit.is_none());
+        assert!(buffer_row_text(&buf_17, 0, 0, 17).contains("◐ Sync…"));
+
+        let buf_16 = render_backlog_panel_only(&mut app, 16, 6);
+        assert!(buffer_row_text(&buf_16, 0, 0, 16).contains("◐ Sync"));
+
+        let buf_11 = render_backlog_panel_only(&mut app, 11, 6);
+        let top_11 = buffer_row_text(&buf_11, 0, 0, 11);
+        assert!(
+            top_11.contains("Backlog") && top_11.contains('◐'),
+            "{top_11:?}"
+        );
+    }
+
+    // Pending indicator in ASCII mode across frames and widths.
+    app.icon_mode = IconMode::Ascii;
+    {
+        let _frame = crate::tui::shared::override_tui_running_status_frame(0);
+        let buf_22 = render_backlog_panel_only(&mut app, 22, 6);
+        assert!(app.layout.backlog_sync_hit.is_none());
+        let top_22 = buffer_row_text(&buf_22, 0, 0, 22);
+        assert!(top_22.contains("- Syncing..."), "{top_22:?}");
+
+        let buf_20 = render_backlog_panel_only(&mut app, MIN_SIDE_PANEL_WIDTH, 6);
+        let top_20 = buffer_row_text(&buf_20, 0, 0, MIN_SIDE_PANEL_WIDTH);
+        assert!(top_20.contains("- Sync..."), "{top_20:?}");
+
+        let buf_16 = render_backlog_panel_only(&mut app, 16, 6);
+        let top_16 = buffer_row_text(&buf_16, 0, 0, 16);
+        assert!(top_16.contains("- Sync"), "{top_16:?}");
+    }
+    {
+        let _frame = crate::tui::shared::override_tui_running_status_frame(1);
+        let buf_22 = render_backlog_panel_only(&mut app, 22, 6);
+        let top_22 = buffer_row_text(&buf_22, 0, 0, 22);
+        assert!(top_22.contains("\\ Syncing..."), "{top_22:?}");
+    }
+
+    // Pending indicator takes precedence over !has_enabled_trackers().
+    app.icon_mode = IconMode::Unicode;
+    publish_tracker_connectors_for_test(&mut app, &[]);
+    assert!(!app.has_enabled_trackers());
+    {
+        let _frame = crate::tui::shared::override_tui_running_status_frame(0);
+        let buf = render_backlog_panel_only(&mut app, 24, 6);
+        assert!(app.layout.backlog_sync_hit.is_none());
+        let top = buffer_row_text(&buf, 0, 0, 24);
+        assert!(top.contains("◐ Syncing…"), "{top:?}");
+    }
+}
+
+#[tokio::test]
+async fn backlog_sync_click_starts_sync_preserving_focus_and_non_sync_clicks_focus_side() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.reveal_side_panel(SidePanel::Backlog);
+    publish_tracker_connectors_for_test(
+        &mut app,
+        &[(
+            "github",
+            crate::connectors::TrackerProvider::GitHub,
+            true,
+            15,
+        )],
+    );
+    let item =
+        backlog_detail_test_item(uuid::Uuid::new_v4(), "Existing backlog item", "Prompt text");
+    app.backlog_items = vec![item.clone()];
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+
+    // Clicking [Sync now] from Composer or Main preserves focus and launches manual sync.
+    for initial_focus in [FocusPane::Composer, FocusPane::Main] {
+        app.github_sync_pending = false;
+        app.focus_pane = initial_focus;
+        app.dismissed_warnings.insert(
+            WarningSource::TrackerSync,
+            "previous sync warning".to_owned(),
+        );
+        let epoch_before = app.manual_tracker_sync_reset_epoch;
+        let _ = render_to_buffer(&mut app, 120, 30);
+        let hit = app
+            .layout
+            .backlog_sync_hit
+            .expect("backlog sync button hit");
+
+        app.handle_mouse_event_with_channels(left_mouse_down(hit.x + 1, hit.y), &app_tx, &log_tx)
+            .unwrap();
+
+        assert!(app.github_sync_pending, "focus={initial_focus:?}");
+        assert_eq!(app.focus_pane, initial_focus, "focus must be preserved");
+        assert!(
+            !app.dismissed_warnings
+                .contains_key(&WarningSource::TrackerSync)
+        );
+        assert_eq!(app.manual_tracker_sync_reset_epoch, epoch_before + 1);
+        assert!(app.manual_tracker_sync_reset_at.is_some());
+
+        // Drain the worker completion before next iteration.
+        let msg = tokio::time::timeout(Duration::from_secs(5), app_rx.recv())
+            .await
+            .expect("sync worker finishes")
+            .expect("sync message");
+        assert!(matches!(
+            msg,
+            TuiMessage::Backlog(TuiBacklogMessage::GitHubSync { manual: true, .. })
+        ));
+    }
+
+    // While syncing, clicking the top border focuses Side and does not start another sync.
+    app.github_sync_pending = true;
+    app.focus_pane = FocusPane::Composer;
+    let epoch_during_sync = app.manual_tracker_sync_reset_epoch;
+    let _ = render_to_buffer(&mut app, 120, 30);
+    assert!(app.layout.backlog_sync_hit.is_none());
+    let panel = app.layout.side_panel.expect("side panel");
+    app.handle_mouse_event_with_channels(
+        left_mouse_down(panel.right().saturating_sub(2), panel.y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.focus_pane, FocusPane::Side);
+    assert_eq!(app.manual_tracker_sync_reset_epoch, epoch_during_sync);
+
+    // Clicking empty Backlog body focuses Side without starting sync.
+    app.github_sync_pending = false;
+    app.focus_pane = FocusPane::Composer;
+    let _ = render_to_buffer(&mut app, 120, 30);
+    let empty_y = panel.bottom().saturating_sub(2);
+    app.handle_mouse_event_with_channels(left_mouse_down(panel.x + 2, empty_y), &app_tx, &log_tx)
+        .unwrap();
+    assert_eq!(app.focus_pane, FocusPane::Side);
+    assert!(!app.github_sync_pending);
+
+    // Clicking a Backlog item row keeps existing detail-open behavior without starting sync.
+    app.focus_pane = FocusPane::Composer;
+    let _ = render_to_buffer(&mut app, 120, 30);
+    let row_y = app.layout.backlog_row_hits[0].y;
+    app.handle_mouse_event_with_channels(left_mouse_down(panel.x + 2, row_y), &app_tx, &log_tx)
+        .unwrap();
+    assert!(!app.github_sync_pending);
+    assert!(matches!(
+        app.active_pane_tab().map(|tab| &tab.kind),
+        Some(MainTabKind::BacklogDetail(detail)) if detail.item_id == item.id
+    ));
+
+    // Clicking ▶ Run keeps existing Backlog action behavior without starting sync.
+    app.focus_pane = FocusPane::Composer;
+    let _ = render_to_buffer(&mut app, 120, 30);
+    let action_hit = app.layout.backlog_action_hits[0];
+    app.handle_mouse_event_with_channels(
+        left_mouse_down(action_hit.x_start, action_hit.y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.focus_pane, FocusPane::Side);
+    assert!(!app.github_sync_pending);
+
+    // Passive TUI shows [Sync now] when trackers are enabled; clicking reports passive error and preserves focus.
+    let (_temp2, root2) = temp_root();
+    let owner = TuiApp::new(root2.clone()).unwrap();
+    assert!(owner.owns_workspace());
+    let mut passive = TuiApp::new(root2).unwrap();
+    assert!(!passive.owns_workspace());
+    passive.onboarding = None;
+    passive.reveal_side_panel(SidePanel::Backlog);
+    publish_tracker_connectors_for_test(
+        &mut passive,
+        &[(
+            "github",
+            crate::connectors::TrackerProvider::GitHub,
+            true,
+            15,
+        )],
+    );
+    passive.focus_pane = FocusPane::Composer;
+    let passive_buf = render_to_buffer(&mut passive, 120, 30);
+    let passive_hit = passive
+        .layout
+        .backlog_sync_hit
+        .expect("passive TUI still renders [Sync now]");
+    assert_eq!(
+        buffer_row_text(
+            &passive_buf,
+            passive_hit.y,
+            passive_hit.x,
+            passive_hit.width
+        ),
+        "[Sync now]"
+    );
+    passive
+        .handle_mouse_event_with_channels(
+            left_mouse_down(passive_hit.x + 1, passive_hit.y),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+    assert!(!passive.github_sync_pending);
+    assert_eq!(passive.focus_pane, FocusPane::Composer);
+    assert_eq!(passive.manual_tracker_sync_reset_epoch, 0);
+    assert!(
+        passive
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Passive TUI")),
+        "expected passive error, got {:?}",
+        passive.error_message
+    );
+    drop(owner);
+
+    // Mouse-only check: pressing 's' or 'r' with Backlog focused does not start tracker sync.
+    app.backlog_items = vec![item];
+    app.github_sync_pending = false;
+    app.status_message = None;
+    app.focus_pane = FocusPane::Side;
+    app.active_side_panel = SidePanel::Backlog;
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(!app.github_sync_pending);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(!app.github_sync_pending);
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("project state refreshed")
+    );
+}
+
+#[tokio::test]
+async fn backlog_sync_command_palette_visibility_search_and_execution() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+
+    // Absent when no trackers are enabled.
+    publish_tracker_connectors_for_test(&mut app, &[]);
+    assert!(
+        !app.palette_entries("")
+            .iter()
+            .any(|entry| entry.label == "Sync trackers")
+    );
+    assert!(
+        !app.palette_entries("sync")
+            .iter()
+            .any(|entry| entry.label == "Sync trackers")
+    );
+
+    // Present and searchable when any tracker is enabled and idle.
+    publish_tracker_connectors_for_test(
+        &mut app,
+        &[(
+            "linear",
+            crate::connectors::TrackerProvider::Linear,
+            true,
+            15,
+        )],
+    );
+    for query in [
+        "", "sync", "sync now", "backlog", "github", "linear", "jira",
+    ] {
+        assert!(
+            app.palette_entries(query)
+                .iter()
+                .any(|entry| entry.label == "Sync trackers"),
+            "query={query:?} should match Sync trackers"
+        );
+    }
+
+    // Absent while a sync is already in progress.
+    app.github_sync_pending = true;
+    assert!(
+        !app.palette_entries("")
+            .iter()
+            .any(|entry| entry.label == "Sync trackers")
+    );
+    assert!(
+        !app.palette_entries("sync")
+            .iter()
+            .any(|entry| entry.label == "Sync trackers")
+    );
+
+    // Executing from owning TUI launches manual sync and resets periodic schedule epoch.
+    app.github_sync_pending = false;
+    publish_tracker_connectors_for_test(
+        &mut app,
+        &[(
+            "github",
+            crate::connectors::TrackerProvider::GitHub,
+            true,
+            15,
+        )],
+    );
+    app.dismissed_warnings
+        .insert(WarningSource::TrackerSync, "old".to_owned());
+    app.command_palette = Some(CommandPalette {
+        query: "sync".to_owned(),
+        selected: 0,
+    });
+    let entry = app
+        .palette_entries("sync")
+        .into_iter()
+        .find(|entry| entry.label == "Sync trackers")
+        .expect("Sync trackers entry");
+    app.execute_palette_entry(entry, &app_tx);
+    assert!(app.command_palette.is_none());
+    assert!(app.github_sync_pending);
+    assert_eq!(app.manual_tracker_sync_reset_epoch, 1);
+    assert!(
+        !app.dismissed_warnings
+            .contains_key(&WarningSource::TrackerSync)
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(5), app_rx.recv())
+        .await
+        .expect("palette sync worker finishes");
+
+    // Executing from passive TUI surfaces passive error without starting sync.
+    let (_temp2, root2) = temp_root();
+    let owner = TuiApp::new(root2.clone()).unwrap();
+    let mut passive = TuiApp::new(root2).unwrap();
+    passive.onboarding = None;
+    publish_tracker_connectors_for_test(
+        &mut passive,
+        &[(
+            "github",
+            crate::connectors::TrackerProvider::GitHub,
+            true,
+            15,
+        )],
+    );
+    let passive_entry = passive
+        .palette_entries("sync")
+        .into_iter()
+        .find(|entry| entry.label == "Sync trackers")
+        .expect("Sync trackers entry on passive TUI");
+    passive.execute_palette_entry(passive_entry, &app_tx);
+    assert!(!passive.github_sync_pending);
+    assert_eq!(passive.manual_tracker_sync_reset_epoch, 0);
+    assert!(
+        passive
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Passive TUI")),
+        "expected passive error, got {:?}",
+        passive.error_message
+    );
+    drop(owner);
+}
+
+#[tokio::test]
+async fn backlog_sync_completion_resets_manual_epoch_and_refreshes_when_unfocused() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(app_tx);
+    app.terminal_focused = false;
+    app.github_sync_pending = true;
+
+    let report = crate::connectors::ConnectorsSyncReport::from_reports(vec![connector_sync_entry(
+        "github",
+        crate::connectors::TrackerProvider::GitHub,
+        "ok",
+        None,
+        &[],
+        1,
+        0,
+    )]);
+
+    // Periodic completion must not bump manual reset epoch, but still starts unfocused refresh.
+    send_tracker_sync(&mut app, false, Ok(report.clone()));
+    assert!(!app.github_sync_pending);
+    assert_eq!(app.manual_tracker_sync_reset_epoch, 0);
+    assert!(app.manual_tracker_sync_reset_at.is_none());
+    assert!(
+        app.project_refresh_pending.is_some(),
+        "unfocused sync completion should trigger immediate project refresh"
+    );
+
+    // Wait for spawned refresh messages so temp dir cleanup stays race-free.
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(200), app_rx.recv()).await {}
+    app.project_refresh_pending = None;
+
+    // Manual completion bumps manual reset epoch and triggers unfocused project refresh.
+    app.github_sync_pending = true;
+    send_tracker_sync(&mut app, true, Ok(report));
+    assert!(!app.github_sync_pending);
+    assert_eq!(app.manual_tracker_sync_reset_epoch, 1);
+    assert!(app.manual_tracker_sync_reset_at.is_some());
+    assert!(app.project_refresh_pending.is_some());
+
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(200), app_rx.recv()).await {}
+}
+
+#[test]
+fn backlog_sync_repaint_and_palette_filtering_are_disk_free() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.reveal_side_panel(SidePanel::Backlog);
+    let item = backlog_detail_test_item(
+        uuid::Uuid::new_v4(),
+        "Disk free sync item",
+        "Check disk-free repaint.",
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+
+        // 1. No trackers enabled (cold + warm).
+        publish_tracker_connectors_for_test(&mut app, &[]);
+        let _ = render_to_buffer(&mut app, 120, 30);
+        let _ = render_to_buffer(&mut app, 120, 30);
+
+        // 2. Enabled trackers idle [Sync now] (empty + populated, wide + narrow).
+        publish_tracker_connectors_for_test(
+            &mut app,
+            &[(
+                "github",
+                crate::connectors::TrackerProvider::GitHub,
+                true,
+                15,
+            )],
+        );
+        for items in [Vec::new(), vec![item.clone()]] {
+            app.backlog_items = items;
+            for width in [120_u16, 40] {
+                let _ = render_to_buffer(&mut app, width, 30);
+                let _ = render_to_buffer(&mut app, width, 30);
+            }
+            for width in [MIN_SIDE_PANEL_WIDTH, 16, 15] {
+                let _ = render_backlog_panel_only(&mut app, width, 6);
+                let _ = render_backlog_panel_only(&mut app, width, 6);
+            }
+        }
+
+        // 3. Pending animated indicator across icon modes and widths.
+        app.github_sync_pending = true;
+        for mode in [IconMode::Unicode, IconMode::Nerd, IconMode::Ascii] {
+            app.icon_mode = mode;
+            for frame in 0..4 {
+                let _frame = crate::tui::shared::override_tui_running_status_frame(frame);
+                for width in [32_u16, MIN_SIDE_PANEL_WIDTH, 16, 11] {
+                    let _ = render_backlog_panel_only(&mut app, width, 6);
+                }
+            }
+            let _ = render_to_buffer(&mut app, 120, 30);
+        }
+
+        // 4. Command Palette filtering and rendering with and without Sync trackers.
+        app.icon_mode = IconMode::Unicode;
+        for pending in [false, true] {
+            app.github_sync_pending = pending;
+            app.command_palette = Some(CommandPalette {
+                query: String::new(),
+                selected: 0,
+            });
+            let _ = render_to_buffer(&mut app, 120, 30);
+            for ch in "sync".chars() {
+                app.handle_command_palette_key(
+                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                    &tx,
+                );
+                let _ = render_to_buffer(&mut app, 120, 30);
+            }
+            for _ in 0..4 {
+                app.handle_command_palette_key(
+                    KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                    &tx,
+                );
+            }
+            for ch in "backlog".chars() {
+                app.handle_command_palette_key(
+                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                    &tx,
+                );
+            }
+            let _ = render_to_buffer(&mut app, 120, 30);
+        }
+    }
+}

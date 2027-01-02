@@ -1,10 +1,27 @@
+use std::mem;
+use std::ops::Deref;
+
+use serde_json::{Number, Value};
+
 use crate::artifacts::TranscriptEvent;
+use crate::user_questions::EXCHANGE;
 
 pub(in crate::tui) const SEMANTIC_TRANSCRIPT_EVENT_LIMIT: usize = 10_000;
 pub(in crate::tui) const SEMANTIC_TRANSCRIPT_BYTE_LIMIT: usize = 1024 * 1024;
 
 pub(in crate::tui) const FORGRA_OVERFLOW_METHOD: &str = "forgra/visible-overflow";
 pub(in crate::tui) const FORGRA_OVERFLOW_NAME: &str = "visible_overflow";
+const SESSION_PROMPT_METHOD: &str = "forgra/codex-session-prompt";
+
+fn is_session_prompt_boundary(event: &TranscriptEvent) -> bool {
+    matches!(
+        event,
+        TranscriptEvent::ToolOutput {
+            method: Some(method),
+            ..
+        } if method == SESSION_PROMPT_METHOD
+    )
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct SemanticOverflowStats {
@@ -21,7 +38,7 @@ pub(in crate::tui) struct BoundedSemanticBuffer {
     visible_count: usize,
 }
 
-impl std::ops::Deref for BoundedSemanticBuffer {
+impl Deref for BoundedSemanticBuffer {
     type Target = [TranscriptEvent];
 
     fn deref(&self) -> &Self::Target {
@@ -206,6 +223,21 @@ impl BoundedSemanticBuffer {
         overflow: &mut SemanticOverflowStats,
         transcript_path: &str,
     ) {
+        self.append_with_turn_boundary(
+            event,
+            overflow,
+            transcript_path,
+            is_session_prompt_boundary,
+        );
+    }
+
+    pub(in crate::tui) fn append_with_turn_boundary(
+        &mut self,
+        event: TranscriptEvent,
+        overflow: &mut SemanticOverflowStats,
+        transcript_path: &str,
+        is_turn_boundary: impl Fn(&TranscriptEvent) -> bool,
+    ) {
         let prior = match &event {
             TranscriptEvent::ToolOutput {
                 method: Some(method),
@@ -214,9 +246,7 @@ impl BoundedSemanticBuffer {
             } if method == "acp/tool" || method == "forgra/steer" => self.events[self.head..]
                 .iter()
                 .rev()
-                .take_while(|previous| {
-                    crate::tui::transcript::native_prompt_text(previous).is_none()
-                })
+                .take_while(|previous| !is_turn_boundary(previous))
                 .position(|previous| {
                     matches!(previous, TranscriptEvent::ToolOutput { method: Some(m), item_id: Some(i), .. } if m == method && i == id)
                 })
@@ -356,7 +386,7 @@ impl BoundedSemanticBuffer {
         } else if first_is_marker && index == self.head + 1 {
             // Keep the single overflow marker at the logical front while
             // evicting the first visible event in O(1).
-            let marker = std::mem::replace(
+            let marker = mem::replace(
                 &mut self.events[self.head],
                 TranscriptEvent::Agent {
                     body: String::new(),
@@ -419,8 +449,24 @@ pub(in crate::tui) fn append_bounded_semantic_event(
     overflow: &mut SemanticOverflowStats,
     transcript_path: &str,
 ) {
-    let mut buffer = BoundedSemanticBuffer::from_vec(std::mem::take(events));
-    buffer.append(event, overflow, transcript_path);
+    append_bounded_semantic_event_with_turn_boundary(
+        events,
+        event,
+        overflow,
+        transcript_path,
+        is_session_prompt_boundary,
+    );
+}
+
+pub(in crate::tui) fn append_bounded_semantic_event_with_turn_boundary(
+    events: &mut Vec<TranscriptEvent>,
+    event: TranscriptEvent,
+    overflow: &mut SemanticOverflowStats,
+    transcript_path: &str,
+    is_turn_boundary: impl Fn(&TranscriptEvent) -> bool,
+) {
+    let mut buffer = BoundedSemanticBuffer::from_vec(mem::take(events));
+    buffer.append_with_turn_boundary(event, overflow, transcript_path, is_turn_boundary);
     *events = buffer.into_vec();
 }
 
@@ -430,7 +476,7 @@ pub(in crate::tui) fn trim_bounded_semantic_events(
     overflow: &mut SemanticOverflowStats,
     transcript_path: &str,
 ) {
-    let mut buffer = BoundedSemanticBuffer::from_vec(std::mem::take(events));
+    let mut buffer = BoundedSemanticBuffer::from_vec(mem::take(events));
     buffer.trim(overflow, transcript_path);
     *events = buffer.into_vec();
 }
@@ -462,7 +508,7 @@ pub(in crate::tui) fn semantic_overflow_marker_body(event: &TranscriptEvent) -> 
     }
 }
 
-fn json_number_approx_bytes(number: &serde_json::Number) -> usize {
+fn json_number_approx_bytes(number: &Number) -> usize {
     fn decimal_digits(mut value: u64) -> usize {
         let mut digits = 1;
         while value >= 10 {
@@ -480,18 +526,18 @@ fn json_number_approx_bytes(number: &serde_json::Number) -> usize {
     }
 }
 
-fn json_value_approx_bytes(value: &serde_json::Value) -> usize {
+fn json_value_approx_bytes(value: &Value) -> usize {
     match value {
-        serde_json::Value::Null => 4,
-        serde_json::Value::Bool(_) => 5,
-        serde_json::Value::Number(number) => json_number_approx_bytes(number),
-        serde_json::Value::String(text) => text.len().saturating_add(2),
-        serde_json::Value::Array(items) => items
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(number) => json_number_approx_bytes(number),
+        Value::String(text) => text.len().saturating_add(2),
+        Value::Array(items) => items
             .iter()
             .map(json_value_approx_bytes)
             .sum::<usize>()
             .saturating_add(items.len().saturating_add(1)),
-        serde_json::Value::Object(fields) => fields
+        Value::Object(fields) => fields
             .iter()
             .map(|(key, value)| {
                 key.len()
@@ -569,12 +615,17 @@ pub(in crate::tui) fn trim_string_prefix_to_char_boundary(
 }
 
 fn is_exchange(event: &TranscriptEvent) -> bool {
-    matches!(event, TranscriptEvent::ToolCall { method, .. } if method == crate::user_questions::EXCHANGE)
+    matches!(event, TranscriptEvent::ToolCall { method, .. } if method == EXCHANGE)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BoundedSemanticBuffer, SEMANTIC_TRANSCRIPT_BYTE_LIMIT, SEMANTIC_TRANSCRIPT_EVENT_LIMIT,
+        SemanticOverflowStats, TranscriptEvent, append_bounded_semantic_event,
+        append_bounded_semantic_event_with_turn_boundary, semantic_events_approx_bytes,
+        semantic_overflow_marker_body, semantic_visible_event_count, trim_bounded_semantic_events,
+    };
 
     #[test]
     fn semantic_buffer_evicts_oversized_exchange_metadata_and_body_together() {
@@ -668,5 +719,187 @@ mod tests {
         let expected = buffer.clone_vec();
         let owned = buffer.into_vec();
         assert_eq!(owned, expected);
+    }
+
+    #[test]
+    fn semantic_buffer_replaces_tool_snapshots_within_turn_but_stops_at_prompt_boundary() {
+        let mut buffer = BoundedSemanticBuffer::new();
+        let mut overflow = SemanticOverflowStats::default();
+        let path = ".forgra/codex/session.md";
+
+        let snapshot = |method: &str, item_id: &str, body: &str| TranscriptEvent::ToolOutput {
+            method: Some(method.to_owned()),
+            name: Some("snapshot".to_owned()),
+            body: body.to_owned(),
+            item_id: Some(item_id.to_owned()),
+            command: None,
+            status: None,
+        };
+
+        buffer.append(
+            snapshot("acp/tool", "tool-1", "turn1-tool-v1"),
+            &mut overflow,
+            path,
+        );
+        buffer.append(
+            snapshot("forgra/steer", "steer-1", "turn1-steer-v1"),
+            &mut overflow,
+            path,
+        );
+        buffer.append(
+            snapshot("acp/tool", "tool-1", "turn1-tool-v2"),
+            &mut overflow,
+            path,
+        );
+        buffer.append(
+            snapshot("forgra/steer", "steer-1", "turn1-steer-v2"),
+            &mut overflow,
+            path,
+        );
+
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer[0].body(), "turn1-tool-v2");
+        assert_eq!(buffer[1].body(), "turn1-steer-v2");
+
+        buffer.append(
+            TranscriptEvent::tool_output(
+                Some("forgra/codex-session-prompt".to_owned()),
+                Some("codex_prompt".to_owned()),
+                "second turn prompt",
+            ),
+            &mut overflow,
+            path,
+        );
+
+        buffer.append(
+            snapshot("acp/tool", "tool-1", "turn2-tool-v1"),
+            &mut overflow,
+            path,
+        );
+        buffer.append(
+            snapshot("forgra/steer", "steer-1", "turn2-steer-v1"),
+            &mut overflow,
+            path,
+        );
+        buffer.append(
+            snapshot("acp/tool", "tool-1", "turn2-tool-v2"),
+            &mut overflow,
+            path,
+        );
+
+        assert_eq!(buffer.len(), 5);
+        assert_eq!(buffer[0].body(), "turn1-tool-v2");
+        assert_eq!(buffer[1].body(), "turn1-steer-v2");
+        assert_eq!(buffer[2].body(), "second turn prompt");
+        assert_eq!(buffer[3].body(), "turn2-tool-v2");
+        assert_eq!(buffer[4].body(), "turn2-steer-v1");
+    }
+
+    #[test]
+    fn semantic_buffer_supports_custom_turn_boundary_predicate() {
+        let is_custom_boundary = |event: &TranscriptEvent| {
+            matches!(
+                event,
+                TranscriptEvent::ToolOutput {
+                    method: Some(method),
+                    ..
+                } if method == "custom/turn-boundary"
+            )
+        };
+        let snapshot = |item_id: &str, body: &str| TranscriptEvent::ToolOutput {
+            method: Some("acp/tool".to_owned()),
+            name: Some("tool".to_owned()),
+            body: body.to_owned(),
+            item_id: Some(item_id.to_owned()),
+            command: None,
+            status: None,
+        };
+        let prompt_event = || {
+            TranscriptEvent::tool_output(
+                Some("forgra/codex-session-prompt".to_owned()),
+                Some("codex_prompt".to_owned()),
+                "not a custom boundary",
+            )
+        };
+        let custom_boundary_event = || {
+            TranscriptEvent::tool_output(
+                Some("custom/turn-boundary".to_owned()),
+                Some("boundary".to_owned()),
+                "turn break",
+            )
+        };
+
+        let path = ".forgra/session.md";
+        let mut buffer = BoundedSemanticBuffer::new();
+        let mut overflow = SemanticOverflowStats::default();
+        buffer.append_with_turn_boundary(
+            snapshot("id-1", "v1"),
+            &mut overflow,
+            path,
+            is_custom_boundary,
+        );
+        buffer.append_with_turn_boundary(prompt_event(), &mut overflow, path, is_custom_boundary);
+        buffer.append_with_turn_boundary(
+            snapshot("id-1", "v2"),
+            &mut overflow,
+            path,
+            is_custom_boundary,
+        );
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer[0].body(), "v2");
+        assert_eq!(buffer[1].body(), "not a custom boundary");
+
+        buffer.append_with_turn_boundary(
+            custom_boundary_event(),
+            &mut overflow,
+            path,
+            is_custom_boundary,
+        );
+        buffer.append_with_turn_boundary(
+            snapshot("id-1", "v3"),
+            &mut overflow,
+            path,
+            is_custom_boundary,
+        );
+        assert_eq!(buffer.len(), 4);
+        assert_eq!(buffer[0].body(), "v2");
+        assert_eq!(buffer[2].body(), "turn break");
+        assert_eq!(buffer[3].body(), "v3");
+
+        let mut events = Vec::new();
+        let mut vec_overflow = SemanticOverflowStats::default();
+        append_bounded_semantic_event_with_turn_boundary(
+            &mut events,
+            snapshot("id-2", "first"),
+            &mut vec_overflow,
+            path,
+            is_custom_boundary,
+        );
+        append_bounded_semantic_event_with_turn_boundary(
+            &mut events,
+            snapshot("id-2", "updated"),
+            &mut vec_overflow,
+            path,
+            is_custom_boundary,
+        );
+        append_bounded_semantic_event_with_turn_boundary(
+            &mut events,
+            custom_boundary_event(),
+            &mut vec_overflow,
+            path,
+            is_custom_boundary,
+        );
+        append_bounded_semantic_event_with_turn_boundary(
+            &mut events,
+            snapshot("id-2", "after-boundary"),
+            &mut vec_overflow,
+            path,
+            is_custom_boundary,
+        );
+
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].body(), "updated");
+        assert_eq!(events[1].body(), "turn break");
+        assert_eq!(events[2].body(), "after-boundary");
     }
 }

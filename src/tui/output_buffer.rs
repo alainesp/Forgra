@@ -1,4 +1,17 @@
-use super::*;
+use std::collections::VecDeque;
+use std::fmt;
+#[cfg(not(test))]
+use std::fs;
+use std::io::{self, Write};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use camino::{Utf8Path, Utf8PathBuf};
+
+use crate::artifacts::TranscriptEvent;
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
 
 mod semantic;
 
@@ -12,6 +25,7 @@ pub(super) const TRANSCRIPT_FLUSH_BYTES: usize = 64 * 1024;
 
 const CURSOR_POSITION_QUERY: &[u8] = b"\x1b[6n";
 
+pub(super) type OutputWakeSink = Arc<dyn Fn() + Send + Sync>;
 pub(super) type SharedOutputBuffer = Arc<Mutex<BoundedOutputBuffer>>;
 pub(super) type SharedCodexSessionOutputBuffer = Arc<Mutex<CodexSessionOutputBuffer>>;
 
@@ -52,19 +66,14 @@ impl CoalescedWakeState {
     }
 }
 
-struct WakeSignal {
-    tx: mpsc::UnboundedSender<TuiMessage>,
-    message: TuiMessage,
-}
-
 trait CoalescedWakeTarget {
     fn wake_state(&mut self) -> &mut CoalescedWakeState;
-    fn wake_signal(&self) -> WakeSignal;
+    fn wake_sink(&self) -> OutputWakeSink;
 }
 
-fn mark_coalesced_ready(buffer: &mut impl CoalescedWakeTarget) -> Option<WakeSignal> {
+fn mark_coalesced_ready(buffer: &mut impl CoalescedWakeTarget) -> Option<OutputWakeSink> {
     if buffer.wake_state().mark_ready() {
-        Some(buffer.wake_signal())
+        Some(buffer.wake_sink())
     } else {
         None
     }
@@ -74,27 +83,27 @@ fn mark_coalesced_scheduled(buffer: &mut impl CoalescedWakeTarget) -> bool {
     buffer.wake_state().mark_scheduled()
 }
 
-fn mark_delayed_ready(buffer: &mut impl CoalescedWakeTarget) -> Option<WakeSignal> {
+fn mark_delayed_ready(buffer: &mut impl CoalescedWakeTarget) -> Option<OutputWakeSink> {
     if buffer.wake_state().mark_scheduled_ready() {
-        Some(buffer.wake_signal())
+        Some(buffer.wake_sink())
     } else {
         None
     }
 }
 
-fn send_wake(signal: WakeSignal) {
-    let _ = signal.tx.send(signal.message);
+fn send_wake(wake_sink: OutputWakeSink) {
+    wake_sink();
 }
 
 type DelayedWakeJob = Box<dyn FnOnce() + Send>;
 
 struct DelayedWakeQueue {
-    state: std::sync::Mutex<Vec<(Instant, DelayedWakeJob)>>,
-    condvar: std::sync::Condvar,
+    state: Mutex<Vec<(Instant, DelayedWakeJob)>>,
+    condvar: Condvar,
 }
 
 impl DelayedWakeQueue {
-    fn run(self: std::sync::Arc<Self>) {
+    fn run(self: Arc<Self>) {
         loop {
             let mut jobs = self
                 .state
@@ -131,15 +140,14 @@ fn schedule_delayed_wake(delay: Duration, job: impl FnOnce() + Send + 'static) {
         });
         return;
     }
-    static QUEUE: std::sync::OnceLock<std::sync::Arc<DelayedWakeQueue>> =
-        std::sync::OnceLock::new();
+    static QUEUE: OnceLock<Arc<DelayedWakeQueue>> = OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
-        let queue = std::sync::Arc::new(DelayedWakeQueue {
-            state: std::sync::Mutex::new(Vec::new()),
-            condvar: std::sync::Condvar::new(),
+        let queue = Arc::new(DelayedWakeQueue {
+            state: Mutex::new(Vec::new()),
+            condvar: Condvar::new(),
         });
         let worker = queue.clone();
-        std::thread::spawn(move || worker.run());
+        thread::spawn(move || worker.run());
         queue
     });
     queue
@@ -170,8 +178,8 @@ fn push_coalesced<T>(
             schedule = mark_coalesced_scheduled(&mut *buffer);
         }
     }
-    if let Some(signal) = immediate {
-        send_wake(signal);
+    if let Some(wake_sink) = immediate {
+        send_wake(wake_sink);
         return;
     }
     if schedule {
@@ -183,24 +191,36 @@ fn push_coalesced<T>(
                 };
                 mark_delayed_ready(&mut *buffer)
             };
-            if let Some(signal) = ready {
-                send_wake(signal);
+            if let Some(wake_sink) = ready {
+                send_wake(wake_sink);
             }
         });
     }
 }
 
-#[derive(Debug)]
 pub(super) struct BoundedOutputBuffer {
-    tab_id: u64,
     transcript_path: Utf8PathBuf,
-    app_tx: mpsc::UnboundedSender<TuiMessage>,
+    wake_sink: OutputWakeSink,
     bytes: VecDeque<u8>,
     pending_status_queries: usize,
     pending_overflow_bytes: usize,
     pending_overflow_chunks: usize,
     wake: CoalescedWakeState,
     cap_bytes: usize,
+}
+
+impl fmt::Debug for BoundedOutputBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoundedOutputBuffer")
+            .field("transcript_path", &self.transcript_path)
+            .field("bytes_len", &self.bytes.len())
+            .field("pending_status_queries", &self.pending_status_queries)
+            .field("pending_overflow_bytes", &self.pending_overflow_bytes)
+            .field("pending_overflow_chunks", &self.pending_overflow_chunks)
+            .field("wake", &self.wake)
+            .field("cap_bytes", &self.cap_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,16 +230,14 @@ pub(super) struct OutputBufferDrain {
 }
 
 impl BoundedOutputBuffer {
-    fn new(
-        tab_id: u64,
+    pub(super) fn new(
         transcript_path: Utf8PathBuf,
-        app_tx: mpsc::UnboundedSender<TuiMessage>,
+        wake_sink: OutputWakeSink,
         cap_bytes: usize,
     ) -> Self {
         Self {
-            tab_id,
             transcript_path,
-            app_tx,
+            wake_sink,
             bytes: VecDeque::new(),
             pending_status_queries: 0,
             pending_overflow_bytes: 0,
@@ -280,52 +298,26 @@ impl CoalescedWakeTarget for BoundedOutputBuffer {
         &mut self.wake
     }
 
-    fn wake_signal(&self) -> WakeSignal {
-        WakeSignal {
-            tx: self.app_tx.clone(),
-            message: TuiMessage::Session(TuiSessionMessage::OutputReady(
-                TuiSessionOutputTarget::Process {
-                    tab_id: self.tab_id,
-                },
-            )),
-        }
+    fn wake_sink(&self) -> OutputWakeSink {
+        Arc::clone(&self.wake_sink)
     }
 }
 
-pub(super) fn shared_output_buffer(
-    tab_id: u64,
+pub(super) fn shared_output_buffer_with_wake(
     transcript_path: Utf8PathBuf,
-    app_tx: mpsc::UnboundedSender<TuiMessage>,
+    wake_sink: OutputWakeSink,
 ) -> SharedOutputBuffer {
-    shared_output_buffer_with_cap(tab_id, transcript_path, app_tx, VISIBLE_OUTPUT_CAP_BYTES)
+    shared_output_buffer_with_wake_and_cap(transcript_path, wake_sink, VISIBLE_OUTPUT_CAP_BYTES)
 }
 
-#[cfg(test)]
-pub(super) fn shared_output_buffer_with_cap(
-    tab_id: u64,
+pub(super) fn shared_output_buffer_with_wake_and_cap(
     transcript_path: Utf8PathBuf,
-    app_tx: mpsc::UnboundedSender<TuiMessage>,
+    wake_sink: OutputWakeSink,
     cap_bytes: usize,
 ) -> SharedOutputBuffer {
     Arc::new(Mutex::new(BoundedOutputBuffer::new(
-        tab_id,
         transcript_path,
-        app_tx,
-        cap_bytes,
-    )))
-}
-
-#[cfg(not(test))]
-fn shared_output_buffer_with_cap(
-    tab_id: u64,
-    transcript_path: Utf8PathBuf,
-    app_tx: mpsc::UnboundedSender<TuiMessage>,
-    cap_bytes: usize,
-) -> SharedOutputBuffer {
-    Arc::new(Mutex::new(BoundedOutputBuffer::new(
-        tab_id,
-        transcript_path,
-        app_tx,
+        wake_sink,
         cap_bytes,
     )))
 }
@@ -409,7 +401,7 @@ pub(super) struct CodexSessionOutputBatch {
     pub(super) turn_generation: u64,
     pub(super) output: Vec<u8>,
     pub(super) semantic_body_bytes: usize,
-    pub(super) semantic_events: Vec<crate::artifacts::TranscriptEvent>,
+    pub(super) semantic_events: Vec<TranscriptEvent>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -417,11 +409,9 @@ pub(super) struct CodexSessionOutputDrain {
     pub(super) batches: Vec<CodexSessionOutputBatch>,
 }
 
-#[derive(Debug)]
 pub(super) struct CodexSessionOutputBuffer {
-    tab_id: u64,
     transcript_path: Utf8PathBuf,
-    app_tx: mpsc::UnboundedSender<TuiMessage>,
+    wake_sink: OutputWakeSink,
     batches: Vec<CodexSessionOutputBatch>,
     output_overflow_bytes: usize,
     output_overflow_chunks: usize,
@@ -429,16 +419,24 @@ pub(super) struct CodexSessionOutputBuffer {
     wake: CoalescedWakeState,
 }
 
+impl fmt::Debug for CodexSessionOutputBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodexSessionOutputBuffer")
+            .field("transcript_path", &self.transcript_path)
+            .field("batches", &self.batches)
+            .field("output_overflow_bytes", &self.output_overflow_bytes)
+            .field("output_overflow_chunks", &self.output_overflow_chunks)
+            .field("semantic_overflow", &self.semantic_overflow)
+            .field("wake", &self.wake)
+            .finish_non_exhaustive()
+    }
+}
+
 impl CodexSessionOutputBuffer {
-    fn new(
-        tab_id: u64,
-        transcript_path: Utf8PathBuf,
-        app_tx: mpsc::UnboundedSender<TuiMessage>,
-    ) -> Self {
+    pub(super) fn new(transcript_path: Utf8PathBuf, wake_sink: OutputWakeSink) -> Self {
         Self {
-            tab_id,
             transcript_path,
-            app_tx,
+            wake_sink,
             batches: Vec::new(),
             output_overflow_bytes: 0,
             output_overflow_chunks: 0,
@@ -457,11 +455,7 @@ impl CodexSessionOutputBuffer {
         self.trim_output_to_cap();
     }
 
-    fn push_semantic_event(
-        &mut self,
-        turn_generation: u64,
-        event: crate::artifacts::TranscriptEvent,
-    ) {
+    fn push_semantic_event(&mut self, turn_generation: u64, event: TranscriptEvent) {
         let transcript_path = self.transcript_path.to_string();
         let batch_index = self.batch_index(turn_generation);
         // Empty command and question events still occupy a replay position.
@@ -569,27 +563,18 @@ impl CoalescedWakeTarget for CodexSessionOutputBuffer {
         &mut self.wake
     }
 
-    fn wake_signal(&self) -> WakeSignal {
-        WakeSignal {
-            tx: self.app_tx.clone(),
-            message: TuiMessage::Session(TuiSessionMessage::OutputReady(
-                TuiSessionOutputTarget::Codex {
-                    tab_id: self.tab_id,
-                },
-            )),
-        }
+    fn wake_sink(&self) -> OutputWakeSink {
+        Arc::clone(&self.wake_sink)
     }
 }
 
-pub(super) fn shared_codex_session_output_buffer(
-    tab_id: u64,
+pub(super) fn shared_codex_session_output_buffer_with_wake(
     transcript_path: Utf8PathBuf,
-    app_tx: mpsc::UnboundedSender<TuiMessage>,
+    wake_sink: OutputWakeSink,
 ) -> SharedCodexSessionOutputBuffer {
     Arc::new(Mutex::new(CodexSessionOutputBuffer::new(
-        tab_id,
         transcript_path,
-        app_tx,
+        wake_sink,
     )))
 }
 
@@ -607,7 +592,7 @@ pub(super) fn push_persisted_event(
     writer: &BatchedTranscriptWriter,
     buffer: &SharedCodexSessionOutputBuffer,
     turn_generation: u64,
-    event: crate::artifacts::TranscriptEvent,
+    event: TranscriptEvent,
 ) {
     // Capture the durable prefix on the producer thread before waking the UI.
     let boundary = writer.boundary().ok();
@@ -621,7 +606,7 @@ pub(super) fn push_persisted_event(
 pub(super) fn push_codex_session_semantic_event(
     buffer: &SharedCodexSessionOutputBuffer,
     turn_generation: u64,
-    event: crate::artifacts::TranscriptEvent,
+    event: TranscriptEvent,
 ) {
     push_codex_session_buffered(buffer, |buffer| {
         buffer.push_semantic_event(turn_generation, event);
@@ -646,9 +631,92 @@ fn push_codex_session_buffered(
     });
 }
 
+mod tui_adapter {
+    use std::sync::Arc;
+
+    use camino::Utf8PathBuf;
+    use tokio::sync::mpsc;
+
+    use crate::tui::messages::{TuiMessage, TuiSessionMessage, TuiSessionOutputTarget};
+
+    #[cfg(test)]
+    use super::shared_output_buffer_with_wake_and_cap;
+    use super::{
+        OutputWakeSink, SharedCodexSessionOutputBuffer, SharedOutputBuffer,
+        shared_codex_session_output_buffer_with_wake, shared_output_buffer_with_wake,
+    };
+
+    fn tui_output_wake_sink(
+        app_tx: mpsc::UnboundedSender<TuiMessage>,
+        target: TuiSessionOutputTarget,
+    ) -> OutputWakeSink {
+        Arc::new(move || {
+            let _ = app_tx.send(TuiMessage::Session(TuiSessionMessage::OutputReady(target)));
+        })
+    }
+
+    pub(in crate::tui) fn shared_output_buffer(
+        tab_id: u64,
+        transcript_path: Utf8PathBuf,
+        app_tx: mpsc::UnboundedSender<TuiMessage>,
+    ) -> SharedOutputBuffer {
+        shared_output_buffer_with_wake(
+            transcript_path,
+            tui_output_wake_sink(app_tx, TuiSessionOutputTarget::Process { tab_id }),
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn shared_output_buffer_with_cap(
+        tab_id: u64,
+        transcript_path: Utf8PathBuf,
+        app_tx: mpsc::UnboundedSender<TuiMessage>,
+        cap_bytes: usize,
+    ) -> SharedOutputBuffer {
+        shared_output_buffer_with_wake_and_cap(
+            transcript_path,
+            tui_output_wake_sink(app_tx, TuiSessionOutputTarget::Process { tab_id }),
+            cap_bytes,
+        )
+    }
+
+    pub(in crate::tui) fn shared_codex_session_output_buffer(
+        tab_id: u64,
+        transcript_path: Utf8PathBuf,
+        app_tx: mpsc::UnboundedSender<TuiMessage>,
+    ) -> SharedCodexSessionOutputBuffer {
+        shared_codex_session_output_buffer_with_wake(
+            transcript_path,
+            tui_output_wake_sink(app_tx, TuiSessionOutputTarget::Codex { tab_id }),
+        )
+    }
+}
+
+#[cfg(test)]
+pub(super) use self::tui_adapter::shared_output_buffer_with_cap;
+pub(super) use self::tui_adapter::{shared_codex_session_output_buffer, shared_output_buffer};
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
+    use std::time::Duration;
+
+    use camino::Utf8PathBuf;
+    use tokio::sync::mpsc;
+
+    use crate::artifacts::TranscriptEvent;
+    use crate::tui::guarded_fs as fs;
+    use crate::tui::messages::{TuiMessage, TuiSessionMessage, TuiSessionOutputTarget};
+
+    use super::{
+        BatchedTranscriptWriter, OUTPUT_COALESCE_BYTES, SharedOutputBuffer, TRANSCRIPT_FLUSH_BYTES,
+        VISIBLE_OUTPUT_CAP_BYTES, drain_codex_session_output, drain_shared_output,
+        push_codex_session_output, push_codex_session_semantic_event, push_shared_output,
+        shared_codex_session_output_buffer, shared_codex_session_output_buffer_with_wake,
+        shared_output_buffer_with_cap, shared_output_buffer_with_wake,
+        shared_output_buffer_with_wake_and_cap,
+    };
 
     #[test]
     fn output_buffer_coalesces_wakes_and_keeps_bounded_tail() {
@@ -772,5 +840,126 @@ mod tests {
                 .body()
                 .contains("second semantic")
         );
+    }
+
+    #[test]
+    fn output_buffer_wake_sink_coalesces_delayed_wakes_without_tui_message() {
+        let (tx, rx) = std_mpsc::channel();
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_count_cb = Arc::clone(&wake_count);
+        let buffer = shared_output_buffer_with_wake(
+            Utf8PathBuf::from(".forgra/terminal/delayed.log"),
+            Arc::new(move || {
+                wake_count_cb.fetch_add(1, Ordering::SeqCst);
+                let _ = tx.send(());
+            }),
+        );
+        assert!(format!("{buffer:?}").contains("BoundedOutputBuffer"));
+
+        push_shared_output(&buffer, b"hello ");
+        push_shared_output(&buffer, b"world");
+        assert!(rx.try_recv().is_err());
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("delayed coalesced wake should fire");
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+        assert!(rx.try_recv().is_err());
+
+        let drain = drain_shared_output(&buffer);
+        assert_eq!(drain.bytes, b"hello world");
+
+        push_shared_output(&buffer, b"next");
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("subsequent push after drain should wake again");
+        assert_eq!(wake_count.load(Ordering::SeqCst), 2);
+        assert_eq!(drain_shared_output(&buffer).bytes, b"next");
+    }
+
+    #[test]
+    fn output_buffer_wake_sink_runs_outside_buffer_lock() {
+        let (tx, rx) = std_mpsc::channel();
+        let slot: Arc<OnceLock<SharedOutputBuffer>> = Arc::new(OnceLock::new());
+        let drained: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let slot_for_wake = Arc::clone(&slot);
+        let drained_for_wake = Arc::clone(&drained);
+
+        let buffer = shared_output_buffer_with_wake_and_cap(
+            Utf8PathBuf::from(".forgra/terminal/reentrant.log"),
+            Arc::new(move || {
+                let buffer = slot_for_wake
+                    .get()
+                    .expect("buffer should be installed before pushing");
+                let drain = drain_shared_output(buffer);
+                drained_for_wake.lock().unwrap().push(drain.bytes);
+                let _ = tx.send(());
+            }),
+            OUTPUT_COALESCE_BYTES * 2,
+        );
+        slot.set(Arc::clone(&buffer)).unwrap();
+
+        let payload = vec![b'a'; OUTPUT_COALESCE_BYTES];
+        push_shared_output(&buffer, &payload);
+
+        assert!(rx.try_recv().is_ok());
+        {
+            let captures = drained.lock().unwrap();
+            assert_eq!(captures.len(), 1);
+            assert_eq!(captures[0], payload);
+        }
+        assert!(drain_shared_output(&buffer).bytes.is_empty());
+
+        push_shared_output(&buffer, b"delayed");
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("delayed wake should synchronously drain outside lock");
+        let captures = drained.lock().unwrap();
+        assert_eq!(captures.len(), 2);
+        assert_eq!(captures[1], b"delayed");
+    }
+
+    #[test]
+    fn codex_session_buffer_wake_sink_works_without_tui_message() {
+        let (tx, rx) = std_mpsc::channel();
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_count_cb = Arc::clone(&wake_count);
+        let transcript_path = Utf8PathBuf::from(".forgra/codex/wake-session.md");
+        let buffer = shared_codex_session_output_buffer_with_wake(
+            transcript_path.clone(),
+            Arc::new(move || {
+                wake_count_cb.fetch_add(1, Ordering::SeqCst);
+                let _ = tx.send(());
+            }),
+        );
+        assert!(format!("{buffer:?}").contains("CodexSessionOutputBuffer"));
+
+        push_codex_session_output(&buffer, 1, "small output");
+        push_codex_session_semantic_event(&buffer, 1, TranscriptEvent::agent("small semantic"));
+        assert!(rx.try_recv().is_err());
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("delayed coalesced wake should fire for small codex pushes");
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+        assert!(rx.try_recv().is_err());
+
+        let first_drain = drain_codex_session_output(&buffer);
+        assert_eq!(first_drain.batches.len(), 1);
+        assert_eq!(first_drain.batches[0].output, b"small output");
+        assert_eq!(first_drain.batches[0].semantic_events.len(), 1);
+        assert_eq!(
+            first_drain.batches[0].semantic_events[0].body(),
+            "small semantic"
+        );
+
+        let large_output = "y".repeat(VISIBLE_OUTPUT_CAP_BYTES + 16);
+        push_codex_session_output(&buffer, 2, &large_output);
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(wake_count.load(Ordering::SeqCst), 2);
+        assert!(rx.try_recv().is_err());
+
+        let second_drain = drain_codex_session_output(&buffer);
+        assert_eq!(second_drain.batches.len(), 1);
+        let output = String::from_utf8_lossy(&second_drain.batches[0].output);
+        assert!(output.starts_with("\r\nForgra omitted older live output"));
+        assert!(output.contains(transcript_path.as_str()));
+        assert!(output.ends_with('y'));
     }
 }

@@ -1,8 +1,29 @@
-use super::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{DynamicImage, ImageFormat};
-use serde_json::json;
+#[cfg(windows)]
+use std::collections::HashMap;
+use std::fs;
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use camino::Utf8Path;
+use image::{DynamicImage, ImageFormat};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::artifacts::{ArtifactStore, TaskKind, TaskMetadata, TranscriptEvent};
+use crate::hashing::sha256_hex;
+use crate::tui::interactive::InteractiveHarness;
+use crate::tui::interactive_sessions::{
+    InteractiveSessionRecord, cleanup_interactive_session, interactive_session_dir,
+    save_interactive_session,
+};
+
+use super::{
+    DirectImages, ImageStore, MAX_BYTES, Outcome, Owner, Provenance, Source, codec, display,
+    reference, revision,
+};
+#[cfg(windows)]
+use super::{Entry, Revision, image_link};
 
 pub(in crate::tui) fn sample(format: ImageFormat) -> Vec<u8> {
     let mut data = Cursor::new(vec![]);
@@ -12,7 +33,6 @@ pub(in crate::tui) fn sample(format: ImageFormat) -> Vec<u8> {
     data.into_inner()
 }
 pub(crate) fn execution(root: &Utf8Path, step: &str) -> (ImageStore, String) {
-    use crate::artifacts::{TaskKind, TaskMetadata};
     let mut task = TaskMetadata::new("test", root.to_owned(), None, TaskKind::Workflow, 1);
     let sequence = task.record_artifact_execution_start(
         step,
@@ -32,7 +52,7 @@ pub(crate) fn session() -> (crate::test_support::TestTempDir, ImageStore) {
     let temp = crate::test_support::TestTempDir::new().unwrap();
     let base = Utf8Path::from_path(temp.path()).unwrap();
     let mut record = InteractiveSessionRecord::new(
-        super::super::InteractiveHarness::Codex,
+        InteractiveHarness::Codex,
         "images".into(),
         base.to_owned(),
         None,
@@ -1546,4 +1566,399 @@ fn rooted_windows_drive_generation_path_matches_verified_codex_path() {
     let download = format!("See [the plot]({rooted})");
     let copied = store.clipboard(download.clone(), vec![id(&event)]).unwrap();
     assert_eq!(copied, download);
+}
+
+fn match_char_literal(source: &str, quote_pos: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut j = quote_pos + 1;
+    if j >= len || bytes[j] == b'\'' || bytes[j] == b'\n' {
+        return None;
+    }
+    if bytes[j] == b'\\' {
+        j += 2;
+        while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return (j < len && bytes[j] == b'\'').then_some(j + 1);
+    }
+    let ch = source[j..].chars().next()?;
+    let after = j + ch.len_utf8();
+    (after < len && bytes[after] == b'\'').then_some(after + 1)
+}
+
+fn strip_rust_comments_and_literals(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while i < len {
+        let b = bytes[i];
+        // Line comment.
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment.
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            out.push(' ');
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        let prev_is_ident = i > 0 && is_ident(bytes[i - 1]);
+
+        // Raw string literals (r"...", r#"..."#, br#"..."#, cr#"..."#).
+        if !prev_is_ident {
+            let prefix_len = if b == b'r' {
+                Some(1)
+            } else if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(plen) = prefix_len {
+                let mut j = i + plen;
+                let mut hashes = 0usize;
+                while j < len && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    j += 1;
+                    out.push(' ');
+                    while j < len {
+                        if bytes[j] == b'"' {
+                            let mut k = j + 1;
+                            let mut matched = 0usize;
+                            while matched < hashes && k < len && bytes[k] == b'#' {
+                                matched += 1;
+                                k += 1;
+                            }
+                            if matched == hashes {
+                                j = k;
+                                break;
+                            }
+                        }
+                        if bytes[j] == b'\n' {
+                            out.push('\n');
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        // Byte or C string literal (b"...", c"...").
+        if !prev_is_ident && (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"' {
+            i += 2;
+            out.push(' ');
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Regular string literal.
+        if b == b'"' {
+            i += 1;
+            out.push(' ');
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Byte char literal (b'...').
+        if !prev_is_ident
+            && b == b'b'
+            && i + 1 < len
+            && bytes[i + 1] == b'\''
+            && let Some(end) = match_char_literal(source, i + 1)
+        {
+            out.push(' ');
+            i = end;
+            continue;
+        }
+
+        // Char literal (distinguished from lifetimes).
+        if b == b'\''
+            && let Some(end) = match_char_literal(source, i)
+        {
+            out.push(' ');
+            i = end;
+            continue;
+        }
+
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn find_boundary_violations(source: &str) -> Vec<String> {
+    let stripped = strip_rust_comments_and_literals(source);
+    let mut violations = Vec::new();
+
+    let forbidden = [
+        concat!("rata", "tui"),
+        concat!("cross", "term"),
+        concat!("tui_", "term"),
+        concat!("Tui", "App"),
+    ];
+    for token in stripped.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if forbidden.contains(&token) {
+            violations.push(format!("forbidden identifier `{token}`"));
+        }
+    }
+
+    let compact: String = stripped
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if compact.contains(concat!("::", "*")) {
+        violations.push("wildcard import glob".into());
+    }
+    if compact.contains(concat!("super:", ":super")) {
+        violations.push("relative multi-parent traversal".into());
+    }
+
+    // Catch braced wildcard imports such as `use foo::{*};`.
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_word_start =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if at_word_start
+            && bytes[i..].starts_with(b"use")
+            && bytes.get(i + 3).is_some_and(u8::is_ascii_whitespace)
+        {
+            let start = i;
+            i += 3;
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            if stripped[start..i].contains('*') {
+                violations.push("wildcard use statement".into());
+            }
+        }
+        i += 1;
+    }
+
+    violations
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn image_history_has_zero_tui_framework_imports_and_no_wildcards() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root_file = manifest_dir
+        .join("src")
+        .join("tui")
+        .join("image_history.rs");
+    let sub_dir = manifest_dir.join("src").join("tui").join("image_history");
+    let mut files = vec![root_file];
+    collect_rs_files(&sub_dir, &mut files);
+    assert!(
+        files.len() >= 9,
+        "expected facade and submodules, found {}",
+        files.len()
+    );
+    for path in files {
+        let content = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let violations = find_boundary_violations(&content);
+        assert!(
+            violations.is_empty(),
+            "boundary violations in {}: {violations:?}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn image_history_boundary_scanner_catches_forbidden_tokens_and_wildcards() {
+    let rt = concat!("rata", "tui");
+    let ct = concat!("cross", "term");
+    let tt = concat!("tui_", "term");
+    let ta = concat!("Tui", "App");
+    let glob = concat!("::", "*");
+    let multi_super = concat!("super:", ":super");
+
+    // Comments and literals must not trigger false positives.
+    let clean = format!(
+        "// {rt} {ct} {tt} {ta} use super{glob}; {multi_super}::x\n\
+         /* outer /* nested {rt} {glob} */ {ct} */\n\
+         const A: &str = \"{rt} {ct} \\\" {tt} {ta} {glob}\";\n\
+         const B: &str = r#\"{rt} {glob} {multi_super}\"#;\n\
+         const C: &[u8] = b\"{ct} {glob}\";\n\
+         const D: &std::ffi::CStr = c\"{tt} {ta}\";\n\
+         const E: char = '\"';\n\
+         fn ok<'a>(x: &'a usize) -> usize {{ *x * 2 }}\n"
+    );
+    assert!(
+        find_boundary_violations(&clean).is_empty(),
+        "unexpected violations: {:?}",
+        find_boundary_violations(&clean)
+    );
+
+    // Code references after char literals and lifetimes must still be caught.
+    for sample_code in [
+        format!("use {rt}::text::Line;"),
+        format!("use {ct}::event::KeyCode;"),
+        format!("use {tt}::widget::Screen;"),
+        format!("fn f<'a>(_: &'a {ta}) {{}}"),
+        format!("const Q: char = '\"'; use super{glob};"),
+        format!("use foo::bar{glob};"),
+        "use foo::{*};".to_owned(),
+        format!("use {multi_super}::tasks::COPY_LIMIT;"),
+    ] {
+        assert!(
+            !find_boundary_violations(&sample_code).is_empty(),
+            "expected violation for: {sample_code}"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "synchronous I/O during UI processing")]
+fn source_direct_respects_guarded_fs_tripwire() {
+    let temp = crate::test_support::TestTempDir::new().unwrap();
+    let base = Utf8Path::from_path(temp.path()).unwrap();
+    let target = base.join("img.png");
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let _ = super::source::direct(base, &target);
+}
+
+#[test]
+#[should_panic(expected = "synchronous I/O during UI processing")]
+fn source_read_respects_guarded_fs_tripwire() {
+    let temp = crate::test_support::TestTempDir::new().unwrap();
+    let base = Utf8Path::from_path(temp.path()).unwrap();
+    let path = base.join("sample.png");
+    fs::write(&path, sample(ImageFormat::Png)).unwrap();
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let _ = super::source::read(base, &path);
+}
+
+#[test]
+#[should_panic(expected = "synchronous I/O during UI processing")]
+fn transfer_inherited_respects_guarded_fs_tripwire() {
+    let temp = crate::test_support::TestTempDir::new().unwrap();
+    let base = Utf8Path::from_path(temp.path()).unwrap();
+    let session_id = Uuid::new_v4();
+    let images_dir = interactive_session_dir(base, session_id).join("images");
+    fs::create_dir_all(&images_dir).unwrap();
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let _ = ImageStore::inherited(base, session_id);
+}
+
+#[test]
+#[should_panic(expected = "synchronous I/O during UI processing")]
+fn cleanup_respects_guarded_fs_tripwire() {
+    let temp = crate::test_support::TestTempDir::new().unwrap();
+    let base = Utf8Path::from_path(temp.path()).unwrap();
+    let session_id = Uuid::new_v4();
+    let images_dir = interactive_session_dir(base, session_id).join("images");
+    fs::create_dir_all(&images_dir).unwrap();
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let _ = super::cleanup(base, session_id);
+}
+
+#[test]
+#[should_panic(expected = "synchronous I/O during UI processing")]
+fn background_dispatch_respects_guarded_fs_tripwire() {
+    let (_temp, store) = session();
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let _ = store.resolve(Uuid::new_v4());
+}
+
+#[test]
+fn crate_exports_remain_accessible() {
+    use crate::tui::image_history::{
+        Capture, DirectImages, ImageStore, MAX_STREAM_BYTES, METHOD, Provenance, Resolved,
+        ValidatedImage, read_and_validate_image, reference,
+        tests::{execution as test_execution, session as test_session},
+    };
+
+    assert_eq!(METHOD, "forgra/image");
+    const { assert!(MAX_STREAM_BYTES > 32 * 1024 * 1024) };
+
+    let (_temp, store): (_, ImageStore) = test_session();
+    let capture: Capture = store.markdown("export-check".into(), "plain text");
+    assert_eq!(capture.text, "plain text");
+    assert!(capture.events.is_empty());
+
+    let (exec_store, markdown): (ImageStore, String) = test_execution(&store.base, "plan");
+    let exec_capture: Capture = exec_store.markdown("exec-check".into(), &markdown);
+    assert_eq!(exec_capture.events.len(), 1);
+    let ref_id = reference(&exec_capture.events[0]).expect("image reference event");
+    let resolved: Resolved = exec_store.resolve(ref_id).unwrap();
+    assert_eq!(resolved.provenance, Provenance::Saved);
+
+    let sample_path = store.base.join("export-sample.png");
+    fs::write(&sample_path, sample(ImageFormat::Png)).unwrap();
+    let validated: ValidatedImage = read_and_validate_image(&store.base, &sample_path).unwrap();
+    assert_eq!(validated.extension, "png");
+    assert_eq!((validated.width, validated.height), (3, 2));
+
+    let direct = DirectImages::default();
+    assert!(direct.answer().is_none());
 }

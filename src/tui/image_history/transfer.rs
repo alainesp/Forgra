@@ -1,5 +1,24 @@
-use super::*;
 use std::collections::HashSet;
+#[cfg(not(test))]
+use std::fs;
+
+#[cfg(test)]
+use anyhow::bail;
+use anyhow::{Context, Result};
+use camino::Utf8Path;
+use pulldown_cmark::{Event, Options, Parser, Tag};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::artifacts::TranscriptEvent;
+use crate::log_redaction::redact_transcript_text;
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
+use crate::tui::interactive_sessions::{ReplyMarker, ReplySource, interactive_session_dir};
+
+#[cfg(test)]
+use super::Resolved;
+use super::{Entry, ImageStore, Owner, Source, background, reference, source::direct};
 
 fn references(events: &[TranscriptEvent]) -> HashSet<Uuid> {
     events.iter().filter_map(reference).collect()
@@ -7,12 +26,9 @@ fn references(events: &[TranscriptEvent]) -> HashSet<Uuid> {
 
 // A path mentioned in prose or code must not displace an image in the proposal.
 fn destinations(text: &str) -> HashSet<String> {
-    use pulldown_cmark::{Event, Options, Parser, Tag};
     Parser::new_ext(text, Options::ENABLE_TABLES)
         .filter_map(|event| match event {
-            Event::Start(Tag::Image { dest_url, .. }) => {
-                Some(crate::log_redaction::redact_transcript_text(&dest_url))
-            }
+            Event::Start(Tag::Image { dest_url, .. }) => Some(redact_transcript_text(&dest_url)),
             _ => None,
         })
         .collect()

@@ -1,12 +1,21 @@
-use super::*;
-use crate::tui::markdown::navigation::resolve;
+#[cfg(not(test))]
+use std::fs;
 use std::io::Read;
 
+use anyhow::{Context, Result, bail, ensure};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+use uuid::Uuid;
+
+use crate::path_containment::{ContainmentRoots, redirected};
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
+use crate::tui::markdown::navigation::resolve;
+use crate::tui::tasks::canonical_file_manager_dir;
+
+use super::{ImageStore, MAX_BYTES, Owner};
+
 fn reject_redirect(meta: &fs::Metadata) -> Result<()> {
-    ensure!(
-        !crate::path_containment::redirected(meta),
-        "Redirected image path"
-    );
+    ensure!(!redirected(meta), "Redirected image path");
     Ok(())
 }
 
@@ -17,10 +26,10 @@ pub(in crate::tui) fn direct(base: &Utf8Path, path: &Utf8Path) -> Result<()> {
         base.is_absolute() && !base.as_str().replace('\\', "/").starts_with("//"),
         "Remote image root"
     );
-    reject_redirect(&base.symlink_metadata()?)?;
+    reject_redirect(&fs::symlink_metadata(base)?)?;
     let mut current = base.to_owned();
     for part in path.strip_prefix(base)?.components() {
-        let camino::Utf8Component::Normal(name) = part else {
+        let Utf8Component::Normal(name) = part else {
             bail!("Invalid image path")
         };
         let device = name
@@ -45,7 +54,7 @@ pub(in crate::tui) fn direct(base: &Utf8Path, path: &Utf8Path) -> Result<()> {
             "Invalid image path component"
         );
         current.push(name);
-        let meta = match current.symlink_metadata() {
+        let meta = match fs::symlink_metadata(&current) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
@@ -57,16 +66,13 @@ pub(in crate::tui) fn direct(base: &Utf8Path, path: &Utf8Path) -> Result<()> {
 
 pub(in crate::tui) fn read(base: &Utf8Path, path: &Utf8Path) -> Result<Vec<u8>> {
     direct(base, path)?;
-    let meta = path.metadata().context("Missing or inaccessible image")?;
+    let meta = fs::metadata(path).context("Missing or inaccessible image")?;
     ensure!(meta.is_file(), "Image is not a regular file");
     ensure!(meta.len() <= MAX_BYTES, "Image exceeds 20 MiB");
-    let roots =
-        crate::path_containment::ContainmentRoots::from_existing_dirs([(base, "image root")])?;
+    let roots = ContainmentRoots::from_existing_dirs([(base, "image root")])?;
     let canonical = roots.resolve_existing_file(base, path, "image")?;
     ensure!(
-        canonical
-            == super::super::tasks::canonical_file_manager_dir(base)?
-                .join(path.strip_prefix(base)?),
+        canonical == canonical_file_manager_dir(base)?.join(path.strip_prefix(base)?),
         "Redirected image"
     );
     let mut options = fs::OpenOptions::new();

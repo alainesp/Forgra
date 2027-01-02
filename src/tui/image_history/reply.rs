@@ -1,6 +1,16 @@
-use super::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+
+use anyhow::{Result, ensure};
+use camino::{Utf8Path, Utf8PathBuf};
 use pulldown_cmark::{Event, Options, Parser, Tag};
-use std::collections::{BTreeMap, HashSet};
+use uuid::Uuid;
+
+use crate::hashing::sha256_hex;
+use crate::log_redaction::scrub_images;
+use crate::tui::tasks::COPY_LIMIT;
+
+use super::{Entry, ImageStore, Manifest, Outcome, Source, background, markdown, provider, source};
 
 /// A page supplies the opaque IDs in its v3 records. Resolve the entire
 /// owner's placement decisions first, so paging cannot resurrect a duplicate.
@@ -15,8 +25,8 @@ pub(crate) struct Metadata {
     pub(super) generation_path: Option<Utf8PathBuf>,
     pub destination_hash: Option<String>,
     pub direct: bool,
-    pub placement: std::ops::Range<usize>,
-    pub block: Option<std::ops::Range<usize>>,
+    pub placement: Range<usize>,
+    pub block: Option<Range<usize>>,
     pub alt: String,
     pub link: Option<String>,
     pub available: bool,
@@ -276,10 +286,7 @@ impl ImageStore {
                 result.push_str(&text[cursor..start]);
                 result.push_str(&replacement);
                 cursor = end;
-                ensure!(
-                    result.len() <= super::super::tasks::COPY_LIMIT,
-                    "Oversized reply"
-                );
+                ensure!(result.len() <= COPY_LIMIT, "Oversized reply");
             }
             result.push_str(&text[cursor..]);
             for entry in entries {
@@ -291,12 +298,9 @@ impl ImageStore {
                 } else if !result.contains("Image unavailable") {
                     result.push_str("\n\nImage unavailable");
                 }
-                ensure!(
-                    result.len() <= super::super::tasks::COPY_LIMIT,
-                    "Oversized reply"
-                );
+                ensure!(result.len() <= COPY_LIMIT, "Oversized reply");
             }
-            Ok(crate::log_redaction::scrub_images(&result).into_owned())
+            Ok(scrub_images(&result).into_owned())
         })
     }
 }

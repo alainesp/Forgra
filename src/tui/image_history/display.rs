@@ -1,6 +1,23 @@
 //! Read-only, worker-side access. Neither document text nor a receipt can
 //! choose a history directory. Resolve those through the owning record.
-use super::*;
+use std::collections::HashSet;
+
+use anyhow::{Context, Result, bail, ensure};
+use camino::{Utf8Path, Utf8PathBuf};
+use uuid::Uuid;
+
+use crate::artifacts::{ArtifactStore, task_metadata_path, task_root, tasks_root};
+use crate::explain_visual_store::record_images_dir;
+use crate::hashing::sha256_hex;
+use crate::log_redaction::redact_transcript_text;
+use crate::plan_visual_store::summary_images_dir;
+use crate::tui::ask_chat::AskKey;
+use crate::ui_preview_store::preview_images_dir;
+
+use super::{
+    ImageStore, Metadata, Original, Owner, Provenance, Resolved, codec,
+    source::{self, direct},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::tui) enum Scope {
@@ -17,7 +34,7 @@ pub(in crate::tui) struct Catalog {
     pub entries: Vec<Metadata>,
     // Also remember retired IDs. A receipt outside this set is missing,
     // whereas one superseded by a correction must stay invisible.
-    pub known: std::collections::HashSet<Uuid>,
+    pub known: HashSet<Uuid>,
     pub failure: Option<String>,
     legacy: Option<ImageStore>,
     turns: Vec<(Option<u64>, ImageStore)>,
@@ -33,10 +50,7 @@ impl Scope {
                 let record = if let Some(key) = ask {
                     direct(base, &key.dir(base).join("session.json"))?;
                     direct(base, &key.dir(base).join("muse.json"))?;
-                    direct(
-                        base,
-                        &crate::artifacts::task_metadata_path(&task_root(base, key.task)),
-                    )?;
+                    direct(base, &task_metadata_path(&task_root(base, key.task)))?;
                     let (store, meta) = key.validated_task(base)?;
                     if meta.is_user_ask() && key.sequence != 0 {
                         catalog.add(ImageStore::execution(&store, "ask", key.sequence)?)?;
@@ -81,10 +95,7 @@ impl Scope {
                 }
             }
             Self::Step(task, step, seq) => {
-                direct(
-                    base,
-                    &crate::artifacts::task_metadata_path(&task_root(base, *task)),
-                )?;
+                direct(base, &task_metadata_path(&task_root(base, *task)))?;
                 let store = ArtifactStore::open(base, *task)?;
                 let sequence = match seq {
                     Some(number) => *number,
@@ -99,17 +110,14 @@ impl Scope {
                 catalog.add(ImageStore::execution(&store, step, sequence)?)?;
             }
             Self::Artifact(path) => {
-                let root = crate::artifacts::tasks_root(base);
+                let root = tasks_root(base);
                 let task = path
                     .strip_prefix(&root)?
                     .iter()
                     .next()
                     .context("Missing task")?
                     .parse()?;
-                direct(
-                    base,
-                    &crate::artifacts::task_metadata_path(&task_root(base, task)),
-                )?;
+                direct(base, &task_metadata_path(&task_root(base, task)))?;
                 let store = ArtifactStore::open(base, task)?;
                 let metadata = store.read_metadata()?;
                 let execution = metadata
@@ -149,9 +157,7 @@ impl Catalog {
         match index {
             Ok(entries) => self.entries.extend(entries),
             Err(error) => {
-                self.failure = Some(crate::log_redaction::redact_transcript_text(
-                    &error.to_string(),
-                ));
+                self.failure = Some(redact_transcript_text(&error.to_string()));
             }
         }
     }
@@ -337,7 +343,7 @@ impl OriginalRef {
                 };
                 read_content_addressed_image(
                     &self.base,
-                    &crate::ui_preview_store::preview_images_dir(&self.base, preview_id),
+                    &preview_images_dir(&self.base, preview_id),
                     filename,
                     digest,
                     "UI preview",
@@ -349,7 +355,7 @@ impl OriginalRef {
                 };
                 read_content_addressed_image(
                     &self.base,
-                    &crate::plan_visual_store::summary_images_dir(&self.base, visual_id),
+                    &summary_images_dir(&self.base, visual_id),
                     filename,
                     digest,
                     "plan visual",
@@ -361,7 +367,7 @@ impl OriginalRef {
                 };
                 read_content_addressed_image(
                     &self.base,
-                    &crate::explain_visual_store::record_images_dir(&self.base, visual_id),
+                    &record_images_dir(&self.base, visual_id),
                     filename,
                     digest,
                     "explain visual",

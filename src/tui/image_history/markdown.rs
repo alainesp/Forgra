@@ -1,6 +1,23 @@
-use super::*;
-use crate::log_redaction::{redact_transcript_text, scrub_images};
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Range;
+
+use camino::Utf8Path;
+use pulldown_cmark::{BrokenLink, Event, Options, Parser, Tag, TagEnd};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::artifacts::TranscriptEvent;
+use crate::codex_semantic::ASSISTANT_MESSAGE;
+use crate::hashing::sha256_hex;
+use crate::log_redaction::{redact_secrets, redact_transcript_text, scrub_images};
+use crate::tui::markdown::navigation::is_rooted_windows_drive_path;
+use crate::tui::markdown::{bare_urls, markdown_options, windows_destination};
+
+use super::{
+    Entry, ImageStore, MARKUP_BUDGET, MAX_REFERENCES, MAX_STREAM_BYTES, Owner, Placement, Receipt,
+    Revision, Source, background, codec, notify_revision, provider,
+};
 
 #[derive(Default)]
 pub(crate) struct Capture {
@@ -11,7 +28,7 @@ pub(crate) struct Capture {
     // A checkpoint needs all current IDs, including previously streamed ones.
     pub current: Vec<Uuid>,
     // Raw destination spans and their replacements for ACP block boundaries.
-    substitutions: Vec<(std::ops::Range<usize>, Uuid)>,
+    substitutions: Vec<(Range<usize>, Uuid)>,
 }
 
 impl Capture {
@@ -25,7 +42,7 @@ impl Capture {
     pub(crate) fn retained_offset(&self, body: &str, raw: usize, start: usize) -> usize {
         // The common case also accounts for any redacted payloads.
         if let Some(prefix) = self.text.strip_suffix(&body[raw..]) {
-            return crate::log_redaction::redact_secrets(prefix).len();
+            return redact_secrets(prefix).len();
         }
         let mut prefix = String::new();
         let mut cursor = 0;
@@ -38,7 +55,7 @@ impl Capture {
             cursor = start + span.end;
         }
         prefix.push_str(&body[cursor..raw]);
-        crate::log_redaction::redact_secrets(&prefix).len()
+        redact_secrets(&prefix).len()
     }
 }
 
@@ -205,8 +222,8 @@ impl ImageStore {
         let mut unresolved_images = false;
         let mut parser = Parser::new_with_broken_link_callback(
             text,
-            pulldown_cmark::Options::ENABLE_TABLES,
-            Some(|link: pulldown_cmark::BrokenLink<'_>| {
+            Options::ENABLE_TABLES,
+            Some(|link: BrokenLink<'_>| {
                 unresolved_images |= text[link.span].contains("![");
                 None
             }),
@@ -215,7 +232,7 @@ impl ImageStore {
         let mut link: Option<String> = None;
         // A reference can point to a long definition and thousands of
         // images can share one enclosing link. Bound expansion before cloning.
-        let mut budget = super::MARKUP_BUDGET;
+        let mut budget = MARKUP_BUDGET;
         let mut inline_budget = MAX_STREAM_BYTES;
         let exhausted = || Capture {
             text: format!(
@@ -226,7 +243,7 @@ impl ImageStore {
         };
         let mut images = Vec::new();
         let mut active = Vec::new();
-        let mut edits = std::collections::BTreeMap::new();
+        let mut edits = BTreeMap::new();
         while let Some((event, span)) = parser.next() {
             match event {
                 Event::Start(Tag::Link { dest_url, .. }) => {
@@ -239,14 +256,12 @@ impl ImageStore {
                     id,
                     ..
                 }) => {
-                    let dest_url = crate::tui::markdown::windows_destination(
-                        &text[span.clone()],
-                        link_type,
-                        &dest_url,
-                        || Some(&text[parser.reference_definitions().get(&id)?.span.clone()]),
-                    )
-                    .map(Into::into)
-                    .unwrap_or(dest_url);
+                    let dest_url =
+                        windows_destination(&text[span.clone()], link_type, &dest_url, || {
+                            Some(&text[parser.reference_definitions().get(&id)?.span.clone()])
+                        })
+                        .map(Into::into)
+                        .unwrap_or(dest_url);
                     let inline = dest_url
                         .get(..5)
                         .is_some_and(|s| s.eq_ignore_ascii_case("data:"));
@@ -261,7 +276,7 @@ impl ImageStore {
                         };
                         inline_budget = remaining;
                     }
-                    if images.len() >= super::MAX_REFERENCES || cost > budget {
+                    if images.len() >= MAX_REFERENCES || cost > budget {
                         return exhausted();
                     }
                     budget -= cost;
@@ -346,7 +361,7 @@ impl ImageStore {
                     }
                     prior
                         .entry(token.as_str())
-                        .or_insert_with(std::collections::VecDeque::new)
+                        .or_insert_with(VecDeque::new)
                         .push_back(entry);
                 }
                 if let Source::CompletedGeneration { path, .. } = &entry.source
@@ -365,7 +380,7 @@ impl ImageStore {
                 cursor = start + len;
             }
             body.push_str(&text[cursor..]);
-            if let std::borrow::Cow::Owned(clean) = scrub_images(&body) {
+            if let Cow::Owned(clean) = scrub_images(&body) {
                 body = clean;
             }
             body
@@ -537,7 +552,7 @@ impl ImageStore {
                                 // retained Markdown, including extracted URLs.
                                 events.push(
                                     TranscriptEvent::tool_output(
-                                        Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
+                                        Some(ASSISTANT_MESSAGE.into()),
                                         Some(key.clone()),
                                         redact_transcript_text(text),
                                     )
@@ -590,7 +605,7 @@ pub(in crate::tui) fn supported(path: &Utf8Path) -> bool {
 }
 
 pub(in crate::tui) fn image_link(dest: &str) -> bool {
-    let rooted_drive = crate::tui::markdown::navigation::is_rooted_windows_drive_path(dest);
+    let rooted_drive = is_rooted_windows_drive_path(dest);
     if !rooted_drive
         && let Some((scheme, _)) = dest.split_once(':')
         && scheme.len() > 1
@@ -618,8 +633,6 @@ pub(in crate::tui) fn image_link(dest: &str) -> bool {
 // Structured views otherwise render plain fields. Keep code, paths and
 // non-image links on their normal rendering path.
 pub(in crate::tui) fn has_image(text: &str) -> bool {
-    use crate::tui::markdown::{bare_urls, markdown_options};
-
     if !text.contains(['[', ':']) {
         return false;
     }
@@ -663,7 +676,7 @@ fn destination_hash(token: &str) -> &str {
 
 fn placements(text: &str) -> impl Iterator<Item = Placement> {
     let mut block = None;
-    Parser::new_ext(text, pulldown_cmark::Options::ENABLE_TABLES)
+    Parser::new_ext(text, Options::ENABLE_TABLES)
         .into_offset_iter()
         .filter_map(move |(event, span)| match event {
             Event::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::Item | Tag::TableCell) => {
@@ -683,13 +696,12 @@ pub(super) fn internal_id(dest: &str) -> Option<Uuid> {
     dest.strip_prefix("forgra:image/")?.parse().ok()
 }
 
-fn unavailable(mut body: String, failed: &std::collections::HashSet<Uuid>) -> String {
+fn unavailable(mut body: String, failed: &HashSet<Uuid>) -> String {
     if failed.is_empty() {
         return body;
     }
-    let mut edits = std::collections::BTreeMap::new();
-    let mut parser =
-        Parser::new_ext(&body, pulldown_cmark::Options::ENABLE_TABLES).into_offset_iter();
+    let mut edits = BTreeMap::new();
+    let mut parser = Parser::new_ext(&body, Options::ENABLE_TABLES).into_offset_iter();
     while let Some((event, span)) = parser.next() {
         if let Event::Start(Tag::Image { dest_url, id, .. }) = event
             && internal_id(&dest_url).is_some_and(|uuid| failed.contains(&uuid))
@@ -721,7 +733,7 @@ fn completed_prefix(text: &str) -> Option<usize> {
     }
     // A line can interrupt the previous paragraph without a blank line.
     // Only consider fully received lines, including reference definitions.
-    let parser = Parser::new_ext(complete, pulldown_cmark::Options::ENABLE_TABLES);
+    let parser = Parser::new_ext(complete, Options::ENABLE_TABLES);
     let mut end = parser
         .reference_definitions()
         .iter()

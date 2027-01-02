@@ -1,5 +1,20 @@
-use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, Result};
+use camino::Utf8PathBuf;
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::artifacts::TranscriptEvent;
+use crate::hashing::sha256_hex;
+use crate::log_redaction::redact_transcript_text;
+use crate::tui::markdown::navigation::is_rooted_windows_drive_path;
+
+use super::{
+    Entry, ImageStore, Manifest, Outcome, Revision, Source, background,
+    codec::{self, inline},
+    notify_revision, source,
+};
 
 // One per admitted provider turn. A summary can fill a missing result, but
 // cannot replace an already verified original or change its provider order.
@@ -259,7 +274,7 @@ impl DirectImages {
             Err(error) => {
                 tracing::warn!(
                     "Cannot save assistant image: {}",
-                    crate::log_redaction::redact_transcript_text(&error.to_string())
+                    redact_transcript_text(&error.to_string())
                 );
                 // An image-only turn also has the synthesized answer. Mixed
                 // replies still need a visible notice at the failed block.
@@ -376,7 +391,7 @@ pub(super) fn generation_path(destination: &str) -> Option<Utf8PathBuf> {
         let path = url::Url::parse(destination).ok()?.to_file_path().ok()?;
         return Utf8PathBuf::from_path_buf(path).ok();
     }
-    let rooted_drive = crate::tui::markdown::navigation::is_rooted_windows_drive_path(destination);
+    let rooted_drive = is_rooted_windows_drive_path(destination);
     let decoded = percent_encoding::percent_decode_str(destination)
         .decode_utf8()
         .ok()?;

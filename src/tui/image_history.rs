@@ -1,23 +1,27 @@
 //! Durable assistant output. Never used as input attachments. All operations
 //! that touch disk run on a bounded worker. Only provider/command workers wait
 //! for receipts, so cancellation cannot race a pending read of a leased tree.
-use super::{ask_chat::AskKey, interactive_sessions::*};
-use crate::{
-    artifacts::{
-        ArtifactStore, TranscriptEvent, task_root, write_atomic_bytes_noclobber, write_json,
-    },
-    hashing::sha256_hex,
-};
+use std::collections::HashMap;
+#[cfg(not(test))]
+use std::fs;
+use std::sync::{OnceLock, mpsc};
+
 use anyhow::{Context, Result, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{
-    collections::HashMap,
-    fs,
-    sync::{OnceLock, mpsc},
-};
 use uuid::Uuid;
+
+use crate::artifacts::{
+    ArtifactStore, TranscriptEvent, task_root, write_atomic_bytes_noclobber, write_json,
+};
+use crate::hashing::sha256_hex;
+use crate::tui::ask_chat::AskKey;
+#[cfg(test)]
+use crate::tui::guarded_fs as fs;
+use crate::tui::interactive_sessions::{
+    InteractiveSessionRecord, interactive_session_dir, interactive_session_metadata_path,
+    read_interactive_session,
+};
 
 mod codec;
 pub(super) mod display;
@@ -26,6 +30,8 @@ mod provider;
 mod reply;
 pub(crate) use provider::DirectImages;
 mod markdown;
+#[allow(unused_imports)] // Re-exported for crate consumers and facade boundary tests.
+pub(crate) use markdown::Capture;
 pub(super) use markdown::{has_image, image_link, json_image_field, supported};
 pub(in crate::tui) mod source;
 #[cfg(test)]
@@ -41,7 +47,6 @@ fn notify_revision() {
 pub(super) fn revision() -> u64 {
     REVISION.load(std::sync::atomic::Ordering::Acquire)
 }
-use codec::inline;
 use source::direct;
 
 pub(crate) const METHOD: &str = "forgra/image";

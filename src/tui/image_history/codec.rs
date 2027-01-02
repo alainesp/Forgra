@@ -1,7 +1,12 @@
-use super::*;
+use std::io::Cursor;
+
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
-use std::io::Cursor;
+
+use crate::hashing::sha256_hex;
+
+use super::{MAX_BYTES, Original};
 
 pub(super) fn check_encoded_size(data: &str) -> Result<()> {
     ensure!(

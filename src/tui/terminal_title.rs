@@ -23,20 +23,30 @@ pub(super) fn format_terminal_title(counts: TerminalTitleCounts) -> String {
 
 #[allow(dead_code)]
 pub(super) fn terminal_title_counts(tasks: &[RecentTask]) -> TerminalTitleCounts {
-    terminal_title_counts_with_starting(tasks, &BTreeSet::new(), 0)
+    terminal_title_counts_with_live(tasks, &BTreeSet::new(), 0, 0)
 }
 
+#[allow(dead_code)]
 pub(super) fn terminal_title_counts_with_starting(
     tasks: &[RecentTask],
     starting_task_ids: &BTreeSet<Uuid>,
     unprojected_starting: usize,
+) -> TerminalTitleCounts {
+    terminal_title_counts_with_live(tasks, starting_task_ids, unprojected_starting, 0)
+}
+
+pub(super) fn terminal_title_counts_with_live(
+    tasks: &[RecentTask],
+    live_running_task_ids: &BTreeSet<Uuid>,
+    unprojected_running: usize,
+    running_chats: usize,
 ) -> TerminalTitleCounts {
     let mut counts = TerminalTitleCounts::default();
     for task in tasks {
         if !matches!(task.metadata.kind, TaskKind::Workflow) {
             continue;
         }
-        if starting_task_ids.contains(&task.metadata.id) {
+        if live_running_task_ids.contains(&task.metadata.id) {
             counts.running += 1;
             continue;
         }
@@ -52,7 +62,7 @@ pub(super) fn terminal_title_counts_with_starting(
             | TaskStatus::Completed => {}
         }
     }
-    counts.running += unprojected_starting;
+    counts.running += unprojected_running + running_chats;
     counts
 }
 
@@ -210,6 +220,53 @@ mod tests {
                 0,
             )),
             INITIAL_TERMINAL_TITLE
+        );
+    }
+
+    #[test]
+    fn live_counts_include_running_chats_without_affecting_queued() {
+        assert_eq!(
+            terminal_title_counts_with_live(&[], &BTreeSet::new(), 0, 2),
+            counts(2, 0)
+        );
+        assert_eq!(
+            format_terminal_title(terminal_title_counts_with_live(&[], &BTreeSet::new(), 0, 2)),
+            "Forgra \u{2014} 2 running"
+        );
+
+        let running_wf = recent_task(TaskStatus::Running, TaskKind::Workflow);
+        let starting_wf = recent_task(TaskStatus::Queued, TaskKind::Workflow);
+        let queued_wf = recent_task(TaskStatus::Queued, TaskKind::Workflow);
+        let waiting_wf = recent_task(TaskStatus::WaitingForDependencies, TaskKind::Workflow);
+        let group_running = recent_task(
+            TaskStatus::Running,
+            TaskKind::SubtaskGroup {
+                title: "group".to_owned(),
+            },
+        );
+        let group_queued = recent_task(
+            TaskStatus::Queued,
+            TaskKind::SubtaskGroup {
+                title: "queued group".to_owned(),
+            },
+        );
+        let live_ids = BTreeSet::from([starting_wf.metadata.id, group_running.metadata.id]);
+        let tasks = vec![
+            running_wf,
+            starting_wf,
+            queued_wf,
+            waiting_wf,
+            group_running,
+            group_queued,
+        ];
+
+        assert_eq!(
+            terminal_title_counts_with_live(&tasks, &live_ids, 1, 3),
+            counts(6, 2)
+        );
+        assert_eq!(
+            format_terminal_title(terminal_title_counts_with_live(&tasks, &live_ids, 1, 3)),
+            "Forgra \u{2014} 6 running, 2 queued"
         );
     }
 

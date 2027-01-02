@@ -5119,26 +5119,63 @@ impl TuiApp {
         self.recent_tasks = tasks;
     }
 
+    pub(super) fn running_chat_count(&self) -> usize {
+        let mut owned_live_tabs = BTreeSet::new();
+        let mut running_chat_ids = BTreeSet::new();
+        if self.owns_workspace() {
+            for tab in &self.tabs {
+                let MainTabKind::CodexSession(chat) = &tab.kind else {
+                    continue;
+                };
+                if chat.transcript_only {
+                    continue;
+                }
+                owned_live_tabs.insert(chat.session_id);
+                if codex_session_counts_as_running(chat) {
+                    running_chat_ids.insert(chat.session_id);
+                }
+            }
+        }
+        for record in &self.interactive_sessions {
+            if !record.empty_review
+                && record.status.is_running()
+                && !owned_live_tabs.contains(&record.id)
+            {
+                running_chat_ids.insert(record.id);
+            }
+        }
+        running_chat_ids.len()
+    }
+
     pub(super) fn current_terminal_title_counts(&self) -> TerminalTitleCounts {
-        let mut starting_task_ids = BTreeSet::new();
-        let mut unprojected_starting = 0_usize;
+        let mut live_running_task_ids = BTreeSet::new();
+        let mut unprojected_running = 0_usize;
         for active in self.active_tasks.values() {
             let run = active.task_id.and_then(|task_id| self.recent_task(task_id));
-            if !self.task_is_starting(active, run) {
+            let live_running = self.task_is_starting(active, run)
+                || (active.phase == ActiveTaskPhase::Running
+                    && !active.worker_exited
+                    && run.is_none_or(|r| r.metadata.status == TaskStatus::Queued));
+            if !live_running {
                 continue;
             }
             match (active.task_id, run) {
                 (Some(task_id), Some(_)) => {
-                    starting_task_ids.insert(task_id);
+                    live_running_task_ids.insert(task_id);
                 }
-                _ => unprojected_starting += 1,
+                _ => unprojected_running += 1,
             }
         }
-        terminal_title_counts_with_starting(
+        terminal_title_counts_with_live(
             &self.recent_tasks,
-            &starting_task_ids,
-            unprojected_starting,
+            &live_running_task_ids,
+            unprojected_running,
+            self.running_chat_count(),
         )
+    }
+
+    pub(super) fn current_running_count(&self) -> usize {
+        self.current_terminal_title_counts().running
     }
 
     pub(super) fn refresh_tasks(&mut self) {
@@ -5309,11 +5346,9 @@ impl TuiApp {
     }
 
     pub(super) fn footer_task_status(&self) -> Option<(String, FooterTone)> {
-        if !self.active_tasks.is_empty() {
-            return Some((
-                format!("running {}", self.active_tasks.len()),
-                FooterTone::Accent,
-            ));
+        let running = self.current_running_count();
+        if running > 0 {
+            return Some((format!("running {running}"), FooterTone::Accent));
         }
         let run = self.active_task_metadata()?;
         Some((
@@ -6564,6 +6599,10 @@ mod task_event_batching_tests {
             crate::tui::terminal_title::format_terminal_title(app.current_terminal_title_counts()),
             "Forgra \u{2014} 2 running"
         );
+        assert_eq!(
+            app.footer_task_status(),
+            Some(("running 2".to_owned(), FooterTone::Accent))
+        );
 
         app.active_tasks
             .get_mut(&key_queued)
@@ -6577,6 +6616,7 @@ mod task_event_batching_tests {
             crate::tui::terminal_title::format_terminal_title(app.current_terminal_title_counts()),
             "Forgra \u{2014} 1 queued"
         );
+        assert_eq!(app.footer_task_status(), None);
 
         let key_unprojected = app.allocate_task_key();
         let mut active_unprojected = ActiveTask::queued(
@@ -6593,6 +6633,10 @@ mod task_event_batching_tests {
         assert_eq!(
             crate::tui::terminal_title::format_terminal_title(app.current_terminal_title_counts()),
             "Forgra \u{2014} 1 running, 1 queued"
+        );
+        assert_eq!(
+            app.footer_task_status(),
+            Some(("running 1".to_owned(), FooterTone::Accent))
         );
     }
 }

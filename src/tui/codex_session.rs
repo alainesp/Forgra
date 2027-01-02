@@ -443,6 +443,14 @@ pub(super) fn codex_session_agent_state(tab: &CodexSessionTab) -> AgentSessionSt
     }
 }
 
+pub(super) fn codex_session_counts_as_running(tab: &CodexSessionTab) -> bool {
+    !tab.is_draft
+        && matches!(
+            codex_session_agent_state(tab),
+            AgentSessionState::Working | AgentSessionState::WaitingForInput
+        )
+}
+
 #[derive(Debug)]
 pub(super) enum CodexSessionEvent {
     ActiveTools(usize),

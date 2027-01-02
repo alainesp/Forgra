@@ -867,3 +867,78 @@ fn retrying_tests_checkpoint_includes_failed_test_feedback() {
     assert!(prompt.contains("persistent failed stdout"));
     assert!(prompt.contains("persistent failed stderr"));
 }
+
+#[test]
+fn diagnostic_task_why_strips_explain_full_access_sandbox_and_opencode_agent() {
+    let (_temp, target) = temp_utf8_dir();
+    let config: crate::harness_config::ForgraConfig = crate::harness_config::parse_forgra_config(
+        r#"{
+            "roles": {"explain": "explain_custom"},
+            "harness_profiles": {
+                "explain_custom": {
+                    "harness": "opencode",
+                    "model": "opencode-go/deepseek-v4.1-flash",
+                    "opencode_agent": "custom-agent",
+                    "approval_policy": "full_access"
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let catalog = crate::harness_catalog::HarnessCatalog::default();
+    let registry = crate::workflows::built_in_registry().unwrap();
+    let ask_graph = registry
+        .require(crate::workflows::ASK_WORKFLOW_ID)
+        .unwrap()
+        .graph(&crate::workflows::types::WorkflowInput {
+            user_prompt: "Why did this fail?".into(),
+            target: target.clone(),
+            input: None,
+            image_attachments: Vec::new(),
+        })
+        .unwrap();
+    let ask_step = ask_graph.steps()[0].clone();
+
+    let mut source_meta = TaskMetadata::new("plan", target.clone(), None, TaskKind::Workflow, 1);
+    source_meta.status = TaskStatus::Failed;
+    let diag_origin = crate::diagnostic::Origin::workflow(&source_meta).unwrap();
+    let mut diag_options = TaskOptions::default();
+    diag_options.diagnostic = Some(diag_origin);
+
+    let resolved = resolved_step_harness_profile(
+        &ask_step,
+        Some(HarnessRole::Explain),
+        &diag_options,
+        &config,
+        &catalog,
+    );
+    assert_eq!(resolved.approval_policy, Some(ApprovalPolicy::Auto));
+    assert!(resolved.codex_sandbox.is_none());
+    assert!(resolved.opencode_agent.is_none());
+
+    // Also verify Codex Explain with DangerFullAccess + FullAccess stays read-only on diagnostic.
+    let codex_config: crate::harness_config::ForgraConfig =
+        crate::harness_config::parse_forgra_config(
+            r#"{
+                "roles": {"explain": "explain_codex"},
+                "harness_profiles": {
+                    "explain_codex": {
+                        "harness": "codex",
+                        "approval_policy": "full_access",
+                        "codex_sandbox": "danger_full_access"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+    let codex_resolved = resolved_step_harness_profile(
+        &ask_step,
+        Some(HarnessRole::Explain),
+        &diag_options,
+        &codex_config,
+        &catalog,
+    );
+    assert_eq!(codex_resolved.approval_policy, Some(ApprovalPolicy::Auto));
+    assert!(codex_resolved.codex_sandbox.is_none());
+    assert!(codex_resolved.opencode_agent.is_none());
+}

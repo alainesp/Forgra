@@ -190,7 +190,7 @@ impl Images {
         if record_dialog_projection {
             self.graphics.dialog = Some(layout.clone())
         }
-        if !matches!(index.scope, Scope::PlanVisual(_)) {
+        if !matches!(index.scope, Scope::PlanVisual(_) | Scope::ExplainVisual(_)) {
             self.queue.wanted.insert(Job::Index(index.clone()));
         }
         let bottom = top + area.height as usize;

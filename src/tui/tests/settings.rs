@@ -1101,6 +1101,55 @@ fn settings_effort_edit_on_copied_role_preserves_unset_model() {
 }
 
 #[test]
+fn settings_explain_exposes_approval_picker_and_opencode_agent_while_classification_and_labeling_stay_read_only()
+ {
+    let role_index = |target| {
+        settings_roles()
+            .iter()
+            .position(|info| info.role == target)
+            .expect("settings role index")
+    };
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{"roles":{"ask":"a"},"harness_profiles":{"a":{"harness":"opencode","model":"opencode-go/deepseek-v4.1-flash","opencode_agent":"analyst","approval_policy":"auto"}}}"#,
+    );
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+
+    // Explain opens the Approval popover and persists Full Access independently.
+    app.settings.selection = SettingsSelection::Role(role_index(HarnessRole::Explain));
+    app.settings.selected_column = SettingsColumn::Approval;
+    app.open_settings_popover_for_column();
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::Approval { .. })
+    ));
+    let full_index = settings_approval_entries()
+        .iter()
+        .position(|policy| *policy == ApprovalPolicy::FullAccess)
+        .unwrap();
+    app.settings.popover = Some(SettingsPopover::Approval {
+        selected: full_index,
+    });
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let (config, _) = crate::harness_config::load_forgra_config(&root);
+    let explain = crate::harness_config::profile_for_role_or_default(&config, HarnessRole::Explain);
+    assert_eq!(explain.approval_policy, Some(ApprovalPolicy::FullAccess));
+    assert_eq!(explain.opencode_agent.as_deref(), Some("analyst"));
+    let text = render_to_text(&mut app, 180, 50);
+    assert!(text.contains("analyst"), "{text}");
+
+    // Classification and Labeling stay read-only and refuse Approval popovers.
+    for ro_role in [HarnessRole::Classification, HarnessRole::Labeling] {
+        app.settings.selection = SettingsSelection::Role(role_index(ro_role));
+        app.settings.selected_column = SettingsColumn::Approval;
+        app.open_settings_popover_for_column();
+        assert!(app.settings.popover.is_none(), "{ro_role:?}");
+    }
+}
+
+#[test]
 fn settings_disabled_plan_classification_gates_subtasks_and_keeps_other_controls_editable() {
     let (_temp, root) = temp_root();
     write_forgra_config(

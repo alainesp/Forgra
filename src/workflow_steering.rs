@@ -12,7 +12,7 @@ use crate::{
     acp::{Delivery, Steer},
     artifacts::TranscriptEvent,
     harness_adapters::{HarnessRequest, HarnessStreamEvent},
-    workflows::types::{HarnessImageAttachment, HarnessKind, PngAttachment},
+    workflows::types::{HarnessImageAttachment, HarnessKind, HarnessRole, PngAttachment},
 };
 
 pub(crate) type Publisher = watch::Sender<Option<Endpoint>>;
@@ -212,8 +212,9 @@ impl Turn {
             || turn.is_empty()
             || request
                 .harness_role
-                .is_some_and(|role| role.read_only_role())
+                .is_some_and(|role| role.read_only_role() || role == HarnessRole::Explain)
             || request.execution.workspace.explanation
+            || request.execution.workspace.diagnostic
             || invocation.step == "tests"
         {
             return None;

@@ -3465,7 +3465,9 @@ mod tests {
                     selected: 0,
                     editing: false,
                     header_action: 0,
-                    panel_text: None,
+                    panel: None,
+                    images: None,
+                    state_dir: None,
                     multi: false,
                     other_index: None,
                     checked_options: &std::collections::BTreeSet::new(),
@@ -4695,6 +4697,7 @@ pub(in crate::tui) fn render_user_question_dialog(
 ) -> UserQuestionDialogHits {
     let UserQuestionDialogRenderOptions {
         images,
+        state_dir,
         plan_visual,
         mut panel,
         feedback,
@@ -4760,10 +4763,7 @@ pub(in crate::tui) fn render_user_question_dialog(
         .map_or(0, |state| state.selected_option)
         .min(question.options.len().saturating_sub(1));
     let editing = text_only || state.as_deref().is_some_and(|state| state.editing_notes);
-    let panel_text = panel
-        .as_deref()
-        .filter(|p| p.open && !p.loading())
-        .map(|p| p.text());
+    let visible_panel = panel.as_deref().filter(|p| p.open && !p.loading());
 
     let permission_title = state.as_deref().and_then(|s| s.permission_title.clone());
     let details_available = permission_title.is_some();
@@ -4799,7 +4799,9 @@ pub(in crate::tui) fn render_user_question_dialog(
             header_action: panel_header_action
                 .saturating_add(details_header_action)
                 .saturating_add(header_gap),
-            panel_text,
+            panel: visible_panel,
+            images: images.as_deref(),
+            state_dir,
             multi,
             other_index,
             checked_options: &checked_options,
@@ -4912,9 +4914,16 @@ pub(in crate::tui) fn render_user_question_dialog(
         if p.loading() {
             let icon = tui_running_status_icon(icon_mode, tui_running_status_frame());
             let room = p.button.x.saturating_sub(start.saturating_add(1));
-            if let Some(status) = [p.text(), "Generating\u{2026}", icon]
-                .into_iter()
-                .find(|s| UnicodeWidthStr::width(*s) <= usize::from(room))
+            let detailed = p.loading_status();
+            let elapsed = p.loading_elapsed_status();
+            if let Some(status) = [
+                detailed.as_str(),
+                elapsed.as_str(),
+                "Generating\u{2026}",
+                icon,
+            ]
+            .into_iter()
+            .find(|s| UnicodeWidthStr::width(*s) <= usize::from(room))
             {
                 let width = UnicodeWidthStr::width(status) as u16;
                 frame.render_widget(
@@ -4934,15 +4943,22 @@ pub(in crate::tui) fn render_user_question_dialog(
             p.viewport = 0;
         } else {
             let width = usize::from(inner.width.max(1));
-            let rows = explain::wrap_panel_text(p.text(), width);
-            let total = rows.len();
             let text_height =
                 usize::from(layout.explanation_text_rows).min(usize::from(inner.height));
-            let range_row = layout.explanation_range_row && text_height > 0;
+            let doc = explain::build_panel_rows(
+                p,
+                width,
+                text_height,
+                editing,
+                images.as_deref(),
+                state_dir,
+            );
+            let total = doc.rows.len();
+            let range_row = layout.explanation_range_row && text_height > 0 && total > text_height;
             let region_height = u16::try_from(text_height + usize::from(range_row))
                 .unwrap_or(u16::MAX)
                 .min(inner.height);
-            p.apply_viewport(&rows, text_height, width);
+            p.apply_viewport(&doc.rows, text_height, width);
             let region_y = inner.bottom().saturating_sub(region_height);
             p.body = Rect {
                 y: region_y,
@@ -4964,24 +4980,56 @@ pub(in crate::tui) fn render_user_question_dialog(
                 overflows: text_height > 0 && total > text_height,
             });
             if text_height > 0 {
-                frame.render_widget(
-                    Paragraph::new(
-                        rows.iter()
-                            .skip(p.offset)
-                            .take(text_height)
-                            .map(|row| Line::from(row.text.clone()))
-                            .collect::<Vec<_>>(),
-                    )
-                    .style(palette.text_style()),
-                    p.body,
-                );
+                let lines: Vec<Line<'static>> = doc
+                    .rows
+                    .iter()
+                    .skip(p.offset)
+                    .take(text_height)
+                    .map(|row| {
+                        let style = match row.style {
+                            explain::PanelRowStyle::Normal => palette.text_style(),
+                            explain::PanelRowStyle::Muted => palette.muted_style(),
+                            explain::PanelRowStyle::Accent => palette.composer_accent_style(),
+                            explain::PanelRowStyle::Blank => palette.text_style(),
+                        };
+                        Line::from(Span::styled(row.text.clone(), style))
+                    })
+                    .collect();
+                frame.render_widget(Paragraph::new(lines), p.body);
+                if let (Some(imgs), Some(base), Some((visual_id, diagram))) =
+                    (images, state_dir, p.ready_diagram())
+                {
+                    let (projection, _, _) = imgs.explain_visual_projection(
+                        p.body,
+                        base,
+                        visual_id,
+                        diagram,
+                        doc.caption_label_rows,
+                    );
+                    imgs.paint_secondary_dialog(frame, p.body, p.offset, &projection);
+                }
             }
             if range_row {
                 let start = p.offset + 1;
                 let end = (p.offset + text_height).min(total);
+                let base_range = format!(" PgUp/PgDn  {start}\u{2013}{end} of {total} ");
+                let range_text = if p.has_available_diagram() {
+                    let open_hint = if editing {
+                        " \u{00b7} Alt+O open "
+                    } else {
+                        " \u{00b7} O open "
+                    };
+                    let with_hint = format!("{}{open_hint}", base_range.trim_end());
+                    if UnicodeWidthStr::width(with_hint.as_str()) <= usize::from(inner.width) {
+                        with_hint
+                    } else {
+                        base_range
+                    }
+                } else {
+                    base_range
+                };
                 frame.render_widget(
-                    Paragraph::new(format!(" PgUp/PgDn  {start}\u{2013}{end} of {total} "))
-                        .style(palette.muted_style()),
+                    Paragraph::new(range_text).style(palette.muted_style()),
                     Rect {
                         y: p.body.bottom(),
                         height: 1,
@@ -5253,6 +5301,7 @@ pub(in crate::tui) fn render_user_question_dialog(
 
 pub(in crate::tui) struct UserQuestionDialogRenderOptions<'a> {
     pub(in crate::tui) images: Option<&'a mut model_images::Images>,
+    pub(in crate::tui) state_dir: Option<&'a Utf8Path>,
     pub(in crate::tui) plan_visual: Option<plan::PlanVisualRenderCtx<'a>>,
     pub(in crate::tui) panel: Option<&'a mut explain::Panel>,
     pub(in crate::tui) feedback: Option<&'a DialogTextEditState>,
@@ -5270,7 +5319,9 @@ struct QuestionControls<'a> {
     selected: usize,
     editing: bool,
     header_action: u16,
-    panel_text: Option<&'a str>,
+    panel: Option<&'a explain::Panel>,
+    images: Option<&'a model_images::Images>,
+    state_dir: Option<&'a Utf8Path>,
     multi: bool,
     other_index: Option<usize>,
     checked_options: &'a std::collections::BTreeSet<usize>,
@@ -5388,7 +5439,9 @@ fn ordinary_question_layout<'a>(
         selected,
         editing,
         header_action,
-        panel_text,
+        panel,
+        images,
+        state_dir,
         multi,
         other_index,
         checked_options,
@@ -5568,9 +5621,16 @@ fn ordinary_question_layout<'a>(
     let hint_desired = usize::from(multi && !text_only);
     let hint_separator_desired = usize::from(spacing_eligible && hint_desired > 0);
     let content_width_at = |width: u16| -> usize { usize::from(width.saturating_sub(6)).max(1) };
-    let explanation_rows_at = |width: u16| -> usize {
-        panel_text.map_or(0, |text| {
-            explain::wrap_panel_text(text, content_width_at(width)).len()
+    let has_available_diagram = panel.is_some_and(|p| p.has_graphical_diagram(images, state_dir));
+    let diagram_rows_at = |width: u16, fit_height: usize| -> usize {
+        panel.map_or(0, |p| {
+            explain::panel_diagram_row_count(
+                p,
+                content_width_at(width),
+                fit_height,
+                images,
+                state_dir,
+            )
         })
     };
     // Questions and permission dialogs are content-sized. The preferred width comes from
@@ -5586,12 +5646,19 @@ fn ordinary_question_layout<'a>(
         content_lengths.push(length);
         popup_needed = popup_needed.max(length + 6);
     }
-    if let Some(text) = panel_text {
-        // Explanation lines contribute wider candidate widths below, but do
-        // not widen the preferred (question-sized) width: widening is only
-        // used when the height would otherwise overflow.
-        for line in text.lines() {
+    if let Some(p) = panel {
+        // Explanation lines and diagram width contribute wider candidate
+        // widths below, without widening the preferred (question-sized) width
+        // when height already fits.
+        for line in p.text().lines() {
             content_lengths.push(UnicodeWidthStr::width(line));
+        }
+        if has_available_diagram
+            && let Some((_, crate::explain_visual_store::ExplainDiagramSlot::Available(asset))) =
+                p.ready_diagram()
+        {
+            let cell_w = usize::from(images.map_or(8, |imgs| imgs.cell.0.max(1)));
+            content_lengths.push((asset.width as usize).div_ceil(cell_w));
         }
     }
     let recommended_prefix =
@@ -5682,6 +5749,7 @@ fn ordinary_question_layout<'a>(
     struct Candidate {
         width: u16,
         raw: OrdinaryRawMeasure,
+        expl_text_rows: usize,
         expl_total: usize,
         natural_popup_height: u16,
         max_popup_height: u16,
@@ -5692,7 +5760,6 @@ fn ordinary_question_layout<'a>(
     let mut candidates: Vec<Candidate> = Vec::new();
     for width in candidate_widths {
         let raw = measure_raw(width);
-        let expl_total = explanation_rows_at(width);
         let spacer_rows = raw.scroll_separator_rows
             + raw.fixed_title_separator_rows
             + raw.fixed_answer_separator_rows
@@ -5700,23 +5767,66 @@ fn ordinary_question_layout<'a>(
             + hint_separator_desired;
         let question_natural =
             raw.lines.len() + spacer_rows + raw.option_rows + raw.editor_rows + hint_desired;
-        let natural_inner = question_natural + usize::from(expl_total > 0) + expl_total;
-        let natural_popup_height = u16::try_from(natural_inner + 2).unwrap_or(u16::MAX);
         let max_popup_height = ordinary_max_popup_height(
             area.height,
             ordinary_question_min_inner_rows(&raw, text_only),
         );
+        let max_inner = usize::from(max_popup_height.saturating_sub(2));
+        let expl_text_rows = panel.map_or(0, |p| {
+            explain::panel_text_row_count(p, content_width_at(width))
+        });
+        let expl_total = if panel.is_none() {
+            0
+        } else if !has_available_diagram {
+            expl_text_rows + diagram_rows_at(width, 0)
+        } else {
+            let available_natural = max_inner.saturating_sub(question_natural + 1);
+            let unconstrained = expl_text_rows + diagram_rows_at(width, usize::from(u16::MAX));
+            let fitted_natural = if available_natural > 0 {
+                // Find the largest exact fixed point <= available_natural (if any),
+                // matching `FitMode::VisualSummary` (3/4 viewport cap).
+                let mut v = unconstrained.min(available_natural).max(1);
+                for _ in 0..32 {
+                    let next = expl_text_rows + diagram_rows_at(width, v);
+                    if next == v || next > available_natural {
+                        v = next;
+                        break;
+                    }
+                    v = next.max(1);
+                }
+                (v <= available_natural).then_some(v)
+            } else {
+                None
+            };
+            if let Some(natural) = fitted_natural {
+                natural
+            } else {
+                let trial = allocate_ordinary_spaced(
+                    &raw,
+                    hint_desired,
+                    text_only,
+                    unconstrained,
+                    true,
+                    max_inner,
+                );
+                expl_text_rows + diagram_rows_at(width, usize::from(trial.explanation_text_rows))
+            }
+        };
+        let natural_inner = question_natural + usize::from(expl_total > 0) + expl_total;
+        let natural_popup_height = u16::try_from(natural_inner + 2).unwrap_or(u16::MAX);
         let fits = natural_popup_height <= max_popup_height;
         let allocation = allocate_ordinary_spaced(
             &raw,
             hint_desired,
             text_only,
             expl_total,
-            usize::from(max_popup_height.saturating_sub(2)),
+            has_available_diagram,
+            max_inner,
         );
         candidates.push(Candidate {
             width,
             raw,
+            expl_text_rows,
             expl_total,
             natural_popup_height,
             max_popup_height,
@@ -5779,13 +5889,39 @@ fn ordinary_question_layout<'a>(
     };
     let candidate = candidates.swap_remove(index);
     let inner_rows = usize::from(popup.height.saturating_sub(2));
-    let allocation = allocate_ordinary_spaced(
+    let mut allocation = allocate_ordinary_spaced(
         &candidate.raw,
         hint_desired,
         text_only,
         candidate.expl_total,
+        has_available_diagram,
         inner_rows,
     );
+    if has_available_diagram {
+        let exact_total = candidate.expl_text_rows
+            + diagram_rows_at(
+                candidate.width,
+                usize::from(allocation.explanation_text_rows),
+            );
+        if exact_total != candidate.expl_total {
+            let next = allocate_ordinary_spaced(
+                &candidate.raw,
+                hint_desired,
+                text_only,
+                exact_total,
+                has_available_diagram,
+                inner_rows,
+            );
+            let next_vp = usize::from(next.explanation_text_rows);
+            let next_total = candidate.expl_text_rows + diagram_rows_at(candidate.width, next_vp);
+            // Accept the recalculated allocation only when it does not newly
+            // overflow without a range row (which can happen at the 3/4 fit
+            // boundary where dropping the range row expands the diagram by 1).
+            if next.explanation_range_row || next_total <= next_vp {
+                allocation = next;
+            }
+        }
+    }
     let raw = candidate.raw;
     let mut lines = raw.lines;
     let mut row_starts = raw.row_starts;
@@ -5903,6 +6039,7 @@ fn allocate_ordinary_spaced(
     hint_desired: usize,
     text_only: bool,
     expl_total: usize,
+    has_available_diagram: bool,
     inner_rows: usize,
 ) -> OrdinaryAllocation {
     let to_u16 = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
@@ -6146,7 +6283,29 @@ fn allocate_ordinary_spaced(
         let vis = choose_vis(inner_rows);
         return make(vis, inner_rows, 0, 0, false, 0);
     }
-    let reserve_text = expl_total.min(3);
+    let reserve_text = if has_available_diagram {
+        let target = (inner_rows / 2).max(4);
+        let max_for = |q_min: usize| {
+            let avail = inner_rows.saturating_sub(q_min + separation_natural);
+            if expl_total <= avail {
+                expl_total
+            } else {
+                avail.saturating_sub(1)
+            }
+        };
+        let max_with_all = max_for(all_q_with_hint);
+        let max_with_ta = max_for(title_and_answer_q);
+        // Preserve `SeparatorVisibility::All` whenever it can still reserve at
+        // least 3 explanation rows; only drop the bottom separator when tighter.
+        let cap = if max_with_all >= 3 {
+            max_with_all
+        } else {
+            max_with_ta.max(3)
+        };
+        expl_total.min(target.min(cap))
+    } else {
+        expl_total.min(3)
+    };
     let reserve = reserve_text + usize::from(expl_total > reserve_text);
     let split_vis = if inner_rows >= all_q_with_hint + separation_natural + reserve {
         Some(SeparatorVisibility::All)
@@ -12772,12 +12931,25 @@ impl TuiApp {
         if let Some(id) = question.explain_id()
             && !self.user_question_submission_pending_for(&question.key)
         {
-            let editing = self.ensure_user_question_state(&question).editing_notes;
+            let editing = is_text_only_question(&question)
+                || self.ensure_user_question_state(&question).editing_notes;
             if matches!(key.code, KeyCode::Char('e' | 'E'))
                 && ((key.modifiers - KeyModifiers::SHIFT) == KeyModifiers::ALT
                     || (!editing && (key.modifiers - KeyModifiers::SHIFT).is_empty()))
             {
                 self.explain_action(&question, app_tx);
+                return Ok(());
+            }
+            if matches!(key.code, KeyCode::Char('o' | 'O'))
+                && ((key.modifiers - KeyModifiers::SHIFT) == KeyModifiers::ALT
+                    || (!editing && (key.modifiers - KeyModifiers::SHIFT).is_empty()))
+                && let Some((source, digest)) = self
+                    .explanations
+                    .get(&id)
+                    .filter(|panel| panel.open && !panel.loading())
+                    .and_then(|panel| panel.diagram_open_target(&self.state_dir))
+            {
+                self.open_registered_image(source, Some(digest));
                 return Ok(());
             }
             let explanation_overflows = self

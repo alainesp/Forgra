@@ -182,7 +182,14 @@ pub(super) async fn handle_codex_server_request(
                 client.respond_unsupported(id, method).await?;
                 bail!("unexpected request during Plan labeling");
             }
-            let approved = resolve_codex_approval(request, stderr, method, params).await?;
+            let approved = resolve_codex_approval_with_resolution(
+                request,
+                approval.as_deref(),
+                stderr,
+                method,
+                params,
+            )
+            .await?;
             // The decision still applies if the provider disconnects during the reply.
             if !approved {
                 record_denial(request, approval);
@@ -274,17 +281,30 @@ async fn ask_codex_approval(
     )
 }
 
+#[cfg(test)]
 async fn resolve_codex_approval(
     request: &HarnessRequest,
     stderr: &mut BoundedTextTail,
     method: &str,
     params: &Value,
 ) -> Result<bool> {
-    // No escalation beyond the read-only sandbox, even for contained writes.
-    if request.execution.workspace.diagnostic || request.execution.workspace.explanation {
+    resolve_codex_approval_with_resolution(request, None, stderr, method, params).await
+}
+
+async fn resolve_codex_approval_with_resolution(
+    request: &HarnessRequest,
+    active_approval: Option<&approval::Resolution>,
+    stderr: &mut BoundedTextTail,
+    method: &str,
+    params: &Value,
+) -> Result<bool> {
+    // No escalation beyond the read-only sandbox for Task Why / Queue Fix diagnostics.
+    if request.execution.workspace.diagnostic {
         return Ok(false);
     }
-    let approval = crate::harness_adapters::approval::Resolution::workflow(request);
+    let approval = active_approval
+        .cloned()
+        .unwrap_or_else(|| crate::harness_adapters::approval::Resolution::workflow(request));
     let policy = approval.effective;
     let workspace = codex_workspace_root(request);
     let decision = if policy.is_local_auto()
@@ -317,6 +337,9 @@ async fn resolve_codex_approval(
     .await?;
     if let Some(approved) = decision.approved() {
         return Ok(approved);
+    }
+    if request.execution.workspace.explanation {
+        return Ok(false);
     }
     ask_codex_approval(
         request,
@@ -474,6 +497,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn explanation_codex_approval_honors_disposable_workspace_without_prompting() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut req = auto_request(root.clone());
+        req.harness_role = Some(HarnessRole::Explain);
+        req.mode = StepMode::Mutating;
+        req.permission = PermissionPosture::WorkspaceWrite;
+        req.options.codex_sandbox = Some(CodexSandboxMode::WorkspaceWrite);
+        req.execution.workspace.explanation = true;
+        req.execution.workspace.verified_implementation = true;
+        req.execution.workspace.workspace_writable_root = Some(root.clone());
+        req.execution.workspace.extra_writable_roots = vec![root.join("images")];
+
+        // Full Access approves without interactive prompt.
+        let mut full = req.clone();
+        full.options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        assert!(
+            resolve_codex_approval(
+                &full,
+                &mut BoundedTextTail::default(),
+                "item/fileChange/requestApproval",
+                &json!({"path": "images/diagram.png"}),
+            )
+            .await
+            .unwrap()
+        );
+
+        // LocalAuto fallback approves contained writes and declines outside writes without prompting.
+        let mut local_resolution = approval::Resolution::workflow(&req);
+        local_resolution.fallback("test fallback");
+        assert!(
+            resolve_codex_approval_with_resolution(
+                &req,
+                Some(&local_resolution),
+                &mut BoundedTextTail::default(),
+                "item/fileChange/requestApproval",
+                &json!({"path": "images/diagram.png"}),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !resolve_codex_approval_with_resolution(
+                &req,
+                Some(&local_resolution),
+                &mut BoundedTextTail::default(),
+                "item/fileChange/requestApproval",
+                &json!({"path": "../outside.png"}),
+            )
+            .await
+            .unwrap()
+        );
+
+        // ProviderAuto escalated request declines cleanly without interactive prompt.
+        assert!(
+            !resolve_codex_approval(
+                &req,
+                &mut BoundedTextTail::default(),
+                "item/commandExecution/requestApproval",
+                &json!({"cwd": root, "command": "curl https://example.com"}),
+            )
+            .await
+            .unwrap()
+        );
     }
 
     #[tokio::test]

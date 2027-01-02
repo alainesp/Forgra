@@ -52,8 +52,8 @@ impl Policy {
             && !ws.diagnostic;
         let write = req.mode == StepMode::Mutating
             && req.permission == PermissionPosture::WorkspaceWrite
-            && !ws.explanation
             && !ws.diagnostic
+            && (!ws.explanation || ws.verified_implementation)
             && matches!(
                 req.harness_role,
                 Some(
@@ -65,6 +65,7 @@ impl Policy {
                         | ConflictResolution
                         | Refactor
                         | UiPreview
+                        | Explain
                 )
             );
         let requested = req.options.approval_policy;
@@ -224,5 +225,51 @@ mod tests {
         assert!(!resolved.write);
         assert!(!resolved.shell);
         assert!(!resolved.trusted);
+    }
+
+    #[test]
+    fn explain_muse_policy_enables_writes_only_in_verified_disposable_workspace() {
+        let mut req = HarnessRequest {
+            harness: HarnessKind::Muse,
+            harness_role: Some(HarnessRole::Explain),
+            step_id: "tui_question_explain".into(),
+            skill: None,
+            skill_source: None,
+            prompt: "explain".into(),
+            image_attachments: Vec::new(),
+            cwd: camino::Utf8PathBuf::from("."),
+            output_schema: serde_json::json!({}),
+            output_format: crate::workflows::types::StepArtifactFormat::Json,
+            timeout: std::time::Duration::from_secs(30),
+            mode: StepMode::Mutating,
+            permission: PermissionPosture::WorkspaceWrite,
+            options: crate::harness_adapters::HarnessOptions {
+                approval_policy: Some(ApprovalPolicy::Auto),
+                ..Default::default()
+            },
+            execution: crate::harness_adapters::HarnessExecution::default(),
+        };
+        req.execution.workspace.explanation = true;
+
+        // Unverified explanation stays restricted.
+        let unverified = Policy::resolve(&req, false).unwrap();
+        assert!(!unverified.write && !unverified.shell && !unverified.trusted);
+
+        // Verified disposable explanation gets write + shell + trust under onRequest/allowAll.
+        req.execution.workspace.verified_implementation = true;
+        let auto = Policy::resolve(&req, false).unwrap();
+        assert!(auto.write && auto.shell && auto.trusted);
+        assert_eq!(auto.mode, "onRequest");
+
+        req.options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        let full = Policy::resolve(&req, false).unwrap();
+        assert!(full.write && full.shell && full.trusted);
+        assert_eq!(full.mode, "allowAll");
+
+        // Task Why / Queue Fix diagnostics stay strictly read-only.
+        req.execution.workspace.explanation = false;
+        req.execution.workspace.diagnostic = true;
+        let diagnostic = Policy::resolve(&req, false).unwrap();
+        assert!(!diagnostic.write && !diagnostic.shell && !diagnostic.trusted);
     }
 }

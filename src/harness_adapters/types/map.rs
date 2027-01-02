@@ -46,7 +46,6 @@ impl HarnessAdapterMap {
             .harness_role
             .is_some_and(HarnessRole::read_only_role)
             || workspace.diagnostic
-            || workspace.explanation
         {
             anyhow::ensure!(
                 request.mode == StepMode::ReadOnly
@@ -57,6 +56,28 @@ impl HarnessAdapterMap {
                     && request.options.opencode_agent.is_none(),
                 "This request requires read-only execution without Full Access or a custom agent"
             );
+        } else if workspace.explanation {
+            if request.mode == StepMode::Mutating
+                || request.permission != PermissionPosture::ReadOnly
+            {
+                anyhow::ensure!(
+                    request.harness_role == Some(HarnessRole::Explain)
+                        && request.mode == StepMode::Mutating
+                        && request.permission == PermissionPosture::WorkspaceWrite
+                        && workspace.verified_implementation
+                        && workspace.workspace_writable_root.is_some()
+                        && !workspace.extra_writable_roots.is_empty(),
+                    "Writable explanation requires a verified isolated workspace"
+                );
+            } else {
+                anyhow::ensure!(
+                    request.codex_sandbox_mode() == super::CodexSandboxMode::ReadOnly
+                        && request.options.approval_policy
+                            != Some(crate::harness_adapters::ApprovalPolicy::FullAccess)
+                        && request.options.opencode_agent.is_none(),
+                    "Read-only explanation cannot request Full Access or a custom agent"
+                );
+            }
         }
         let kind = request.harness;
         let adapter = self
@@ -310,11 +331,8 @@ mod tests {
             let (calls, adapter) = recording_adapter("explain");
             map.insert(kind, adapter);
             let req = request(kind);
-            for role in [
-                HarnessRole::Explain,
-                HarnessRole::Classification,
-                HarnessRole::Labeling,
-            ] {
+            // Classification and Labeling remain strictly read-only.
+            for role in [HarnessRole::Classification, HarnessRole::Labeling] {
                 let mut req = req.clone();
                 req.harness_role = Some(role);
                 req.options.approval_policy =
@@ -327,7 +345,66 @@ mod tests {
                 req.permission = PermissionPosture::WorkspaceWrite;
                 assert!(map.execute(req).await.is_err());
             }
+            // Diagnostic (Task Why / Queue Fix) with Explain stays strictly read-only.
+            {
+                let mut diag = req.clone();
+                diag.harness_role = Some(HarnessRole::Explain);
+                diag.execution.workspace.diagnostic = true;
+                diag.options.approval_policy =
+                    Some(crate::harness_adapters::ApprovalPolicy::FullAccess);
+                assert!(map.execute(diag.clone()).await.is_err());
+                diag.options.approval_policy = None;
+                diag.options.opencode_agent = Some("custom".into());
+                assert!(map.execute(diag.clone()).await.is_err());
+                diag.options.opencode_agent = None;
+                diag.permission = PermissionPosture::WorkspaceWrite;
+                assert!(map.execute(diag).await.is_err());
+            }
+            // Read-only explanation still rejects Full Access, elevated Codex sandbox, or custom agent.
+            {
+                let mut ro_expl = req.clone();
+                ro_expl.harness_role = Some(HarnessRole::Explain);
+                ro_expl.execution.workspace.explanation = true;
+                ro_expl.options.approval_policy =
+                    Some(crate::harness_adapters::ApprovalPolicy::FullAccess);
+                assert!(map.execute(ro_expl.clone()).await.is_err());
+                ro_expl.options.approval_policy = None;
+                ro_expl.options.codex_sandbox =
+                    Some(crate::harness_adapters::CodexSandboxMode::WorkspaceWrite);
+                assert!(map.execute(ro_expl.clone()).await.is_err());
+                ro_expl.options.codex_sandbox = None;
+                ro_expl.options.opencode_agent = Some("custom".into());
+                assert!(map.execute(ro_expl).await.is_err());
+            }
+            // Writable explanation without full isolated-workspace proof is rejected.
+            {
+                let mut unverified = req.clone();
+                unverified.harness_role = Some(HarnessRole::Explain);
+                unverified.mode = StepMode::Mutating;
+                unverified.permission = PermissionPosture::WorkspaceWrite;
+                unverified.execution.workspace.explanation = true;
+                assert!(map.execute(unverified.clone()).await.is_err());
+                unverified.execution.workspace.verified_implementation = true;
+                assert!(map.execute(unverified.clone()).await.is_err());
+                unverified.execution.workspace.workspace_writable_root =
+                    Some(Utf8PathBuf::from("."));
+                assert!(map.execute(unverified.clone()).await.is_err());
+            }
             assert!(calls.lock().unwrap().is_empty());
+
+            // Verified isolated disposable-workspace explanation is permitted.
+            let mut verified = req.clone();
+            verified.harness_role = Some(HarnessRole::Explain);
+            verified.mode = StepMode::Mutating;
+            verified.permission = PermissionPosture::WorkspaceWrite;
+            verified.options.approval_policy =
+                Some(crate::harness_adapters::ApprovalPolicy::FullAccess);
+            verified.execution.workspace.explanation = true;
+            verified.execution.workspace.verified_implementation = true;
+            verified.execution.workspace.workspace_writable_root = Some(Utf8PathBuf::from("."));
+            verified.execution.workspace.extra_writable_roots = vec![Utf8PathBuf::from("images")];
+            assert!(map.execute(verified).await.is_ok());
+            assert_eq!(calls.lock().unwrap().len(), 1);
         }
     }
 

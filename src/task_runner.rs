@@ -553,6 +553,8 @@ fn explained_profile(
             config.model_preset,
         );
         profile.approval_policy = Some(ApprovalPolicy::Auto);
+        profile.codex_sandbox = None;
+        profile.opencode_agent = None;
         let selection = explain_base(
             &step.id,
             role,
@@ -698,15 +700,12 @@ fn explained_profile(
         && profile_role == Some(HarnessRole::WorkflowAsk)
         && step.id == "ask"
         && step.permission == PermissionPosture::ReadOnly;
-    if run_options.diagnostic.is_some()
-        || (opencode_ask && profile.approval_policy == Some(ApprovalPolicy::FullAccess))
-    {
-        use crate::harness_adapters::CodexSandboxMode;
-        profile.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
-        if run_options.diagnostic.is_some() {
-            profile.opencode_agent = None;
-            profile.approval_policy = Some(ApprovalPolicy::Auto);
-        }
+    if run_options.diagnostic.is_some() {
+        profile.opencode_agent = None;
+        profile.approval_policy = Some(ApprovalPolicy::Auto);
+        profile.codex_sandbox = None;
+    } else if opencode_ask && profile.approval_policy == Some(ApprovalPolicy::FullAccess) {
+        profile.codex_sandbox = Some(crate::harness_adapters::CodexSandboxMode::ReadOnly);
     }
     let mut selection = explain_base(
         &step.id,
@@ -4965,8 +4964,13 @@ impl TaskRunner {
                 options.attempt_profile(step, store, metadata, process_cwd)?;
             let role = selection.role;
             let (harness, mut harness_options) = (profile.harness, profile.harness_options());
-            if step.harness_role == Some(HarnessRole::Replan) {
+            if step.harness_role == Some(HarnessRole::Replan)
+                || crate::diagnostic::origin(metadata).is_some()
+            {
                 harness_options.force_codex_read_only_without_full_access();
+            }
+            if crate::diagnostic::origin(metadata).is_some() {
+                harness_options.opencode_agent = None;
             }
             if !image_attachments.is_empty() {
                 let validation = options

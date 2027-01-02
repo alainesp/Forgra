@@ -167,7 +167,7 @@ impl HarnessRole {
     }
 
     pub(crate) fn read_only_role(self) -> bool {
-        matches!(self, Self::Explain | Self::Classification | Self::Labeling)
+        matches!(self, Self::Classification | Self::Labeling)
     }
 
     pub(crate) fn manual_profile(self) -> Self {
@@ -338,6 +338,10 @@ mod tests {
             serde_json::from_value::<HarnessRole>(json!("ui_preview")).unwrap(),
             HarnessRole::UiPreview
         );
+        assert!(!HarnessRole::Explain.read_only_role());
+        assert!(!HarnessRole::Explain.is_review());
+        assert_eq!(HarnessRole::Explain.manual_profile(), HarnessRole::Explain);
+        assert!(HarnessRole::Classification.read_only_role());
         assert!(!HarnessRole::UiPreview.read_only_role());
         assert!(!HarnessRole::UiPreview.is_review());
         assert_eq!(

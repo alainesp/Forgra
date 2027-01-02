@@ -122,6 +122,9 @@ pub(super) enum Owner {
     PlanVisual {
         visual_id: Uuid,
     },
+    ExplainVisual {
+        visual_id: Uuid,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -459,6 +462,9 @@ impl ImageStore {
             }
             Owner::PlanVisual { visual_id } => {
                 crate::plan_visual_store::summary_images_dir(base, *visual_id)
+            }
+            Owner::ExplainVisual { visual_id } => {
+                crate::explain_visual_store::record_images_dir(base, *visual_id)
             }
         };
         direct(base, &dir)?;

@@ -56,7 +56,7 @@ pub(crate) fn verify_workspace(root: &Utf8Path, cwd: &Utf8Path) -> Result<()> {
 impl Resolution {
     pub fn workflow(request: &HarnessRequest) -> Self {
         let ws = &request.execution.workspace;
-        let eligible = ws.verified_implementation && !ws.diagnostic && !ws.explanation;
+        let eligible = ws.verified_implementation && !ws.diagnostic;
         Self::resolve_for_provider(
             &request.options,
             Sandbox::from_permission(request.permission),

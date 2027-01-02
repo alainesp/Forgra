@@ -614,6 +614,221 @@ impl Images {
         );
         body.insert_images(next, area.width);
     }
+    fn explain_visual_failure_entry(
+        &self,
+        area: Rect,
+        base: &Utf8Path,
+        visual_id: Uuid,
+        asset: &crate::explain_visual_store::ExplainDiagramAsset,
+    ) -> Option<(Preview, String)> {
+        let format = self.visual_summary_format(area);
+        if format.mode == ModelImages::Labels {
+            return None;
+        }
+        let source = OriginalRef::explain_visual(base, visual_id, &asset.filename, &asset.digest);
+        let key = Preview {
+            source: source.clone(),
+            format,
+        };
+        if let Some(reason) = self.failures.get(&key) {
+            return Some((key, reason.clone()));
+        }
+        // Source-level decode/containment failures for content-addressed Explain
+        // diagrams apply regardless of viewport dimensions, avoiding layout
+        // oscillation and redundant doomed decodes during dialog sizing/resize.
+        self.failures
+            .iter()
+            .find(|(k, _)| {
+                k.source == source
+                    && k.format.width > 0
+                    && k.format.height > 0
+                    && k.format.mode != ModelImages::Labels
+            })
+            .map(|(k, reason)| (k.clone(), reason.clone()))
+    }
+
+    /// Pure in-memory lookup of a cached decode failure for an Explain Visual
+    /// diagram at `area` (zero disk I/O).
+    pub fn explain_visual_failure(
+        &self,
+        area: Rect,
+        base: &Utf8Path,
+        visual_id: Uuid,
+        asset: &crate::explain_visual_store::ExplainDiagramAsset,
+    ) -> Option<String> {
+        self.explain_visual_failure_entry(area, base, visual_id, asset)
+            .map(|(_, reason)| reason)
+    }
+
+    /// Single source of truth for the clickable `[image: ...]` label rendered
+    /// and hit-registered for Question Explain diagrams in `Labels` mode.
+    pub fn explain_visual_labels_mode_text(
+        asset: &crate::explain_visual_store::ExplainDiagramAsset,
+        width: u16,
+    ) -> String {
+        let display = if !asset.caption.is_empty() {
+            asset.caption.as_str()
+        } else {
+            asset
+                .original_relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&asset.filename)
+        };
+        clamp_label(format!("[image: {display}]"), width)
+    }
+
+    /// Single source of truth for the `[image unavailable: ...]` label rendered
+    /// and hit-registered when an Explain diagram fails to decode.
+    pub fn explain_visual_failure_label(reason: &str, width: u16) -> String {
+        clamp_label(format!("[image unavailable: {reason}]"), width)
+    }
+
+    /// Pure in-memory check whether the Explain Visual diagram preview is
+    /// already decoded and cached for `area` (zero disk I/O).
+    pub fn explain_visual_preview_cached(
+        &self,
+        area: Rect,
+        base: &Utf8Path,
+        visual_id: Uuid,
+        asset: &crate::explain_visual_store::ExplainDiagramAsset,
+    ) -> bool {
+        let format = self.visual_summary_format(area);
+        if format.mode == ModelImages::Labels {
+            return false;
+        }
+        let key = Preview {
+            source: OriginalRef::explain_visual(base, visual_id, &asset.filename, &asset.digest),
+            format,
+        };
+        self.cache.items.contains_key(&key)
+    }
+
+    /// Compute the rendered row height for a single Question Explain diagram
+    /// without mutating cache or touching disk.
+    pub fn explain_visual_diagram_rows(
+        &self,
+        area: Rect,
+        base: Option<&Utf8Path>,
+        visual_id: Option<Uuid>,
+        diagram: &crate::explain_visual_store::ExplainDiagramSlot,
+    ) -> usize {
+        use crate::explain_visual_store::ExplainDiagramSlot;
+        match diagram {
+            ExplainDiagramSlot::Available(asset) => {
+                let format = self.visual_summary_format(area);
+                if format.mode == ModelImages::Labels {
+                    return 1;
+                }
+                if let (Some(base), Some(visual_id)) = (base, visual_id)
+                    && self
+                        .explain_visual_failure(area, base, visual_id, asset)
+                        .is_some()
+                {
+                    return 1;
+                }
+                format
+                    .fit((asset.width, asset.height))
+                    .map_or(0, |fit| usize::from(fit.size.height))
+            }
+            ExplainDiagramSlot::Unavailable { reason, .. } => usize::from(!reason.is_empty()),
+        }
+    }
+
+    /// Build a zero-I/O `Projection` for a single Question Explain diagram
+    /// placed at row `0` of the unified scrollable explanation region.
+    /// Returns `(projection, open_target, label_text)`.
+    pub fn explain_visual_projection(
+        &self,
+        area: Rect,
+        base: &Utf8Path,
+        visual_id: Uuid,
+        diagram: &crate::explain_visual_store::ExplainDiagramSlot,
+        label_rows: Vec<(usize, Range<usize>)>,
+    ) -> (Layout, Option<(OriginalRef, String)>, Option<String>) {
+        use crate::explain_visual_store::ExplainDiagramSlot;
+        let format = self.visual_summary_format(area);
+        let index = Index {
+            scope: Scope::ExplainVisual(visual_id),
+            revision: 0,
+        };
+        match diagram {
+            ExplainDiagramSlot::Available(asset) => {
+                let original =
+                    OriginalRef::explain_visual(base, visual_id, &asset.filename, &asset.digest);
+                let open_target = (original.clone(), asset.digest.clone());
+                if format.mode == ModelImages::Labels {
+                    let label = Self::explain_visual_labels_mode_text(asset, format.width);
+                    let placement = Placement {
+                        id: LabelId::Embedded(0),
+                        at: 0,
+                        labels: Vec::new(),
+                        label: Some(label.clone()),
+                        action: Action::Open(original, Some(asset.digest.clone())),
+                        key: None,
+                        size: ratatui::layout::Size::default(),
+                    };
+                    let layout = Layout {
+                        stamp: Some((index, self.epoch, format)),
+                        placements: vec![placement],
+                        visual_bands: Vec::new(),
+                    };
+                    return (layout, Some(open_target), Some(label));
+                }
+                if let Some((failed_key, reason)) =
+                    self.explain_visual_failure_entry(area, base, visual_id, asset)
+                {
+                    let label = Self::explain_visual_failure_label(&reason, format.width);
+                    let placement = Placement {
+                        id: LabelId::Embedded(0),
+                        at: 0,
+                        labels: Vec::new(),
+                        label: Some(label.clone()),
+                        action: Action::Notice(reason),
+                        // Retain the exact recorded failure key so `paint_inner`
+                        // keeps it wanted without enqueueing a new doomed decode.
+                        key: Some(failed_key),
+                        size: ratatui::layout::Size::default(),
+                    };
+                    let layout = Layout {
+                        stamp: Some((index, self.epoch, format)),
+                        placements: vec![placement],
+                        visual_bands: Vec::new(),
+                    };
+                    return (layout, None, Some(label));
+                }
+                let key = Preview {
+                    source: original.clone(),
+                    format,
+                };
+                let size = format
+                    .fit((asset.width, asset.height))
+                    .map(|fit| fit.size)
+                    .unwrap_or_default();
+                let placement = Placement {
+                    id: LabelId::Embedded(0),
+                    at: 0,
+                    labels: label_rows,
+                    label: None,
+                    action: Action::Open(original, Some(asset.digest.clone())),
+                    key: Some(key),
+                    size,
+                };
+                let layout = Layout {
+                    stamp: Some((index, self.epoch, format)),
+                    placements: vec![placement],
+                    visual_bands: Vec::new(),
+                };
+                (layout, Some(open_target), None)
+            }
+            ExplainDiagramSlot::Unavailable { reason, .. } => {
+                let notice =
+                    (!reason.is_empty()).then(|| format!("[diagram unavailable: {reason}]"));
+                (Layout::default(), None, notice)
+            }
+        }
+    }
+
     /// Return the minimum outer dialog width (including 4-col frame/padding)
     /// needed to keep the widest consecutive available diagram run side-by-side
     /// when the terminal permits `wide_inner_width`, or `None` if no

@@ -18,6 +18,7 @@ pub mod connectors;
 pub mod crash;
 mod diagnostic;
 pub(crate) mod doctor;
+pub mod explain_visual_store;
 pub mod git;
 pub mod github;
 pub mod harness_adapters;

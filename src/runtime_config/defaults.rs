@@ -363,7 +363,7 @@ mod tests {
             saved["config"],
             json!({"harnesses":{"enabled":[]},"roles":{"ask":"a","explain":"b","implement_xhigh":"implement_xhigh","review_xhigh":"review_xhigh","classification":"classification","ui_preview":"ui_preview","labeling":"labeling"},"harness_profiles":{"classification":{"harness":"codex"},
                 "a":{"harness":"codex","approval_policy":"full_access","codex_sandbox":"danger_full_access"},
-                "b":{"harness":"opencode"},
+                "b":{"harness":"opencode","approval_policy":"auto"},
                 "c":{"harness":"codex","codex_sandbox":"workspace_write"},
                 "ui_preview":{"harness":"codex"},
                 "labeling":{"harness":"codex"},
@@ -400,7 +400,7 @@ mod tests {
         assert!(save(&base, &path, true).unwrap());
         assert_eq!(
             serde_json::from_str::<Value>(&fs::read_to_string(path).unwrap()).unwrap(),
-            json!({"version":1,"config":{"roles":{"classification":"classification","explain":"explain","ui_preview":"ui_preview","labeling":"labeling","implement_xhigh":"implement_xhigh","review_xhigh":"review_xhigh"},"harness_profiles":{"classification":{"harness":"codex"},"explain":{"harness":"codex"},"ui_preview":{"harness":"codex"},"labeling":{"harness":"codex"},"implement_xhigh":{"harness":"codex"},"review_xhigh":{"harness":"codex"}}},"tui":{}})
+            json!({"version":1,"config":{"roles":{"classification":"classification","explain":"explain","ui_preview":"ui_preview","labeling":"labeling","implement_xhigh":"implement_xhigh","review_xhigh":"review_xhigh"},"harness_profiles":{"classification":{"harness":"codex"},"explain":{"harness":"codex","approval_policy":"auto"},"ui_preview":{"harness":"codex"},"labeling":{"harness":"codex"},"implement_xhigh":{"harness":"codex"},"review_xhigh":{"harness":"codex"}}},"tui":{}})
         );
     }
 
@@ -427,13 +427,11 @@ mod tests {
             assert!(roles.get(role).is_some(), "{role}: {saved}");
         }
         let profiles = &saved["config"]["harness_profiles"];
-        // Explain copies Ask stripped of read-only permissions (and portable
-        // form drops opencode_agent); Classification and Labeling strip too.
+        // Explain is writable (for isolated Question Explain workspaces) and
+        // preserves approval_policy while portable form drops opencode_agent;
+        // Classification and Labeling remain strictly read-only and strip both.
         assert_eq!(profiles["explain"]["model"], "ask/model");
-        assert!(
-            profiles["explain"].get("approval_policy").is_none(),
-            "{profiles}"
-        );
+        assert_eq!(profiles["explain"]["approval_policy"], "full_access");
         assert!(
             profiles["explain"].get("opencode_agent").is_none(),
             "{profiles}"

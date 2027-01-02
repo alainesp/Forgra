@@ -371,7 +371,7 @@ pub(super) async fn dialog(
             bail!("Muse request changed or delivery uncertain. Retry for a fresh decision.")
         }
         let automatic = if approval && state.pending.is_none() {
-            review_decision(p, state)
+            automatic_approval_decision(req, p, state)
         } else {
             None
         };
@@ -519,6 +519,15 @@ pub(crate) fn input_answer(q: &Value, answer: &Value) -> Result<Value> {
         }
     }
     Ok(item)
+}
+
+fn automatic_approval_decision(req: &HarnessRequest, p: &Value, state: &State) -> Option<bool> {
+    if let Some(decision) = review_decision(p, state) {
+        return Some(decision);
+    }
+    // Question Explain never prompts interactively: decline escalated
+    // approvals cleanly so the model can finish with its JSON response.
+    req.execution.workspace.explanation.then_some(false)
 }
 
 // Classify the raw command and every parsed stage. A summary or an unknown
@@ -860,5 +869,73 @@ mod tests {
         for indices in [json!([1]), json!([1, 1]), json!([1, 3])] {
             assert!(input_answer(second, &json!({"indices":indices})).is_err());
         }
+    }
+
+    #[test]
+    fn muse_explanation_denies_escalated_approvals_without_prompting() {
+        let req = HarnessRequest {
+            harness: crate::workflows::types::HarnessKind::Muse,
+            harness_role: Some(crate::workflows::types::HarnessRole::Explain),
+            step_id: "tui_question_explain".into(),
+            skill: None,
+            skill_source: None,
+            prompt: "explain".into(),
+            image_attachments: Vec::new(),
+            cwd: camino::Utf8PathBuf::from("."),
+            output_schema: json!({}),
+            output_format: crate::workflows::types::StepArtifactFormat::Json,
+            timeout: Duration::from_secs(30),
+            mode: crate::workflows::types::StepMode::Mutating,
+            permission: crate::workflows::types::PermissionPosture::WorkspaceWrite,
+            options: Default::default(),
+            execution: Default::default(),
+        };
+        let mut expl_req = req.clone();
+        expl_req.execution.workspace.explanation = true;
+        expl_req.execution.workspace.verified_implementation = true;
+        let policy = super::super::policy::Policy::resolve(&expl_req, false).unwrap();
+        let state = State {
+            version: 1,
+            owner: camino::Utf8PathBuf::new(),
+            workspace: camino::Utf8PathBuf::from("."),
+            cwd: camino::Utf8PathBuf::from("."),
+            target: None,
+            invocation: "tui_question_explain".into(),
+            policy,
+            session: "s1".into(),
+            cursor: String::new(),
+            command: None,
+            turn: Some("t1".into()),
+            complete: false,
+            attempt: 1,
+            prompt_sha256: None,
+            result: None,
+            model: None,
+            effort: None,
+            forked_from: None,
+            turn_cursor: None,
+            activity: Default::default(),
+            pending: None,
+            clarification: false,
+            head: None,
+            index: None,
+            edits: None,
+        };
+        let approval_params = json!({
+            "toolName": "shell",
+            "subject": {"kind": "shell"},
+            "rawArgs": r#"{"command":"curl https://example.com"}"#
+        });
+
+        // Ordinary writable requests wait for interactive confirmation.
+        assert_eq!(
+            automatic_approval_decision(&req, &approval_params, &state),
+            None
+        );
+        // Question Explain declines escalated approvals cleanly without prompting.
+        assert_eq!(
+            automatic_approval_decision(&expl_req, &approval_params, &state),
+            Some(false)
+        );
     }
 }

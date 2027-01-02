@@ -29,6 +29,7 @@ pub(super) enum TuiMessage {
     ),
     OpenCode(Uuid, Box<Result<opencode::View>>),
     ExplanationTranscript,
+    ExplanationProgress(Uuid, Uuid, String),
     Explanation(Uuid, Uuid, explain::Outcome),
     ArtifactEntries(u64, Box<tasks::TaskOutputEntriesCache>),
     StepHistory(
@@ -462,6 +463,7 @@ impl TuiMessage {
             | Self::GeneratedCommitMessage { .. }
             | Self::WorktreePruneFinished { .. }
             | Self::ExplanationTranscript
+            | Self::ExplanationProgress(..)
             | Self::Explanation(..)
             | Self::ArtifactEntries(..)
             | Self::StepHistory(..)
@@ -796,8 +798,22 @@ impl TuiApp {
             TuiMessage::ExplanationTranscript => {
                 self.invalidate_task_dashboard_projection(self.runtime_tx.clone().as_ref());
             }
-            TuiMessage::Explanation(id, request, result) => {
+            TuiMessage::ExplanationProgress(id, request, detail) => {
                 if let Some(panel) = self.explanations.get_mut(&id) {
+                    panel.set_progress(request, detail);
+                }
+            }
+            TuiMessage::Explanation(id, request, result) => {
+                if matches!(result, explain::Outcome::ReadOnlyCacheMiss) {
+                    if let Some(panel) = self.explanations.get_mut(&id)
+                        && panel.matches_request(request)
+                    {
+                        panel.close();
+                        self.status_message = Some(
+                            "Workspace is read-only; cached explanation unavailable.".to_owned(),
+                        );
+                    }
+                } else if let Some(panel) = self.explanations.get_mut(&id) {
                     panel.finish(request, result);
                 }
             }

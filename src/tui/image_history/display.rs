@@ -9,6 +9,7 @@ pub(in crate::tui) enum Scope {
     Artifact(Utf8PathBuf),
     UiPreview(Uuid),
     PlanVisual(Uuid),
+    ExplainVisual(Uuid),
 }
 
 #[derive(Default, Debug)]
@@ -122,7 +123,7 @@ impl Scope {
                     execution.sequence,
                 )?)?;
             }
-            Self::UiPreview(_) | Self::PlanVisual(_) => {}
+            Self::UiPreview(_) | Self::PlanVisual(_) | Self::ExplainVisual(_) => {}
         }
         Ok(catalog)
     }
@@ -204,6 +205,7 @@ enum Reference {
     Saved(Uuid, usize, Option<String>),
     UiPreviewFile { filename: String, digest: String },
     PlanVisualFile { filename: String, digest: String },
+    ExplainVisualFile { filename: String, digest: String },
 }
 
 // Preview keys need the immutable read identity only. The store's shared
@@ -279,10 +281,31 @@ impl OriginalRef {
         }
     }
 
+    /// Content-addressed Question Explain diagram image under
+    /// `.forgra/explain-visuals/<visual_id>/images/<filename>`. Reads go through
+    /// `source::read`, enforcing containment, symlink/reparse rejection,
+    /// no hard links, size caps, and the SHA-256 digest recorded at ingest.
+    pub(in crate::tui) fn explain_visual(
+        base: &Utf8Path,
+        visual_id: Uuid,
+        filename: &str,
+        digest: &str,
+    ) -> Self {
+        Self {
+            base: base.to_owned(),
+            owner: Owner::ExplainVisual { visual_id },
+            source: Reference::ExplainVisualFile {
+                filename: filename.to_owned(),
+                digest: digest.to_owned(),
+            },
+        }
+    }
+
     pub(in crate::tui) fn preview_scope(&self) -> Scope {
         match self.owner {
             Owner::UiPreview { preview_id } => Scope::UiPreview(preview_id),
             Owner::PlanVisual { visual_id } => Scope::PlanVisual(visual_id),
+            Owner::ExplainVisual { visual_id } => Scope::ExplainVisual(visual_id),
             _ => Scope::UiPreview(Uuid::nil()),
         }
     }
@@ -330,6 +353,18 @@ impl OriginalRef {
                     filename,
                     digest,
                     "plan visual",
+                )
+            }
+            Reference::ExplainVisualFile { filename, digest } => {
+                let Owner::ExplainVisual { visual_id } = self.owner else {
+                    bail!("Invalid explain visual image owner");
+                };
+                read_content_addressed_image(
+                    &self.base,
+                    &crate::explain_visual_store::record_images_dir(&self.base, visual_id),
+                    filename,
+                    digest,
+                    "explain visual",
                 )
             }
             Reference::Current(path) => store.current_file(path),

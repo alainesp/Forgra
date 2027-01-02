@@ -249,6 +249,7 @@ fn render_explain_panel_with_anchor(
                 question,
                 UserQuestionDialogRenderOptions {
                     images: None,
+                    state_dir: None,
                     plan_visual: None,
                     panel: Some(panel),
                     feedback: None,
@@ -529,7 +530,7 @@ fn reading_passage_survives_resize_clamp_close_and_reopen() {
         .collect::<Vec<_>>()
         .join(" ");
     let mut panel = crate::tui::explain::Panel::with_text_for_test(&paragraph);
-    panel.anchor = (0, 250);
+    panel.anchor = crate::tui::explain::PanelAnchor::Text(0, 250);
     let (buffer, _) = render_explain_panel(&mut panel, &question, 60, 20);
     let text = buffer_to_text(&buffer);
     assert!(text.contains("w050"), "{text}");
@@ -556,7 +557,7 @@ fn reading_passage_survives_resize_clamp_close_and_reopen() {
 
     panel.reset_reading();
     assert_eq!(panel.offset, 0);
-    assert_eq!(panel.anchor, (0, 0));
+    assert_eq!(panel.anchor, crate::tui::explain::PanelAnchor::default());
     let (buffer, _) = render_explain_panel(&mut panel, &question, 60, 20);
     assert!(buffer_to_text(&buffer).contains("w000"));
 }
@@ -1175,7 +1176,7 @@ fn reading_passage_survives_rewrap_and_wheel_clamp() {
         .collect::<Vec<_>>()
         .join(" ");
     let mut panel = crate::tui::explain::Panel::with_text_for_test(&paragraph);
-    panel.anchor = (0, 250);
+    panel.anchor = crate::tui::explain::PanelAnchor::Text(0, 250);
     let (buffer, _) = render_explain_panel(&mut panel, &question, 30, 20);
     let text = buffer_to_text(&buffer);
     assert!(text.contains("w050"), "{text}");
@@ -1627,6 +1628,7 @@ fn render_permission_dialog(
                 question,
                 UserQuestionDialogRenderOptions {
                     images: None,
+                    state_dir: None,
                     plan_visual: None,
                     panel: None,
                     feedback: None,
@@ -2410,6 +2412,7 @@ fn permission_dialog_repaints_without_io() {
                     &question,
                     UserQuestionDialogRenderOptions {
                         images: None,
+                        state_dir: None,
                         plan_visual: None,
                         panel: None,
                         feedback: None,
@@ -3006,4 +3009,747 @@ fn inline_explain_bottom_blank_row_and_cramped_degradation() {
             "bottom separator stays collapsed at height {height}\n{text}"
         );
     }
+}
+
+fn explain_png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let image = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    bytes
+}
+
+fn store_test_explain_diagram(
+    root: &Utf8Path,
+    visual_id: uuid::Uuid,
+    width: u32,
+    height: u32,
+    caption: &str,
+) -> crate::explain_visual_store::ExplainDiagramSlot {
+    let prepared = crate::explain_visual_store::prepare_workspace(root, visual_id, "{}").unwrap();
+    fs::write(
+        prepared.images_dir.join("diagram.png"),
+        explain_png_bytes(width, height, [40, 140, 220, 255]),
+    )
+    .unwrap();
+    let slot = crate::explain_visual_store::ingest_diagram(
+        root,
+        visual_id,
+        &prepared.images_dir,
+        Some(("images/diagram.png", caption)),
+    );
+    let record = crate::explain_visual_store::ExplainVisualRecord {
+        version: 1,
+        id: visual_id,
+        created_at: OffsetDateTime::now_utc(),
+        cache_key: "test-key".into(),
+        context_digest: "ctx".into(),
+        prompt_hash: "prompt".into(),
+        role_fingerprint: "role".into(),
+        text: "Overview".into(),
+        cost: "$0.01".into(),
+        diagram: slot.clone(),
+    };
+    crate::explain_visual_store::save_record(root, &record).unwrap();
+    prepared.cleanup();
+    slot
+}
+
+async fn pump_explain_model_images(
+    app: &mut TuiApp,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    rx: &mut mpsc::UnboundedReceiver<TuiMessage>,
+    width: u16,
+    height: u16,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        render_to_buffer(app, width, height);
+        let msg = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timed out waiting for ModelImage")
+            .expect("channel closed");
+        let is_image = matches!(msg, TuiMessage::ModelImage(_));
+        app.handle_tui_message_with_sender(msg, app_tx);
+        if is_image {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn explain_diagram_renders_image_first_scrolls_opens_viewer_and_repaints_disk_free() {
+    use crate::tui::markdown::navigation::Request as ViewerRequest;
+
+    let (_temp, root) = temp_root();
+    let visual_id = uuid::Uuid::new_v4();
+    let diagram = store_test_explain_diagram(&root, visual_id, 320, 160, "Decision matrix");
+    let asset_path = match &diagram {
+        crate::explain_visual_store::ExplainDiagramSlot::Available(asset) => {
+            crate::explain_visual_store::record_images_dir(&root, visual_id).join(&asset.filename)
+        }
+        other => panic!("expected available diagram, got {other:?}"),
+    };
+
+    let body = format!("Overview: choose carefully.\n\n{}", numbered_rows(20));
+    let panel =
+        crate::tui::explain::Panel::with_diagram_for_test(visual_id, &body, diagram.clone());
+    let (mut app, id) = explain_test_app(root.clone(), "Choose wisely?", panel);
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(app_tx.clone());
+    app.images.mode = ModelImages::Blocks;
+
+    // Warm the preview cache off the UI thread.
+    pump_explain_model_images(&mut app, &app_tx, &mut app_rx, 100, 30).await;
+
+    // Disk-free repainting regression: cold/warm renders, scrolling, resizing,
+    // and typing notes must perform zero UI-thread disk I/O.
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 100, 30);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("Hide"), "minimal header with Hide\n{text}");
+        assert!(!text.contains("Re-run"), "no Re-run button\n{text}");
+        assert!(text.contains("Decision matr"), "{text}");
+        assert!(text.contains("Click or O to open"), "{text}");
+        let expl = app
+            .layout
+            .explanation_hit
+            .as_ref()
+            .expect("explanation hit");
+        let caption_row = row_containing(&buffer, "Decision matr").unwrap();
+        let overview_row = row_containing(&buffer, "Overview: choose carefully.").unwrap();
+        assert!(
+            expl.text_area.y < caption_row && caption_row < overview_row,
+            "diagram (y={}) must appear above caption ({caption_row}) and text ({overview_row})\n{text}",
+            expl.text_area.y
+        );
+        // Verify half-block image cells painted at row 0 of the explanation viewport.
+        let mut painted_blocks = 0usize;
+        for y in expl.text_area.y..caption_row {
+            for x in expl.text_area.x..expl.text_area.right() {
+                if buffer[(x, y)].symbol() == "▀" {
+                    painted_blocks += 1;
+                }
+            }
+        }
+        assert!(
+            painted_blocks > 0,
+            "expected half-block diagram cells\n{text}"
+        );
+        // Verify diagram height respects <= 75% of explanation viewport.
+        let diagram_height = usize::from(caption_row - expl.text_area.y);
+        assert!(
+            diagram_height <= (expl.viewport_height * 3 / 4).max(1),
+            "diagram height {diagram_height} exceeded 75% of viewport {}",
+            expl.viewport_height
+        );
+
+        // Unified scrolling with PageDown and mouse wheel moves smoothly from
+        // diagram into text and preserves anchored reading position across resize/hide/reopen.
+        app.handle_user_question_key(
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        let scrolled = render_to_buffer(&mut app, 100, 30);
+        let scrolled_text = buffer_to_text(&scrolled);
+        assert!(
+            scrolled_text.contains("Row 10") || scrolled_text.contains("Row 08"),
+            "{scrolled_text}"
+        );
+        let saved_anchor = app.explanations[&id].anchor;
+        assert!(matches!(
+            saved_anchor,
+            crate::tui::explain::PanelAnchor::Text(..)
+        ));
+
+        // Resize, hide, and reopen preserve the anchored passage with zero disk I/O.
+        let _ = render_to_buffer(&mut app, 120, 34);
+        app.explanations.get_mut(&id).unwrap().close();
+        app.explanations.get_mut(&id).unwrap().open = true;
+        let reopened = render_to_buffer(&mut app, 100, 30);
+        assert_eq!(app.explanations[&id].anchor, saved_anchor);
+        assert!(
+            buffer_to_text(&reopened).contains("Row "),
+            "{}",
+            buffer_to_text(&reopened)
+        );
+
+        // Scroll back to top via mouse wheel over explanation region.
+        let hit_area = app.layout.explanation_hit.as_ref().unwrap().area;
+        for _ in 0..20 {
+            app.handle_mouse_event_with_channels(
+                mouse(MouseEventKind::ScrollUp, hit_area.x + 1, hit_area.y + 1),
+                &app_tx,
+                &log_tx,
+            )
+            .unwrap();
+        }
+        let top_buf = render_to_buffer(&mut app, 100, 30);
+        assert_eq!(app.explanations[&id].offset, 0);
+        assert!(buffer_to_text(&top_buf).contains("Decision matr"));
+    }
+
+    // Clicking the diagram opens the validated PNG in OS viewer without selecting any option.
+    let (viewer_tx, viewer_rx) = std::sync::mpsc::channel();
+    app.images.test_viewer = Some(viewer_tx);
+    let buffer = render_to_buffer(&mut app, 100, 30);
+    let expl_area = app.layout.explanation_hit.as_ref().unwrap().text_area;
+    let selected_before = app.user_question_state.as_ref().map(|s| s.selected_option);
+    let click_x = expl_area.x + 1;
+    let click_y = expl_area.y;
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), click_x, click_y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Up(MouseButton::Left), click_x, click_y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        viewer_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        ViewerRequest::Registered(asset_path.clone()),
+        "{}",
+        buffer_to_text(&buffer)
+    );
+    assert_eq!(
+        app.user_question_state.as_ref().map(|s| s.selected_option),
+        selected_before
+    );
+
+    // Clicking the caption/open-hint row in graphical mode also opens the validated PNG.
+    let caption_row = row_containing(&buffer, "Decision matr").unwrap();
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            click_x,
+            caption_row,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Up(MouseButton::Left), click_x, caption_row),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        viewer_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        ViewerRequest::Registered(asset_path.clone()),
+        "clicking caption row must open diagram\n{}",
+        buffer_to_text(&buffer)
+    );
+    assert_eq!(
+        app.user_question_state.as_ref().map(|s| s.selected_option),
+        selected_before
+    );
+
+    // Pressing `O` when not editing opens the PNG in OS viewer.
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        viewer_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        ViewerRequest::Registered(asset_path.clone())
+    );
+
+    // While editing notes, plain `o` inserts text and `Alt+O` opens the PNG in OS viewer.
+    app.user_question_state.as_mut().unwrap().editing_notes = true;
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.user_question_state.as_ref().unwrap().notes.text, "o");
+    assert!(viewer_rx.try_recv().is_err());
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        viewer_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        ViewerRequest::Registered(asset_path.clone())
+    );
+
+    // Labels mode shows clickable `[image: Decision matrix]` above text without image blocks.
+    app.user_question_state.as_mut().unwrap().editing_notes = false;
+    app.images.mode = ModelImages::Labels;
+    let labels_buf = render_to_buffer(&mut app, 100, 30);
+    let labels_text = buffer_to_text(&labels_buf);
+    assert!(
+        labels_text.contains("[image: Decision matrix]"),
+        "{labels_text}"
+    );
+    let label_row = row_containing(&labels_buf, "[image: Decision matrix]").unwrap();
+    let text_row = row_containing(&labels_buf, "Overview: choose carefully.").unwrap();
+    assert!(label_row < text_row, "{labels_text}");
+    // Clicking the label row in Labels mode also opens the viewer.
+    let label_x = app.layout.explanation_hit.as_ref().unwrap().text_area.x + 1;
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), label_x, label_row),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Up(MouseButton::Left), label_x, label_row),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        viewer_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        ViewerRequest::Registered(asset_path)
+    );
+
+    // Unavailable diagram degrades cleanly with `[diagram unavailable: …]` above text.
+    let degraded = crate::tui::explain::Panel::with_diagram_for_test(
+        uuid::Uuid::new_v4(),
+        "Overview fallback text.",
+        crate::explain_visual_store::ExplainDiagramSlot::Unavailable {
+            original_relative_path: String::new(),
+            caption: String::new(),
+            reason: "No diagram was generated".into(),
+        },
+    );
+    app.explanations.insert(id, degraded);
+    app.images.mode = ModelImages::Auto;
+    let fallback_buf = render_to_buffer(&mut app, 100, 30);
+    let fallback_text = buffer_to_text(&fallback_buf);
+    assert!(
+        fallback_text.contains("[diagram unavailable: No diagram")
+            && fallback_text.contains("was generated]"),
+        "{fallback_text}"
+    );
+    assert!(
+        row_containing(&fallback_buf, "[diagram unavailable:").unwrap()
+            < row_containing(&fallback_buf, "Overview fallback text.").unwrap(),
+        "{fallback_text}"
+    );
+}
+
+#[test]
+fn overflowing_image_backed_explain_receives_half_height_budget_preserving_question_controls() {
+    let (_temp, root) = temp_root();
+    let visual_id = uuid::Uuid::new_v4();
+    let diagram = store_test_explain_diagram(&root, visual_id, 640, 480, "Architecture");
+    let long_question = (0..25)
+        .map(|i| format!("Question line {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let panel = crate::tui::explain::Panel::with_diagram_for_test(
+        visual_id,
+        &format!("Overview\n\n{}", numbered_rows(25)),
+        diagram,
+    );
+    let (mut app, _) = explain_test_app(root, &long_question, panel);
+    app.images.mode = ModelImages::Blocks;
+    let buffer = render_to_buffer(&mut app, 100, 32);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    let inner_rows = usize::from(popup.height.saturating_sub(2));
+    let expl = app
+        .layout
+        .explanation_hit
+        .as_ref()
+        .expect("explanation hit");
+    // Prompt floor and active choice stay rendered while image-backed explanation
+    // receives roughly half of the dialog height (instead of being starved to 3 rows).
+    assert!(text.contains("Question line 00"), "{text}");
+    assert!(text.contains("Alpha"), "{text}");
+    assert!(
+        expl.viewport_height >= inner_rows / 2 - 1,
+        "expected ~50% height budget (inner_rows={inner_rows}, got viewport={})\n{text}",
+        expl.viewport_height
+    );
+    assert!(text.contains("O open"), "{text}");
+}
+
+#[tokio::test]
+async fn explain_diagram_decode_failure_is_stable_across_resizes_and_disk_free() {
+    let (_temp, root) = temp_root();
+    let visual_id = uuid::Uuid::new_v4();
+    let diagram = store_test_explain_diagram(&root, visual_id, 640, 480, "Decision graph");
+    let asset_path = match &diagram {
+        crate::explain_visual_store::ExplainDiagramSlot::Available(asset) => {
+            crate::explain_visual_store::record_images_dir(&root, visual_id).join(&asset.filename)
+        }
+        other => panic!("expected available diagram, got {other:?}"),
+    };
+    // Remove the persisted PNG after loading into Panel so the preview worker
+    // records a decode/read failure.
+    fs::remove_file(&asset_path).unwrap();
+
+    let panel = crate::tui::explain::Panel::with_diagram_for_test(
+        visual_id,
+        "Overview line.\n\nAlpha — First option.",
+        diagram,
+    );
+    let (mut app, _) = explain_test_app(root, "Choose an option?", panel);
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(app_tx.clone());
+    app.images.mode = ModelImages::Blocks;
+
+    pump_explain_model_images(&mut app, &app_tx, &mut app_rx, 100, 30).await;
+
+    // Subsequent renders and resizes stay disk-free, degrade to `[image unavailable: ...]`,
+    // and never enqueue redundant background decodes for other heights.
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for (width, height) in [(100, 30), (90, 24), (110, 34), (80, 20)] {
+            let buffer = render_to_buffer(&mut app, width, height);
+            let text = buffer_to_text(&buffer);
+            assert!(
+                text.contains("[image unavailable:"),
+                "{width}x{height} should show unavailable label without re-loading\n{text}"
+            );
+            assert!(
+                !text.contains("Loading diagram"),
+                "{width}x{height} must not oscillate back to Loading diagram\n{text}"
+            );
+            assert!(text.contains("Overview line."), "{text}");
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        app_rx.try_recv().is_err(),
+        "failed decode must not enqueue repeated background previews on resize"
+    );
+}
+
+#[test]
+fn explain_diagram_three_quarter_boundary_and_long_labels_match_hit_width() {
+    use crate::tui::markdown::navigation::Request as ViewerRequest;
+
+    let (_temp, root) = temp_root();
+    let visual_id = uuid::Uuid::new_v4();
+    let long_caption = "A".repeat(150);
+    let diagram = store_test_explain_diagram(&root, visual_id, 640, 480, &long_caption);
+    let asset_path = match &diagram {
+        crate::explain_visual_store::ExplainDiagramSlot::Available(asset) => {
+            crate::explain_visual_store::record_images_dir(&root, visual_id).join(&asset.filename)
+        }
+        other => panic!("expected available diagram, got {other:?}"),
+    };
+
+    // Sweep heights across the 3/4 FitMode::VisualSummary boundary with a short
+    // 2-row explanation: whenever the explanation overflows, the range row must
+    // be rendered (never silently clipping the last row without PgUp/PgDn).
+    let panel = crate::tui::explain::Panel::with_diagram_for_test(
+        visual_id,
+        "Overview line.\nSecond line.",
+        diagram,
+    );
+    let (mut app, _) = explain_test_app(root, "Pick one?", panel);
+    app.images.mode = ModelImages::Blocks;
+    for height in 14..=32u16 {
+        let buffer = render_to_buffer(&mut app, 96, height);
+        let text = buffer_to_text(&buffer);
+        let expl = app
+            .layout
+            .explanation_hit
+            .as_ref()
+            .expect("explanation hit");
+        if expl.overflows && expl.viewport_height > 0 {
+            assert!(
+                text.contains("PgUp/PgDn"),
+                "height={height} overflows ({} > {}) without range row\n{text}",
+                expl.total_rows,
+                expl.viewport_height
+            );
+        }
+    }
+
+    // Long caption (>120 chars) in Labels mode on a wide terminal: the rendered
+    // label width must match the registered click hit width all the way to its
+    // rightmost character.
+    let (app_tx, _app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+    let (viewer_tx, viewer_rx) = std::sync::mpsc::channel();
+    app.images.mode = ModelImages::Labels;
+    app.images.test_viewer = Some(viewer_tx);
+    let buffer = render_to_buffer(&mut app, 160, 30);
+    let label_row = row_containing(&buffer, "[image: ").unwrap();
+    let expl_area = app.layout.explanation_hit.as_ref().unwrap().text_area;
+    let rendered_line: String = (expl_area.x..expl_area.right())
+        .map(|x| buffer[(x, label_row)].symbol())
+        .collect::<String>();
+    let trimmed = rendered_line.trim_end();
+    assert!(trimmed.starts_with("[image: "), "{trimmed}");
+    let rightmost_x = expl_area.x + unicode_width::UnicodeWidthStr::width(trimmed) as u16 - 1;
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            rightmost_x,
+            label_row,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            rightmost_x,
+            label_row,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        viewer_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        ViewerRequest::Registered(asset_path),
+        "rightmost rendered column of long Labels caption must be clickable: {trimmed}"
+    );
+}
+
+#[tokio::test]
+async fn explain_end_to_end_cache_hit_transcript_usage_and_read_only_owner() {
+    use crate::harness_adapters::{
+        HarnessAdapter, HarnessAdapterMap, HarnessOutput, HarnessRequest, HarnessResponse,
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestExplainAdapter {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl HarnessAdapter for TestExplainAdapter {
+        async fn execute(&self, request: HarnessRequest) -> anyhow::Result<HarnessResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            fs::write(
+                request.cwd.join("images").join("diagram.png"),
+                explain_png_bytes(40, 24, [60, 180, 120, 255]),
+            )?;
+            Ok(HarnessResponse {
+                output: Some(HarnessOutput::Json(json!({
+                    "overview": "Alpha is recommended for safety.",
+                    "options": [
+                        {"label": "Alpha", "explanation": "Safe default path."},
+                        {"label": "Other", "explanation": "Supply a custom choice."}
+                    ],
+                    "diagram": {
+                        "path": "images/diagram.png",
+                        "caption": "Safety comparison"
+                    }
+                }))),
+                stdout: String::new(),
+                stderr: String::new(),
+                final_prompt: None,
+                user_question: None,
+                usage: crate::artifacts::StepUsageMetrics {
+                    tokens_read: 500,
+                    tokens_written: 250,
+                    ..Default::default()
+                },
+                request_usage: Vec::new(),
+                actual_invocation: None,
+            })
+        }
+    }
+
+    let (_temp, root) = crate::test_support::temp_git_repo();
+    let repo = crate::git::GitRepo::require(&root).unwrap();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "ask",
+        "confirm",
+        "Choose safely?",
+        UserQuestionPresentation::Question,
+        OffsetDateTime::UNIX_EPOCH,
+    );
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    let worktree = repo.create_worktree(run.metadata.id, "confirm").unwrap();
+    store
+        .mutate_current_metadata(|meta| {
+            meta.step_mut("confirm")?.worktree = Some(worktree.clone());
+            meta.record_step_execution_start("confirm", 1, OffsetDateTime::UNIX_EPOCH);
+            Ok(true)
+        })
+        .unwrap();
+    let path = pending_question_path(&run, "confirm");
+    let mut saved: serde_json::Value = read_json(&path).unwrap();
+    saved["question_kind"] = json!(HarnessQuestionKind::AcpQuestion {
+        other_index: Some(1),
+        multi: false,
+    });
+    saved["options"] = json!([
+        {"label": "Alpha", "description": "First choice", "recommended": true},
+        {"label": "Other", "description": "Write a custom answer"},
+    ]);
+    let mut identity = crate::user_questions::ExplainIdentity::new(false);
+    identity.origin = Some((worktree.clone(), Default::default()));
+    saved["explain"] = json!(identity);
+    write_json(&path, &saved).unwrap();
+
+    // Non-owning read-only TUI on cache miss closes panel and shows notice without spawning model.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut adapters = HarnessAdapterMap::new();
+    for &kind in HarnessKind::REAL_HARNESSES {
+        adapters.insert(
+            kind,
+            Arc::new(TestExplainAdapter {
+                calls: Arc::clone(&calls),
+            }),
+        );
+    }
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let mut ro_app = test_app(root.clone());
+    ro_app.workspace_owner = None;
+    ro_app.runtime_tx = Some(app_tx.clone());
+    ro_app.explain_adapters = Some(adapters.clone());
+    ro_app.refresh_tasks();
+    let question = ro_app.pending_user_question_dialog().unwrap();
+    ro_app.explain_action(&question, &app_tx);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let msg = tokio::time::timeout_at(deadline, app_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let done = matches!(msg, TuiMessage::Explanation(..));
+        ro_app.handle_tui_message_with_sender(msg, &app_tx);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!ro_app.explanations[&identity.id].open);
+    assert!(
+        ro_app
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("read-only"))
+    );
+    assert!(!crate::artifacts::explain_visuals_root(&root).exists());
+
+    // Owning TUI fresh run generates PNG, records usage & Explain 01 transcript, cleans workspace.
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let mut owner_app = test_app(root.clone());
+    owner_app.runtime_tx = Some(app_tx.clone());
+    owner_app.explain_adapters = Some(adapters.clone());
+    owner_app.refresh_tasks();
+    let question = owner_app.pending_user_question_dialog().unwrap();
+    owner_app.explain_action(&question, &app_tx);
+    // While loading, dialog stays question-sized with Cancel + elapsed status on border.
+    let loading_buf = render_to_buffer(&mut owner_app, 100, 30);
+    let loading_text = buffer_to_text(&loading_buf);
+    assert!(loading_text.contains("Cancel"), "{loading_text}");
+    assert!(owner_app.layout.explanation_hit.is_none());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let msg = tokio::time::timeout_at(deadline, app_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let done = matches!(msg, TuiMessage::Explanation(..));
+        owner_app.handle_tui_message_with_sender(msg, &app_tx);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let fresh_visual_id = {
+        let panel = &owner_app.explanations[&identity.id];
+        assert!(panel.open && panel.has_available_diagram());
+        panel.visual_id().unwrap()
+    };
+    owner_app.drain_explanations().await.unwrap();
+    assert!(
+        !crate::artifacts::explain_visual_dir(&root, fresh_visual_id)
+            .join("workspace")
+            .exists()
+    );
+    let meta_after_fresh = store.read_metadata().unwrap();
+    assert_eq!(meta_after_fresh.step_executions[0].transcripts.len(), 1);
+    assert_eq!(
+        meta_after_fresh
+            .step("confirm")
+            .unwrap()
+            .explanation_usage
+            .len(),
+        1
+    );
+    let transcript_path = store
+        .root()
+        .join(&meta_after_fresh.step_executions[0].execution_dir)
+        .join(
+            meta_after_fresh.step_executions[0].transcripts[0]
+                .request
+                .filename(),
+        );
+    let transcript_text = fs::read_to_string(transcript_path).unwrap();
+    assert!(
+        transcript_text.contains("[Diagram: Safety comparison]"),
+        "{transcript_text}"
+    );
+
+    // Simulated restart (fresh non-owning read-only TUI) hits disk cache with $0 new usage and no Explain 02!
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let mut cached_ro = test_app(root.clone());
+    cached_ro.workspace_owner = None;
+    cached_ro.runtime_tx = Some(app_tx.clone());
+    cached_ro.explain_adapters = Some(adapters);
+    cached_ro.refresh_tasks();
+    let question = cached_ro.pending_user_question_dialog().unwrap();
+    cached_ro.explain_action(&question, &app_tx);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let msg = tokio::time::timeout_at(deadline, app_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let done = matches!(msg, TuiMessage::Explanation(..));
+        cached_ro.handle_tui_message_with_sender(msg, &app_tx);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "disk cache hit must not invoke adapter"
+    );
+    assert!(cached_ro.explanations[&identity.id].open);
+    assert!(cached_ro.explanations[&identity.id].has_available_diagram());
+    cached_ro.drain_explanations().await.unwrap();
+    let meta_after_cache = store.read_metadata().unwrap();
+    assert_eq!(
+        meta_after_cache.step_executions[0].transcripts.len(),
+        1,
+        "disk cache hit must not create Explain 02"
+    );
+    assert_eq!(
+        meta_after_cache
+            .step("confirm")
+            .unwrap()
+            .explanation_usage
+            .len(),
+        1,
+        "disk cache hit must record $0 new usage"
+    );
 }

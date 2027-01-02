@@ -494,7 +494,9 @@ impl TuiApp {
                     let task = match &scope {
                         ImageScope::Session(_, ask) => ask.map(|key| (key.task, "ask".to_owned())),
                         ImageScope::Step(id, step, _) => Some((*id, step.clone())),
-                        ImageScope::UiPreview(_) | ImageScope::PlanVisual(_) => None,
+                        ImageScope::UiPreview(_)
+                        | ImageScope::PlanVisual(_)
+                        | ImageScope::ExplainVisual(_) => None,
                         ImageScope::Artifact(path) => self.recent_tasks.iter().find_map(|r| {
                             let e = r.metadata.step_executions.iter().find(|e| {
                                 Some(r.task_dir.join(&e.execution_dir).as_path()) == path.parent()

@@ -661,7 +661,12 @@ fn workflow_immediate_answer_inner(
 ) -> Result<Option<Value>> {
     if host.request.execution.workspace.explanation {
         if dialog.question.kind == HarnessQuestionKind::AcpPermission {
-            return Ok(Some(json!({"outcome":{"outcome":"cancelled"}})));
+            return Ok(Some(
+                dialog
+                    .automatic
+                    .clone()
+                    .unwrap_or_else(|| json!({"outcome":{"outcome":"cancelled"}})),
+            ));
         }
         anyhow::bail!("explanation cannot request user input");
     }
@@ -749,8 +754,7 @@ impl Host for WorkflowHost<'_> {
         self.request.execution.output.images.clone()
     }
     fn inspection_only(&self) -> bool {
-        let workspace = &self.request.execution.workspace;
-        workspace.diagnostic || workspace.explanation
+        self.request.execution.workspace.diagnostic
     }
     fn workflow_output(&self) -> Option<StepArtifactFormat> {
         Some(self.request.output_format)
@@ -2281,5 +2285,64 @@ mod tests {
         assert_eq!(host.immediate_answer(&dialog).unwrap(), None);
         let second = host.question(&dialog).unwrap().await.unwrap();
         assert!(matches!(second, DialogAnswer::Pause(_)));
+    }
+
+    #[test]
+    fn explanation_acp_workflow_honors_automatic_permissions_and_rejects_questions() {
+        let (_temp, cwd) = crate::test_support::temp_utf8_dir();
+        let mut request = extraction_request(cwd.clone());
+        request.harness_role = Some(HarnessRole::Explain);
+        request.execution.workspace.explanation = true;
+
+        let mut host = WorkflowHost::new(&request, None, None, false);
+        assert!(!host.inspection_only());
+
+        let auto_reply = json!({"outcome":{"outcome":"selected","optionId":"allow-once"}});
+        let mut perm_dialog = AcpDialog {
+            opencode: false,
+            draft: None,
+            id: json!(1),
+            params: json!({}),
+            question: HarnessUserQuestion {
+                explain: None,
+                question: "Allow edit?".into(),
+                options: Vec::new(),
+                kind: HarnessQuestionKind::AcpPermission,
+                restored_indices: Vec::new(),
+            },
+            automatic: Some(auto_reply.clone()),
+        };
+        assert_eq!(
+            workflow_immediate_answer_inner(&mut host, &perm_dialog).unwrap(),
+            Some(auto_reply)
+        );
+        perm_dialog.automatic = None;
+        assert_eq!(
+            workflow_immediate_answer_inner(&mut host, &perm_dialog).unwrap(),
+            Some(json!({"outcome":{"outcome":"cancelled"}}))
+        );
+
+        let user_question = AcpDialog {
+            opencode: false,
+            draft: None,
+            id: json!(2),
+            params: json!({}),
+            question: HarnessUserQuestion {
+                explain: None,
+                question: "Which option?".into(),
+                options: Vec::new(),
+                kind: HarnessQuestionKind::AcpForm,
+                restored_indices: Vec::new(),
+            },
+            automatic: None,
+        };
+        assert!(workflow_immediate_answer_inner(&mut host, &user_question).is_err());
+
+        // Diagnostic tasks remain inspection_only.
+        let mut diag_request = extraction_request(cwd);
+        diag_request.harness_role = Some(HarnessRole::Explain);
+        diag_request.execution.workspace.diagnostic = true;
+        let diag_host = WorkflowHost::new(&diag_request, None, None, false);
+        assert!(diag_host.inspection_only());
     }
 }

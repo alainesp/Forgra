@@ -12,6 +12,7 @@ pub(crate) fn writable_role(role: HarnessRole) -> bool {
             | Refactor
             | ConflictResolution
             | UiPreview
+            | Explain
     )
 }
 
@@ -292,14 +293,20 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
 mod scope_tests {
     use super::*;
 
-    struct ScopeHost(Option<HarnessRole>);
+    struct ScopeHost {
+        role: Option<HarnessRole>,
+        inspection_only: bool,
+    }
 
     impl Host for ScopeHost {
         fn provider(&self) -> Provider {
             Provider::Claude
         }
         fn role(&self) -> Option<HarnessRole> {
-            self.0
+            self.role
+        }
+        fn inspection_only(&self) -> bool {
+            self.inspection_only
         }
         fn session(&mut self, _session: &Session) -> Result<()> {
             Ok(())
@@ -344,15 +351,53 @@ mod scope_tests {
             steer: None,
         };
         assert_eq!(
-            scope(&turn(false, false), &ScopeHost(Some(ImplementMedium))),
+            scope(
+                &turn(false, false),
+                &ScopeHost {
+                    role: Some(ImplementMedium),
+                    inspection_only: false,
+                }
+            ),
             "write"
         );
         assert_eq!(
-            scope(&turn(true, true), &ScopeHost(Some(WorkflowPlan))),
+            scope(
+                &turn(false, false),
+                &ScopeHost {
+                    role: Some(Explain),
+                    inspection_only: false,
+                }
+            ),
+            "write"
+        );
+        assert_eq!(
+            scope(
+                &turn(true, false),
+                &ScopeHost {
+                    role: Some(Explain),
+                    inspection_only: true,
+                }
+            ),
+            "inspect"
+        );
+        assert_eq!(
+            scope(
+                &turn(true, true),
+                &ScopeHost {
+                    role: Some(WorkflowPlan),
+                    inspection_only: false,
+                }
+            ),
             "research"
         );
         assert_eq!(
-            scope(&turn(true, false), &ScopeHost(Some(WorkflowAsk))),
+            scope(
+                &turn(true, false),
+                &ScopeHost {
+                    role: Some(WorkflowAsk),
+                    inspection_only: false,
+                }
+            ),
             "research"
         );
     }

@@ -3,19 +3,67 @@ use crate::artifacts::{
     AuxiliaryTranscript, ExplanationUsage, RequestUsageRecord, StepUsageMetrics, TranscriptEvent,
     TranscriptRequest, TranscriptStatus,
 };
+use crate::explain_visual_store::{
+    EXPLAIN_VISUAL_MAX_RETAINED, EXPLAIN_VISUAL_TIMEOUT_SECS, ExplainDiagramSlot,
+    ExplainVisualRecord, PreparedExplainVisualWorkspace,
+};
 use crate::harness_adapters::HarnessStreamEvent;
-use crate::log_redaction::redact_secrets;
+use crate::log_redaction::{redact_secrets, redact_transcript_text};
+use crate::prompt_catalog::prompt_content_hash;
 use crate::user_questions::{self, ExplainIdentity};
 use serde_json::json;
+use std::collections::BTreeSet;
+use std::ops::Range;
 use time::OffsetDateTime;
+use unicode_width::UnicodeWidthStr;
 
-const LIMIT: Duration = Duration::from_secs(120);
+const LIMIT: Duration = Duration::from_secs(EXPLAIN_VISUAL_TIMEOUT_SECS);
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(250);
 
 pub(super) enum Outcome {
-    Text { text: String, cost: String },
+    Ready {
+        visual_id: Uuid,
+        text: String,
+        diagram: ExplainDiagramSlot,
+        cost: String,
+        cached: bool,
+    },
+    ReadOnlyCacheMiss,
     Error(&'static str),
     TimedOut,
     Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PanelAnchor {
+    Diagram(usize),
+    DiagramSeparator,
+    Text(usize, usize),
+}
+
+impl Default for PanelAnchor {
+    fn default() -> Self {
+        Self::Diagram(0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PanelRowStyle {
+    Normal,
+    Muted,
+    Accent,
+    Blank,
+}
+
+pub(super) struct PanelWrappedRow {
+    pub text: String,
+    pub style: PanelRowStyle,
+    pub anchor: PanelAnchor,
+}
+
+pub(super) struct PanelDocument {
+    pub rows: Vec<PanelWrappedRow>,
+    pub caption_label_rows: Vec<(usize, Range<usize>)>,
 }
 
 #[derive(Default)]
@@ -26,9 +74,12 @@ pub(super) struct Panel {
     pub offset: usize,
     pub max: usize,
     pub viewport: usize,
-    pub(super) anchor: (usize, usize),
+    pub(super) anchor: PanelAnchor,
     pub(super) cached_width: Option<usize>,
-    running: Option<(Uuid, CancellationToken)>,
+    cached_anchors: Vec<PanelAnchor>,
+    started_at: Option<Instant>,
+    progress: Option<String>,
+    running: Option<(Uuid, CancellationToken, Uuid)>,
     result: Option<Outcome>,
 }
 
@@ -42,7 +93,9 @@ impl Panel {
     pub fn close(&mut self) {
         self.open = false;
         self.body = Rect::default();
-        if let Some((_, token)) = self.running.take() {
+        self.started_at = None;
+        self.progress = None;
+        if let Some((_, token, _)) = self.running.take() {
             token.cancel();
         }
     }
@@ -51,14 +104,102 @@ impl Panel {
         self.offset = 0;
         self.max = 0;
         self.viewport = 0;
-        self.anchor = (0, 0);
+        self.anchor = PanelAnchor::default();
         self.cached_width = None;
+        self.cached_anchors.clear();
+    }
+
+    pub fn matches_request(&self, request: Uuid) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == request)
+    }
+
+    pub fn set_progress(&mut self, request: Uuid, detail: String) {
+        if !self.matches_request(request) {
+            return;
+        }
+        let cleaned = redact_transcript_text(&detail);
+        let one_line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !one_line.is_empty() {
+            self.progress = Some(one_line.chars().take(60).collect());
+        }
     }
 
     pub fn finish(&mut self, request: Uuid, result: Outcome) {
-        if self.running.as_ref().is_some_and(|(id, _)| *id == request) {
+        if self.matches_request(request) {
             self.running = None;
+            self.started_at = None;
+            self.progress = None;
             self.result = Some(result);
+        }
+    }
+
+    pub fn visual_id(&self) -> Option<Uuid> {
+        if let Some((_, _, visual_id)) = &self.running {
+            return Some(*visual_id);
+        }
+        match &self.result {
+            Some(Outcome::Ready { visual_id, .. }) => Some(*visual_id),
+            _ => None,
+        }
+    }
+
+    pub fn ready_diagram(&self) -> Option<(Uuid, &ExplainDiagramSlot)> {
+        match &self.result {
+            Some(Outcome::Ready {
+                visual_id, diagram, ..
+            }) => Some((*visual_id, diagram)),
+            _ => None,
+        }
+    }
+
+    pub fn has_graphical_diagram(
+        &self,
+        images: Option<&model_images::Images>,
+        state_dir: Option<&Utf8Path>,
+    ) -> bool {
+        let Some((visual_id, ExplainDiagramSlot::Available(asset))) = self.ready_diagram() else {
+            return false;
+        };
+        let Some(imgs) = images.filter(|imgs| imgs.mode != ModelImages::Labels) else {
+            return false;
+        };
+        state_dir.is_none_or(|base| {
+            imgs.explain_visual_failure(Rect::new(0, 0, 1, 1), base, visual_id, asset)
+                .is_none()
+        })
+    }
+
+    pub fn has_available_diagram(&self) -> bool {
+        matches!(
+            &self.result,
+            Some(Outcome::Ready {
+                diagram: ExplainDiagramSlot::Available(_),
+                ..
+            })
+        )
+    }
+
+    pub fn diagram_open_target(
+        &self,
+        base: &Utf8Path,
+    ) -> Option<(image_history::display::OriginalRef, String)> {
+        match &self.result {
+            Some(Outcome::Ready {
+                visual_id,
+                diagram: ExplainDiagramSlot::Available(asset),
+                ..
+            }) => Some((
+                image_history::display::OriginalRef::explain_visual(
+                    base,
+                    *visual_id,
+                    &asset.filename,
+                    &asset.digest,
+                ),
+                asset.digest.clone(),
+            )),
+            _ => None,
         }
     }
 
@@ -66,9 +207,34 @@ impl Panel {
     pub(super) fn with_text_for_test(text: &str) -> Self {
         let mut panel = Self::default();
         panel.open = true;
-        panel.result = Some(Outcome::Text {
+        panel.result = Some(Outcome::Ready {
+            visual_id: Uuid::nil(),
             text: text.to_owned(),
+            diagram: ExplainDiagramSlot::Unavailable {
+                original_relative_path: String::new(),
+                caption: String::new(),
+                reason: String::new(),
+            },
             cost: "$0.01".to_owned(),
+            cached: false,
+        });
+        panel
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_diagram_for_test(
+        visual_id: Uuid,
+        text: &str,
+        diagram: ExplainDiagramSlot,
+    ) -> Self {
+        let mut panel = Self::default();
+        panel.open = true;
+        panel.result = Some(Outcome::Ready {
+            visual_id,
+            text: text.to_owned(),
+            diagram,
+            cost: "$0.01".to_owned(),
+            cached: false,
         });
         panel
     }
@@ -85,32 +251,51 @@ impl Panel {
         self.open && self.result.is_none()
     }
 
+    pub fn loading_elapsed_status(&self) -> String {
+        let secs = self.started_at.map_or(0, |s| s.elapsed().as_secs());
+        format!("Generating\u{2026} {}:{:02}", secs / 60, secs % 60)
+    }
+
+    pub fn loading_status(&self) -> String {
+        let secs = self.started_at.map_or(0, |s| s.elapsed().as_secs());
+        let elapsed = format!("{}:{:02}", secs / 60, secs % 60);
+        if let Some(progress) = &self.progress {
+            format!("{progress} \u{00b7} {elapsed}")
+        } else {
+            format!("Generating\u{2026} {elapsed}")
+        }
+    }
+
     pub fn action(&self) -> &'static str {
         if !self.open {
             return "Explain";
         }
         match self.result {
             None => "Cancel",
-            Some(Outcome::Text { .. }) => "Hide",
+            Some(Outcome::Ready { .. }) => "Hide",
             Some(Outcome::Error(_) | Outcome::TimedOut) => "Retry",
             Some(Outcome::Unavailable) => "Retry with provider defaults",
+            Some(Outcome::ReadOnlyCacheMiss) => "Explain",
         }
     }
 
     pub fn cost(&self) -> Option<&str> {
         match &self.result {
-            Some(Outcome::Text { cost, .. }) if self.open => Some(cost),
+            Some(Outcome::Ready { cost, .. }) if self.open => Some(cost),
             _ => None,
         }
     }
 
     pub fn text(&self) -> &str {
         match &self.result {
-            None => "Generating explanation…",
+            None => "Generating explanation\u{2026}",
             Some(Outcome::Error(e)) => e,
             Some(Outcome::TimedOut) => "Explanation timed out.",
             Some(Outcome::Unavailable) => "The model or effort is unavailable.",
-            Some(Outcome::Text { text, .. }) => text,
+            Some(Outcome::ReadOnlyCacheMiss) => {
+                "Workspace is read-only; cached explanation unavailable."
+            }
+            Some(Outcome::Ready { text, .. }) => text,
         }
     }
 
@@ -149,27 +334,64 @@ impl Panel {
         self.max = max;
         self.viewport = viewport;
         self.cached_width = Some(width);
+        self.cached_anchors = rows.iter().map(|row| row.anchor).collect();
     }
 
     fn sync_anchor(&mut self) {
+        if let Some(&anchor) = self.cached_anchors.get(self.offset) {
+            self.anchor = anchor;
+            return;
+        }
+        if self.offset == 0 {
+            self.anchor = PanelAnchor::default();
+            return;
+        }
         let Some(width) = self.cached_width else {
-            if self.offset == 0 {
-                self.anchor = (0, 0);
-            }
             return;
         };
         let rows = wrap_panel_text(self.text(), width);
         if let Some(row) = rows.get(self.offset) {
             self.anchor = row.anchor;
-        } else if self.offset == 0 {
-            self.anchor = (0, 0);
         }
     }
 }
 
-pub(super) struct PanelWrappedRow {
-    pub text: String,
-    pub anchor: (usize, usize),
+fn clamp_display_line(raw: &str, max_width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in raw.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > max_width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+fn format_caption_hint_line(caption: &str, editing: bool, width: usize) -> String {
+    let hint = if editing {
+        "Click or Alt+O to open"
+    } else {
+        "Click or O to open"
+    };
+    if caption.is_empty() {
+        return clamp_display_line(hint, width);
+    }
+    let sep = " \u{00b7} ";
+    let full = format!("{caption}{sep}{hint}");
+    if UnicodeWidthStr::width(full.as_str()) <= width {
+        return full;
+    }
+    let suffix = format!("\u{2026}{sep}{hint}");
+    let suffix_w = UnicodeWidthStr::width(suffix.as_str());
+    if width > suffix_w + 4 {
+        let prefix = clamp_display_line(caption, width - suffix_w);
+        return format!("{}{suffix}", prefix.trim_end());
+    }
+    clamp_display_line(&full, width)
 }
 
 pub(super) fn wrap_panel_text(text: &str, width: usize) -> Vec<PanelWrappedRow> {
@@ -179,41 +401,262 @@ pub(super) fn wrap_panel_text(text: &str, width: usize) -> Vec<PanelWrappedRow> 
         dialog_wrap_line(line, &graphemes, width, |start, row| {
             rows.push(PanelWrappedRow {
                 text: row,
-                anchor: (line_index, start),
+                style: PanelRowStyle::Normal,
+                anchor: PanelAnchor::Text(line_index, start),
             });
         });
     }
     if rows.is_empty() {
         rows.push(PanelWrappedRow {
             text: String::new(),
-            anchor: (0, 0),
+            style: PanelRowStyle::Normal,
+            anchor: PanelAnchor::Text(0, 0),
         });
     }
     rows
 }
 
-pub(super) fn panel_row_for_anchor(rows: &[PanelWrappedRow], anchor: (usize, usize)) -> usize {
+/// Count wrapped explanation text rows at `width` without building the diagram
+/// header, so dialog sizing can wrap text once per candidate width.
+pub(super) fn panel_text_row_count(panel: &Panel, width: usize) -> usize {
+    let width = width.max(1);
+    let mut count = 0usize;
+    for line in panel.text().lines() {
+        let graphemes = question_wrap_graphemes(line);
+        dialog_wrap_line(line, &graphemes, width, |_, _| count += 1);
+    }
+    count.max(1)
+}
+
+/// Count rows occupied by the diagram header (image + caption/notice + blank
+/// separator) at `width` and `fit_height`, matching `build_panel_rows` without
+/// allocating or re-wrapping explanation prose. Zero disk I/O.
+pub(super) fn panel_diagram_row_count(
+    panel: &Panel,
+    width: usize,
+    fit_height: usize,
+    images: Option<&model_images::Images>,
+    state_dir: Option<&Utf8Path>,
+) -> usize {
+    let width = width.max(1);
+    let Some((visual_id, diagram)) = panel.ready_diagram() else {
+        return 0;
+    };
+    match diagram {
+        ExplainDiagramSlot::Available(asset) => {
+            let fit_area = Rect::new(
+                0,
+                0,
+                u16::try_from(width).unwrap_or(u16::MAX),
+                u16::try_from(fit_height).unwrap_or(u16::MAX),
+            );
+            if images.is_some_and(|imgs| imgs.mode == ModelImages::Labels) {
+                return 2;
+            }
+            if images.zip(state_dir).is_some_and(|(imgs, base)| {
+                imgs.explain_visual_failure(fit_area, base, visual_id, asset)
+                    .is_some()
+            }) {
+                return 2;
+            }
+            let img_rows = images.map_or(0, |imgs| {
+                imgs.explain_visual_diagram_rows(fit_area, state_dir, Some(visual_id), diagram)
+            });
+            if img_rows > 0 { img_rows + 2 } else { 0 }
+        }
+        ExplainDiagramSlot::Unavailable { reason, .. } if !reason.is_empty() => {
+            let notice = format!("[diagram unavailable: {reason}]");
+            let graphemes = question_wrap_graphemes(&notice);
+            let mut notice_rows = 0usize;
+            dialog_wrap_line(&notice, &graphemes, width, |_, _| notice_rows += 1);
+            notice_rows + 1
+        }
+        ExplainDiagramSlot::Unavailable { .. } => 0,
+    }
+}
+
+/// Build the unified image-first Explain document for `panel` at `width` and
+/// diagram fit height `fit_height`. Performs zero disk I/O.
+pub(super) fn build_panel_rows(
+    panel: &Panel,
+    width: usize,
+    fit_height: usize,
+    editing: bool,
+    images: Option<&model_images::Images>,
+    state_dir: Option<&Utf8Path>,
+) -> PanelDocument {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut caption_label_rows = Vec::new();
+
+    if let Some((visual_id, diagram)) = panel.ready_diagram() {
+        match diagram {
+            ExplainDiagramSlot::Available(asset) => {
+                let fit_area = Rect::new(
+                    0,
+                    0,
+                    u16::try_from(width).unwrap_or(u16::MAX),
+                    u16::try_from(fit_height).unwrap_or(u16::MAX),
+                );
+                let labels_mode = images.is_some_and(|imgs| imgs.mode == ModelImages::Labels);
+                let failure = images.zip(state_dir).and_then(|(imgs, base)| {
+                    imgs.explain_visual_failure(fit_area, base, visual_id, asset)
+                });
+
+                if labels_mode {
+                    let label = model_images::Images::explain_visual_labels_mode_text(
+                        asset,
+                        fit_area.width,
+                    );
+                    rows.push(PanelWrappedRow {
+                        text: label,
+                        style: PanelRowStyle::Accent,
+                        anchor: PanelAnchor::Diagram(0),
+                    });
+                    rows.push(PanelWrappedRow {
+                        text: String::new(),
+                        style: PanelRowStyle::Blank,
+                        anchor: PanelAnchor::DiagramSeparator,
+                    });
+                } else if let Some(reason) = failure {
+                    let notice =
+                        model_images::Images::explain_visual_failure_label(&reason, fit_area.width);
+                    rows.push(PanelWrappedRow {
+                        text: notice,
+                        style: PanelRowStyle::Muted,
+                        anchor: PanelAnchor::Diagram(0),
+                    });
+                    rows.push(PanelWrappedRow {
+                        text: String::new(),
+                        style: PanelRowStyle::Blank,
+                        anchor: PanelAnchor::DiagramSeparator,
+                    });
+                } else {
+                    let img_rows = images.map_or(0, |imgs| {
+                        imgs.explain_visual_diagram_rows(
+                            fit_area,
+                            state_dir,
+                            Some(visual_id),
+                            diagram,
+                        )
+                    });
+                    if img_rows > 0 {
+                        let cached = images.zip(state_dir).is_some_and(|(imgs, base)| {
+                            imgs.explain_visual_preview_cached(fit_area, base, visual_id, asset)
+                        });
+                        for idx in 0..img_rows {
+                            let (text, style) = if idx == 0 && !cached {
+                                (
+                                    clamp_display_line("Loading diagram\u{2026}", width),
+                                    PanelRowStyle::Muted,
+                                )
+                            } else {
+                                (String::new(), PanelRowStyle::Blank)
+                            };
+                            rows.push(PanelWrappedRow {
+                                text,
+                                style,
+                                anchor: PanelAnchor::Diagram(idx),
+                            });
+                        }
+                        let caption_line = format_caption_hint_line(&asset.caption, editing, width);
+                        let caption_width =
+                            UnicodeWidthStr::width(caption_line.as_str()).min(width);
+                        if caption_width > 0 {
+                            caption_label_rows.push((0, 0..caption_width));
+                        }
+                        rows.push(PanelWrappedRow {
+                            text: caption_line,
+                            style: PanelRowStyle::Muted,
+                            anchor: PanelAnchor::Diagram(img_rows),
+                        });
+                        rows.push(PanelWrappedRow {
+                            text: String::new(),
+                            style: PanelRowStyle::Blank,
+                            anchor: PanelAnchor::DiagramSeparator,
+                        });
+                    }
+                }
+            }
+            ExplainDiagramSlot::Unavailable { reason, .. } if !reason.is_empty() => {
+                let notice = format!("[diagram unavailable: {reason}]");
+                let graphemes = question_wrap_graphemes(&notice);
+                let mut notice_rows = 0usize;
+                dialog_wrap_line(&notice, &graphemes, width, |_, row| {
+                    rows.push(PanelWrappedRow {
+                        text: row,
+                        style: PanelRowStyle::Muted,
+                        anchor: PanelAnchor::Diagram(notice_rows),
+                    });
+                    notice_rows += 1;
+                });
+                rows.push(PanelWrappedRow {
+                    text: String::new(),
+                    style: PanelRowStyle::Blank,
+                    anchor: PanelAnchor::DiagramSeparator,
+                });
+            }
+            ExplainDiagramSlot::Unavailable { .. } => {}
+        }
+    }
+
+    rows.extend(wrap_panel_text(panel.text(), width));
+    PanelDocument {
+        rows,
+        caption_label_rows,
+    }
+}
+
+pub(super) fn panel_row_for_anchor(rows: &[PanelWrappedRow], anchor: PanelAnchor) -> usize {
     if rows.is_empty() {
         return 0;
     }
-    let (line, character) = anchor;
-    let mut last_same_line = None;
-    for (index, row) in rows.iter().enumerate() {
-        if row.anchor.0 > line {
-            return last_same_line.unwrap_or(index);
-        }
-        if row.anchor.0 == line {
-            last_same_line = Some(index);
-            if row.anchor.1 > character {
-                return if index > 0 && rows[index - 1].anchor.0 == line {
-                    index - 1
+    match anchor {
+        PanelAnchor::Diagram(target) => {
+            let mut last_diagram = None;
+            for (index, row) in rows.iter().enumerate() {
+                if let PanelAnchor::Diagram(idx) = row.anchor {
+                    last_diagram = Some(index);
+                    if idx >= target {
+                        return index;
+                    }
                 } else {
-                    index
-                };
+                    break;
+                }
             }
+            last_diagram.unwrap_or(0)
+        }
+        PanelAnchor::DiagramSeparator => rows
+            .iter()
+            .position(|row| matches!(row.anchor, PanelAnchor::DiagramSeparator))
+            .unwrap_or(0),
+        PanelAnchor::Text(line, character) => {
+            let mut last_same_line = None;
+            for (index, row) in rows.iter().enumerate() {
+                let PanelAnchor::Text(r_line, r_char) = row.anchor else {
+                    continue;
+                };
+                if r_line > line {
+                    return last_same_line.unwrap_or(index);
+                }
+                if r_line == line {
+                    last_same_line = Some(index);
+                    if r_char > character {
+                        return if index > 0
+                            && matches!(
+                                rows[index - 1].anchor,
+                                PanelAnchor::Text(prev_line, _) if prev_line == line
+                            ) {
+                            index - 1
+                        } else {
+                            index
+                        };
+                    }
+                }
+            }
+            last_same_line.unwrap_or(rows.len() - 1)
         }
     }
-    last_same_line.unwrap_or(rows.len() - 1)
 }
 
 impl UserQuestionDialog {
@@ -235,6 +678,23 @@ impl UserQuestionDialog {
 }
 
 impl TuiApp {
+    /// Startup sweep (owning TUI only): remove stale `workspace/` directories
+    /// and incomplete `<id>/` dirs left under `.forgra/explain-visuals/`.
+    pub(super) fn start_explain_visual_maintenance(&self) {
+        if !self.owns_workspace() {
+            return;
+        }
+        let active_ids: BTreeSet<Uuid> = self
+            .explanations
+            .values()
+            .filter_map(Panel::visual_id)
+            .collect();
+        let base = self.state_dir.clone();
+        thread::spawn(move || {
+            let _ = crate::explain_visual_store::cleanup_stale_workspaces(&base, &active_ids);
+        });
+    }
+
     pub(super) fn prune_explanations(&mut self) {
         if self.explanations.is_empty() {
             return;
@@ -276,7 +736,7 @@ impl TuiApp {
             return;
         };
         let panel = self.explanations.entry(id).or_default();
-        let cached = matches!(panel.result, Some(Outcome::Text { .. }));
+        let cached = matches!(panel.result, Some(Outcome::Ready { .. }));
         if panel.open && (panel.running.is_some() || cached) {
             panel.close();
             return;
@@ -285,7 +745,15 @@ impl TuiApp {
             panel.open = true;
             return;
         }
-        if !self.ensure_workspace_owner("explain questions") {
+        let force_rerun = panel.open
+            && matches!(
+                panel.result,
+                Some(Outcome::Error(_) | Outcome::TimedOut | Outcome::Unavailable)
+            );
+        let defaults = panel.open && matches!(panel.result, Some(Outcome::Unavailable));
+        let allow_generate = self.owns_workspace();
+        if force_rerun && !allow_generate {
+            self.ensure_workspace_owner("explain questions");
             return;
         }
         // A published page can belong to an older turn when the user has scrolled back.
@@ -360,18 +828,39 @@ impl TuiApp {
                 None
             }
         };
-        let panel = self.explanations.entry(id).or_default();
-        let defaults = panel.open && matches!(panel.result, Some(Outcome::Unavailable));
+        let visual_id = Uuid::new_v4();
+        let mut keep_ids: BTreeSet<Uuid> = self
+            .explanations
+            .values()
+            .filter_map(Panel::visual_id)
+            .collect();
+        keep_ids.insert(visual_id);
+
         let token = CancellationToken::new();
         let request = Uuid::new_v4();
+        let panel = self.explanations.entry(id).or_default();
         panel.open = true;
         panel.reset_reading();
         panel.result = None;
         panel.body = Rect::default();
-        panel.running = Some((request, token.clone()));
+        panel.started_at = Some(Instant::now());
+        panel.progress = None;
+        panel.running = Some((request, token.clone(), visual_id));
         let tx = tx.clone();
         let base = self.state_dir.clone();
         let q = q.clone();
+        #[cfg(test)]
+        let adapters = self
+            .explain_adapters
+            .clone()
+            .unwrap_or_else(HarnessAdapterMap::real);
+        #[cfg(not(test))]
+        let adapters = HarnessAdapterMap::real();
+        #[cfg(test)]
+        let timeout = self.explain_timeout.unwrap_or(LIMIT);
+        #[cfg(not(test))]
+        let timeout = LIMIT;
+
         let (updates, receiver) = mpsc::unbounded_channel();
         let (activity, mut events) = mpsc::unbounded_channel();
         let notify = tx.clone();
@@ -396,48 +885,151 @@ impl TuiApp {
         tokio::spawn(async move {
             let cancel = token.clone();
             let stream = activity.clone();
+            let progress_tx = tx.clone();
             let job = async move {
-                let events = chat.is_none().then(|| stream.clone());
-                let prepared = tokio::task::spawn_blocking(move || {
-                    let workflow = chat.is_none();
-                    let prepared = prepare(&base, q.clone(), chat, assistant, defaults, cancel)?;
-                    if workflow {
-                        let mut question = redact_secrets(question_text(&q.question));
-                        for (label, option) in prepared.1.iter().zip(&q.options) {
-                            question.push_str(&format!(
-                                "\n- {label}: {}",
-                                redact_secrets(
-                                    &user_questions::sanitized_user_question_option_description(
-                                        &option.description
-                                    )
-                                )
-                            ));
-                        }
-                        let recording = ArtifactStore::open(&base, q.task_id)
-                            .and_then(|store| {
-                                Recording::start(store, &q.step_id, prepared.2, request, question)
-                            })
-                            .inspect_err(|error| {
-                                let _ = stream.send(Activity::StartFailed(format!("{error:#}")));
-                            })?;
-                        let _ = stream.send(Activity::Start(Box::new(recording)));
-                    }
-                    Ok::<_, anyhow::Error>(prepared)
+                let is_workflow = chat.is_none();
+                let phase1_base = base.clone();
+                let phase1_q = q.clone();
+                let phase1_cancel = cancel.clone();
+                let resolved = tokio::task::spawn_blocking(move || {
+                    resolve_explain(
+                        &phase1_base,
+                        phase1_q,
+                        chat,
+                        assistant,
+                        defaults,
+                        force_rerun,
+                        allow_generate,
+                        phase1_cancel,
+                    )
                 })
                 .await??;
+
+                if let Some(cached_record) = resolved.cached {
+                    return Ok(Outcome::Ready {
+                        visual_id: cached_record.id,
+                        text: cached_record.text,
+                        diagram: cached_record.diagram,
+                        cost: cached_record.cost,
+                        cached: true,
+                    });
+                }
+                if !allow_generate {
+                    return Ok(Outcome::ReadOnlyCacheMiss);
+                }
+
+                let phase2_base = base.clone();
+                let phase2_q = q.clone();
+                let phase2_cancel = cancel.clone();
+                let phase2_stream = stream.clone();
+                let (prepared_workspace, harness_request, labels, origin_index, meta) =
+                    tokio::task::spawn_blocking(move || {
+                        let prepared_workspace = crate::explain_visual_store::prepare_workspace(
+                            &phase2_base,
+                            visual_id,
+                            &resolved.context_json,
+                        )?;
+                        let build_res = build_explain_request(
+                            &resolved,
+                            &prepared_workspace,
+                            defaults,
+                            timeout,
+                            phase2_cancel,
+                        );
+                        let harness_request = match build_res {
+                            Ok(req) => req,
+                            Err(error) => {
+                                prepared_workspace.cleanup();
+                                return Err(error);
+                            }
+                        };
+                        if is_workflow {
+                            let mut question = redact_secrets(question_text(&phase2_q.question));
+                            for (label, option) in resolved.labels.iter().zip(&phase2_q.options) {
+                                question.push_str(&format!(
+                                    "\n- {label}: {}",
+                                    redact_secrets(
+                                        &user_questions::sanitized_user_question_option_description(
+                                            &option.description
+                                        )
+                                    )
+                                ));
+                            }
+                            let recording = ArtifactStore::open(&phase2_base, phase2_q.task_id)
+                                .and_then(|store| {
+                                    Recording::start(
+                                        store,
+                                        &phase2_q.step_id,
+                                        resolved.origin_index,
+                                        request,
+                                        question,
+                                    )
+                                })
+                                .inspect_err(|error| {
+                                    let _ = phase2_stream
+                                        .send(Activity::StartFailed(format!("{error:#}")));
+                                });
+                            match recording {
+                                Ok(recording) => {
+                                    let _ =
+                                        phase2_stream.send(Activity::Start(Box::new(recording)));
+                                }
+                                Err(error) => {
+                                    prepared_workspace.cleanup();
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        let meta = SaveMeta {
+                            base: phase2_base,
+                            visual_id,
+                            cache_key: resolved.cache_key,
+                            context_digest: resolved.context_digest,
+                            prompt_hash: resolved.prompt_hash,
+                            role_fingerprint: resolved.role_fingerprint,
+                            keep_ids,
+                        };
+                        Ok::<_, anyhow::Error>((
+                            prepared_workspace,
+                            harness_request,
+                            resolved.labels,
+                            resolved.origin_index,
+                            meta,
+                        ))
+                    })
+                    .await??;
+
+                let events_tx = is_workflow.then(|| stream.clone());
                 generate(
-                    HarnessAdapterMap::real(),
-                    prepared,
+                    adapters,
+                    prepared_workspace,
+                    harness_request,
+                    labels,
+                    origin_index,
+                    meta,
+                    id,
                     request,
                     updates,
-                    events,
+                    events_tx,
+                    Some(progress_tx),
                 )
                 .await
             };
             let mut outcome = (TranscriptStatus::Cancelled, None);
-            bounded(&token, job, |result| {
+            bounded_with(&token, timeout, job, |result| {
                 outcome = match &result {
-                    Outcome::Text { text, .. } => (TranscriptStatus::Completed, Some(text.clone())),
+                    Outcome::Ready {
+                        text,
+                        diagram,
+                        cached: false,
+                        ..
+                    } => (
+                        TranscriptStatus::Completed,
+                        Some(format_transcript_result(text, diagram)),
+                    ),
+                    Outcome::Ready { cached: true, .. } | Outcome::ReadOnlyCacheMiss => {
+                        (TranscriptStatus::Completed, None)
+                    }
                     Outcome::TimedOut => (TranscriptStatus::TimedOut, None),
                     _ => (TranscriptStatus::Failed, None),
                 };
@@ -449,8 +1041,35 @@ impl TuiApp {
     }
 }
 
+fn format_transcript_result(text: &str, diagram: &ExplainDiagramSlot) -> String {
+    match diagram {
+        ExplainDiagramSlot::Available(asset) => {
+            let label = if !asset.caption.is_empty() {
+                asset.caption.as_str()
+            } else {
+                asset.original_relative_path.as_str()
+            };
+            format!("[Diagram: {label}]\n\n{text}")
+        }
+        ExplainDiagramSlot::Unavailable { reason, .. } if !reason.is_empty() => {
+            format!("[Diagram unavailable: {reason}]\n\n{text}")
+        }
+        ExplainDiagramSlot::Unavailable { .. } => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
 async fn bounded(
     token: &CancellationToken,
+    job: impl Future<Output = Result<Outcome>>,
+    publish: impl FnOnce(Outcome),
+) {
+    bounded_with(token, LIMIT, job, publish).await;
+}
+
+async fn bounded_with(
+    token: &CancellationToken,
+    timeout: Duration,
     job: impl Future<Output = Result<Outcome>>,
     publish: impl FnOnce(Outcome),
 ) {
@@ -461,7 +1080,7 @@ async fn bounded(
     tokio::select! {
         biased;
         _ = token.cancelled() => {}
-        _ = tokio::time::sleep(LIMIT) => {
+        _ = tokio::time::sleep(timeout) => {
             token.cancel();
             publish(Outcome::TimedOut);
         }
@@ -577,10 +1196,20 @@ fn workflow(
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ExplanationDiagram {
+    path: String,
+    caption: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Explanation {
     overview: String,
     options: Vec<Choice>,
+    #[serde(default)]
+    diagram: Option<ExplanationDiagram>,
 }
+
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Choice {
@@ -599,14 +1228,43 @@ pub(super) fn question_text(question: &str) -> &str {
         .unwrap_or_default()
 }
 
-fn prepare(
+struct ResolvedExplain {
+    origin_index: u32,
+    config_root: Utf8PathBuf,
+    project_environment: crate::harness_config::ProjectEnvironmentConfig,
+    harness: HarnessKind,
+    options: crate::harness_adapters::HarnessOptions,
+    prompt: String,
+    context_json: String,
+    labels: Vec<String>,
+    cache_key: String,
+    context_digest: String,
+    prompt_hash: String,
+    role_fingerprint: String,
+    cached: Option<ExplainVisualRecord>,
+}
+
+struct SaveMeta {
+    base: Utf8PathBuf,
+    visual_id: Uuid,
+    cache_key: String,
+    context_digest: String,
+    prompt_hash: String,
+    role_fingerprint: String,
+    keep_ids: BTreeSet<Uuid>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_explain(
     base: &Utf8Path,
     q: UserQuestionDialog,
     chat: Option<Source>,
     mut assistant: String,
     defaults: bool,
+    force_rerun: bool,
+    allow_generate: bool,
     token: CancellationToken,
-) -> Result<(HarnessRequest, Vec<String>, u32)> {
+) -> Result<ResolvedExplain> {
     anyhow::ensure!(q.explain_id().is_some(), "question is ineligible");
     let identity = q.explain.as_deref().context("missing identity")?;
     let Source {
@@ -665,11 +1323,12 @@ fn prepare(
             &assistant
         )));
     }
-    let prompt = PromptCatalog::load_from_owner(base)?.render(
-        "tui.question.explain",
-        None,
-        &crate::prompt_catalog::PromptValues::new().with("question_context", context.to_string()),
-    )?;
+    let context_json = context.to_string();
+    let prompt_catalog = PromptCatalog::load_from_owner(base)?;
+    let prompt_hash = prompt_catalog
+        .entry("tui.question.explain")
+        .map(|entry| prompt_content_hash(&entry.effective_template))
+        .unwrap_or_default();
     let config = crate::runtime_config::load_validated_forgra_config(&config_root)?;
     let (catalog, _) = crate::harness_catalog::load_tui_model_catalog(&config_root);
     let profile = effective_profile_for_role(&config, &catalog, HarnessRole::Explain);
@@ -679,52 +1338,112 @@ fn prepare(
         options.model = None;
         options.effort = None;
     }
-    options.force_codex_read_only_without_full_access();
-    options.approval_policy = None;
-    let env =
-        crate::project_environment::resolve_project_environment(&cwd, &config.project_environment)
-            .environment;
-    let owner = if harness == HarnessKind::Codex {
+    if options.codex_sandbox == Some(crate::harness_adapters::CodexSandboxMode::ReadOnly) {
+        options.codex_sandbox = None;
+    }
+    let role_fingerprint = format!(
+        "{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        harness.harness_id(),
+        options.model,
+        options.effort,
+        options.codex_service_tier,
+        options.approval_policy,
+        options.codex_sandbox,
+        options.opencode_agent
+    );
+    let context_digest = crate::hashing::sha256_hex(context_json.as_bytes());
+    let cache_key = crate::explain_visual_store::compute_cache_key(
+        &context_digest,
+        &prompt_hash,
+        &role_fingerprint,
+    );
+    let cached = if force_rerun || defaults {
+        None
+    } else {
+        crate::explain_visual_store::find_cached_record(base, &cache_key)
+    };
+    let rendered_prompt = if cached.is_none() && allow_generate {
+        prompt_catalog.render(
+            "tui.question.explain",
+            None,
+            &crate::prompt_catalog::PromptValues::new().with("question_context", &context_json),
+        )?
+    } else {
+        String::new()
+    };
+    Ok(ResolvedExplain {
+        origin_index: index,
+        config_root,
+        project_environment: config.project_environment,
+        harness,
+        options,
+        prompt: rendered_prompt,
+        context_json,
+        labels,
+        cache_key,
+        context_digest,
+        prompt_hash,
+        role_fingerprint,
+        cached,
+    })
+}
+
+fn build_explain_request(
+    resolved: &ResolvedExplain,
+    prepared: &PreparedExplainVisualWorkspace,
+    defaults: bool,
+    timeout: Duration,
+    token: CancellationToken,
+) -> Result<HarnessRequest> {
+    crate::harness_adapters::approval::verify_workspace(
+        &prepared.workspace_root,
+        &prepared.workspace_root,
+    )?;
+    let env = crate::project_environment::resolve_project_environment(
+        &prepared.workspace_root,
+        &resolved.project_environment,
+    )
+    .environment;
+    let owner = if resolved.harness == HarnessKind::Codex {
         Some(
             crate::codex_process_pool::CodexProcessPool::new()
-                .acquire_owner_with_environment(&cwd, env.clone())?,
+                .acquire_owner_with_environment(&prepared.workspace_root, env.clone())?,
         )
     } else {
         None
     };
-    let mut workspace = HarnessExecutionWorkspace::new(owner, None, env);
-    workspace.catalog_root = Some(config_root);
+    let mut workspace =
+        HarnessExecutionWorkspace::new(owner, Some(prepared.workspace_root.clone()), env);
+    workspace.catalog_root = Some(resolved.config_root.clone());
+    workspace.verified_implementation = true;
     workspace.explanation = true;
     workspace.provider_defaults = defaults;
+    workspace.extra_writable_roots = vec![prepared.images_dir.clone()];
     let mut execution = HarnessExecution::new(
         HarnessExecutionControl::new(token, 1),
         HarnessExecutionOutput::default(),
         workspace,
     );
     execution.idle_recovery.policy.max_recoveries = 0;
-    Ok((
-        HarnessRequest {
-            harness,
-            harness_role: Some(HarnessRole::Explain),
-            step_id: "tui_question_explain".into(),
-            skill: None,
-            skill_source: None,
-            prompt,
-            image_attachments: Vec::new(),
-            cwd,
-            output_schema: crate::structured_output::normalize_schema(serde_json::to_value(
-                schemars::schema_for!(Explanation),
-            )?)?,
-            output_format: StepArtifactFormat::Json,
-            timeout: LIMIT,
-            mode: StepMode::ReadOnly,
-            permission: PermissionPosture::ReadOnly,
-            options,
-            execution,
-        },
-        labels,
-        index,
-    ))
+    Ok(HarnessRequest {
+        harness: resolved.harness,
+        harness_role: Some(HarnessRole::Explain),
+        step_id: "tui_question_explain".into(),
+        skill: None,
+        skill_source: None,
+        prompt: resolved.prompt.clone(),
+        image_attachments: Vec::new(),
+        cwd: prepared.workspace_root.clone(),
+        output_schema: crate::structured_output::normalize_schema(serde_json::to_value(
+            schemars::schema_for!(Explanation),
+        )?)?,
+        output_format: StepArtifactFormat::Json,
+        timeout,
+        mode: StepMode::Mutating,
+        permission: PermissionPosture::WorkspaceWrite,
+        options: resolved.options.clone(),
+        execution,
+    })
 }
 
 enum Activity {
@@ -873,6 +1592,8 @@ fn record_activity(mut next: impl FnMut() -> Option<Activity>, notify: impl Fn()
 
 struct Tracker {
     activity: Option<mpsc::UnboundedSender<Activity>>,
+    progress: Option<(Uuid, Uuid, mpsc::UnboundedSender<TuiMessage>)>,
+    last_progress: Instant,
     events: mpsc::UnboundedReceiver<HarnessStreamEvent>,
     updates: mpsc::UnboundedSender<ExplanationUsage>,
     snapshot: ExplanationUsage,
@@ -880,6 +1601,17 @@ struct Tracker {
 
 impl Tracker {
     fn event(&mut self, event: HarnessStreamEvent) {
+        if let Some((explain_id, request_id, tx)) = &self.progress
+            && let Some(detail) = crate::ui_preview_runner::event_detail(&event)
+            && self.last_progress.elapsed() >= PROGRESS_THROTTLE
+        {
+            self.last_progress = Instant::now();
+            let _ = tx.send(TuiMessage::ExplanationProgress(
+                *explain_id,
+                *request_id,
+                redact_transcript_text(&detail),
+            ));
+        }
         match (event, &self.activity) {
             (HarnessStreamEvent::Selection { evidence, .. }, Some(_)) => {
                 self.snapshot.evidence = Some(evidence);
@@ -1089,23 +1821,30 @@ impl TuiApp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn generate(
     adapters: HarnessAdapterMap,
-    (mut request, labels, origin_index): (HarnessRequest, Vec<String>, u32),
+    prepared: PreparedExplainVisualWorkspace,
+    mut request: HarnessRequest,
+    labels: Vec<String>,
+    origin_index: u32,
+    meta: SaveMeta,
+    explain_id: Uuid,
     request_id: Uuid,
     updates: mpsc::UnboundedSender<ExplanationUsage>,
     activity: Option<mpsc::UnboundedSender<Activity>>,
+    progress_tx: Option<mpsc::UnboundedSender<TuiMessage>>,
 ) -> Result<Outcome> {
     let schema = request.output_schema.clone();
-    anyhow::ensure!(
-        !request.execution.control.cancellation_token.is_cancelled(),
-        "cancelled"
-    );
+    let cancel_token = request.execution.control.cancellation_token.clone();
+    anyhow::ensure!(!cancel_token.is_cancelled(), "cancelled");
     let (sender, events) = mpsc::unbounded_channel();
     request.execution.output.event_sender = Some(sender);
     let started_at = OffsetDateTime::now_utc();
     let mut tracker = Tracker {
         activity,
+        progress: progress_tx.map(|tx| (explain_id, request_id, tx)),
+        last_progress: Instant::now() - PROGRESS_THROTTLE,
         events,
         updates,
         snapshot: ExplanationUsage {
@@ -1124,16 +1863,24 @@ async fn generate(
             request_usage: Vec::new(),
         },
     };
-    let execute = adapters.execute(request);
-    tokio::pin!(execute);
-    let response = loop {
-        tokio::select! {
-            response = &mut execute => break response,
-            Some(event) = tracker.events.recv() => tracker.event(event),
+    let response = {
+        let execute = adapters.execute(request);
+        tokio::pin!(execute);
+        loop {
+            tokio::select! {
+                response = &mut execute => break response,
+                Some(event) = tracker.events.recv() => tracker.event(event),
+            }
         }
     };
     tracker.drain();
-    let response = response?;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            prepared.cleanup();
+            return Err(error);
+        }
+    };
     if let Some(actual) = &response.actual_invocation {
         tracker.snapshot.provider.clone_from(&actual.provider);
         if actual.model.is_some() {
@@ -1148,8 +1895,11 @@ async fn generate(
         }
     }
     tracker.report(response.usage, response.request_usage.clone());
-    anyhow::ensure!(response.user_question.is_none(), "recursive question");
-    let result: Explanation = crate::structured_output::validate_direct_response(
+    if response.user_question.is_some() {
+        prepared.cleanup();
+        anyhow::bail!("recursive question");
+    }
+    let result: Explanation = match crate::structured_output::validate_direct_response(
         &response,
         &schema,
         &|output: &Explanation| {
@@ -1166,18 +1916,77 @@ async fn generate(
             );
             Ok(())
         },
-    )?;
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            prepared.cleanup();
+            return Err(error);
+        }
+    };
     let mut text = result.overview;
     for option in result.options {
-        text.push_str(&format!("\n\n{} — {}", option.label, option.explanation));
+        text.push_str(&format!(
+            "\n\n{} \u{2014} {}",
+            option.label, option.explanation
+        ));
     }
+    let redacted_text = redact_secrets(&text);
     let cost = task_cost::explanation_cost(&tracker.snapshot, task_cost::PricingPeriod::current())
         .and_then(|cost| cost.text())
         .unwrap_or_else(|| "$--".into());
-    Ok(Outcome::Text {
-        text: redact_secrets(&text),
-        cost,
+    let raw_diagram = result.diagram.map(|d| (d.path, d.caption));
+    tokio::task::spawn_blocking(move || {
+        if cancel_token.is_cancelled() {
+            prepared.cleanup();
+            anyhow::bail!("cancelled");
+        }
+        let mut diagram = crate::explain_visual_store::ingest_diagram(
+            &meta.base,
+            meta.visual_id,
+            &prepared.images_dir,
+            raw_diagram
+                .as_ref()
+                .map(|(path, caption)| (path.as_str(), caption.as_str())),
+        );
+        let record = ExplainVisualRecord {
+            version: 1,
+            id: meta.visual_id,
+            created_at: OffsetDateTime::now_utc(),
+            cache_key: meta.cache_key,
+            context_digest: meta.context_digest,
+            prompt_hash: meta.prompt_hash,
+            role_fingerprint: meta.role_fingerprint,
+            text: redacted_text.clone(),
+            cost: cost.clone(),
+            diagram: diagram.clone(),
+        };
+        if crate::explain_visual_store::save_record(&meta.base, &record).is_ok() {
+            let mut keep_ids = meta.keep_ids;
+            keep_ids.insert(meta.visual_id);
+            let _ = crate::explain_visual_store::prune_old_records(
+                &meta.base,
+                &keep_ids,
+                EXPLAIN_VISUAL_MAX_RETAINED,
+            );
+        } else if diagram.is_available() {
+            // Unsaved visual dir will be removed by prepared.cleanup(); degrade
+            // cleanly so the UI never references a missing diagram file.
+            diagram = ExplainDiagramSlot::Unavailable {
+                original_relative_path: String::new(),
+                caption: diagram.caption().to_owned(),
+                reason: "Could not persist explanation record".into(),
+            };
+        }
+        prepared.cleanup();
+        Ok(Outcome::Ready {
+            visual_id: meta.visual_id,
+            text: redacted_text,
+            diagram,
+            cost,
+            cached: false,
+        })
     })
+    .await?
 }
 
 fn failure(error: &anyhow::Error) -> Outcome {
@@ -1232,7 +2041,21 @@ pub(super) fn sample_usage(index: u32, at: OffsetDateTime) -> ExplanationUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness_adapters::HarnessUserQuestion;
+    use crate::harness_adapters::{
+        HarnessAdapter, HarnessOutput, HarnessResponse, HarnessUserQuestion,
+    };
+    use async_trait::async_trait;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn png_bytes() -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(16, 12, image::Rgba([30, 120, 210, 255]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
 
     fn question() -> UserQuestionDialog {
         let mut question = "Which database?\nForm validation failed: supplied-secret".to_owned();
@@ -1303,7 +2126,7 @@ mod tests {
     }
 
     #[test]
-    fn explain_codex_free_text_has_no_recommended_choice() {
+    fn explain_codex_free_text_has_no_recommended_choice_and_strict_schema() {
         let dir = crate::test_support::TestTempDir::new().unwrap();
         let base = Utf8Path::from_path(dir.path()).unwrap();
         for free in [true, false] {
@@ -1322,17 +2145,44 @@ mod tests {
                 mode: "chat".into(),
                 prompt: "user".into(),
             };
-            let (request, labels, _) = prepare(
+            let resolved = resolve_explain(
                 base,
                 q,
                 Some(source),
                 String::new(),
                 false,
+                true,
+                true,
                 CancellationToken::new(),
             )
             .unwrap();
-            assert_eq!(labels.is_empty(), free);
-            assert_eq!(request.prompt.contains(r#""free_text_only":true"#), free);
+            assert_eq!(resolved.labels.is_empty(), free);
+            assert_eq!(resolved.prompt.contains(r#""free_text_only":true"#), free);
+            let prepared = crate::explain_visual_store::prepare_workspace(
+                base,
+                Uuid::new_v4(),
+                &resolved.context_json,
+            )
+            .unwrap();
+            let req =
+                build_explain_request(&resolved, &prepared, false, LIMIT, CancellationToken::new())
+                    .unwrap();
+            assert_eq!(req.mode, StepMode::Mutating);
+            assert_eq!(req.permission, PermissionPosture::WorkspaceWrite);
+            assert!(req.execution.workspace.verified_implementation);
+            assert!(req.execution.workspace.explanation);
+            assert_eq!(req.cwd, prepared.workspace_root);
+            assert_eq!(
+                req.execution.workspace.extra_writable_roots,
+                vec![prepared.images_dir.clone()]
+            );
+            assert_eq!(req.timeout, Duration::from_secs(300));
+            // Strict schema includes nullable diagram property.
+            let required = req.output_schema["required"].as_array().unwrap();
+            assert!(required.contains(&json!("overview")));
+            assert!(required.contains(&json!("options")));
+            assert!(required.contains(&json!("diagram")));
+            prepared.cleanup();
         }
     }
 
@@ -1417,6 +2267,8 @@ mod tests {
         .unwrap();
         drop(Tracker {
             activity: Some(mpsc::unbounded_channel().0),
+            progress: None,
+            last_progress: Instant::now(),
             events,
             updates,
             snapshot,
@@ -1485,6 +2337,7 @@ mod tests {
         bounded(&token, std::future::pending(), |outcome| {
             assert!(matches!(outcome, Outcome::TimedOut));
             assert_eq!(start.elapsed(), LIMIT);
+            assert_eq!(LIMIT, Duration::from_secs(300));
             published = true;
         })
         .await;
@@ -1504,6 +2357,8 @@ mod tests {
             let (updates, mut rx) = mpsc::unbounded_channel();
             let mut tracker = Tracker {
                 activity: None,
+                progress: None,
+                last_progress: Instant::now(),
                 events: mpsc::unbounded_channel().1,
                 updates,
                 snapshot: sample_usage(1, OffsetDateTime::UNIX_EPOCH),
@@ -1571,22 +2426,408 @@ mod tests {
         let token = CancellationToken::new();
         let stale = Uuid::new_v4();
         let mut p = Panel::default();
-        p.running = Some((stale, token.clone()));
+        p.running = Some((stale, token.clone(), Uuid::new_v4()));
         p.close();
         assert!(token.is_cancelled());
         let fresh = Uuid::new_v4();
         p.open = true;
-        p.running = Some((fresh, CancellationToken::new()));
+        p.running = Some((fresh, CancellationToken::new(), Uuid::new_v4()));
         p.finish(
             stale,
-            Outcome::Text {
+            Outcome::Ready {
+                visual_id: Uuid::new_v4(),
                 text: "old".into(),
+                diagram: ExplainDiagramSlot::Unavailable {
+                    original_relative_path: String::new(),
+                    caption: String::new(),
+                    reason: String::new(),
+                },
                 cost: "$1.00".into(),
+                cached: false,
             },
         );
         assert_eq!(p.cost(), None);
         assert_eq!(p.action(), "Cancel");
         p.finish(fresh, failure(&anyhow!("unknown model")));
         assert_eq!(p.action(), "Retry with provider defaults");
+    }
+
+    enum FakeExplainBehavior {
+        ValidWithPng,
+        ValidWithoutDiagram,
+        ValidWithInvalidDiagram,
+        AskQuestion,
+        UnavailableModel,
+    }
+
+    struct FakeExplainAdapter {
+        calls: Arc<AtomicUsize>,
+        behavior: FakeExplainBehavior,
+    }
+
+    #[async_trait]
+    impl HarnessAdapter for FakeExplainAdapter {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(request.harness_role, Some(HarnessRole::Explain));
+            assert_eq!(request.mode, StepMode::Mutating);
+            assert_eq!(request.permission, PermissionPosture::WorkspaceWrite);
+            assert!(request.execution.workspace.verified_implementation);
+            assert!(request.execution.workspace.explanation);
+            let mut entries: Vec<String> = std::fs::read_dir(&request.cwd)?
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            entries.sort();
+            assert_eq!(
+                entries,
+                vec!["images".to_owned(), "question.json".to_owned()]
+            );
+            if let Some(tx) = &request.execution.output.event_sender {
+                let _ = tx.send(HarnessStreamEvent::Stdout {
+                    step_id: request.step_id.clone(),
+                    chunk: "Drawing decision diagram\n".into(),
+                });
+            }
+            match self.behavior {
+                FakeExplainBehavior::ValidWithPng => {
+                    std::fs::write(request.cwd.join("images").join("diagram.png"), png_bytes())?;
+                    Ok(HarnessResponse {
+                        output: Some(HarnessOutput::Json(json!({
+                            "overview": "SQL gives strong transactional guarantees.",
+                            "options": [
+                                {"label": "SQL", "explanation": "Reliable ACID transactions."},
+                                {"label": "Other", "explanation": "Provide a custom database choice."}
+                            ],
+                            "diagram": {
+                                "path": "images/diagram.png",
+                                "caption": "SQL vs custom trade-offs"
+                            }
+                        }))),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        final_prompt: None,
+                        user_question: None,
+                        usage: StepUsageMetrics {
+                            tokens_read: 100,
+                            tokens_written: 50,
+                            ..Default::default()
+                        },
+                        request_usage: Vec::new(),
+                        actual_invocation: None,
+                    })
+                }
+                FakeExplainBehavior::ValidWithoutDiagram => Ok(HarnessResponse {
+                    output: Some(HarnessOutput::Json(json!({
+                        "overview": "Text-only explanation.",
+                        "options": [
+                            {"label": "SQL", "explanation": "Reliable ACID transactions."},
+                            {"label": "Other", "explanation": "Provide a custom database choice."}
+                        ],
+                        "diagram": null
+                    }))),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    final_prompt: None,
+                    user_question: None,
+                    usage: StepUsageMetrics {
+                        tokens_read: 100,
+                        tokens_written: 50,
+                        ..Default::default()
+                    },
+                    request_usage: Vec::new(),
+                    actual_invocation: None,
+                }),
+                FakeExplainBehavior::ValidWithInvalidDiagram => Ok(HarnessResponse {
+                    output: Some(HarnessOutput::Json(json!({
+                        "overview": "Degraded explanation.",
+                        "options": [
+                            {"label": "SQL", "explanation": "Reliable ACID transactions."},
+                            {"label": "Other", "explanation": "Provide a custom database choice."}
+                        ],
+                        "diagram": {
+                            "path": "../escape.png",
+                            "caption": "Invalid path"
+                        }
+                    }))),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    final_prompt: None,
+                    user_question: None,
+                    usage: Default::default(),
+                    request_usage: Vec::new(),
+                    actual_invocation: None,
+                }),
+                FakeExplainBehavior::AskQuestion => Ok(HarnessResponse {
+                    output: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    final_prompt: None,
+                    user_question: Some(
+                        HarnessUserQuestion {
+                            explain: None,
+                            question: "Nested?".into(),
+                            options: Vec::new(),
+                            kind: HarnessQuestionKind::Clarification,
+                            restored_indices: Vec::new(),
+                        }
+                        .into(),
+                    ),
+                    usage: Default::default(),
+                    request_usage: Vec::new(),
+                    actual_invocation: None,
+                }),
+                FakeExplainBehavior::UnavailableModel => {
+                    anyhow::bail!("model 'gpt-missing' is unavailable")
+                }
+            }
+        }
+    }
+
+    fn fake_adapters(adapter: Arc<dyn HarnessAdapter>) -> HarnessAdapterMap {
+        let mut map = HarnessAdapterMap::default();
+        for &kind in HarnessKind::REAL_HARNESSES {
+            map.insert(kind, Arc::clone(&adapter));
+        }
+        map
+    }
+
+    #[tokio::test]
+    async fn explain_generate_caches_valid_png_degrades_missing_and_cleans_workspace() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let make_resolved = |force_rerun: bool| {
+            let source = Source {
+                index: 1,
+                cwd: root.clone(),
+                config_root: root.clone(),
+                mode: "chat".into(),
+                prompt: "Build database layer".into(),
+            };
+            resolve_explain(
+                &root,
+                question(),
+                Some(source),
+                String::new(),
+                false,
+                force_rerun,
+                true,
+                CancellationToken::new(),
+            )
+            .unwrap()
+        };
+
+        // 1. Degraded invalid diagram still succeeds and auto-bypasses disk cache on next lookup.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolved = make_resolved(false);
+        assert!(resolved.cached.is_none());
+        let degraded_id = Uuid::new_v4();
+        let prepared = crate::explain_visual_store::prepare_workspace(
+            &root,
+            degraded_id,
+            &resolved.context_json,
+        )
+        .unwrap();
+        let req =
+            build_explain_request(&resolved, &prepared, false, LIMIT, CancellationToken::new())
+                .unwrap();
+        let (updates_tx, _updates_rx) = mpsc::unbounded_channel();
+        let outcome = generate(
+            fake_adapters(Arc::new(FakeExplainAdapter {
+                calls: Arc::clone(&calls),
+                behavior: FakeExplainBehavior::ValidWithInvalidDiagram,
+            })),
+            prepared,
+            req,
+            resolved.labels.clone(),
+            resolved.origin_index,
+            SaveMeta {
+                base: root.clone(),
+                visual_id: degraded_id,
+                cache_key: resolved.cache_key.clone(),
+                context_digest: resolved.context_digest.clone(),
+                prompt_hash: resolved.prompt_hash.clone(),
+                role_fingerprint: resolved.role_fingerprint.clone(),
+                keep_ids: BTreeSet::new(),
+            },
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            updates_tx,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            Outcome::Ready {
+                diagram: ExplainDiagramSlot::Unavailable { .. },
+                cached: false,
+                ..
+            }
+        ));
+        assert!(
+            !crate::artifacts::explain_visual_dir(&root, degraded_id)
+                .join("workspace")
+                .exists()
+        );
+        // Degraded entry must NOT be returned as a disk cache hit.
+        assert!(make_resolved(false).cached.is_none());
+
+        // 2. Null diagram also succeeds with Unavailable notice and bypasses cache.
+        let null_id = Uuid::new_v4();
+        let prepared =
+            crate::explain_visual_store::prepare_workspace(&root, null_id, &resolved.context_json)
+                .unwrap();
+        let req =
+            build_explain_request(&resolved, &prepared, false, LIMIT, CancellationToken::new())
+                .unwrap();
+        let (updates_tx, _updates_rx) = mpsc::unbounded_channel();
+        let outcome = generate(
+            fake_adapters(Arc::new(FakeExplainAdapter {
+                calls: Arc::clone(&calls),
+                behavior: FakeExplainBehavior::ValidWithoutDiagram,
+            })),
+            prepared,
+            req,
+            resolved.labels.clone(),
+            resolved.origin_index,
+            SaveMeta {
+                base: root.clone(),
+                visual_id: null_id,
+                cache_key: resolved.cache_key.clone(),
+                context_digest: resolved.context_digest.clone(),
+                prompt_hash: resolved.prompt_hash.clone(),
+                role_fingerprint: resolved.role_fingerprint.clone(),
+                keep_ids: BTreeSet::new(),
+            },
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            updates_tx,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            Outcome::Ready {
+                diagram: ExplainDiagramSlot::Unavailable { ref reason, .. },
+                ..
+            } if !reason.is_empty()
+        ));
+        assert!(make_resolved(false).cached.is_none());
+
+        // 3. Valid PNG persists, cleans workspace, and hits disk cache on next lookup.
+        let valid_id = Uuid::new_v4();
+        let prepared =
+            crate::explain_visual_store::prepare_workspace(&root, valid_id, &resolved.context_json)
+                .unwrap();
+        let req =
+            build_explain_request(&resolved, &prepared, false, LIMIT, CancellationToken::new())
+                .unwrap();
+        let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
+        let outcome = generate(
+            fake_adapters(Arc::new(FakeExplainAdapter {
+                calls: Arc::clone(&calls),
+                behavior: FakeExplainBehavior::ValidWithPng,
+            })),
+            prepared,
+            req,
+            resolved.labels.clone(),
+            resolved.origin_index,
+            SaveMeta {
+                base: root.clone(),
+                visual_id: valid_id,
+                cache_key: resolved.cache_key.clone(),
+                context_digest: resolved.context_digest.clone(),
+                prompt_hash: resolved.prompt_hash.clone(),
+                role_fingerprint: resolved.role_fingerprint.clone(),
+                keep_ids: BTreeSet::new(),
+            },
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            updates_tx,
+            None,
+            Some(progress_tx),
+        )
+        .await
+        .unwrap();
+        let Outcome::Ready {
+            visual_id,
+            text,
+            diagram: ExplainDiagramSlot::Available(asset),
+            cached: false,
+            ..
+        } = outcome
+        else {
+            panic!("expected fresh Ready outcome with Available diagram");
+        };
+        assert_eq!(visual_id, valid_id);
+        assert!(text.contains("SQL gives strong transactional guarantees."));
+        assert_eq!(asset.caption, "SQL vs custom trade-offs");
+        assert!(updates_rx.try_recv().is_ok());
+        assert!(matches!(
+            progress_rx.try_recv(),
+            Ok(TuiMessage::ExplanationProgress(_, _, ref detail)) if detail.contains("Drawing decision diagram")
+        ));
+        assert!(
+            !crate::artifacts::explain_visual_dir(&root, valid_id)
+                .join("workspace")
+                .exists()
+        );
+
+        let cached_lookup = make_resolved(false);
+        let hit = cached_lookup.cached.expect("expected disk cache hit");
+        assert_eq!(hit.id, valid_id);
+        assert!(make_resolved(true).cached.is_none());
+
+        // 4. Interactive question and unavailable model errors clean up workspace.
+        for behavior in [
+            FakeExplainBehavior::AskQuestion,
+            FakeExplainBehavior::UnavailableModel,
+        ] {
+            let err_id = Uuid::new_v4();
+            let prepared = crate::explain_visual_store::prepare_workspace(
+                &root,
+                err_id,
+                &resolved.context_json,
+            )
+            .unwrap();
+            let req =
+                build_explain_request(&resolved, &prepared, false, LIMIT, CancellationToken::new())
+                    .unwrap();
+            let (updates_tx, _) = mpsc::unbounded_channel();
+            let err = generate(
+                fake_adapters(Arc::new(FakeExplainAdapter {
+                    calls: Arc::clone(&calls),
+                    behavior,
+                })),
+                prepared,
+                req,
+                resolved.labels.clone(),
+                resolved.origin_index,
+                SaveMeta {
+                    base: root.clone(),
+                    visual_id: err_id,
+                    cache_key: resolved.cache_key.clone(),
+                    context_digest: resolved.context_digest.clone(),
+                    prompt_hash: resolved.prompt_hash.clone(),
+                    role_fingerprint: resolved.role_fingerprint.clone(),
+                    keep_ids: BTreeSet::new(),
+                },
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                updates_tx,
+                None,
+                None,
+            )
+            .await
+            .err()
+            .expect("expected error");
+            assert!(
+                !crate::artifacts::explain_visual_dir(&root, err_id).exists(),
+                "unsaved error dir must be removed on failure: {err:#}"
+            );
+        }
     }
 }

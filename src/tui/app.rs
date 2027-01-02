@@ -45,6 +45,10 @@ pub struct TuiApp {
     pub(super) plan_visual_adapters: Option<HarnessAdapterMap>,
     #[cfg(test)]
     pub(super) plan_visual_timeout: Option<Duration>,
+    #[cfg(test)]
+    pub(super) explain_adapters: Option<HarnessAdapterMap>,
+    #[cfg(test)]
+    pub(super) explain_timeout: Option<Duration>,
     pub(super) workflow_steering: composer::steering::State,
     pub(super) recovery_picker: Option<(Uuid, usize)>,
     pub(super) interactive_sessions: Vec<InteractiveSessionRecord>,
@@ -683,6 +687,10 @@ impl TuiApp {
             plan_visual_adapters: None,
             #[cfg(test)]
             plan_visual_timeout: None,
+            #[cfg(test)]
+            explain_adapters: None,
+            #[cfg(test)]
+            explain_timeout: None,
             workflow_steering: Default::default(),
             recovery_picker: None,
             tree,

@@ -371,6 +371,7 @@ impl TuiApp {
                         .filter(|_| !self.user_question_submission_pending_for(&question.key))
                         .map(|id| self.explanations.entry(id).or_default()),
                     images: Some(&mut self.images),
+                    state_dir: Some(self.state_dir.as_path()),
                     plan_visual,
                     feedback: feedback.as_ref(),
                     state: self.user_question_state.as_mut(),
@@ -516,6 +517,7 @@ impl TuiApp {
                         .filter(|_| !self.user_question_submission_pending_for(&question.key))
                         .map(|id| self.explanations.entry(id).or_default()),
                     images: Some(&mut self.images),
+                    state_dir: Some(self.state_dir.as_path()),
                     plan_visual,
                     feedback: feedback.as_ref(),
                     state: self.user_question_state.as_mut(),

@@ -812,6 +812,8 @@ mod tests {
         assert!(spec.args.iter().any(|arg| arg == "--deny-tool"));
         assert!(restricted(HarnessRole::Labeling));
         assert!(restricted(HarnessRole::Classification));
+        assert!(!restricted(HarnessRole::Explain));
         assert!(!crate::acp::claude::writable_role(HarnessRole::Labeling));
+        assert!(crate::acp::claude::writable_role(HarnessRole::Explain));
     }
 }

@@ -1662,7 +1662,6 @@ pub(crate) fn apply_onboarding_config(
         normalize_harness_profile_fields(&mut profile);
         if info.role == HarnessRole::Explain {
             profile.codex_service_tier = None;
-            clear_read_only_permissions(&mut profile);
         } else if info.role == HarnessRole::WorkflowPlan {
             plan_profile = Some(profile.clone());
         } else if info.role == HarnessRole::Classification {
@@ -2080,11 +2079,12 @@ pub(crate) fn effective_profile_from_base_with_preset(
     }
     if role.is_some_and(HarnessRole::read_only_role) {
         profile.codex_sandbox = Some(crate::harness_adapters::CodexSandboxMode::ReadOnly);
-        if let Some(speed) = profile.codex_service_tier
-            && let Some(supported) = catalog.speed_downgrade(profile.model.as_deref(), speed)
-        {
-            profile.codex_service_tier = Some(supported);
-        }
+    }
+    if role.is_some_and(|role| role.read_only_role() || role == HarnessRole::Explain)
+        && let Some(speed) = profile.codex_service_tier
+        && let Some(supported) = catalog.speed_downgrade(profile.model.as_deref(), speed)
+    {
+        profile.codex_service_tier = Some(supported);
     }
     profile
 }
@@ -3620,9 +3620,6 @@ mod tests {
                 "{}",
                 info.id
             );
-            if info.role == HarnessRole::Explain {
-                assert!(profile.opencode_agent.is_none(), "Explain custom agent");
-            }
             if info.role.read_only_role() {
                 assert!(profile.opencode_agent.is_none(), "{}", info.id);
             }
@@ -3743,8 +3740,8 @@ mod tests {
                 "{}",
                 info.id
             );
-            if info.role == HarnessRole::Explain {
-                assert!(profile.opencode_agent.is_none(), "Explain custom agent");
+            if info.role.read_only_role() {
+                assert!(profile.opencode_agent.is_none(), "{}", info.id);
             }
         }
         assert_eq!(all_profile_names.len(), 18);
@@ -4047,15 +4044,17 @@ mod tests {
         assert_eq!(defaults.effort.as_deref(), Some("low"));
         assert!(!config_path(&root).exists());
 
-        // A customized Ask with no Explain mapping copies once on load, with
-        // read-only permissions stripped, and editing Ask never changes it.
+        // A customized Ask with no Explain mapping copies once on load while
+        // preserving approval policy and OpenCode custom agent, and editing Ask
+        // never changes Explain.
         let path = config_path(&root);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let raw = r#"{"roles":{"ask":"a"},"harness_profiles":{"a":{"harness":"opencode","model":"example/model","opencode_agent":"custom","approval_policy":"full_access"}}}"#;
         fs::write(&path, raw).unwrap();
         let copied = resolve();
         assert_eq!(copied.model.as_deref(), Some("example/model"));
-        assert!(copied.opencode_agent.is_none() && copied.approval_policy.is_none());
+        assert_eq!(copied.opencode_agent.as_deref(), Some("custom"));
+        assert_eq!(copied.approval_policy, Some(ApprovalPolicy::FullAccess));
         assert_eq!(fs::read_to_string(&path).unwrap(), raw);
         let config = load_validated_forgra_config(&root).unwrap();
         assert!(config.roles.contains_key(&HarnessRole::Explain));
@@ -4158,24 +4157,44 @@ mod tests {
             assert_eq!(model, ask_model);
             assert_eq!(effort, ask_effort);
             assert!(explain.codex_service_tier.is_none(), "{primary:?}");
-            assert!(explain.codex_sandbox.is_none(), "{primary:?}");
-            assert!(explain.approval_policy.is_none(), "{primary:?}");
-            assert!(explain.opencode_agent.is_none(), "{primary:?}");
-            assert!(Explain.read_only_role());
+            assert_eq!(
+                explain.approval_policy,
+                Some(ApprovalPolicy::FullAccess),
+                "{primary:?}"
+            );
+            if primary == HarnessKind::Codex {
+                assert_eq!(
+                    explain.codex_sandbox,
+                    Some(CodexSandboxMode::WorkspaceWrite),
+                    "{primary:?}"
+                );
+                assert!(explain.opencode_agent.is_none(), "{primary:?}");
+            } else if primary == HarnessKind::OpenCode {
+                assert!(explain.codex_sandbox.is_none(), "{primary:?}");
+                assert_eq!(
+                    explain.opencode_agent.as_deref(),
+                    Some("custom-explain-agent"),
+                    "{primary:?}"
+                );
+            } else {
+                assert!(explain.codex_sandbox.is_none(), "{primary:?}");
+                assert!(explain.opencode_agent.is_none(), "{primary:?}");
+            }
+            assert!(!Explain.read_only_role());
             let saved: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
             let explain_json = &saved["harness_profiles"][&config.roles[&Explain]];
-            for field in [
-                "codex_service_tier",
-                "codex_sandbox",
-                "approval_policy",
-                "opencode_agent",
-            ] {
-                assert!(
-                    explain_json.get(field).is_none_or(|value| value.is_null()),
-                    "{field} {primary:?}: {explain_json}"
-                );
-            }
+            assert!(
+                explain_json
+                    .get("codex_service_tier")
+                    .is_none_or(|value| value.is_null()),
+                "codex_service_tier {primary:?}: {explain_json}"
+            );
+            assert_eq!(
+                explain_json["approval_policy"],
+                json!("full_access"),
+                "{primary:?}: {explain_json}"
+            );
             let plan = profile_for_role(&config, WorkflowPlan).unwrap();
             let classification = profile_for_role(&config, Classification).unwrap();
             assert_eq!(classification.harness, plan.harness, "{primary:?}");
@@ -4230,8 +4249,16 @@ mod tests {
             assert_eq!(explain.model.as_deref(), Some(model), "{other:?}");
             assert_eq!(explain.effort.as_deref(), Some(effort), "{other:?}");
             assert!(explain.codex_service_tier.is_none(), "{other:?}");
-            assert!(explain.codex_sandbox.is_none(), "{other:?}");
-            assert!(explain.approval_policy.is_none(), "{other:?}");
+            assert_eq!(
+                explain.codex_sandbox,
+                Some(CodexSandboxMode::WorkspaceWrite),
+                "{other:?}"
+            );
+            assert_eq!(
+                explain.approval_policy,
+                Some(ApprovalPolicy::FullAccess),
+                "{other:?}"
+            );
             assert!(explain.opencode_agent.is_none(), "{other:?}");
             let other_profile = profile_for_role(&config, other).unwrap();
             let (other_model, other_effort) =
@@ -4319,7 +4346,7 @@ mod tests {
             assert_eq!(explain.model.as_deref(), Some(model));
             assert_eq!(explain.effort.as_deref(), Some(effort));
             assert!(explain.codex_service_tier.is_none());
-            assert!(explain.approval_policy.is_none());
+            assert_eq!(explain.approval_policy, Some(ApprovalPolicy::Auto));
             let names: BTreeSet<_> = onboarding_roles()
                 .map(|info| config.roles[&info.role].clone())
                 .collect();
@@ -4619,7 +4646,7 @@ mod tests {
             let before = load_validated_forgra_config(&root).unwrap();
             assert_eq!(before.roles[&Explain], "explain");
             let explain = profile_for_role(&before, Explain).unwrap();
-            assert!(explain.approval_policy.is_none());
+            assert_eq!(explain.approval_policy, Some(ApprovalPolicy::FullAccess));
             assert_eq!(
                 before.harness_profiles["fast_p"].approval_policy,
                 Some(ApprovalPolicy::FullAccess)
@@ -4654,8 +4681,8 @@ mod tests {
             assert_ne!(before.roles[&Explain], before.roles[&WorkflowAsk]);
             let explain = profile_for_role(&before, Explain).unwrap();
             assert_eq!(explain.model.as_deref(), Some("shared/model"));
-            assert!(explain.opencode_agent.is_none());
-            assert!(explain.approval_policy.is_none());
+            assert_eq!(explain.opencode_agent.as_deref(), Some("custom"));
+            assert_eq!(explain.approval_policy, Some(ApprovalPolicy::FullAccess));
             assert_eq!(
                 before.harness_profiles["shared"].opencode_agent.as_deref(),
                 Some("custom")

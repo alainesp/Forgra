@@ -1395,6 +1395,7 @@ async fn run_loop(
         });
     }
     app.start_plan_visual_maintenance();
+    app.start_explain_visual_maintenance();
     app.start_project_registration(&app_tx);
     app.start_onboarding_git_check(&app_tx);
     app.start_onboarding_github_check(&app_tx);

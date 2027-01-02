@@ -1921,8 +1921,17 @@ impl TuiApp {
             && matches!(key.code, KeyCode::Char('f' | 'F'))
             && r.editor.cycle_refactor()
         {
-            if !r.expanded {
+            let visible = if r.compact {
+                r.focus_rating
+            } else {
+                r.expanded
+            };
+            let clear_selection = !visible || r.focus_rating;
+            if !visible {
                 r.toggle();
+            }
+            if clear_selection {
+                self.clear_dialog_body_selection();
             }
             return true;
         }

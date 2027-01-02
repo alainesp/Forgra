@@ -61,28 +61,7 @@ impl PlanDocument {
             return (self.rating_body(width, palette, icons), vec![]);
         };
 
-        let mut reason = self.reason().unwrap_or_default().to_owned();
-        if let Some((min, auto)) = choices.refactor {
-            let mode = match editor.refactor {
-                None => "Auto",
-                Some(true) => "Force",
-                Some(false) => "Skip",
-            };
-            let outcome = if editor.refactor.unwrap_or(auto) {
-                "Run"
-            } else {
-                "Skip"
-            };
-            let selector = if min == crate::harness_config::RefactorMinimum::Disabled {
-                "Disabled"
-            } else {
-                "F cycles Auto / Force / Skip"
-            };
-            reason = format!(
-                "Refactor [{mode}] {outcome} - minimum {} - {selector}\n{reason}",
-                min.threshold()
-            );
-        }
+        let reason = self.reason().unwrap_or_default();
         let mut forecast =
             if editor.changes.is_empty() && choices.refactor.is_none() && self.origin.is_none() {
                 self.forecast.clone()
@@ -96,17 +75,32 @@ impl PlanDocument {
                 }))
             };
         for (i, row) in choices.original.iter().enumerate() {
-            if row.step == "refactor" && !editor.runs() {
-                forecast.disable(i);
+            if row.step == "refactor"
+                && let Some((min, auto)) = choices.refactor
+            {
+                forecast.set_refactor(
+                    i,
+                    min,
+                    editor.refactor,
+                    auto,
+                    editor.change("refactor").map(|c| &c.selection),
+                );
                 continue;
             }
             if let Some(change) = editor.change(&row.step) {
                 forecast.mark_manual(i, &change.selection);
             }
         }
+        if choices
+            .refactor
+            .is_some_and(|(min, _)| min == crate::harness_config::RefactorMinimum::Disabled)
+            && !choices.original.iter().any(|row| row.step == "refactor")
+        {
+            forecast.push_disabled_refactor();
+        }
         forecast_body(
             false,
-            &model_execution::ascii(&reason, icons),
+            &model_execution::ascii(reason, icons),
             &forecast,
             width,
             palette,
@@ -137,20 +131,28 @@ impl PlanReading {
 
 impl Editor {
     fn runs(&self) -> bool {
-        self.refactor.unwrap_or_else(|| {
-            self.choices
-                .as_ref()
-                .and_then(|c| c.refactor)
-                .is_some_and(|(_, auto)| auto)
-        })
+        self.choices
+            .as_ref()
+            .and_then(|c| c.refactor)
+            .is_some_and(|(min, auto)| {
+                min != crate::harness_config::RefactorMinimum::Disabled
+                    && self.refactor.unwrap_or(auto)
+            })
     }
+
+    fn refactor_row(&self) -> Option<usize> {
+        let choices = self.choices.as_ref()?;
+        let (min, _) = choices.refactor?;
+        if min == crate::harness_config::RefactorMinimum::Disabled {
+            return None;
+        }
+        choices.original.iter().position(|s| s.step == "refactor")
+    }
+
     pub(super) fn cycle_refactor(&mut self) -> bool {
-        let Some((min, _)) = self.choices.as_ref().and_then(|c| c.refactor) else {
+        let Some(row) = self.refactor_row() else {
             return false;
         };
-        if min == crate::harness_config::RefactorMinimum::Disabled {
-            return false;
-        }
         self.refactor = match self.refactor {
             None => Some(true),
             Some(true) => Some(false),
@@ -158,8 +160,9 @@ impl Editor {
         };
         if !self.runs() {
             self.changes.retain(|c| c.selection.step != "refactor");
-            self.focus = None;
         }
+        self.focus = Some((row, 0));
+        self.reveal_focus = true;
         true
     }
 
@@ -172,6 +175,11 @@ impl Editor {
             return false;
         };
         choices.original.get(row).is_some_and(|s| {
+            if s.step == "refactor" && col == 0 {
+                return choices.refactor.is_some_and(|(min, _)| {
+                    min != crate::harness_config::RefactorMinimum::Disabled
+                });
+            }
             (s.step != "refactor" || self.runs())
                 && choices.editable(&s.step)
                 && ((1..=3).contains(&col) || (col == 4 && self.change(&s.step).is_some()))
@@ -181,7 +189,7 @@ impl Editor {
     pub(super) fn cycle(&mut self, forward: bool) {
         let Some(choices) = &self.choices else { return };
         let controls: Vec<_> = (0..choices.original.len())
-            .flat_map(|i| (1..=4).map(move |j| (i, j)))
+            .flat_map(|i| (0..=4).map(move |j| (i, j)))
             .filter(|&(i, j)| self.active(i, j))
             .collect();
         let n = controls.len();
@@ -263,6 +271,10 @@ impl Editor {
     pub(super) fn open(&mut self) {
         let Some((i, col)) = self.focus else { return };
         if !self.active(i, col) {
+            return;
+        }
+        if col == 0 {
+            self.cycle_refactor();
             return;
         }
         let Some(row) = self.displayed(i) else {

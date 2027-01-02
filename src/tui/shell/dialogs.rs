@@ -2180,7 +2180,11 @@ fn forecast_body(
                 if let Some(editor) = editor
                     && editor.active(i, column)
                 {
-                    let offset = value.find("[Reset]").filter(|_| column == 4).unwrap_or(0);
+                    let offset = match column {
+                        0 => value.find('[').unwrap_or(0),
+                        4 => value.find("[Reset]").unwrap_or(0),
+                        _ => 0,
+                    };
                     ranges.push((start + offset..source.len(), (i, column)));
                 }
             }

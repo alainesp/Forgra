@@ -221,6 +221,7 @@ fn profile_label(s: &ModelSelection) -> String {
         Some(Explain) => "Explain",
         Some(UiPreview) => "UI Preview",
         Some(Replan) => "Replan",
+        Some(Refactor) => "Refactor",
         Some(WorkflowPlan) => "Plan",
         _ => "Workflow",
     }
@@ -253,13 +254,7 @@ impl Forecast {
         Self(
             rows.map(|s| {
                 if s.disabled {
-                    return [
-                        format!("{} — Disabled", title(&s.step)),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                    ];
+                    return Self::disabled_row(&s.step);
                 }
                 let [provider, model, effort] = planned_values(s).0;
                 [title(&s.step), provider, model, effort, profile_label(s)]
@@ -268,14 +263,63 @@ impl Forecast {
         )
     }
 
-    pub(in crate::tui) fn disable(&mut self, index: usize) {
-        self.0[index] = [
-            "Refactor (skipped)".into(),
+    fn disabled_row(step: &str) -> [String; 5] {
+        [
+            format!("{} — Disabled", title(step)),
             String::new(),
             String::new(),
             String::new(),
             String::new(),
-        ];
+        ]
+    }
+
+    pub(in crate::tui) fn set_refactor(
+        &mut self,
+        index: usize,
+        minimum: crate::harness_config::RefactorMinimum,
+        mode: Option<bool>,
+        auto: bool,
+        manual: Option<&ModelSelection>,
+    ) {
+        if minimum == crate::harness_config::RefactorMinimum::Disabled {
+            self.0[index] = Self::disabled_row("refactor");
+            return;
+        }
+        let step = match mode {
+            None => "Refactor [F: Auto]",
+            Some(true) => "Refactor [F: Force]",
+            Some(false) => "Refactor [F: Skip]",
+        };
+        if !mode.unwrap_or(auto) {
+            let profile = if mode.is_none() {
+                format!("Skipped ({})", minimum.threshold())
+            } else {
+                "Skipped".into()
+            };
+            self.0[index] = [
+                step.into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                profile,
+            ];
+            return;
+        }
+        if let Some(selection) = manual {
+            self.mark_manual(index, selection);
+            self.0[index][0] = step.into();
+            return;
+        }
+        self.0[index][0] = step.into();
+        self.0[index][4] = if mode == Some(true) {
+            "Forced".into()
+        } else {
+            minimum.threshold().into()
+        };
+    }
+
+    pub(in crate::tui) fn push_disabled_refactor(&mut self) {
+        self.0.push(Self::disabled_row("refactor"));
     }
     pub(in crate::tui) fn mark_manual(&mut self, index: usize, selection: &ModelSelection) {
         let [provider, model, mut effort] = requested(selection);

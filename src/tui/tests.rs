@@ -40,6 +40,7 @@ mod opencode;
 mod opencode_limits;
 mod panes;
 mod permissions;
+mod plan_auxiliary;
 mod plan_dialogs;
 mod plan_visual;
 mod previews;

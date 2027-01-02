@@ -67,6 +67,36 @@ impl WorkflowPreviewProfiles<'_> {
         )
     }
 
+    pub(super) fn classification_enabled(&self) -> bool {
+        self.config.classification.enabled
+    }
+
+    pub(super) fn labeling_enabled(&self) -> bool {
+        self.config.labeling.enabled
+    }
+
+    pub(super) fn has_label_definitions(&self) -> bool {
+        self.has_label_definitions
+    }
+
+    pub(super) fn classification_role_profile(&self) -> HarnessProfile {
+        crate::harness_config::effective_profile_for_role(
+            &self.config,
+            &self.catalog,
+            HarnessRole::Classification,
+        )
+        .for_display(&self.catalog)
+    }
+
+    pub(super) fn labeling_role_profile(&self) -> HarnessProfile {
+        crate::harness_config::effective_profile_for_role(
+            &self.config,
+            &self.catalog,
+            HarnessRole::Labeling,
+        )
+        .for_display(&self.catalog)
+    }
+
     pub(super) fn launch_profile(&self, step: &Step) -> HarnessProfile {
         self.manual_profile(step, false)
     }
@@ -430,6 +460,10 @@ impl TuiApp {
                 Vec::new()
             };
             let profile_control = difficulty_step(workflow_id, &step.id) && !disabled;
+            let plan_auxiliary_controls = workflow_id
+                == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+                && step.id == "plan"
+                && !disabled;
             steps.push(ResolvedComposerWorkflowStep::new(
                 step,
                 automation,
@@ -439,6 +473,7 @@ impl TuiApp {
                 minimum,
                 collapsed,
                 profile_control,
+                plan_auxiliary_controls,
             ));
         }
         ComposerWorkflowLayoutResolver {
@@ -999,6 +1034,7 @@ struct ResolvedComposerWorkflowStep {
     collapsible: bool,
     collapsed: bool,
     profile_control: bool,
+    plan_auxiliary_controls: bool,
     style: WorkflowNodeStyle,
     details: [ComposerWorkflowDetailRow; 3],
 }
@@ -1051,6 +1087,7 @@ pub(super) struct ComposerWorkflowNodeVisual {
     pub(super) collapsible: bool,
     pub(super) collapsed: bool,
     pub(super) profile_control: bool,
+    pub(super) plan_auxiliary_controls: bool,
     style: WorkflowNodeStyle,
 }
 
@@ -1169,6 +1206,20 @@ fn workflow_graph_layout(
         let label = if visual.profile_control {
             let pad = " ".repeat(
                 display_width(composer_workflow_profile_glyph(false, icon_mode)).saturating_add(1),
+            );
+            format!("{}{}{}\n{}", pad, visual.title, pad, visual.detail)
+        } else if visual.plan_auxiliary_controls {
+            let pad = " ".repeat(
+                display_width(composer_workflow_plan_auxiliary_glyph(
+                    PlanAuxiliaryAction::Classification,
+                    icon_mode,
+                ))
+                .saturating_add(1)
+                .saturating_add(display_width(composer_workflow_plan_auxiliary_glyph(
+                    PlanAuxiliaryAction::Labeling,
+                    icon_mode,
+                )))
+                .saturating_add(1),
             );
             format!("{}{}{}\n{}", pad, visual.title, pad, visual.detail)
         } else {
@@ -1306,6 +1357,20 @@ pub(super) fn composer_workflow_profile_glyph(manual: bool, icon_mode: IconMode)
     }
 }
 
+pub(super) fn composer_workflow_plan_auxiliary_glyph(
+    action: PlanAuxiliaryAction,
+    icon_mode: IconMode,
+) -> &'static str {
+    match (action, icon_mode) {
+        (PlanAuxiliaryAction::Classification, IconMode::Nerd) => "\u{f0e4}",
+        (PlanAuxiliaryAction::Classification, IconMode::Unicode) => "◈",
+        (PlanAuxiliaryAction::Classification, IconMode::Ascii) => "C",
+        (PlanAuxiliaryAction::Labeling, IconMode::Nerd) => "\u{f02b}",
+        (PlanAuxiliaryAction::Labeling, IconMode::Unicode) => "⚑",
+        (PlanAuxiliaryAction::Labeling, IconMode::Ascii) => "L",
+    }
+}
+
 fn workflow_mermaid_node_height(node: &mermaid_text::Node) -> usize {
     3 + node.label_line_count().saturating_sub(1)
 }
@@ -1330,6 +1395,7 @@ impl ResolvedComposerWorkflowStep {
         minimum: Option<RefactorMinimum>,
         collapsed: bool,
         profile_control: bool,
+        plan_auxiliary_controls: bool,
     ) -> Self {
         let difficulty_text = minimum.map(|value| {
             let icon =
@@ -1399,6 +1465,7 @@ impl ResolvedComposerWorkflowStep {
             collapsible: minimum.is_some(),
             collapsed,
             profile_control,
+            plan_auxiliary_controls,
             style,
             details,
         }
@@ -1419,6 +1486,7 @@ impl ResolvedComposerWorkflowStep {
             collapsible: self.collapsible,
             collapsed: self.collapsed,
             profile_control: self.profile_control,
+            plan_auxiliary_controls: self.plan_auxiliary_controls,
             style: self.style,
         }
     }

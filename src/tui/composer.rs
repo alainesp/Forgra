@@ -5,12 +5,14 @@ use unicode_width::UnicodeWidthChar;
 
 mod difficulty;
 mod file_mentions;
+mod plan_auxiliary;
 mod prompt;
 mod slash;
 pub(in crate::tui) mod steering;
 mod workflow_profiles;
 
 pub(super) use self::file_mentions::*;
+pub(super) use self::plan_auxiliary::*;
 pub(super) use self::prompt::*;
 pub(super) use self::slash::*;
 pub(super) use self::workflow_profiles::*;
@@ -189,6 +191,7 @@ pub(super) enum ComposerFocus {
     Model,
     Effort,
     Speed,
+    Plan,
     ReplanDifficulty,
     Implement,
     RefactorDifficulty,
@@ -198,6 +201,7 @@ pub(super) enum ComposerFocus {
 impl ComposerFocus {
     fn workflow_step(self) -> Option<&'static str> {
         match self {
+            Self::Plan => Some("plan"),
             Self::ReplanDifficulty => Some("replan"),
             Self::Implement => Some("implement"),
             Self::RefactorDifficulty => Some("refactor"),
@@ -219,6 +223,7 @@ const WORKFLOW_COMPOSER_FOCUS_ORDER: &[ComposerFocus] = &[
     ComposerFocus::Prompt,
     ComposerFocus::Mode,
     ComposerFocus::Target,
+    ComposerFocus::Plan,
     ComposerFocus::ReplanDifficulty,
     ComposerFocus::Implement,
     ComposerFocus::RefactorDifficulty,
@@ -1299,6 +1304,7 @@ pub(super) enum ChatApprovalAction {
 #[derive(Debug, Clone)]
 pub(super) enum ComposerPopover {
     Difficulty(difficulty::DifficultyPicker),
+    PlanAuxiliary(plan_auxiliary::PlanAuxiliaryDialog),
     Mode {
         selected: usize,
     },
@@ -1375,6 +1381,8 @@ pub(super) struct ComposerWorkflowTitleMenuEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ComposerWorkflowTitleMenuAction {
+    OpenPlanClassification,
+    OpenPlanLabeling,
     ViewProfiles,
     UseManualSettings,
     UseProfiles,
@@ -1631,6 +1639,7 @@ impl TuiApp {
         self.layout.composer_workflow_title_hits.clear();
         self.layout.composer_workflow_collapse_hits.clear();
         self.layout.composer_workflow_profile_hits.clear();
+        self.layout.composer_workflow_plan_auxiliary_hits.clear();
         self.layout.composer_workflow_profiles_dialog = None;
         self.layout.composer_workflow_preview_area = None;
     }
@@ -1788,6 +1797,7 @@ impl TuiApp {
             self.layout.composer_workflow_title_hits.clear();
             self.layout.composer_workflow_collapse_hits.clear();
             self.layout.composer_workflow_profile_hits.clear();
+            self.layout.composer_workflow_plan_auxiliary_hits.clear();
             self.layout.composer_workflow_profiles_dialog = None;
             self.layout.composer_workflow_preview_area = None;
             self.render_commit_generation(frame, editable);
@@ -2985,6 +2995,11 @@ impl TuiApp {
         );
         self.render_composer_workflow_collapse_icons(frame, &preview, &prepared.composer_layout);
         self.render_composer_workflow_profile_icons(frame, &preview, &prepared.composer_layout);
+        self.render_composer_workflow_plan_auxiliary_icons(
+            frame,
+            &preview,
+            &prepared.composer_layout,
+        );
         self.render_composer_workflow_final_automation_icon(
             frame,
             &preview,
@@ -3207,6 +3222,35 @@ impl TuiApp {
                     }
                 }
             }
+            if node.plan_auxiliary_controls
+                && let Some((classification_x, c_width, labeling_x, l_width)) =
+                    plan_auxiliary_icon_positions(node_layout, self.icon_mode)
+            {
+                let classification_columns =
+                    classification_x.saturating_sub(1)..classification_x.saturating_add(c_width);
+                if let Some(area) = preview.visible_row(classification_columns, title_y) {
+                    self.layout.composer_workflow_plan_auxiliary_hits.push(
+                        ComposerWorkflowPlanAuxiliaryHit {
+                            workflow_id: preview.workflow_id.to_owned(),
+                            step_id: node.step_id.clone(),
+                            action: PlanAuxiliaryAction::Classification,
+                            area,
+                        },
+                    );
+                }
+                let labeling_columns =
+                    labeling_x..labeling_x.saturating_add(l_width).saturating_add(1);
+                if let Some(area) = preview.visible_row(labeling_columns, title_y) {
+                    self.layout.composer_workflow_plan_auxiliary_hits.push(
+                        ComposerWorkflowPlanAuxiliaryHit {
+                            workflow_id: preview.workflow_id.to_owned(),
+                            step_id: node.step_id.clone(),
+                            action: PlanAuxiliaryAction::Labeling,
+                            area,
+                        },
+                    );
+                }
+            }
 
             let detail_x = workflow_graph_node_label_x(node_layout, display_width(&node.detail));
             let detail_y = node_y.saturating_add(2);
@@ -3407,6 +3451,78 @@ impl TuiApp {
                 style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             }
             frame.render_widget(Paragraph::new(Span::styled(text, style)), area);
+        }
+    }
+
+    fn render_composer_workflow_plan_auxiliary_icons(
+        &self,
+        frame: &mut Frame<'_>,
+        preview: &ComposerWorkflowPreviewRender<'_>,
+        composer_layout: &ComposerWorkflowGraphLayout,
+    ) {
+        let mut profiles = None;
+        let plan_focused =
+            self.focus_pane == FocusPane::Composer && self.composer.focus == ComposerFocus::Plan;
+        for node_layout in &composer_layout.layout.nodes {
+            let Some(node) = composer_layout.nodes.get(node_layout.step_index) else {
+                continue;
+            };
+            if !node.plan_auxiliary_controls || node.disabled {
+                continue;
+            }
+            let Some(row) = node_layout
+                .y
+                .saturating_add(1)
+                .checked_sub(preview.scroll_y)
+            else {
+                continue;
+            };
+            let Some((classification_x, c_width, labeling_x, l_width)) =
+                plan_auxiliary_icon_positions(node_layout, self.icon_mode)
+            else {
+                continue;
+            };
+            let profiles =
+                profiles.get_or_insert_with(|| self.workflow_preview_profiles(preview.workflow_id));
+            for (action, glyph_x, icon_width, enabled) in [
+                (
+                    PlanAuxiliaryAction::Classification,
+                    classification_x,
+                    c_width,
+                    profiles.classification_enabled(),
+                ),
+                (
+                    PlanAuxiliaryAction::Labeling,
+                    labeling_x,
+                    l_width,
+                    profiles.labeling_enabled(),
+                ),
+            ] {
+                let glyph = composer_workflow_plan_auxiliary_glyph(action, self.icon_mode);
+                let columns = glyph_x..glyph_x.saturating_add(icon_width);
+                let Some(area) = preview.visible_row(columns.clone(), row) else {
+                    continue;
+                };
+                let visible_start = columns.start.max(preview.scroll_x);
+                let offset = visible_start.saturating_sub(columns.start);
+                let text = display_width_range(
+                    glyph,
+                    offset,
+                    offset.saturating_add(usize::from(area.width)),
+                );
+                if text.is_empty() {
+                    continue;
+                }
+                let mut style = Style::default().fg(if enabled {
+                    self.palette.accent
+                } else {
+                    self.palette.muted
+                });
+                if plan_focused {
+                    style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                }
+                frame.render_widget(Paragraph::new(Span::styled(text, style)), area);
+            }
         }
     }
 
@@ -3755,6 +3871,9 @@ impl TuiApp {
                 );
             }
             ComposerPopover::Difficulty(picker) => self.render_difficulty(frame, area, picker),
+            ComposerPopover::PlanAuxiliary(dialog) => {
+                self.render_plan_auxiliary_dialog(frame, area, dialog);
+            }
             ComposerPopover::WorkflowProfiles {
                 step_id, scroll, ..
             } => {
@@ -4465,6 +4584,32 @@ impl TuiApp {
         } else {
             Vec::new()
         };
+        if workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID && step.id == "plan" {
+            entries.push(ComposerWorkflowTitleMenuEntry {
+                label: format!(
+                    "Classification: {}",
+                    if profiles.classification_enabled() {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    }
+                ),
+                action: ComposerWorkflowTitleMenuAction::OpenPlanClassification,
+                trailing_action: None,
+            });
+            entries.push(ComposerWorkflowTitleMenuEntry {
+                label: format!(
+                    "Labeling: {}",
+                    if profiles.labeling_enabled() {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    }
+                ),
+                action: ComposerWorkflowTitleMenuAction::OpenPlanLabeling,
+                trailing_action: None,
+            });
+        }
         if difficulty_step(workflow_id, &step.id) {
             let auto = !profiles.is_manual_step(step);
             entries.push(ComposerWorkflowTitleMenuEntry {
@@ -6086,7 +6231,10 @@ impl TuiApp {
         let focus = self.composer.focus;
         if let Some(step_id) = focus.workflow_step() {
             if self.composer_focus_available(focus) {
-                if matches!(focus, ComposerFocus::Implement | ComposerFocus::Review) {
+                if matches!(
+                    focus,
+                    ComposerFocus::Plan | ComposerFocus::Implement | ComposerFocus::Review
+                ) {
                     self.open_composer_workflow_title_menu_for_focused_step(step_id);
                 } else {
                     self.open_difficulty(step_id);
@@ -6134,6 +6282,7 @@ impl TuiApp {
             | ComposerFocus::Model
             | ComposerFocus::Effort
             | ComposerFocus::Speed
+            | ComposerFocus::Plan
             | ComposerFocus::ReplanDifficulty
             | ComposerFocus::RefactorDifficulty
             | ComposerFocus::Implement
@@ -6173,6 +6322,14 @@ impl TuiApp {
         action: ComposerWorkflowTitleMenuAction,
     ) -> bool {
         match action {
+            ComposerWorkflowTitleMenuAction::OpenPlanClassification => {
+                self.open_plan_auxiliary_dialog(PlanAuxiliaryAction::Classification);
+                true
+            }
+            ComposerWorkflowTitleMenuAction::OpenPlanLabeling => {
+                self.open_plan_auxiliary_dialog(PlanAuxiliaryAction::Labeling);
+                true
+            }
             ComposerWorkflowTitleMenuAction::ViewProfiles => {
                 self.open_composer_workflow_profiles_dialog(&step.id);
                 true
@@ -6759,6 +6916,7 @@ impl TuiApp {
         };
         match popover {
             ComposerPopover::Difficulty(picker) => self.difficulty_key(picker, key),
+            ComposerPopover::PlanAuxiliary(dialog) => self.plan_auxiliary_key(dialog, key),
             ComposerPopover::Mode { mut selected } => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Down | KeyCode::Tab => {
@@ -7641,6 +7799,22 @@ impl TuiApp {
                     self.restore_composer_workflow_step_profiles(&hit.workflow_id, &hit.step_id);
                 }
             }
+            self.composer.reset_caret_blink();
+            return;
+        }
+        if let Some(hit) = self
+            .layout
+            .composer_workflow_plan_auxiliary_hits
+            .iter()
+            .find(|hit| {
+                hit.workflow_id == self.composer.workflow_id && point_in_rect(column, row, hit.area)
+            })
+            .cloned()
+        {
+            self.composer.slash_completion = None;
+            self.composer.file_completion = None;
+            self.composer.clear_selection();
+            self.open_plan_auxiliary_dialog_with_focus(hit.action, previous_focus);
             self.composer.reset_caret_blink();
             return;
         }

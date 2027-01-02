@@ -357,7 +357,7 @@ fn profile_default_label(profile: &HarnessProfile) -> &'static str {
     }
 }
 
-fn profile_comparison_labels(
+pub(super) fn profile_comparison_labels(
     profile: &HarnessProfile,
     disambiguated_model: Option<String>,
 ) -> [String; 3] {

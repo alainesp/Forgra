@@ -200,7 +200,10 @@ impl TuiApp {
         if self.handle_recovery_key(key) {
             return Ok(false);
         }
-        if matches!(self.composer.popover, Some(ComposerPopover::Difficulty(_))) {
+        if matches!(
+            self.composer.popover,
+            Some(ComposerPopover::Difficulty(_) | ComposerPopover::PlanAuxiliary(_))
+        ) {
             self.handle_composer_popover_key(key);
             return Ok(false);
         }
@@ -1054,6 +1057,29 @@ impl TuiApp {
                         KeyCode::Esc,
                         KeyModifiers::NONE,
                     )),
+                }
+            }
+            return Ok(false);
+        }
+        if matches!(
+            self.composer.popover,
+            Some(ComposerPopover::PlanAuxiliary(_))
+        ) && self.select_visible_modal_dialog().is_none()
+        {
+            if let MouseEventKind::Down(button) = mouse.kind {
+                match self
+                    .popover_hit_at(mouse.column, mouse.row)
+                    .map(|hit| hit.kind)
+                {
+                    Some(PopoverHitKind::ComposerWorkflowPlanAuxiliaryToggle) => {
+                        if button == MouseButton::Left {
+                            self.confirm_plan_auxiliary_toggle();
+                        }
+                    }
+                    Some(PopoverHitKind::ComposerWorkflowPlanAuxiliaryBody) => {}
+                    _ => {
+                        self.dismiss_plan_auxiliary_dialog();
+                    }
                 }
             }
             return Ok(false);
@@ -2716,6 +2742,8 @@ impl TuiApp {
             }
             PopoverHitKind::ComposerWorkflowDifficulty(_)
             | PopoverHitKind::ComposerWorkflowDifficultyBody
+            | PopoverHitKind::ComposerWorkflowPlanAuxiliaryBody
+            | PopoverHitKind::ComposerWorkflowPlanAuxiliaryToggle
             | PopoverHitKind::ComposerWorkflowProfilesBody => {}
             PopoverHitKind::ComposerSlashCommand(index) => {
                 if let Some(command) = self.composer_slash_command_matches().get(index) {

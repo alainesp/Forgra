@@ -29,7 +29,7 @@ pub(in crate::tui) struct DifficultyPicker {
 }
 
 impl TuiApp {
-    fn difficulty_target_available(&self, root: &Utf8Path) -> bool {
+    pub(super) fn workflow_target_settings_available(&self, root: &Utf8Path) -> bool {
         self.workflow_target_git_root.as_deref() == Some(root)
             && (root == self.state_dir
                 || self
@@ -55,7 +55,7 @@ impl TuiApp {
         let root = self.workflow_target_git_root.clone();
         let available = root
             .as_deref()
-            .is_some_and(|root| self.difficulty_target_available(root));
+            .is_some_and(|root| self.workflow_target_settings_available(root));
         self.composer.popover = Some(ComposerPopover::Difficulty(DifficultyPicker {
             step: step.into(),
             target: self.target_input.as_str().into(),
@@ -111,7 +111,8 @@ impl TuiApp {
             "Workflow changed"
         );
         ensure!(
-            self.target_input == picker.target.as_str() && self.difficulty_target_available(root),
+            self.target_input == picker.target.as_str()
+                && self.workflow_target_settings_available(root),
             "Git target changed or settings unavailable"
         );
         let target = crate::artifacts::normalize_existing_dir(&picker.target, "target")?;

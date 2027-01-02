@@ -94,6 +94,7 @@ fn composer_focus_cycles_by_mode_order() {
         ComposerFocus::Prompt,
         ComposerFocus::Mode,
         ComposerFocus::Target,
+        ComposerFocus::Plan,
         ComposerFocus::ReplanDifficulty,
         ComposerFocus::Implement,
         ComposerFocus::RefactorDifficulty,

@@ -29,14 +29,110 @@ struct Hit {
     native: Option<(Preview, Arc<Prepared>)>,
 }
 
+struct HitTemplate<'a> {
+    area: Rect,
+    top: usize,
+    index: &'a Index,
+    format: Format,
+    id: LabelId,
+    action: Action,
+    dialog: bool,
+}
+
 impl Graphics {
     pub(super) fn begin(&mut self) {
         self.hits.clear();
+    }
+
+    fn record_hit(
+        &mut self,
+        frame: &mut Frame<'_>,
+        rect: Rect,
+        tpl: &HitTemplate<'_>,
+        native: Option<(Preview, Arc<Prepared>)>,
+    ) {
+        if rect.is_empty() || frame.area().intersection(rect) != rect {
+            return;
+        }
+        let buffer = frame.buffer_mut();
+        let cells = coordinates(rect).map(|pos| buffer[pos].clone()).collect();
+        self.hits.push(Hit {
+            target: Press {
+                rect,
+                area: tpl.area,
+                top: tpl.top,
+                index: tpl.index.clone(),
+                format: tpl.format,
+                id: tpl.id,
+                action: tpl.action.clone(),
+                dialog: tpl.dialog,
+            },
+            cells,
+            native,
+        });
+    }
+
+    fn record_label_hits(
+        &mut self,
+        frame: &mut Frame<'_>,
+        layout: &Projection,
+        labels: &[(usize, std::ops::Range<usize>)],
+        bottom: usize,
+        tpl: &HitTemplate<'_>,
+    ) -> bool {
+        let mut visible = false;
+        for (line, cols) in labels {
+            let line = layout.map(*line);
+            if (tpl.top..bottom).contains(&line) && cols.end <= tpl.area.width as usize {
+                visible = true;
+                self.record_hit(
+                    frame,
+                    Rect::new(
+                        tpl.area.x + cols.start as u16,
+                        tpl.area.y + (line - tpl.top) as u16,
+                        cols.len() as u16,
+                        1,
+                    ),
+                    tpl,
+                    None,
+                );
+            }
+        }
+        visible
     }
 }
 
 fn coordinates(rect: Rect) -> impl Iterator<Item = (u16, u16)> {
     (rect.top()..rect.bottom()).flat_map(move |y| (rect.left()..rect.right()).map(move |x| (x, y)))
+}
+
+fn blit_blocks(
+    buffer: &mut ratatui::buffer::Buffer,
+    rect: Rect,
+    source_row_offset: usize,
+    stride: usize,
+    ascii: bool,
+    blocks: &[([u8; 3], [u8; 3])],
+) {
+    let ch = if ascii { ' ' } else { '▀' };
+    for (x, y) in coordinates(rect) {
+        let offset =
+            (source_row_offset + usize::from(y - rect.y)) * stride + usize::from(x - rect.x);
+        if let Some(&([r, g, b], [br, bg, bb])) = blocks.get(offset) {
+            buffer[(x, y)]
+                .set_char(ch)
+                .set_fg(Color::Rgb(r, g, b))
+                .set_bg(Color::Rgb(br, bg, bb));
+        }
+    }
+}
+
+fn resolve_hit_action(action: &Action, layout: &Projection) -> Action {
+    let mut resolved = action.clone();
+    if let Action::Navigate(_, Some(anchor)) = &mut resolved {
+        *anchor = layout.map(*anchor);
+    }
+    resolved
 }
 
 fn delete_kitty(cleanup: &mut String, id: u32) {
@@ -98,56 +194,118 @@ impl Images {
             self.queue.wanted.insert(Job::Index(index.clone()));
         }
         let bottom = top + area.height as usize;
-        let mut shift = 0;
         let mut prefetch = vec![];
-        for p in &layout.placements {
-            let mut row = p.at + shift;
-            let mut hit = |frame: &mut Frame<'_>, rect: Rect, native| {
-                if rect.is_empty() || frame.area().intersection(rect) != rect {
-                    return;
-                }
-                let mut action = p.action.clone();
-                if let Action::Navigate(_, Some(anchor)) = &mut action {
-                    *anchor = layout.map(*anchor);
-                }
-                let hit = Press {
-                    rect,
-                    area,
-                    top,
-                    index: index.clone(),
-                    format: *format,
-                    id: p.id,
-                    action,
-                    dialog,
-                };
-                let buffer = frame.buffer_mut();
-                let cells = coordinates(rect).map(|pos| buffer[pos].clone()).collect();
-                self.graphics.hits.push(Hit {
-                    target: hit,
-                    cells,
-                    native,
-                })
-            };
-            let mut visible_link = false;
-            for (line, cols) in &p.labels {
-                let line = layout.map(*line);
-                if (top..bottom).contains(&line) && cols.end <= area.width as usize {
-                    visible_link = true;
-                    hit(
-                        frame,
-                        Rect::new(
-                            area.x + cols.start as u16,
-                            area.y + (line - top) as u16,
-                            cols.len() as u16,
-                            1,
-                        ),
-                        None,
+        if !layout.visual_bands.is_empty() {
+            let mut shift: isize = 0;
+            for band in &layout.visual_bands {
+                let band_start = (band.replace.start as isize + shift).max(0) as usize;
+                shift += band.rows.len() as isize - band.replace.len() as isize;
+                for img in &band.images {
+                    let tpl = HitTemplate {
+                        area,
+                        top,
+                        index,
+                        format: img.key.as_ref().map_or(*format, |k| k.format),
+                        id: img.id,
+                        action: resolve_hit_action(&img.action, layout),
+                        dialog,
+                    };
+                    self.graphics
+                        .record_label_hits(frame, layout, &img.label_hits, bottom, &tpl);
+                    for (cap_row_offset, cols) in &img.caption_hits {
+                        let line = band_start + *cap_row_offset;
+                        if (top..bottom).contains(&line) && cols.start < area.width as usize {
+                            let end = cols.end.min(area.width as usize);
+                            if end > cols.start {
+                                self.graphics.record_hit(
+                                    frame,
+                                    Rect::new(
+                                        area.x + cols.start as u16,
+                                        area.y + (line - top) as u16,
+                                        (end - cols.start) as u16,
+                                        1,
+                                    ),
+                                    &tpl,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    let Some(key) = &img.key else { continue };
+                    self.queue.wanted.insert(Job::Preview(key.clone()));
+                    if self.failures.contains_key(key) {
+                        continue;
+                    }
+                    let height = usize::from(img.size.height);
+                    if height == 0 || img.size.width == 0 {
+                        continue;
+                    }
+                    let row = band_start + img.row_offset;
+                    let start = top.max(row);
+                    let end = bottom.min(row + height);
+                    if start >= end {
+                        if row.abs_diff(bottom) < area.height as usize
+                            && !self.cache.items.contains_key(key)
+                        {
+                            prefetch.push(key.clone());
+                        }
+                        continue;
+                    }
+                    let Some(image) = self.cache.get(key) else {
+                        self.queue.request(Job::Preview(key.clone()), true);
+                        continue;
+                    };
+                    let draw_w = img.size.width.min(area.width.saturating_sub(img.x_offset));
+                    if draw_w == 0 {
+                        continue;
+                    }
+                    let rect = Rect::new(
+                        area.x + img.x_offset,
+                        area.y + (start - top) as u16,
+                        draw_w,
+                        (end - start) as u16,
                     );
+                    if rect.is_empty() || frame.area().intersection(rect) != rect {
+                        continue;
+                    }
+                    blit_blocks(
+                        frame.buffer_mut(),
+                        rect,
+                        start - row,
+                        usize::from(img.size.width),
+                        key.format.ascii,
+                        &image.blocks,
+                    );
+                    let native = (height == usize::from(rect.height)
+                        && img.size.width == rect.width
+                        && image.native.is_some())
+                    .then(|| (key.clone(), image));
+                    self.graphics.record_hit(frame, rect, &tpl, native);
                 }
             }
+            for key in prefetch {
+                self.queue.request(Job::Preview(key), false);
+            }
+            return;
+        }
+        let mut shift = 0;
+        for p in &layout.placements {
+            let mut row = p.at + shift;
+            let tpl = HitTemplate {
+                area,
+                top,
+                index,
+                format: *format,
+                id: p.id,
+                action: resolve_hit_action(&p.action, layout),
+                dialog,
+            };
+            let visible_link = self
+                .graphics
+                .record_label_hits(frame, layout, &p.labels, bottom, &tpl);
             if let Some(label) = &p.label {
                 if (top..bottom).contains(&row) {
-                    hit(
+                    self.graphics.record_hit(
                         frame,
                         Rect::new(
                             area.x,
@@ -155,6 +313,7 @@ impl Images {
                             Line::raw(label.as_str()).width() as u16,
                             1,
                         ),
+                        &tpl,
                         None,
                     );
                 }
@@ -199,22 +358,19 @@ impl Images {
             if rect.is_empty() || frame.area().intersection(rect) != rect {
                 continue;
             }
-            let buffer = frame.buffer_mut();
-            for (x, y) in coordinates(rect) {
-                let offset = (start - row + usize::from(y - rect.y)) * usize::from(p.size.width)
-                    + usize::from(x - rect.x);
-                if let Some(&([r, g, b], [br, bg, bb])) = image.blocks.get(offset) {
-                    buffer[(x, y)]
-                        .set_char(if key.format.ascii { ' ' } else { '▀' })
-                        .set_fg(Color::Rgb(r, g, b))
-                        .set_bg(Color::Rgb(br, bg, bb));
-                }
-            }
+            blit_blocks(
+                frame.buffer_mut(),
+                rect,
+                start - row,
+                usize::from(p.size.width),
+                key.format.ascii,
+                &image.blocks,
+            );
             let native = (height == usize::from(rect.height)
                 && p.size.width == rect.width
                 && image.native.is_some())
             .then(|| (key.clone(), image));
-            hit(frame, rect, native);
+            self.graphics.record_hit(frame, rect, &tpl, native);
         }
         for key in prefetch {
             self.queue.request(Job::Preview(key), false)
@@ -257,25 +413,16 @@ impl Images {
                             rect: Rect,
                             action: Action,
                             native: Option<(Preview, Arc<Prepared>)>| {
-            if rect.is_empty() {
-                return;
-            }
-            let buffer = frame.buffer_mut();
-            let cells = coordinates(rect).map(|pos| buffer[pos].clone()).collect();
-            images.graphics.hits.push(Hit {
-                target: Press {
-                    rect,
-                    area,
-                    top: 0,
-                    index: index.clone(),
-                    format,
-                    id: LabelId::Embedded(usize::MAX),
-                    action,
-                    dialog: false,
-                },
-                cells,
-                native,
-            });
+            let tpl = HitTemplate {
+                area,
+                top: 0,
+                index: &index,
+                format,
+                id: LabelId::Embedded(usize::MAX),
+                action,
+                dialog: false,
+            };
+            images.graphics.record_hit(frame, rect, &tpl, native);
         };
         if self.mode == ModelImages::Labels {
             let text = format!("[ Open image in viewer ] {label}");
@@ -312,17 +459,14 @@ impl Images {
             fitted_w,
             fitted_h,
         );
-        let cols = usize::from(fit.size.width);
-        let buffer = frame.buffer_mut();
-        for (x, y) in coordinates(rect) {
-            let offset = usize::from(y - rect.y) * cols + usize::from(x - rect.x);
-            if let Some(&([r, g, b], [br, bg, bb])) = image.blocks.get(offset) {
-                buffer[(x, y)]
-                    .set_char(if format.ascii { ' ' } else { '▀' })
-                    .set_fg(Color::Rgb(r, g, b))
-                    .set_bg(Color::Rgb(br, bg, bb));
-            }
-        }
+        blit_blocks(
+            frame.buffer_mut(),
+            rect,
+            0,
+            usize::from(fit.size.width),
+            format.ascii,
+            &image.blocks,
+        );
         let native =
             (fitted_w == fit.size.width && fitted_h == fit.size.height && image.native.is_some())
                 .then(|| (key.clone(), Arc::clone(&image)));

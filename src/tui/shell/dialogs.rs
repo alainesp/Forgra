@@ -423,9 +423,7 @@ fn reflow_reading(
         return;
     };
     let previous_images = previous_images.filter(|p| p.same_document(&body.images, previous_width));
-    if previous_width == width
-        && previous_images.is_none_or(|p| p.additions().eq(body.images.additions()))
-    {
+    if previous_width == width && previous_images.is_none_or(|p| p.same_layout(&body.images)) {
         return;
     }
     if *scroll == 0 && reading.column == 0 && selection.is_none() {
@@ -1286,6 +1284,42 @@ pub(in crate::tui) fn render_completion_result_dialog(
         _ => DialogSizing::Workflow,
     };
     let compact = matches!(sizing, DialogSizing::Tests { .. });
+    let visual_ready_ctx = if matches!(dialog.result, CompletionResult::Plan(_))
+        && dialog.plan_reading.visual_expanded
+    {
+        plan_visual
+            .as_ref()
+            .filter(|ctx| matches!(ctx.state, plan_visual::PlanVisualState::Ready(_)))
+    } else {
+        None
+    };
+    if let Some(ctx) = visual_ready_ctx {
+        let popup = fit_ready_visual_summary_popup(
+            area,
+            width,
+            COMPLETION_RESULT_DIALOG_MIN_WIDTH,
+            anchor.as_ref(),
+            ctx,
+            (palette, icon_mode),
+            images.as_deref(),
+        );
+        render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
+        clear_surface(frame, popup, palette);
+        let mut selection = selection;
+        if let CompletionResult::Plan(plan) = &dialog.result {
+            let _ = plan.split(
+                frame,
+                (popup, 0),
+                &dialog.title,
+                &mut dialog.plan_reading,
+                &mut selection,
+                (palette, icon_mode),
+                Some(ctx),
+                images.as_deref_mut(),
+            );
+        }
+        return CompletionResultDialogHits::default();
+    }
     let (popup, (body, stacked)) = fit_dialog(
         area,
         width,
@@ -1331,7 +1365,6 @@ pub(in crate::tui) fn render_completion_result_dialog(
                     area,
                     (palette, icon_mode),
                     plan_visual.as_ref(),
-                    images.as_deref(),
                     layout,
                 ),
                 _ => layout,
@@ -1350,6 +1383,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
         let Some(lower) = plan.split(
             frame,
             (popup, 7 + extra_button_rows),
+            &dialog.title,
             &mut dialog.plan_reading,
             &mut selection,
             (palette, icon_mode),
@@ -2824,10 +2858,12 @@ fn portrait_min_width(area: Rect) -> u16 {
     }
 }
 
+#[derive(Clone, Copy)]
 enum DialogSizing {
     Standard,
     Workflow,
     Tests { preferred: u16, minimum: u16 },
+    VisualSummary { preferred: u16, minimum: u16 },
 }
 
 impl DialogSizing {
@@ -2859,6 +2895,64 @@ pub(super) fn fit_reading<T>(
     )
 }
 
+fn fit_ready_visual_summary_popup(
+    area: Rect,
+    default_width: u16,
+    min_width: u16,
+    anchor: Option<&DialogAnchor>,
+    ctx: &plan::PlanVisualRenderCtx<'_>,
+    theme: (ThemePalette, IconMode),
+    images: Option<&model_images::Images>,
+) -> Rect {
+    let visual_wide_min = match ctx.state {
+        plan_visual::PlanVisualState::Ready(record) => images.and_then(|imgs| {
+            imgs.plan_visual_wide_min_width(
+                dialog_limit(area.width).saturating_sub(4),
+                ctx.state_dir,
+                record,
+            )
+        }),
+        _ => None,
+    };
+    let width = if visual_wide_min.is_some() {
+        default_width.max(dialog_limit(area.width)).min(area.width)
+    } else {
+        default_width
+    };
+    let sizing = DialogSizing::VisualSummary {
+        preferred: width,
+        minimum: min_width.max(visual_wide_min.unwrap_or(0)),
+    };
+    let measure = |w: u16| {
+        let (body, chrome, baseline) =
+            plan::visual_summary_preview_body(ctx, w, area, theme, images);
+        Reading {
+            rows: body.row_count(),
+            chrome,
+            baseline,
+            title: 0,
+            model: body,
+            progress: body_progress,
+        }
+    };
+    let mut fitted = fit_dialog(area, width, min_width, anchor, sizing, measure);
+    let chrome = plan::visual_summary_chrome(area);
+    if anchor.is_some()
+        && (fitted.0.width < width
+            || fitted.1.row_count() + usize::from(chrome) > usize::from(fitted.0.height))
+    {
+        let centered = fit_dialog(area, width, min_width, None, sizing, measure);
+        let anchored_visible = fitted.0.height.saturating_sub(chrome) as usize;
+        let centered_visible = centered.0.height.saturating_sub(chrome) as usize;
+        if centered.0.width > fitted.0.width
+            || (centered_visible > anchored_visible && fitted.1.row_count() > anchored_visible)
+        {
+            fitted = centered;
+        }
+    }
+    fitted.0
+}
+
 // Measure once per distinct width and retain the winning rendered model.
 // Opposite sides share wrapping. The larger space dominates, and the
 // existing placement order resolves ties when both sides fit.
@@ -2884,8 +2978,15 @@ fn fit_dialog<T>(
             let preferred = preferred.max(floor).min(widest);
             (preferred, preferred, minimum.max(floor))
         }
+        DialogSizing::VisualSummary { preferred, minimum } => {
+            let preferred = preferred.max(floor).min(widest);
+            (preferred, widest, minimum.max(floor).min(widest))
+        }
     };
-    let prefer_fewer_rows = matches!(sizing, DialogSizing::Tests { .. });
+    let prefer_fewer_rows = matches!(
+        sizing,
+        DialogSizing::Tests { .. } | DialogSizing::VisualSummary { .. }
+    );
     let mut layouts = vec![(width, measure(width))];
     let original = layouts[0].1.baseline.min(area.height);
     let tallest = original.max(dialog_limit(area.height));
@@ -7260,6 +7361,50 @@ pub(in crate::tui) fn render_approval_dialog(
         }
         (u16::from(spare > 0), lines)
     };
+    let visual_ready_ctx = if question.plan().is_some()
+        && state
+            .as_deref()
+            .is_some_and(|s| s.plan_reading.visual_expanded)
+    {
+        plan_visual
+            .as_ref()
+            .filter(|ctx| matches!(ctx.state, plan_visual::PlanVisualState::Ready(_)))
+    } else {
+        None
+    };
+    if let Some(ctx) = visual_ready_ctx {
+        let popup = fit_ready_visual_summary_popup(
+            area,
+            width,
+            APPROVAL_DIALOG_MIN_WIDTH,
+            anchor.as_ref(),
+            ctx,
+            (palette, icon_mode),
+            images.as_deref(),
+        );
+        render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
+        clear_surface(frame, popup, palette);
+        if let (Some(plan), Some(s)) = (question.plan(), state.as_deref_mut()) {
+            let plan_title =
+                user_question_presentation_label(&question.presentation, has_active_tasks);
+            let _ = plan.split(
+                frame,
+                (popup, 0),
+                plan_title,
+                &mut s.plan_reading,
+                &mut selection,
+                (palette, icon_mode),
+                Some(ctx),
+                images.as_deref_mut(),
+            );
+        }
+        return ApprovalDialogRenderResult {
+            approval_buttons: vec![],
+            approval_body: None,
+            cursor_target: None,
+            model_picker: None,
+        };
+    }
     let measure = |width: u16| {
         let inner_width = width.saturating_sub(2).max(1);
         let content_width = inner_width
@@ -7340,7 +7485,6 @@ pub(in crate::tui) fn render_approval_dialog(
                 area,
                 (palette, icon_mode),
                 plan_visual.as_ref(),
-                images.as_deref(),
                 layout,
             ),
             None => layout,
@@ -7389,9 +7533,11 @@ pub(in crate::tui) fn render_approval_dialog(
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     clear_surface(frame, popup, palette);
     let popup = if let (Some(plan), Some(s)) = (question.plan(), state.as_deref_mut()) {
+        let plan_title = user_question_presentation_label(&question.presentation, has_active_tasks);
         let Some(lower) = plan.split(
             frame,
             (popup, footer_height + 5),
+            plan_title,
             &mut s.plan_reading,
             &mut selection,
             (palette, icon_mode),
@@ -7478,6 +7624,8 @@ pub(in crate::tui) fn render_approval_dialog(
             state.plan_reading.visual_hit = None;
             state.plan_reading.visual_header_toggle = None;
             state.plan_reading.visual_action_button = None;
+            state.plan_reading.plan_collapsed = false;
+            state.plan_reading.plan_collapsed_bar = None;
             state.plan_reading.focus_visual = false;
         }
         0
@@ -11325,15 +11473,22 @@ impl TuiApp {
             draft.plan_reading.execution = execution;
             draft.plan_reading.focus_rating = false;
             draft.plan_reading.focus_visual = false;
+            draft.plan_reading.plan_collapsed = false;
+            draft.plan_reading.plan_collapsed_bar = None;
             draft.plan_reading.visual_hit = None;
             draft.plan_reading.visual_header_toggle = None;
             draft.plan_reading.visual_action_button = None;
             draft.plan_reading.visual_diagram_targets.clear();
-            if plan_visual::plan_visual_key_for_question(question)
-                .is_none_or(|k| !self.plan_visuals.contains_key(&k))
-            {
+            let visual_state = plan_visual::plan_visual_key_for_question(question)
+                .and_then(|k| self.plan_visuals.get(&k));
+            if visual_state.is_none() {
                 draft.plan_reading.visual_expanded = false;
                 draft.plan_reading.visual_user_collapsed = false;
+            } else if draft.plan_reading.visual_expanded
+                && matches!(visual_state, Some(plan_visual::PlanVisualState::Ready(_)))
+            {
+                draft.plan_reading.focus_visual = true;
+                draft.plan_reading.plan_collapsed = true;
             }
             if saved.is_none() {
                 draft.plan_reading.editor.refactor =

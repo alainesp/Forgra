@@ -46,10 +46,10 @@ pub(in crate::tui) enum PlanVisualState {
     Loading {
         visual_id: Uuid,
         started_at: Instant,
+        #[allow(dead_code)]
         progress: String,
         profile: UiPreviewRunProfile,
         token: PlanVisualJobToken,
-        checking_cache: bool,
     },
     Ready(Arc<PlanVisualRecord>),
     Failed {
@@ -167,12 +167,19 @@ impl TuiApp {
         let Some(key) = self.active_plan_visual_key(preview) else {
             return;
         };
-        if !self.plan_visuals.contains_key(&key) {
+        let Some(state) = self.plan_visuals.get(&key) else {
             self.trigger_plan_visual_summary(preview, false);
             return;
-        }
+        };
+        let is_ready = matches!(state, PlanVisualState::Ready(_));
         if let Some(reading) = self.plan_reading_mut(preview) {
-            reading.toggle_visual_summary();
+            if reading.visual_expanded {
+                reading.close_visual_summary();
+            } else if is_ready {
+                reading.open_visual_summary_focused();
+            } else {
+                reading.open_visual_summary();
+            }
             self.clear_dialog_body_selection();
         }
     }
@@ -184,17 +191,24 @@ impl TuiApp {
         if force_rerun && !self.ensure_workspace_owner("re-run visual plan summary") {
             return;
         }
-        if !force_rerun
-            && matches!(
-                self.plan_visuals.get(&ctx.key),
-                Some(PlanVisualState::Ready(_) | PlanVisualState::Loading { .. })
-            )
-        {
-            if let Some(reading) = self.plan_reading_mut(preview) {
-                reading.open_visual_summary();
+        if !force_rerun {
+            match self.plan_visuals.get(&ctx.key) {
+                Some(PlanVisualState::Ready(_)) => {
+                    if let Some(reading) = self.plan_reading_mut(preview) {
+                        reading.open_visual_summary_focused();
+                    }
+                    self.clear_dialog_body_selection();
+                    return;
+                }
+                Some(PlanVisualState::Loading { .. }) => {
+                    if let Some(reading) = self.plan_reading_mut(preview) {
+                        reading.open_visual_summary();
+                    }
+                    self.clear_dialog_body_selection();
+                    return;
+                }
+                _ => {}
             }
-            self.clear_dialog_body_selection();
-            return;
         }
         let Some(tx) = self.runtime_tx.clone() else {
             return;
@@ -218,20 +232,14 @@ impl TuiApp {
             .collect();
         keep_ids.insert(visual_id);
 
-        let initial_progress = if force_rerun {
-            "Preparing isolated workspace…".to_owned()
-        } else {
-            "Checking cache…".to_owned()
-        };
         self.plan_visuals.insert(
             ctx.key.clone(),
             PlanVisualState::Loading {
                 visual_id,
                 started_at: Instant::now(),
-                progress: initial_progress,
+                progress: String::new(),
                 profile,
                 token: PlanVisualJobToken::new(token.clone()),
-                checking_cache: !force_rerun,
             },
         );
 
@@ -381,12 +389,10 @@ impl TuiApp {
         if let Some(PlanVisualState::Loading {
             visual_id: active_id,
             progress,
-            checking_cache,
             ..
         }) = self.plan_visuals.get_mut(&key)
             && *active_id == visual_id
         {
-            *checking_cache = false;
             *progress = redact_transcript_text(&detail);
         }
     }
@@ -417,7 +423,7 @@ impl TuiApp {
             PlanVisualRunOutcome::Completed(record) => {
                 self.plan_visuals
                     .insert(key.clone(), PlanVisualState::Ready(Arc::from(*record)));
-                self.sync_visual_expand_on_finish(&key);
+                self.sync_visual_expand_on_finish(&key, true);
             }
             PlanVisualRunOutcome::CacheMissReadOnly => {
                 self.plan_visuals.remove(&key);
@@ -434,7 +440,7 @@ impl TuiApp {
                         elapsed_ms,
                     },
                 );
-                self.sync_visual_expand_on_finish(&key);
+                self.sync_visual_expand_on_finish(&key, false);
             }
             PlanVisualRunOutcome::TimedOut => {
                 self.plan_visuals.insert(
@@ -444,7 +450,7 @@ impl TuiApp {
                         elapsed_ms,
                     },
                 );
-                self.sync_visual_expand_on_finish(&key);
+                self.sync_visual_expand_on_finish(&key, false);
             }
             PlanVisualRunOutcome::Cancelled => {
                 self.plan_visuals.insert(
@@ -458,18 +464,38 @@ impl TuiApp {
         }
     }
 
-    fn sync_visual_expand_on_finish(&mut self, key: &PlanVisualKey) {
+    fn sync_visual_expand_on_finish(&mut self, key: &PlanVisualKey, ready: bool) {
+        let mut changed = false;
         if self.active_plan_visual_key(false).as_ref() == Some(key)
             && let Some(state) = self.user_question_state.as_mut()
-            && !state.plan_reading.visual_user_collapsed
         {
-            state.plan_reading.open_visual_summary();
+            if ready && self.plan_approval_feedback.is_some() {
+                // Keep Plan expanded while the user is composing Reject feedback;
+                // leave the ready summary available in its 1-row bar.
+                state.plan_reading.close_visual_summary();
+                changed = true;
+            } else if !state.plan_reading.visual_user_collapsed {
+                if ready {
+                    state.plan_reading.open_visual_summary_focused();
+                } else {
+                    state.plan_reading.open_visual_summary();
+                }
+                changed = true;
+            }
         }
         if self.active_plan_visual_key(true).as_ref() == Some(key)
             && let Some(dialog) = self.pending_completion_result_dialog_mut()
             && !dialog.plan_reading.visual_user_collapsed
         {
-            dialog.plan_reading.open_visual_summary();
+            if ready {
+                dialog.plan_reading.open_visual_summary_focused();
+            } else {
+                dialog.plan_reading.open_visual_summary();
+            }
+            changed = true;
+        }
+        if changed {
+            self.clear_dialog_body_selection();
         }
     }
 

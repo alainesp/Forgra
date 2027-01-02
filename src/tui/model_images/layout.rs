@@ -333,10 +333,45 @@ impl Placement {
     }
 }
 
+const PLAN_VISUAL_MIN_COL_WIDTH: u16 = 32;
+const PLAN_VISUAL_COL_GAP: u16 = 2;
+const PLAN_VISUAL_MAX_COLS: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct VisualBand {
+    /// Base document row range replaced by `rows` (`start == end` for pure insertion).
+    pub(in crate::tui) replace: Range<usize>,
+    /// Rendered rows spliced in place of `replace` (blank image rows, styled caption rows,
+    /// full-width unavailable rows, and inter-row blank spacers).
+    pub(in crate::tui) rows: Vec<VisualBandRow>,
+    /// Image placements positioned relative to band start (`band_start + row_offset`, `area.x + x_offset`).
+    pub(super) images: Vec<VisualBandImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct VisualBandRow {
+    pub(in crate::tui) line: Line<'static>,
+    /// Present for caption or unavailable-notice text rows (so mouse drag copies caption text).
+    pub(in crate::tui) copyable_id: Option<LabelId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VisualBandImage {
+    pub(super) id: LabelId,
+    pub(super) row_offset: usize,
+    pub(super) x_offset: u16,
+    pub(super) size: ratatui::layout::Size,
+    pub(super) key: Option<Preview>,
+    pub(super) action: Action,
+    pub(super) label_hits: Vec<(usize, Range<usize>)>,
+    pub(super) caption_hits: Vec<(usize, Range<usize>)>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::tui) struct Layout {
     pub(super) stamp: Option<(Index, u64, Format)>,
     pub(super) placements: Vec<Placement>,
+    pub(in crate::tui) visual_bands: Vec<VisualBand>,
 }
 impl Layout {
     pub fn fresh(&self) -> bool {
@@ -356,7 +391,23 @@ impl Layout {
         matches!((&self.stamp, &next.stamp),
             (Some((old, _, format)), Some((new, _, _))) if old == new && format.width == width)
     }
+    pub fn same_layout(&self, other: &Self) -> bool {
+        self.additions().eq(other.additions()) && self.visual_bands == other.visual_bands
+    }
     pub fn map(&self, row: usize) -> usize {
+        if !self.visual_bands.is_empty() {
+            let mut shift: isize = 0;
+            for band in &self.visual_bands {
+                if row < band.replace.start {
+                    break;
+                }
+                if row < band.replace.end {
+                    return (band.replace.start as isize + shift).max(0) as usize;
+                }
+                shift += band.rows.len() as isize - band.replace.len() as isize;
+            }
+            return (row as isize + shift).max(0) as usize;
+        }
         row + self
             .placements
             .iter()
@@ -365,6 +416,25 @@ impl Layout {
             .sum::<usize>()
     }
     pub fn unmap(&self, mut row: usize) -> usize {
+        if !self.visual_bands.is_empty() {
+            let mut shift: isize = 0;
+            for band in &self.visual_bands {
+                let start = (band.replace.start as isize + shift).max(0) as usize;
+                let end = start + band.rows.len();
+                if row < start {
+                    return (row as isize - shift).max(0) as usize;
+                }
+                if row < end {
+                    return if band.replace.is_empty() {
+                        band.replace.start.saturating_sub(1)
+                    } else {
+                        band.replace.start
+                    };
+                }
+                shift += band.rows.len() as isize - band.replace.len() as isize;
+            }
+            return (row as isize - shift).max(0) as usize;
+        }
         for p in &self.placements {
             if p.at > row {
                 break;
@@ -544,38 +614,131 @@ impl Images {
         );
         body.insert_images(next, area.width);
     }
-    /// Estimate extra vertical rows needed for inline Plan Visual Summary
-    /// diagrams during dialog sizing without mutating cache or touching disk.
-    pub fn plan_visual_extra_rows(
+    /// Return the minimum outer dialog width (including 4-col frame/padding)
+    /// needed to keep the widest consecutive available diagram run side-by-side
+    /// when the terminal permits `wide_inner_width`, or `None` if no
+    /// consecutive multi-column run fits. Strictly read-only and disk-free.
+    pub fn plan_visual_wide_min_width(
         &self,
-        area: Rect,
+        wide_inner_width: u16,
+        base: &Utf8Path,
         record: &crate::plan_visual_store::PlanVisualRecord,
-    ) -> usize {
-        let format = self.visual_summary_format(area);
-        record
-            .images
-            .iter()
-            .map(|slot| match slot {
-                crate::plan_visual_store::PlanVisualImageSlot::Available(asset) => format
-                    .fit((asset.width, asset.height))
-                    .map_or(0, |fit| usize::from(fit.size.height)),
-                crate::plan_visual_store::PlanVisualImageSlot::Unavailable { .. } => 1,
-            })
-            .sum()
+    ) -> Option<u16> {
+        use crate::plan_visual_store::PlanVisualImageSlot;
+
+        if self.mode == ModelImages::Labels {
+            return None;
+        }
+        let max_cols = plan_visual_max_cols(wide_inner_width);
+        if max_cols < 2 {
+            return None;
+        }
+        let base_format = self.visual_summary_format(Rect::new(0, 0, wide_inner_width, 1));
+        let parsed = classify_plan_visual_embeds(&record.markdown);
+        let mut current_run_id: Option<usize> = None;
+        let mut contiguous_available: usize = 0;
+        let mut best_run: usize = 0;
+        for (embed_ordinal, embed) in parsed.iter().enumerate() {
+            let Some((_, run_id)) = &embed.standalone else {
+                current_run_id = None;
+                contiguous_available = 0;
+                continue;
+            };
+            if current_run_id != Some(*run_id) {
+                current_run_id = Some(*run_id);
+                contiguous_available = 0;
+            }
+            let available = matches!(
+                resolve_plan_visual_slot(record, embed_ordinal, &embed.dest),
+                Some(PlanVisualImageSlot::Available(asset))
+                    if self
+                        .plan_visual_failure(
+                            &OriginalRef::plan_visual(
+                                base,
+                                record.id,
+                                &asset.filename,
+                                &asset.digest,
+                            ),
+                            base_format,
+                        )
+                        .is_none()
+            );
+            if available {
+                contiguous_available += 1;
+                best_run = best_run.max(contiguous_available);
+            } else {
+                contiguous_available = 0;
+            }
+        }
+        let desired_cols = best_run.min(max_cols);
+        if desired_cols < 2 {
+            return None;
+        }
+        let inner = desired_cols as u16 * PLAN_VISUAL_MIN_COL_WIDTH
+            + (desired_cols as u16 - 1) * PLAN_VISUAL_COL_GAP;
+        Some(inner.saturating_add(4))
+    }
+
+    /// Apply a read-only Plan Visual Summary image layout preview onto `body`
+    /// for exact dialog sizing and scroll-progress measurement without mutating
+    /// cache or touching disk.
+    pub fn apply_plan_visual_preview(
+        &self,
+        body: &mut SelectableTextBody,
+        area: Rect,
+        base: &Utf8Path,
+        record: &crate::plan_visual_store::PlanVisualRecord,
+        palette: ThemePalette,
+    ) {
+        let (layout, _) = self.build_plan_visual_layout(body, area, base, record, palette);
+        body.insert_images(layout, area.width);
     }
 
     /// Project Plan Visual Summary Markdown image embeds directly from the
     /// in-memory `PlanVisualRecord` without enqueueing any `Job::Index`
-    /// filesystem scan. Strictly matches Markdown image embeds (`!ordinary`)
-    /// against `record.images` in order, applying the taller visual-summary
-    /// height budget and returning ordered targets for keyboard viewer launch.
+    /// filesystem scan. In `Auto`/`Blocks` modes, consecutive standalone
+    /// diagrams pack side-by-side (up to 3 columns per row when each column has
+    /// `>= 32` cells) with clean muted captions rendered directly below each
+    /// image. In `Labels` mode, clickable `[image: ...]` labels are preserved.
     pub fn plan_visual(
         &mut self,
         body: &mut SelectableTextBody,
         area: Rect,
         base: &Utf8Path,
         record: &crate::plan_visual_store::PlanVisualRecord,
+        palette: ThemePalette,
     ) -> Vec<VisualDiagramTarget> {
+        let (layout, targets) = self.build_plan_visual_layout(body, area, base, record, palette);
+        body.insert_images(layout, area.width);
+        targets
+    }
+
+    fn plan_visual_failure(
+        &self,
+        source: &OriginalRef,
+        base_format: Format,
+    ) -> Option<(Preview, String)> {
+        self.failures
+            .iter()
+            .find(|(key, _)| {
+                &key.source == source
+                    && key.format.mode == base_format.mode
+                    && key.format.native == base_format.native
+                    && key.format.ascii == base_format.ascii
+                    && key.format.cell == base_format.cell
+                    && key.format.fit_mode == base_format.fit_mode
+            })
+            .map(|(key, reason)| (key.clone(), reason.clone()))
+    }
+
+    fn build_plan_visual_layout(
+        &self,
+        body: &SelectableTextBody,
+        area: Rect,
+        base: &Utf8Path,
+        record: &crate::plan_visual_store::PlanVisualRecord,
+        palette: ThemePalette,
+    ) -> (Layout, Vec<VisualDiagramTarget>) {
         use crate::plan_visual_store::PlanVisualImageSlot;
 
         let mut slots = Slots {
@@ -589,152 +752,301 @@ impl Images {
         let mut layout = Layout {
             stamp: Some((index, self.epoch, format)),
             placements: Vec::new(),
+            visual_bands: Vec::new(),
         };
 
+        if format.mode == ModelImages::Labels {
+            let targets =
+                build_plan_visual_labels_layout(&mut layout, &slots, base, record, format);
+            return (layout, targets);
+        }
+
+        // `Auto` and `Blocks` modes: group strictly consecutive standalone
+        // image embeds into side-by-side rows with clean captions placed
+        // directly below each image.
+        let doc_source = body
+            .documents
+            .first()
+            .map(|(_, doc)| doc.source_lines.join("\n"));
+        let standalone_by_span: HashMap<Range<usize>, (Range<usize>, usize)> = doc_source
+            .as_deref()
+            .map(classify_plan_visual_embeds)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|embed| embed.standalone.map(|st| (embed.span, st)))
+            .collect();
+
+        enum ResolvedItem<'a> {
+            Available {
+                slot_ordinal: usize,
+                asset: &'a crate::plan_visual_store::PlanVisualImageAsset,
+                original: OriginalRef,
+                label_hits: Vec<(usize, Range<usize>)>,
+            },
+            Unavailable {
+                slot_ordinal: usize,
+                reason: String,
+                failed_key: Option<Preview>,
+                label_hits: Vec<(usize, Range<usize>)>,
+            },
+        }
+
+        struct EmbedEntry<'a> {
+            standalone: Option<(Range<usize>, usize)>,
+            first_label_row: usize,
+            after: usize,
+            resolved: ResolvedItem<'a>,
+        }
+
+        let mut entries: Vec<EmbedEntry<'_>> = Vec::new();
         let mut embed_ordinal = 0usize;
         for (slot_ordinal, item) in slots.embedded.iter().enumerate() {
             if item.ordinary {
                 continue;
             }
-            let slot = record
-                .images
-                .get(embed_ordinal)
-                .or_else(|| {
-                    item.dest
-                        .strip_prefix("plan-visual:unavailable/")
-                        .and_then(|idx| idx.parse::<usize>().ok())
-                        .and_then(|idx| record.images.get(idx))
-                })
-                .or_else(|| {
-                    let normalized = item
-                        .dest
-                        .trim()
-                        .strip_prefix("./")
-                        .unwrap_or(item.dest.trim());
-                    record.images.iter().find(|candidate| match candidate {
-                        PlanVisualImageSlot::Available(asset) => {
-                            asset.original_relative_path == normalized
-                        }
-                        PlanVisualImageSlot::Unavailable {
-                            original_relative_path,
-                            ..
-                        } => original_relative_path == normalized,
-                    })
-                });
+            let slot = resolve_plan_visual_slot(record, embed_ordinal, &item.dest);
             embed_ordinal += 1;
-
-            let placement = match slot {
+            let standalone = standalone_by_span.get(&item.span).cloned();
+            let first_label_row = item
+                .labels
+                .first()
+                .map_or(item.after, |(row, _)| *row)
+                .min(body.rows.len());
+            let after = item.after.min(body.rows.len());
+            let label_hits = if standalone.is_some() {
+                Vec::new()
+            } else {
+                item.labels.clone()
+            };
+            let resolved = match slot {
                 Some(PlanVisualImageSlot::Available(asset)) => {
                     let original =
                         OriginalRef::plan_visual(base, record.id, &asset.filename, &asset.digest);
-                    let key = (format.mode != ModelImages::Labels).then(|| Preview {
-                        source: original.clone(),
-                        format,
-                    });
-                    if let Some(reason) = key.as_ref().and_then(|k| self.failures.get(k).cloned()) {
-                        Placement {
-                            id: LabelId::Embedded(slot_ordinal),
-                            at: item.after,
-                            labels: item.labels.clone(),
-                            label: Some(clamp_label(
-                                format!("[image unavailable: {reason}]"),
-                                format.width,
-                            )),
-                            action: Action::Notice(reason),
-                            key,
-                            size: ratatui::layout::Size::default(),
+                    if let Some((failed_key, reason)) = self.plan_visual_failure(&original, format)
+                    {
+                        ResolvedItem::Unavailable {
+                            slot_ordinal,
+                            reason,
+                            failed_key: Some(failed_key),
+                            label_hits,
                         }
                     } else {
-                        let size = key
-                            .as_ref()
-                            .and_then(|_| format.fit((asset.width, asset.height)))
-                            .map(|fit| fit.size)
-                            .unwrap_or_default();
-                        Placement {
-                            id: LabelId::Embedded(slot_ordinal),
-                            at: item.after,
-                            labels: item.labels.clone(),
-                            label: None,
-                            action: Action::Open(original, Some(asset.digest.clone())),
-                            key,
-                            size,
+                        ResolvedItem::Available {
+                            slot_ordinal,
+                            asset,
+                            original,
+                            label_hits,
                         }
                     }
                 }
-                Some(PlanVisualImageSlot::Unavailable { reason, .. }) => Placement {
-                    id: LabelId::Embedded(slot_ordinal),
-                    at: item.after,
-                    labels: item.labels.clone(),
-                    label: Some(clamp_label(
-                        format!("[image unavailable: {reason}]"),
-                        format.width,
-                    )),
-                    action: Action::Notice(reason.clone()),
-                    key: None,
-                    size: ratatui::layout::Size::default(),
-                },
-                None => Placement {
-                    id: LabelId::Embedded(slot_ordinal),
-                    at: item.after,
-                    labels: item.labels.clone(),
-                    label: Some(clamp_label(
-                        "[image unavailable: missing asset]".into(),
-                        format.width,
-                    )),
-                    action: Action::Notice("missing asset".into()),
-                    key: None,
-                    size: ratatui::layout::Size::default(),
-                },
-            };
-            layout.placements.push(placement);
-        }
-
-        layout.placements.sort_by_key(|p| {
-            let order = match p.id {
-                LabelId::Embedded(i) => i,
-                LabelId::Receipt(_) => usize::MAX,
-            };
-            (p.at, order)
-        });
-
-        let mut targets = Vec::new();
-        let mut shift = 0usize;
-        for p in &layout.placements {
-            let mut row = p.at + shift;
-            if p.label.is_some() {
-                row += 1;
-                shift += 1;
-            }
-            let height = usize::from(p.size.height);
-            let img_start = row;
-            let img_end = row + height;
-            shift += height;
-            if let Action::Open(source, Some(digest)) = &p.action {
-                let first_label = p.labels.first().map(|(line, _)| layout.map(*line));
-                let last_label = p.labels.last().map(|(line, _)| layout.map(*line) + 1);
-                let row_start = first_label.map_or(img_start, |label_row| {
-                    if height > 0 {
-                        label_row.min(img_start)
-                    } else {
-                        label_row
+                Some(PlanVisualImageSlot::Unavailable { reason, .. }) => {
+                    ResolvedItem::Unavailable {
+                        slot_ordinal,
+                        reason: reason.clone(),
+                        failed_key: None,
+                        label_hits,
                     }
+                }
+                None => ResolvedItem::Unavailable {
+                    slot_ordinal,
+                    reason: "missing asset".into(),
+                    failed_key: None,
+                    label_hits,
+                },
+            };
+            entries.push(EmbedEntry {
+                standalone,
+                first_label_row,
+                after,
+                resolved,
+            });
+        }
+
+        let max_cols = plan_visual_max_cols(area.width);
+        let mut idx = 0usize;
+        while idx < entries.len() {
+            if let Some((ref first_para, first_run_id)) = entries[idx].standalone {
+                let mut end = idx + 1;
+                let mut prev_para = first_para;
+                let mut prev_after = entries[idx].after;
+                while end < entries.len() {
+                    let Some((ref next_para, next_run_id)) = entries[end].standalone else {
+                        break;
+                    };
+                    if next_run_id != first_run_id {
+                        break;
+                    }
+                    let same_para = next_para == prev_para;
+                    let gap_blank = if prev_after <= entries[end].first_label_row {
+                        body.rows[prev_after..entries[end].first_label_row]
+                            .iter()
+                            .all(|row| row.text.trim().is_empty())
+                    } else {
+                        false
+                    };
+                    if !same_para && !gap_blank {
+                        break;
+                    }
+                    prev_para = next_para;
+                    prev_after = prev_after.max(entries[end].after);
+                    end += 1;
+                }
+                let run = &entries[idx..end];
+                let replace_start = run
+                    .iter()
+                    .map(|e| e.first_label_row)
+                    .min()
+                    .unwrap_or(0)
+                    .min(body.rows.len());
+                let replace_end = run
+                    .iter()
+                    .map(|e| e.after)
+                    .max()
+                    .unwrap_or(replace_start)
+                    .max(replace_start)
+                    .min(body.rows.len());
+
+                let mut band_rows = Vec::new();
+                let mut band_images = Vec::new();
+                let mut pos = 0usize;
+                while pos < run.len() {
+                    match &run[pos].resolved {
+                        ResolvedItem::Unavailable {
+                            slot_ordinal,
+                            reason,
+                            failed_key,
+                            label_hits,
+                        } => {
+                            if !band_rows.is_empty() {
+                                band_rows.push(VisualBandRow {
+                                    line: Line::default(),
+                                    copyable_id: None,
+                                });
+                            }
+                            append_visual_band_unavailable(
+                                &mut band_rows,
+                                &mut band_images,
+                                *slot_ordinal,
+                                reason,
+                                failed_key.clone(),
+                                label_hits.clone(),
+                                format.width,
+                                palette,
+                            );
+                            pos += 1;
+                        }
+                        ResolvedItem::Available { .. } => {
+                            let sub_start = pos;
+                            while pos < run.len()
+                                && matches!(run[pos].resolved, ResolvedItem::Available { .. })
+                            {
+                                pos += 1;
+                            }
+                            let sub = &run[sub_start..pos];
+                            let mut chunk_start = 0usize;
+                            while chunk_start < sub.len() {
+                                let remaining = sub.len() - chunk_start;
+                                let cols = remaining.min(max_cols).max(1);
+                                let chunk = &sub[chunk_start..chunk_start + cols];
+                                if !band_rows.is_empty() {
+                                    band_rows.push(VisualBandRow {
+                                        line: Line::default(),
+                                        copyable_id: None,
+                                    });
+                                }
+                                append_visual_band_image_row(
+                                    &mut band_rows,
+                                    &mut band_images,
+                                    chunk
+                                        .iter()
+                                        .map(|e| match &e.resolved {
+                                            ResolvedItem::Available {
+                                                slot_ordinal,
+                                                asset,
+                                                original,
+                                                label_hits,
+                                            } => VisualBandRowItem {
+                                                slot_ordinal: *slot_ordinal,
+                                                asset,
+                                                original,
+                                                label_hits,
+                                            },
+                                            ResolvedItem::Unavailable { .. } => unreachable!(),
+                                        })
+                                        .collect(),
+                                    area,
+                                    format,
+                                    palette,
+                                );
+                                chunk_start += cols;
+                            }
+                        }
+                    }
+                }
+                layout.visual_bands.push(VisualBand {
+                    replace: replace_start..replace_end,
+                    rows: band_rows,
+                    images: band_images,
                 });
-                let row_end = if height > 0 {
-                    last_label.map_or(img_end, |label_end| label_end.max(img_end))
-                } else {
-                    last_label.unwrap_or(row_start + 1)
-                };
-                targets.push(VisualDiagramTarget {
-                    row_start,
-                    row_end,
-                    source: source.clone(),
-                    digest: digest.clone(),
+                idx = end;
+            } else {
+                // Inline-in-prose embed (paragraph with prose, list, blockquote, or table):
+                // emit a pure insertion band right after its enclosing block without
+                // removing the surrounding prose line.
+                let entry = &entries[idx];
+                let mut band_rows = Vec::new();
+                let mut band_images = Vec::new();
+                match &entry.resolved {
+                    ResolvedItem::Unavailable {
+                        slot_ordinal,
+                        reason,
+                        failed_key,
+                        label_hits,
+                    } => {
+                        append_visual_band_unavailable(
+                            &mut band_rows,
+                            &mut band_images,
+                            *slot_ordinal,
+                            reason,
+                            failed_key.clone(),
+                            label_hits.clone(),
+                            format.width,
+                            palette,
+                        );
+                    }
+                    ResolvedItem::Available {
+                        slot_ordinal,
+                        asset,
+                        original,
+                        label_hits,
+                    } => {
+                        append_visual_band_image_row(
+                            &mut band_rows,
+                            &mut band_images,
+                            vec![VisualBandRowItem {
+                                slot_ordinal: *slot_ordinal,
+                                asset,
+                                original,
+                                label_hits,
+                            }],
+                            area,
+                            format,
+                            palette,
+                        );
+                    }
+                }
+                layout.visual_bands.push(VisualBand {
+                    replace: entry.after..entry.after,
+                    rows: band_rows,
+                    images: band_images,
                 });
+                idx += 1;
             }
         }
 
-        body.insert_images(layout, area.width);
-        targets
+        normalize_visual_bands(&mut layout.visual_bands);
+        let targets = plan_visual_band_targets(&layout.visual_bands);
+        (layout, targets)
     }
 
     pub fn project(&mut self, slots: &Slots, scope: Scope, area: Rect, end: usize) -> Layout {
@@ -746,6 +1058,7 @@ impl Images {
         let mut layout = Layout {
             stamp: Some((index.clone(), self.epoch, format)),
             placements: vec![],
+            visual_bands: vec![],
         };
         let result = self.catalogs.get(&index);
         if result.is_none() {
@@ -1129,4 +1442,526 @@ fn clamp_label(raw: String, width: u16) -> String {
         text.pop();
     }
     text
+}
+
+struct ParsedPlanVisualEmbed {
+    span: Range<usize>,
+    dest: String,
+    standalone: Option<(Range<usize>, usize)>,
+}
+
+fn classify_plan_visual_embeds(source: &str) -> Vec<ParsedPlanVisualEmbed> {
+    struct TopParagraph {
+        span: Range<usize>,
+        only_images: bool,
+        embed_indices: Vec<usize>,
+    }
+
+    let mut embeds: Vec<ParsedPlanVisualEmbed> = Vec::new();
+    let mut container_depth: usize = 0;
+    let mut image_depth: usize = 0;
+    let mut top_para: Option<TopParagraph> = None;
+    let mut current_run: Option<usize> = None;
+    let mut next_run_id: usize = 0;
+
+    let mut parser = Parser::new_ext(source, markdown::markdown_options()).into_offset_iter();
+    while let Some((event, span)) = parser.next() {
+        match event {
+            Event::Start(
+                Tag::List(_)
+                | Tag::Item
+                | Tag::BlockQuote(_)
+                | Tag::Table(_)
+                | Tag::TableHead
+                | Tag::TableRow
+                | Tag::TableCell
+                | Tag::FootnoteDefinition(_)
+                | Tag::DefinitionList
+                | Tag::DefinitionListTitle
+                | Tag::DefinitionListDefinition,
+            ) => {
+                container_depth += 1;
+                current_run = None;
+            }
+            Event::End(
+                TagEnd::List(_)
+                | TagEnd::Item
+                | TagEnd::BlockQuote(_)
+                | TagEnd::Table
+                | TagEnd::TableHead
+                | TagEnd::TableRow
+                | TagEnd::TableCell
+                | TagEnd::FootnoteDefinition
+                | TagEnd::DefinitionList
+                | TagEnd::DefinitionListTitle
+                | TagEnd::DefinitionListDefinition,
+            ) => {
+                container_depth = container_depth.saturating_sub(1);
+                current_run = None;
+            }
+            Event::Start(Tag::Paragraph) if container_depth == 0 => {
+                top_para = Some(TopParagraph {
+                    span,
+                    only_images: true,
+                    embed_indices: Vec::new(),
+                });
+            }
+            Event::End(TagEnd::Paragraph) if container_depth == 0 => {
+                if let Some(para) = top_para.take() {
+                    if para.only_images && !para.embed_indices.is_empty() {
+                        let run_id = *current_run.get_or_insert_with(|| {
+                            let id = next_run_id;
+                            next_run_id += 1;
+                            id
+                        });
+                        for idx in para.embed_indices {
+                            embeds[idx].standalone = Some((para.span.clone(), run_id));
+                        }
+                    } else {
+                        current_run = None;
+                    }
+                }
+            }
+            Event::Start(Tag::Image {
+                dest_url,
+                link_type,
+                id,
+                ..
+            }) => {
+                if image_depth == 0 {
+                    let resolved_dest = markdown::windows_destination(
+                        &source[span.clone()],
+                        link_type,
+                        &dest_url,
+                        || Some(&source[parser.reference_definitions().get(&id)?.span.clone()]),
+                    )
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| dest_url.into_string());
+                    let idx = embeds.len();
+                    embeds.push(ParsedPlanVisualEmbed {
+                        span,
+                        dest: resolved_dest,
+                        standalone: None,
+                    });
+                    if let Some(para) = &mut top_para {
+                        para.embed_indices.push(idx);
+                    }
+                }
+                image_depth += 1;
+            }
+            Event::End(TagEnd::Image) => {
+                image_depth = image_depth.saturating_sub(1);
+            }
+            _ if image_depth > 0 => {}
+            Event::SoftBreak | Event::HardBreak if top_para.is_some() => {}
+            Event::Text(text) if top_para.is_some() && text.trim().is_empty() => {}
+            _ => {
+                if let Some(para) = &mut top_para {
+                    para.only_images = false;
+                }
+                if container_depth == 0 && top_para.is_none() {
+                    current_run = None;
+                }
+            }
+        }
+    }
+    embeds
+}
+
+fn resolve_plan_visual_slot<'a>(
+    record: &'a crate::plan_visual_store::PlanVisualRecord,
+    embed_ordinal: usize,
+    dest: &str,
+) -> Option<&'a crate::plan_visual_store::PlanVisualImageSlot> {
+    use crate::plan_visual_store::PlanVisualImageSlot;
+    record
+        .images
+        .get(embed_ordinal)
+        .or_else(|| {
+            dest.strip_prefix("plan-visual:unavailable/")
+                .and_then(|idx| idx.parse::<usize>().ok())
+                .and_then(|idx| record.images.get(idx))
+        })
+        .or_else(|| {
+            let normalized = dest.trim().strip_prefix("./").unwrap_or(dest.trim());
+            record.images.iter().find(|candidate| match candidate {
+                PlanVisualImageSlot::Available(asset) => asset.original_relative_path == normalized,
+                PlanVisualImageSlot::Unavailable {
+                    original_relative_path,
+                    ..
+                } => original_relative_path == normalized,
+            })
+        })
+}
+
+fn plan_visual_max_cols(width: u16) -> usize {
+    if width
+        >= PLAN_VISUAL_MAX_COLS as u16 * PLAN_VISUAL_MIN_COL_WIDTH
+            + (PLAN_VISUAL_MAX_COLS as u16 - 1) * PLAN_VISUAL_COL_GAP
+    {
+        PLAN_VISUAL_MAX_COLS
+    } else if width >= 2 * PLAN_VISUAL_MIN_COL_WIDTH + PLAN_VISUAL_COL_GAP {
+        2
+    } else {
+        1
+    }
+}
+
+fn plan_visual_caption(asset: &crate::plan_visual_store::PlanVisualImageAsset) -> &str {
+    let trimmed = asset.caption.trim();
+    if !trimmed.is_empty() {
+        trimmed
+    } else {
+        asset
+            .original_relative_path
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&asset.filename)
+    }
+}
+
+fn clamp_to_display_width(text: &str, max_width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = crate::tui::shared::char_display_width(ch);
+        if used + w > max_width {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out
+}
+
+struct VisualBandRowItem<'a> {
+    slot_ordinal: usize,
+    asset: &'a crate::plan_visual_store::PlanVisualImageAsset,
+    original: &'a OriginalRef,
+    label_hits: &'a [(usize, Range<usize>)],
+}
+
+fn append_visual_band_image_row(
+    band_rows: &mut Vec<VisualBandRow>,
+    band_images: &mut Vec<VisualBandImage>,
+    items: Vec<VisualBandRowItem<'_>>,
+    area: Rect,
+    base_format: Format,
+    palette: ThemePalette,
+) {
+    let cols = items.len().max(1);
+    let col_width = if cols == 1 {
+        area.width.max(1)
+    } else {
+        area.width
+            .saturating_sub(PLAN_VISUAL_COL_GAP.saturating_mul((cols - 1) as u16))
+            / (cols as u16)
+    }
+    .max(1);
+    let col_format = Format {
+        width: col_width,
+        height: area.height,
+        fit_mode: FitMode::VisualSummary,
+        ..base_format
+    };
+
+    struct PreparedCol {
+        id: LabelId,
+        x_offset: u16,
+        size: ratatui::layout::Size,
+        key: Preview,
+        action: Action,
+        label_hits: Vec<(usize, Range<usize>)>,
+        caption_lines: Vec<String>,
+        caption_hits: Vec<(usize, Range<usize>)>,
+    }
+
+    let mut prepared: Vec<PreparedCol> = Vec::with_capacity(cols);
+    let mut band_img_h = 0usize;
+    let mut band_cap_h = 0usize;
+    for (c, item) in items.into_iter().enumerate() {
+        let x_offset = (c as u16).saturating_mul(col_width.saturating_add(PLAN_VISUAL_COL_GAP));
+        let size = col_format
+            .fit((item.asset.width, item.asset.height))
+            .map(|fit| fit.size)
+            .unwrap_or_default();
+        band_img_h = band_img_h.max(usize::from(size.height));
+        let caption = plan_visual_caption(item.asset);
+        let caption_lines: Vec<String> =
+            crate::tui::shared::wrap_display_columns(caption, usize::from(col_width))
+                .into_iter()
+                .map(|line| clamp_to_display_width(&line, usize::from(col_width)))
+                .collect();
+        band_cap_h = band_cap_h.max(caption_lines.len());
+        prepared.push(PreparedCol {
+            id: LabelId::Embedded(item.slot_ordinal),
+            x_offset,
+            size,
+            key: Preview {
+                source: item.original.clone(),
+                format: col_format,
+            },
+            action: Action::Open(item.original.clone(), Some(item.asset.digest.clone())),
+            label_hits: item.label_hits.to_vec(),
+            caption_lines,
+            caption_hits: Vec::new(),
+        });
+    }
+
+    let img_base_row = band_rows.len();
+    for _ in 0..band_img_h {
+        band_rows.push(VisualBandRow {
+            line: Line::default(),
+            copyable_id: None,
+        });
+    }
+
+    let cap_base_row = band_rows.len();
+    for r in 0..band_cap_h {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut cur_x = 0usize;
+        let mut copyable_id = None;
+        for col in &mut prepared {
+            if let Some(text) = col.caption_lines.get(r)
+                && !text.is_empty()
+            {
+                let target_x = usize::from(col.x_offset);
+                if target_x > cur_x {
+                    spans.push(Span::raw(" ".repeat(target_x - cur_x)));
+                    cur_x = target_x;
+                }
+                let w = display_width(text);
+                spans.push(Span::styled(text.clone(), palette.muted_style()));
+                col.caption_hits.push((cap_base_row + r, cur_x..cur_x + w));
+                cur_x += w;
+                if copyable_id.is_none() {
+                    copyable_id = Some(col.id);
+                }
+            }
+        }
+        band_rows.push(VisualBandRow {
+            line: Line::from(spans),
+            copyable_id,
+        });
+    }
+
+    for col in prepared {
+        let row_offset = img_base_row + band_img_h.saturating_sub(usize::from(col.size.height));
+        band_images.push(VisualBandImage {
+            id: col.id,
+            row_offset,
+            x_offset: col.x_offset,
+            size: col.size,
+            key: Some(col.key),
+            action: col.action,
+            label_hits: col.label_hits,
+            caption_hits: col.caption_hits,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_visual_band_unavailable(
+    band_rows: &mut Vec<VisualBandRow>,
+    band_images: &mut Vec<VisualBandImage>,
+    slot_ordinal: usize,
+    reason: &str,
+    failed_key: Option<Preview>,
+    label_hits: Vec<(usize, Range<usize>)>,
+    width: u16,
+    palette: ThemePalette,
+) {
+    let row_offset = band_rows.len();
+    let notice = clamp_label(format!("[image unavailable: {reason}]"), width);
+    let notice_w = display_width(&notice);
+    let id = LabelId::Embedded(slot_ordinal);
+    band_rows.push(VisualBandRow {
+        line: Line::styled(notice, palette.muted_style()),
+        copyable_id: Some(id),
+    });
+    band_images.push(VisualBandImage {
+        id,
+        row_offset,
+        x_offset: 0,
+        size: ratatui::layout::Size::default(),
+        key: failed_key,
+        action: Action::Notice(reason.to_owned()),
+        label_hits,
+        caption_hits: (notice_w > 0)
+            .then_some((row_offset, 0..notice_w))
+            .into_iter()
+            .collect(),
+    });
+}
+
+/// Ensure `visual_bands` are strictly ordered by base-row range and coalesce
+/// consecutive pure-insertion bands sharing the same anchor row (for example
+/// nested tight lists whose inner item ends before its enclosing outer item).
+fn normalize_visual_bands(bands: &mut Vec<VisualBand>) {
+    bands.sort_by_key(|band| (band.replace.start, band.replace.end));
+    let mut normalized: Vec<VisualBand> = Vec::with_capacity(bands.len());
+    for mut band in bands.drain(..) {
+        if let Some(prev) = normalized.last_mut()
+            && prev.replace.is_empty()
+            && band.replace == prev.replace
+        {
+            if !prev.rows.is_empty() && !band.rows.is_empty() {
+                prev.rows.push(VisualBandRow {
+                    line: Line::default(),
+                    copyable_id: None,
+                });
+            }
+            let offset = prev.rows.len();
+            for img in &mut band.images {
+                img.row_offset += offset;
+                for (cap_row, _) in &mut img.caption_hits {
+                    *cap_row += offset;
+                }
+            }
+            prev.rows.extend(band.rows);
+            prev.images.extend(band.images);
+        } else {
+            normalized.push(band);
+        }
+    }
+    *bands = normalized;
+}
+
+fn plan_visual_band_targets(bands: &[VisualBand]) -> Vec<VisualDiagramTarget> {
+    let mut targets = Vec::new();
+    let mut shift: isize = 0;
+    for band in bands {
+        let band_start = (band.replace.start as isize + shift).max(0) as usize;
+        shift += band.rows.len() as isize - band.replace.len() as isize;
+        for img in &band.images {
+            if let Action::Open(source, Some(digest)) = &img.action {
+                let img_start = band_start + img.row_offset;
+                let img_end = img_start + usize::from(img.size.height);
+                let cap_start = img.caption_hits.first().map(|(row, _)| band_start + *row);
+                let cap_end = img
+                    .caption_hits
+                    .last()
+                    .map(|(row, _)| band_start + *row + 1);
+                let row_start = if img.size.height > 0 {
+                    img_start
+                } else {
+                    cap_start.unwrap_or(img_start)
+                };
+                let row_end = img_end.max(cap_end.unwrap_or(img_end)).max(row_start + 1);
+                targets.push(VisualDiagramTarget {
+                    row_start,
+                    row_end,
+                    source: source.clone(),
+                    digest: digest.clone(),
+                });
+            }
+        }
+    }
+    targets
+}
+
+fn build_plan_visual_labels_layout(
+    layout: &mut Layout,
+    slots: &Slots,
+    base: &Utf8Path,
+    record: &crate::plan_visual_store::PlanVisualRecord,
+    format: Format,
+) -> Vec<VisualDiagramTarget> {
+    use crate::plan_visual_store::PlanVisualImageSlot;
+
+    let mut embed_ordinal = 0usize;
+    for (slot_ordinal, item) in slots.embedded.iter().enumerate() {
+        if item.ordinary {
+            continue;
+        }
+        let slot = resolve_plan_visual_slot(record, embed_ordinal, &item.dest);
+        embed_ordinal += 1;
+
+        let placement = match slot {
+            Some(PlanVisualImageSlot::Available(asset)) => {
+                let original =
+                    OriginalRef::plan_visual(base, record.id, &asset.filename, &asset.digest);
+                Placement {
+                    id: LabelId::Embedded(slot_ordinal),
+                    at: item.after,
+                    labels: item.labels.clone(),
+                    label: None,
+                    action: Action::Open(original, Some(asset.digest.clone())),
+                    key: None,
+                    size: ratatui::layout::Size::default(),
+                }
+            }
+            Some(PlanVisualImageSlot::Unavailable { reason, .. }) => Placement {
+                id: LabelId::Embedded(slot_ordinal),
+                at: item.after,
+                labels: item.labels.clone(),
+                label: Some(clamp_label(
+                    format!("[image unavailable: {reason}]"),
+                    format.width,
+                )),
+                action: Action::Notice(reason.clone()),
+                key: None,
+                size: ratatui::layout::Size::default(),
+            },
+            None => Placement {
+                id: LabelId::Embedded(slot_ordinal),
+                at: item.after,
+                labels: item.labels.clone(),
+                label: Some(clamp_label(
+                    "[image unavailable: missing asset]".into(),
+                    format.width,
+                )),
+                action: Action::Notice("missing asset".into()),
+                key: None,
+                size: ratatui::layout::Size::default(),
+            },
+        };
+        layout.placements.push(placement);
+    }
+
+    layout.placements.sort_by_key(|p| {
+        let order = match p.id {
+            LabelId::Embedded(i) => i,
+            LabelId::Receipt(_) => usize::MAX,
+        };
+        (p.at, order)
+    });
+
+    let mut targets = Vec::new();
+    let mut shift = 0usize;
+    for p in &layout.placements {
+        let mut row = p.at + shift;
+        if p.label.is_some() {
+            row += 1;
+            shift += 1;
+        }
+        let height = usize::from(p.size.height);
+        let img_start = row;
+        let img_end = row + height;
+        shift += height;
+        if let Action::Open(source, Some(digest)) = &p.action {
+            let first_label = p.labels.first().map(|(line, _)| layout.map(*line));
+            let last_label = p.labels.last().map(|(line, _)| layout.map(*line) + 1);
+            let row_start = first_label.map_or(img_start, |label_row| {
+                if height > 0 {
+                    label_row.min(img_start)
+                } else {
+                    label_row
+                }
+            });
+            let row_end = if height > 0 {
+                last_label.map_or(img_end, |label_end| label_end.max(img_end))
+            } else {
+                last_label.unwrap_or(row_start + 1)
+            };
+            targets.push(VisualDiagramTarget {
+                row_start,
+                row_end,
+                source: source.clone(),
+                digest: digest.clone(),
+            });
+        }
+    }
+    targets
 }

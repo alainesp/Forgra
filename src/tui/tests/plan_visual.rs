@@ -681,8 +681,8 @@ async fn plan_visual_layout_focus_scroll_difficulty_exclusion_and_compact_fallba
     store.replace_metadata(&metadata).unwrap();
     run.metadata = metadata;
 
-    let long_summary: String = (1..=40)
-        .map(|i| format!("Summary line {i:02} explaining component flow.\n"))
+    let long_summary: String = (1..=45)
+        .map(|i| format!("- Summary line {i:02} explaining component flow.\n"))
         .collect();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let (log_tx, _log_rx) = mpsc::unbounded_channel();
@@ -711,7 +711,8 @@ async fn plan_visual_layout_focus_scroll_difficulty_exclusion_and_compact_fallba
             .expanded
     );
 
-    // Expanding Visual Summary collapses Difficulty (mutual exclusion).
+    // Expanding Visual Summary collapses Difficulty (mutual exclusion) and
+    // auto-collapses Plan to a 1-row bar with Visual Summary focused.
     let visual_btn = app
         .layout
         .approval_button_hits
@@ -724,6 +725,8 @@ async fn plan_visual_layout_focus_scroll_difficulty_exclusion_and_compact_fallba
 
     let expanded = render_to_text(&mut app, 130, 38);
     assert!(expanded.contains("▾ Visual Summary"), "{expanded}");
+    assert!(expanded.contains("▸ Plan Checkpoint"), "{expanded}");
+    assert!(expanded.contains("Difficulty: 7–8/10"), "{expanded}");
     assert!(!expanded.contains("Why this rating?"), "{expanded}");
     assert!(
         !app.user_question_state
@@ -732,15 +735,6 @@ async fn plan_visual_layout_focus_scroll_difficulty_exclusion_and_compact_fallba
             .plan_reading
             .expanded
     );
-
-    // Tab switches focus to Visual Summary; Down scrolls Visual Summary independently;
-    // pressing `C` while focused on Visual Summary must NOT approve the Plan!
-    app.handle_user_question_key(
-        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
     assert!(
         app.user_question_state
             .as_ref()
@@ -748,6 +742,18 @@ async fn plan_visual_layout_focus_scroll_difficulty_exclusion_and_compact_fallba
             .plan_reading
             .focus_visual
     );
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .plan_collapsed
+    );
+    assert!(app.layout.approval_body_hit.is_none());
+    assert!(app.layout.approval_button_hits.is_empty());
+
+    // Down scrolls Visual Summary independently; pressing `C` while focused on
+    // Visual Summary must NOT approve the Plan!
     app.handle_user_question_key(
         KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
         &app_tx,
@@ -780,7 +786,7 @@ async fn plan_visual_layout_focus_scroll_difficulty_exclusion_and_compact_fallba
     );
     assert_eq!(approval_body_scroll(&app), 0);
 
-    // Mouse wheel over Visual Summary scrolls it; wheel over Plan body scrolls Plan body.
+    // Mouse wheel over Visual Summary scrolls it.
     render_to_buffer(&mut app, 130, 38);
     let vis_area = app
         .user_question_state
@@ -791,7 +797,6 @@ async fn plan_visual_layout_focus_scroll_difficulty_exclusion_and_compact_fallba
         .as_ref()
         .unwrap()
         .dialog_area;
-    let plan_area = app.layout.approval_body_hit.as_ref().unwrap().body_area;
     app.handle_mouse_event_with_channels(
         mouse(MouseEventKind::ScrollDown, vis_area.x + 2, vis_area.y + 1),
         &app_tx,
@@ -806,15 +811,8 @@ async fn plan_visual_layout_focus_scroll_difficulty_exclusion_and_compact_fallba
             .visual_scroll
             > 2
     );
-    app.handle_mouse_event_with_channels(
-        mouse(MouseEventKind::ScrollDown, plan_area.x + 2, plan_area.y + 1),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert!(approval_body_scroll(&app) > 0);
 
-    // BackTab returns focus to Plan body; pressing `D` expands Difficulty and collapses Visual Summary to 1-row bar.
+    // BackTab collapses Visual Summary to 1-row bar and expands Plan; wheel scrolls Plan body.
     app.handle_user_question_key(
         KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
         &app_tx,
@@ -828,6 +826,29 @@ async fn plan_visual_layout_focus_scroll_difficulty_exclusion_and_compact_fallba
             .plan_reading
             .focus_visual
     );
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .visual_expanded
+    );
+    let plan_expanded = render_to_text(&mut app, 130, 38);
+    assert!(
+        plan_expanded.contains("▸ Visual Summary"),
+        "{plan_expanded}"
+    );
+    let plan_area = app.layout.approval_body_hit.as_ref().unwrap().body_area;
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::ScrollDown, plan_area.x + 2, plan_area.y + 1),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(approval_body_scroll(&app) > 0);
+
+    // Pressing `D` expands Difficulty alongside the collapsed 1-row Visual Summary bar;
+    // Tab while Difficulty is expanded toggles focus between Plan and Difficulty rather than Visual Summary.
     app.handle_user_question_key(
         KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
         &app_tx,
@@ -837,8 +858,29 @@ async fn plan_visual_layout_focus_scroll_difficulty_exclusion_and_compact_fallba
     let both = render_to_text(&mut app, 130, 38);
     assert!(both.contains("Why this rating?"), "{both}");
     assert!(both.contains("▸ Visual Summary"), "{both}");
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .focus_rating,
+        "Tab while Difficulty is expanded must focus Difficulty, not open Visual Summary"
+    );
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .visual_expanded
+    );
 
-    // Compact viewport fallback enters full-modal Visual Summary and exits via Esc without closing Plan dialog.
+    // Re-expand Visual Summary on a short viewport: Esc immediately dismisses the dialog.
     let bar_toggle = app
         .user_question_state
         .as_ref()
@@ -847,14 +889,14 @@ async fn plan_visual_layout_focus_scroll_difficulty_exclusion_and_compact_fallba
         .visual_header_toggle
         .unwrap();
     click_rect(&mut app, bar_toggle, &app_tx, &log_tx);
-    let compact_text = render_to_text(&mut app, 70, 12);
-    assert!(compact_text.contains("▾ Visual Summary"), "{compact_text}");
+    let short_ready_text = render_to_text(&mut app, 70, 12);
     assert!(
-        app.user_question_state
-            .as_ref()
-            .unwrap()
-            .plan_reading
-            .visual_compact
+        short_ready_text.contains("▾ Visual Summary"),
+        "{short_ready_text}"
+    );
+    assert!(
+        short_ready_text.contains("▸ Plan Checkpoint"),
+        "{short_ready_text}"
     );
     assert!(app.layout.approval_body_hit.is_none());
     app.handle_user_question_key(
@@ -864,15 +906,8 @@ async fn plan_visual_layout_focus_scroll_difficulty_exclusion_and_compact_fallba
     )
     .unwrap();
     assert!(
-        app.pending_user_question_dialog().is_some(),
-        "Esc in compact Visual Summary should collapse back to Plan body, not close dialog"
-    );
-    assert!(
-        !app.user_question_state
-            .as_ref()
-            .unwrap()
-            .plan_reading
-            .visual_expanded
+        app.pending_user_question_dialog().is_none(),
+        "Esc while Visual Summary is expanded must immediately dismiss the Plan dialog"
     );
 }
 
@@ -1354,16 +1389,18 @@ async fn plan_visual_regressions_draft_reopen_compact_difficulty_tight_cap_space
     click_rect(&mut app, visual_btn, &app_tx, &log_tx);
     pump_until_visual_finished(&mut app, &app_tx, &mut app_rx).await;
 
-    // Resize taller and verify both spaced & second diagrams map 1:1 in viewer order.
+    // Resize taller and verify Ready Visual Summary is already focused and both
+    // spaced & second diagrams map 1:1 in viewer order.
     render_to_buffer(&mut app, 130, 42);
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .focus_visual
+    );
     let (viewer_tx, viewer_rx) = std::sync::mpsc::channel();
     app.images.test_viewer = Some(viewer_tx);
-    app.handle_user_question_key(
-        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
     app.handle_user_question_key(
         KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
         &app_tx,
@@ -1387,8 +1424,8 @@ async fn plan_visual_regressions_draft_reopen_compact_difficulty_tight_cap_space
         "diagram #2 should open second image ({digest_second}), got {opened_2:?}"
     );
 
-    // 2. Dismissing while focused on Ready Visual Summary and reopening restores Ready
-    // summary with `focus_visual == false`.
+    // 2. Dismissing while focused on Ready Visual Summary and reopening restores
+    // expanded Ready summary with collapsed Plan and `focus_visual == true`.
     let q_key = app.pending_user_question_dialog().unwrap().key.clone();
     app.handle_user_question_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -1401,15 +1438,24 @@ async fn plan_visual_regressions_draft_reopen_compact_difficulty_tight_cap_space
     let reopened = app.pending_user_question_dialog().unwrap();
     let restored = app.ensure_user_question_state(&reopened);
     assert!(
-        !restored.plan_reading.focus_visual,
-        "reopening a dismissed approval must reset focus_visual to false"
+        restored.plan_reading.focus_visual,
+        "reopening a dismissed approval with expanded Ready Visual Summary must restore focus_visual"
     );
     assert!(
         restored.plan_reading.visual_expanded,
         "reopening with a Ready session visual summary keeps it expanded"
     );
+    assert!(restored.plan_reading.plan_collapsed);
 
-    // 3. Pressing `D` on the taller viewport expands Difficulty (not stuck in stale compact).
+    // 3. Switch back to Plan via Tab, then press `D` on the taller viewport to expand
+    // Difficulty (not stuck in stale compact).
+    render_to_buffer(&mut app, 130, 42);
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
     render_to_buffer(&mut app, 130, 42);
     app.handle_user_question_key(
         KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
@@ -1432,7 +1478,7 @@ async fn plan_visual_regressions_draft_reopen_compact_difficulty_tight_cap_space
     let loading_text = render_to_text(&mut app, 130, 42);
     assert!(
         !loading_text.contains("R re-run"),
-        "Loading focus hint must not advertise R re-run:\n{loading_text}"
+        "Loading must not advertise R re-run:\n{loading_text}"
     );
     app.handle_user_question_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -1446,8 +1492,8 @@ async fn plan_visual_regressions_draft_reopen_compact_difficulty_tight_cap_space
     assert!(!restored_after_loading.plan_reading.visual_expanded);
     assert!(!restored_after_loading.plan_reading.focus_visual);
 
-    // 5. Tight viewport where cap == 5 for a Ready visual summary must still keep
-    // Plan approval footer buttons intact (upper height <= cap <= popup.height - minimum).
+    // 5. Across tight-to-medium viewports, expanded Ready Visual Summary cleanly
+    // collapses Plan to its 1-row bar (and omits the bar only when popup.height < 4).
     app.plan_visual_adapters = Some(fake_adapters(Arc::new(FakePlanVisualAdapter {
         calls: Arc::new(AtomicUsize::new(0)),
         mode: FakePlanVisualMode::Success {
@@ -1462,12 +1508,12 @@ async fn plan_visual_regressions_draft_reopen_compact_difficulty_tight_cap_space
     for height in 12..=22 {
         render_to_buffer(&mut app, 120, height);
         let reading = &app.user_question_state.as_ref().unwrap().plan_reading;
-        if !reading.visual_compact {
-            assert!(
-                !app.layout.approval_button_hits.is_empty(),
-                "non-compact Visual Summary at height {height} must preserve Plan footer buttons"
-            );
-        }
+        assert!(reading.plan_collapsed, "height {height}");
+        assert!(reading.plan_collapsed_bar.is_some(), "height {height}");
+        assert!(
+            app.layout.approval_button_hits.is_empty(),
+            "height {height}"
+        );
     }
 
     // 6. Key-release events on completed Plan preview with focused Visual Summary are ignored.
@@ -1497,4 +1543,872 @@ async fn plan_visual_regressions_draft_reopen_compact_difficulty_tight_cap_space
         preview_app.pending_completion_result_dialog().is_some(),
         "KeyEventKind::Release must not dismiss completed Plan preview dialog"
     );
+}
+
+#[tokio::test]
+async fn plan_visual_generating_state_running_icon_compact_box_and_collapsed_bar() {
+    use crate::tui::shared::{override_tui_running_status_frame, tui_running_status_icon};
+
+    let (_temp, root) = temp_root();
+    write_claude_ui_preview_config(&root);
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "plan_implement_review",
+        "approval",
+        "Continue?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.runtime_tx = Some(app_tx.clone());
+    app.recent_tasks = vec![run.clone()];
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.plan_visual_adapters = Some(fake_adapters(Arc::new(FakePlanVisualAdapter {
+        calls: Arc::new(AtomicUsize::new(0)),
+        mode: FakePlanVisualMode::WaitForever { workspace_tx: None },
+    })));
+
+    render_to_buffer(&mut app, 130, 38);
+    let visual_btn = app
+        .layout
+        .approval_button_hits
+        .iter()
+        .find(|b| b.button == ApprovalButton::VisualSummary)
+        .unwrap()
+        .area;
+    click_rect(&mut app, visual_btn, &app_tx, &log_tx);
+
+    // Send a streamed progress callback and verify it never leaks into the 3-row box body.
+    let key = app.active_plan_visual_key(false).unwrap();
+    let visual_id = app.plan_visuals.get(&key).unwrap().visual_id().unwrap();
+    app.handle_tui_message_with_sender(
+        TuiMessage::PlanVisualProgress {
+            key,
+            visual_id,
+            detail: "Streaming verbose step output".into(),
+        },
+        &app_tx,
+    );
+
+    for (mode, expected_label) in [
+        (IconMode::Unicode, "Generating visual summary…"),
+        (IconMode::Ascii, "Generating visual summary..."),
+    ] {
+        app.icon_mode = mode;
+        for frame_idx in 0..4 {
+            let _guard = override_tui_running_status_frame(frame_idx);
+            let expected_icon = tui_running_status_icon(mode, frame_idx);
+            let text = render_to_text(&mut app, 130, 38);
+            assert!(
+                text.contains(&format!("{expected_icon} {expected_label}")),
+                "mode={mode:?} frame={frame_idx} missing running icon + label:\n{text}"
+            );
+            assert!(
+                !text.contains("Model:"),
+                "Model: line must be removed:\n{text}"
+            );
+            assert!(
+                !text.contains("Checking cache"),
+                "Checking cache flash must be removed:\n{text}"
+            );
+            assert!(
+                !text.contains("Streaming verbose step output"),
+                "streamed progress lines must not render in generating body:\n{text}"
+            );
+            assert!(text.contains("[ Cancel ]"), "{text}");
+
+            let reading = &app.user_question_state.as_ref().unwrap().plan_reading;
+            let vis_hit = reading.visual_hit.as_ref().expect("loading visual hit");
+            assert_eq!(
+                vis_hit.dialog_area.height, 3,
+                "generating panel height must be strictly 3 rows"
+            );
+            assert!(!reading.plan_collapsed, "Plan stays expanded while Loading");
+            assert!(
+                !reading.focus_visual,
+                "Loading must not steal focus from Plan"
+            );
+            assert!(
+                app.layout.approval_body_hit.is_some(),
+                "Plan body must stay visible below generating box"
+            );
+            assert!(
+                !app.layout.approval_button_hits.is_empty(),
+                "Plan footer buttons must stay visible below generating box"
+            );
+        }
+    }
+
+    // Collapse to 1-row bar during Loading: assert running icon + label + [ Cancel ].
+    let toggle = app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .visual_header_toggle
+        .unwrap();
+    click_rect(&mut app, toggle, &app_tx, &log_tx);
+    for (mode, expected_prefix) in [
+        (IconMode::Unicode, "Generating visual summary…"),
+        (IconMode::Ascii, "Generating visual summary..."),
+    ] {
+        app.icon_mode = mode;
+        for frame_idx in 0..4 {
+            let _guard = override_tui_running_status_frame(frame_idx);
+            let expected_icon = tui_running_status_icon(mode, frame_idx);
+            let collapsed = render_to_text(&mut app, 130, 38);
+            assert!(
+                collapsed.contains(&format!("{expected_icon} {expected_prefix}")),
+                "collapsed Loading bar missing running icon ({mode:?} frame {frame_idx}):\n{collapsed}"
+            );
+            assert!(collapsed.contains("[ Cancel ]"), "{collapsed}");
+        }
+    }
+
+    // Cancel and drain any pending message cleanly.
+    app.cancel_plan_visual_for_active(false);
+    while app_rx.try_recv().is_ok() {}
+}
+
+#[tokio::test]
+async fn plan_visual_ready_accordion_plan_collapse_tab_reject_guard_rerun_and_bottom_hint() {
+    let (_temp, root) = temp_root();
+    write_claude_ui_preview_config(&root);
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "plan_implement_review",
+        "approval",
+        "Continue?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    fs::write(step_artifact_path(&run, "plan"), numbered_plan_lines(30)).unwrap();
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.step_executions[0].difficulty = Some(PlanClassification::Classified {
+        difficulty: Difficulty::High,
+        reason: "Careful coordination across modules.".into(),
+    });
+    store.replace_metadata(&metadata).unwrap();
+    run.metadata = metadata;
+
+    let img = png_bytes(48, 32, [40, 150, 210, 255]);
+    let digest = crate::hashing::sha256_hex(&img);
+    let filler: String = (1..=45)
+        .map(|i| format!("- Detail row {i:02} describing subsystem transitions.\n"))
+        .collect();
+    let markdown = format!("## TL;DR\nSummary.\n\n![System Map](images/map.png)\n\n{filler}");
+
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.runtime_tx = Some(app_tx.clone());
+    app.recent_tasks = vec![run.clone()];
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.plan_visual_adapters = Some(fake_adapters(Arc::new(FakePlanVisualAdapter {
+        calls: Arc::new(AtomicUsize::new(0)),
+        mode: FakePlanVisualMode::Success {
+            markdown,
+            images: vec![("map.png".into(), img)],
+            progress_line: None,
+            delay: Duration::ZERO,
+        },
+    })));
+
+    render_to_buffer(&mut app, 130, 38);
+    let visual_btn = app
+        .layout
+        .approval_button_hits
+        .iter()
+        .find(|b| b.button == ApprovalButton::VisualSummary)
+        .unwrap()
+        .area;
+    click_rect(&mut app, visual_btn, &app_tx, &log_tx);
+    pump_until_visual_finished(&mut app, &app_tx, &mut app_rx).await;
+
+    let ready_text = render_to_text(&mut app, 130, 38);
+    // Plan collapsed to 1-row bar with Difficulty badge; Visual Summary gets popup.height - 1 rows.
+    assert!(ready_text.contains("▾ Visual Summary"), "{ready_text}");
+    assert!(ready_text.contains("▸ Plan Checkpoint"), "{ready_text}");
+    assert!(ready_text.contains("Difficulty: 7–8/10"), "{ready_text}");
+    let reading = &app.user_question_state.as_ref().unwrap().plan_reading;
+    let vis_rect = reading.visual_hit.as_ref().unwrap().dialog_area;
+    let plan_bar = reading.plan_collapsed_bar.expect("collapsed Plan bar rect");
+    assert_eq!(plan_bar.height, 1);
+    assert_eq!(vis_rect.bottom(), plan_bar.y);
+
+    // Bottom border shows ONLY `Tab plan` + right-aligned scroll counter, removing legacy hints.
+    assert!(ready_text.contains(" Tab plan "), "{ready_text}");
+    assert!(ready_text.contains(" 1-"), "{ready_text}");
+    for forbidden in ["O open", "1-3 diagram", "R re-run", "R retry", "Esc back"] {
+        assert!(
+            !ready_text.contains(forbidden),
+            "bottom border must not show legacy hint {forbidden:?}:\n{ready_text}"
+        );
+    }
+
+    // Quiet shortcuts (`O`, `Enter`, `1`) still work while focused on Visual Summary.
+    let (viewer_tx, viewer_rx) = std::sync::mpsc::channel();
+    app.images.test_viewer = Some(viewer_tx);
+    for key in [
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+    ] {
+        app.handle_user_question_key(key, &app_tx, &log_tx).unwrap();
+        let req = viewer_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            matches!(req, ViewerRequest::Registered(ref p) if p.as_str().contains(&digest)),
+            "shortcut {key:?} must open diagram ({digest}), got {req:?}"
+        );
+    }
+
+    // Clicking the 1-row `▸ Plan Checkpoint` bar expands Plan and collapses Visual Summary.
+    click_rect(&mut app, plan_bar, &app_tx, &log_tx);
+    let back_to_plan = render_to_text(&mut app, 130, 38);
+    assert!(back_to_plan.contains("▸ Visual Summary"), "{back_to_plan}");
+    assert!(!app.layout.approval_button_hits.is_empty());
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .plan_collapsed
+    );
+
+    // Pressing Tab from Plan (Difficulty closed, not editing feedback) re-expands Visual Summary & collapses Plan.
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_to_buffer(&mut app, 130, 38);
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .plan_collapsed
+    );
+
+    // Clicking `▾ Visual Summary` collapses Visual Summary & expands Plan.
+    let vis_toggle = app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .visual_header_toggle
+        .unwrap();
+    click_rect(&mut app, vis_toggle, &app_tx, &log_tx);
+    render_to_buffer(&mut app, 130, 38);
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .visual_expanded
+    );
+    assert!(!app.layout.approval_button_hits.is_empty());
+
+    // Entering Reject feedback guards Tab so it never collapses Plan or opens Visual Summary.
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.plan_approval_feedback.is_some());
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_to_buffer(&mut app, 130, 38);
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .visual_expanded,
+        "Tab while editing Reject feedback must not open Visual Summary or collapse Plan"
+    );
+    app.plan_approval_feedback = None;
+
+    // Flip back to Visual Summary via Tab, then press `R` -> re-expands Plan below 3-row Loading box,
+    // and re-collapses Plan once the new run finishes Ready.
+    app.plan_visual_adapters = Some(fake_adapters(Arc::new(FakePlanVisualAdapter {
+        calls: Arc::new(AtomicUsize::new(0)),
+        mode: FakePlanVisualMode::Success {
+            markdown: "## Refreshed\nUpdated visual summary.\n".into(),
+            images: Vec::new(),
+            progress_line: None,
+            delay: Duration::from_millis(60),
+        },
+    })));
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_to_buffer(&mut app, 130, 38);
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .focus_visual
+    );
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_to_buffer(&mut app, 130, 38);
+    {
+        let reading = &app.user_question_state.as_ref().unwrap().plan_reading;
+        assert!(
+            !reading.plan_collapsed,
+            "Re-run must re-expand Plan while Loading"
+        );
+        assert_eq!(reading.visual_hit.as_ref().unwrap().dialog_area.height, 3);
+        assert!(!app.layout.approval_button_hits.is_empty());
+    }
+    pump_until_visual_finished(&mut app, &app_tx, &mut app_rx).await;
+    render_to_buffer(&mut app, 130, 38);
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .plan_collapsed,
+        "Completing Re-run as Ready must collapse Plan again"
+    );
+
+    // Drop `app` so the workspace owner lock is released before opening `preview_app`.
+    drop(app);
+
+    // Completed Plan preview also collapses to `▸ Plan` and switches via Tab / click / Esc.
+    let completed = completed_plan_and_replan_task(&root);
+    let origin = Some(TaskCardDialogOwner {
+        scope: TaskDetailHitScope::Dashboard,
+        selection: TaskCardSelection::Recent(completed.metadata.id),
+    });
+    let mut preview_app = test_app(root.clone());
+    preview_app.runtime_tx = Some(app_tx.clone());
+    preview_app.recent_tasks = vec![completed.clone()];
+    preview_app.plan_visual_adapters = Some(fake_adapters(Arc::new(FakePlanVisualAdapter {
+        calls: Arc::new(AtomicUsize::new(0)),
+        mode: FakePlanVisualMode::Success {
+            markdown: "## Preview TL;DR\nCompleted step visual.\n".into(),
+            images: Vec::new(),
+            progress_line: None,
+            delay: Duration::ZERO,
+        },
+    })));
+    preview_app.show_step_preview(CompletionResultDialog::for_step(
+        &completed,
+        "plan",
+        completed.metadata.latest_step_execution("plan"),
+        origin,
+    ));
+    render_to_buffer(&mut preview_app, 130, 36);
+    let vis_btn = preview_app
+        .layout
+        .completion_result_button_hits
+        .iter()
+        .find(|b| b.button == CompletionResultDialogButton::VisualSummary)
+        .unwrap()
+        .area;
+    click_rect(&mut preview_app, vis_btn, &app_tx, &log_tx);
+    pump_until_visual_finished(&mut preview_app, &app_tx, &mut app_rx).await;
+    let preview_ready = render_to_text(&mut preview_app, 130, 36);
+    assert!(
+        preview_ready.contains("▾ Visual Summary"),
+        "{preview_ready}"
+    );
+    assert!(preview_ready.contains("▸ Plan"), "{preview_ready}");
+    assert!(preview_ready.contains(" Tab plan "), "{preview_ready}");
+    assert!(preview_app.layout.completion_result_button_hits.is_empty());
+
+    // Tab switches to expanded Plan preview, Tab again switches back, Esc dismisses.
+    preview_app
+        .handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    render_to_buffer(&mut preview_app, 130, 36);
+    assert!(!preview_app.layout.completion_result_button_hits.is_empty());
+    preview_app
+        .handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    render_to_buffer(&mut preview_app, 130, 36);
+    assert!(preview_app.layout.completion_result_button_hits.is_empty());
+    preview_app
+        .handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(preview_app.pending_completion_result_dialog().is_none());
+}
+
+#[tokio::test]
+async fn plan_visual_captions_below_images_side_by_side_widths_kitty_and_selection() {
+    let (_temp, root) = temp_root();
+    write_claude_ui_preview_config(&root);
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "plan_implement_review",
+        "approval",
+        "Continue?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+
+    // Three consecutive standalone images with distinct heights + one separated image after prose.
+    let img1 = png_bytes(160, 64, [30, 140, 220, 255]); // shorter
+    let img2 = png_bytes(160, 128, [220, 80, 40, 255]); // taller
+    let img3 = png_bytes(160, 96, [40, 190, 90, 255]); // medium
+    let img4 = png_bytes(96, 64, [180, 60, 200, 255]); // separated by heading/prose
+    let d1 = crate::hashing::sha256_hex(&img1);
+    let d2 = crate::hashing::sha256_hex(&img2);
+    let d3 = crate::hashing::sha256_hex(&img3);
+    let markdown = "## Overview\nIntro line.\n\n\
+        ![Alpha Architecture](images/alpha.png)\n\n\
+        ![Beta Pipeline](images/beta.png)\n\n\
+        ![Gamma State](images/gamma.png)\n\n\
+        ## Separate Section\nProse separating images.\n\n\
+        ![Delta Separate](images/delta.png)\n"
+        .to_owned();
+
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.runtime_tx = Some(app_tx.clone());
+    app.recent_tasks = vec![run.clone()];
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.plan_visual_adapters = Some(fake_adapters(Arc::new(FakePlanVisualAdapter {
+        calls: Arc::new(AtomicUsize::new(0)),
+        mode: FakePlanVisualMode::Success {
+            markdown: markdown.clone(),
+            images: vec![
+                ("alpha.png".into(), img1),
+                ("beta.png".into(), img2),
+                ("gamma.png".into(), img3),
+                ("delta.png".into(), img4),
+            ],
+            progress_line: None,
+            delay: Duration::ZERO,
+        },
+    })));
+
+    render_to_buffer(&mut app, 160, 44);
+    let visual_btn = app
+        .layout
+        .approval_button_hits
+        .iter()
+        .find(|b| b.button == ApprovalButton::VisualSummary)
+        .unwrap()
+        .area;
+    click_rect(&mut app, visual_btn, &app_tx, &log_tx);
+    pump_until_visual_finished(&mut app, &app_tx, &mut app_rx).await;
+
+    // 1. Wide terminal (160x44): dialog widens past 102/116 up to 90% width (144) and packs
+    // 3 consecutive diagrams side-by-side with clean captions on the exact same row below images.
+    app.images.mode = ModelImages::Blocks;
+    app.icon_mode = IconMode::Unicode;
+    pump_model_images(&mut app, &app_tx, &mut app_rx, 160, 44, 4).await;
+    let wide_buf = render_to_buffer(&mut app, 160, 44);
+    let wide_text = buffer_to_text(&wide_buf);
+    let wide_dialog = app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .visual_hit
+        .as_ref()
+        .unwrap()
+        .dialog_area;
+    assert!(
+        wide_dialog.width > 116,
+        "wide terminal with side-by-side diagrams should widen beyond 116 cols, got {}",
+        wide_dialog.width
+    );
+    assert!(
+        !wide_text.contains("[image: Alpha Architecture]"),
+        "Blocks mode must suppress [image: ...] wrapper above standalone images:\n{wide_text}"
+    );
+    let (ax, ay) = text_position(&wide_buf, "Alpha Architecture").expect("Alpha caption");
+    let (bx, by) = text_position(&wide_buf, "Beta Pipeline").expect("Beta caption");
+    let (gx, gy) = text_position(&wide_buf, "Gamma State").expect("Gamma caption");
+    assert_eq!(
+        ay, by,
+        "Alpha and Beta captions must share the same row:\n{wide_text}"
+    );
+    assert_eq!(
+        by, gy,
+        "Beta and Gamma captions must share the same row:\n{wide_text}"
+    );
+    assert!(
+        ax < bx && bx < gx,
+        "3-across captions must be ordered left-to-right: {ax} < {bx} < {gx}"
+    );
+
+    // Bottom alignment: image pixels appear on row `ay - 1` directly above ALL 3 captions,
+    // and shorter Alpha starts on a lower row (larger y) than taller Beta!
+    assert_eq!(
+        wide_buf[(ax, ay - 1)].symbol(),
+        "▀",
+        "Alpha image must touch caption baseline"
+    );
+    assert_eq!(
+        wide_buf[(bx, by - 1)].symbol(),
+        "▀",
+        "Beta image must touch caption baseline"
+    );
+    assert_eq!(
+        wide_buf[(gx, gy - 1)].symbol(),
+        "▀",
+        "Gamma image must touch caption baseline"
+    );
+    let alpha_top = (0..ay)
+        .find(|&y| wide_buf[(ax, y)].symbol() == "▀")
+        .unwrap();
+    let beta_top = (0..by)
+        .find(|&y| wide_buf[(bx, y)].symbol() == "▀")
+        .unwrap();
+    assert!(
+        alpha_top > beta_top,
+        "shorter Alpha (top={alpha_top}) must bottom-align below taller Beta (top={beta_top})"
+    );
+
+    // Non-consecutive Delta stays below "Separate Section", never hoisted into the 3-up row.
+    let (_, sep_y) = text_position(&wide_buf, "Separate Section").expect("Separate Section");
+    let (_, dy) = text_position(&wide_buf, "Delta Separate").expect("Delta caption");
+    assert!(
+        dy > sep_y && sep_y > ay,
+        "non-consecutive image must stay in its own section"
+    );
+
+    // Clicking each caption opens its exact content-addressed PNG, and keys `1`/`2`/`3` match L->R order.
+    let (viewer_tx, viewer_rx) = std::sync::mpsc::channel();
+    app.images.test_viewer = Some(viewer_tx);
+    for (cx, cy, expected_digest) in [(ax, ay, &d1), (bx, by, &d2), (gx, gy, &d3)] {
+        app.handle_mouse_event_with_channels(
+            mouse(MouseEventKind::Down(MouseButton::Left), cx, cy),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        app.handle_mouse_event_with_channels(
+            mouse(MouseEventKind::Up(MouseButton::Left), cx, cy),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        let req = viewer_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            matches!(req, ViewerRequest::Registered(ref p) if p.as_str().contains(expected_digest)),
+            "clicking caption at ({cx},{cy}) should open {expected_digest}, got {req:?}"
+        );
+    }
+    for (ch, expected_digest) in [('1', &d1), ('2', &d2), ('3', &d3)] {
+        app.handle_user_question_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        let req = viewer_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            matches!(req, ViewerRequest::Registered(ref p) if p.as_str().contains(expected_digest)),
+            "key {ch} should open {expected_digest}, got {req:?}"
+        );
+    }
+
+    // 2. Medium terminal (88x44 -> inner ~75 cols, 66..100): 2 + 1 layout.
+    let med_buf = render_to_buffer(&mut app, 88, 44);
+    let med_text = buffer_to_text(&med_buf);
+    let (max_x, may_y) = text_position(&med_buf, "Alpha Architecture").expect("med Alpha");
+    let (mbx_x, mby_y) = text_position(&med_buf, "Beta Pipeline").expect("med Beta");
+    let (mgx_x, mgy_y) = text_position(&med_buf, "Gamma State").expect("med Gamma");
+    assert_eq!(
+        may_y, mby_y,
+        "medium width must pack first 2 side-by-side:\n{med_text}"
+    );
+    assert!(max_x < mbx_x);
+    assert!(
+        mgy_y > may_y && mgx_x == max_x,
+        "3rd image wraps to next row at left edge:\n{med_text}"
+    );
+
+    // 3. Narrow terminal (64x44 -> inner < 66 cols): 1-column vertical stack.
+    let narrow_buf = render_to_buffer(&mut app, 64, 44);
+    let narrow_text = buffer_to_text(&narrow_buf);
+    let (nax, nay) = text_position(&narrow_buf, "Alpha Architecture").expect("narrow Alpha");
+    let (nbx, nby) = text_position(&narrow_buf, "Beta Pipeline").expect("narrow Beta");
+    let (ngx, ngy) = text_position(&narrow_buf, "Gamma State").expect("narrow Gamma");
+    assert_eq!(
+        nax, nbx,
+        "narrow width must stack in 1 column:\n{narrow_text}"
+    );
+    assert_eq!(
+        nbx, ngx,
+        "narrow width must stack in 1 column:\n{narrow_text}"
+    );
+    assert!(
+        nay < nby && nby < ngy,
+        "1-column vertical stack preserves order:\n{narrow_text}"
+    );
+
+    // 4. Text selection: Ctrl+A copies verbatim Markdown; partial drag copies prose + captions.
+    render_to_buffer(&mut app, 160, 44);
+    let (_, body, _, _, _) = app
+        .active_dialog_body_model()
+        .expect("visual summary body model");
+    let (all_start, all_end) = body.select_all_positions().unwrap();
+    let copied_all = body
+        .selected_text(crate::tui::SelectableTextRange {
+            anchor: all_start,
+            focus: all_end,
+        })
+        .unwrap();
+    assert_eq!(copied_all.trim(), markdown.trim());
+    let intro_row = body
+        .rows
+        .iter()
+        .position(|r| r.text.contains("Intro line."))
+        .unwrap();
+    let cap_row = body
+        .rows
+        .iter()
+        .position(|r| r.text.contains("Alpha Architecture"))
+        .unwrap();
+    let partial = body
+        .selected_text(crate::tui::SelectableTextRange {
+            anchor: crate::tui::SelectableTextPosition {
+                row: intro_row,
+                column: 0,
+            },
+            focus: crate::tui::SelectableTextPosition {
+                row: cap_row,
+                column: body.rows[cap_row].display_width,
+            },
+        })
+        .unwrap();
+    assert!(partial.contains("Intro line."), "{partial:?}");
+    assert!(partial.contains("Alpha Architecture"), "{partial:?}");
+    assert!(partial.contains("Beta Pipeline"), "{partial:?}");
+    assert!(!partial.contains('▀'), "{partial:?}");
+
+    // 5. Kitty native graphics mode with 3 side-by-side images: distinct non-overlapping
+    // placements + delete sequences on resize (3-col -> 1-col), Tab collapse, and Esc dismiss.
+    app.images.mode = ModelImages::Auto;
+    app.images.native = Some(Protocol::Kitty);
+    app.images.invalidate();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let kitty_buf = loop {
+        let buf = render_without_flushing_cleanup(&mut app, 160, 44);
+        let placements = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| buf[(x, y)].symbol().contains("\x1b_Ga=T"))
+            .count();
+        if placements >= 4 {
+            break buf;
+        }
+        let msg = tokio::time::timeout_at(deadline, app_rx.recv())
+            .await
+            .expect("timed out waiting for Kitty placements")
+            .expect("channel closed");
+        app.handle_tui_message_with_sender(msg, &app_tx);
+    };
+    let mut kitty_coords = Vec::new();
+    for y in 0..kitty_buf.area.height {
+        for x in 0..kitty_buf.area.width {
+            if kitty_buf[(x, y)].symbol().contains("\x1b_Ga=T") {
+                kitty_coords.push((x, y));
+            }
+        }
+    }
+    assert!(
+        kitty_coords.len() >= 3,
+        "expected >= 3 distinct Kitty placements, got {kitty_coords:?}"
+    );
+    let distinct_xs: std::collections::BTreeSet<u16> =
+        kitty_coords.iter().map(|(x, _)| *x).collect();
+    assert!(
+        distinct_xs.len() >= 3,
+        "3-up side-by-side Kitty placements must have 3 distinct x origins: {kitty_coords:?}"
+    );
+    let _ = app.images.take_kitty_cleanup();
+
+    // Resizing from 160 -> 64 changes column count and emits Kitty delete sequences.
+    render_without_flushing_cleanup(&mut app, 64, 44);
+    let resize_cleanup = app.images.take_kitty_cleanup();
+    assert!(
+        resize_cleanup.contains("\x1b_Ga=d,d=I,i="),
+        "resizing side-by-side Kitty diagrams must emit delete: {resize_cleanup:?}"
+    );
+
+    // Repaint at 160x44, then Tab collapses Visual Summary -> emits Kitty delete.
+    render_without_flushing_cleanup(&mut app, 160, 44);
+    let _ = app.images.take_kitty_cleanup();
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_without_flushing_cleanup(&mut app, 160, 44);
+    let tab_cleanup = app.images.take_kitty_cleanup();
+    assert!(
+        tab_cleanup.contains("\x1b_Ga=d,d=I,i="),
+        "Tab collapse must emit Kitty delete: {tab_cleanup:?}"
+    );
+
+    // Tab back to Visual Summary, repaint, then Esc dismisses -> emits Kitty delete.
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_without_flushing_cleanup(&mut app, 160, 44);
+    let _ = app.images.take_kitty_cleanup();
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_without_flushing_cleanup(&mut app, 160, 44);
+    let esc_cleanup = app.images.take_kitty_cleanup();
+    assert!(
+        esc_cleanup.contains("\x1b_Ga=d,d=I,i="),
+        "Esc dismiss must emit Kitty delete: {esc_cleanup:?}"
+    );
+}
+
+#[tokio::test]
+async fn plan_visual_ready_during_reject_feedback_and_compact_failure_tab_return() {
+    let (_temp, root) = temp_root();
+    write_claude_ui_preview_config(&root);
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "plan_implement_review",
+        "approval",
+        "Continue?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.runtime_tx = Some(app_tx.clone());
+    app.recent_tasks = vec![run.clone()];
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.plan_visual_adapters = Some(fake_adapters(Arc::new(FakePlanVisualAdapter {
+        calls: Arc::new(AtomicUsize::new(0)),
+        mode: FakePlanVisualMode::Success {
+            markdown: "## TL;DR\nReady summary.\n".into(),
+            images: Vec::new(),
+            progress_line: None,
+            delay: Duration::from_millis(60),
+        },
+    })));
+
+    // 1. Start Visual Summary (`Loading`), then enter Reject feedback before it completes.
+    render_to_buffer(&mut app, 130, 38);
+    let visual_btn = app
+        .layout
+        .approval_button_hits
+        .iter()
+        .find(|b| b.button == ApprovalButton::VisualSummary)
+        .unwrap()
+        .area;
+    click_rect(&mut app, visual_btn, &app_tx, &log_tx);
+    render_to_buffer(&mut app, 130, 38);
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.plan_approval_feedback.is_some());
+
+    // When Visual Summary completes `Ready`, Plan + Reject feedback editor must stay
+    // visible and focused instead of collapsing Plan or hijacking keystrokes.
+    pump_until_visual_finished(&mut app, &app_tx, &mut app_rx).await;
+    let feedback_text = render_to_text(&mut app, 130, 38);
+    assert!(
+        feedback_text.contains("▸ Visual Summary"),
+        "ready summary should collapse to 1-row bar while editing Reject feedback:\n{feedback_text}"
+    );
+    assert!(
+        feedback_text.contains("Reject feedback"),
+        "Reject feedback editor must remain visible:\n{feedback_text}"
+    );
+    let reading = &app.user_question_state.as_ref().unwrap().plan_reading;
+    assert!(!reading.plan_collapsed);
+    assert!(!reading.focus_visual);
+    assert!(!reading.visual_expanded);
+    // Typing 'o' appends to Reject feedback instead of being swallowed by Visual Summary.
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        app.plan_approval_feedback
+            .as_ref()
+            .unwrap()
+            .edit
+            .trimmed_text(),
+        "o"
+    );
+    app.plan_approval_feedback = None;
+
+    // 2. On a short viewport (`cap < 3`, `visual_compact == true`), a Failed Visual Summary
+    // shows `Tab plan` and pressing `Tab` returns cleanly to the Plan dialog.
+    app.plan_visual_adapters = Some(fake_adapters(Arc::new(FakePlanVisualAdapter {
+        calls: Arc::new(AtomicUsize::new(0)),
+        mode: FakePlanVisualMode::Fail("synthetic failure".into()),
+    })));
+    app.trigger_plan_visual_summary(false, true);
+    pump_until_visual_finished(&mut app, &app_tx, &mut app_rx).await;
+    let compact_fail = render_to_text(&mut app, 70, 9);
+    assert!(compact_fail.contains("synthetic failure"), "{compact_fail}");
+    {
+        let reading = &app.user_question_state.as_ref().unwrap().plan_reading;
+        assert!(
+            reading.visual_compact,
+            "expected compact failure view at height 9"
+        );
+        assert!(reading.focus_visual);
+        assert!(!reading.plan_collapsed);
+    }
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_to_buffer(&mut app, 70, 9);
+    let reading = &app.user_question_state.as_ref().unwrap().plan_reading;
+    assert!(
+        !reading.visual_expanded,
+        "Tab must return from compact Failed Visual Summary back to Plan"
+    );
+    assert!(app.layout.approval_body_hit.is_some());
 }

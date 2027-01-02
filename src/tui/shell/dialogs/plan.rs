@@ -48,8 +48,6 @@ pub(in crate::tui) struct PlanVisualRenderCtx<'a> {
     pub(in crate::tui) state_dir: &'a Utf8Path,
 }
 
-const VISUAL_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct PlanDocument {
     pub(super) run_label: String,
@@ -323,7 +321,6 @@ impl PlanDocument {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn fit_rating<T>(
         &self,
         reading: &PlanReading,
@@ -331,34 +328,40 @@ impl PlanDocument {
         area: Rect,
         theme: (ThemePalette, IconMode),
         visual: Option<&PlanVisualRenderCtx<'_>>,
-        images: Option<&model_images::Images>,
         mut layout: Reading<T>,
     ) -> Reading<T> {
         // Keep enough room to expand a rating even for a one-line plan.
         if self.reason().is_some() && area.height >= 12 {
             layout.baseline = layout.baseline.max(11);
         }
-        let limit = usize::from(area.height) * 9 / 10;
+        let limit = usize::from(dialog_limit(area.height));
         if reading.visual_expanded
             && let Some(ctx) = visual
         {
             let content_width = width.saturating_sub(4).max(1);
-            let max_upper = (limit * 55 / 100).max(5);
-            let body = visual_summary_body(ctx.state, content_width, theme.0, theme.1);
-            let extra = match (ctx.state, images) {
-                (plan_visual::PlanVisualState::Ready(record), Some(images)) => images
-                    .plan_visual_extra_rows(
-                        Rect::new(0, 0, content_width, max_upper.saturating_sub(2) as u16),
-                        record,
-                    ),
-                _ => 0,
-            };
-            let upper = (body.row_count() + extra + 2).clamp(5, max_upper);
-            let target_baseline = ((upper * 100) / 55).min(limit) as u16;
-            layout.baseline = layout
-                .baseline
-                .max(target_baseline.max(14.min(limit as u16)));
-            layout.chrome += upper as u16;
+            let max_upper = (limit * 55 / 100).max(3);
+            match ctx.state {
+                // `Ready` expanded summaries size via `fit_ready_visual_summary_popup`.
+                plan_visual::PlanVisualState::Ready(_) => {}
+                plan_visual::PlanVisualState::Loading { .. } => {
+                    let body = visual_summary_body(ctx.state, content_width, theme.0, theme.1);
+                    let upper = (body.row_count() + 2).min(max_upper);
+                    layout.chrome += upper as u16;
+                    layout.baseline = layout
+                        .baseline
+                        .saturating_add(upper as u16)
+                        .min(limit as u16);
+                }
+                plan_visual::PlanVisualState::Failed { .. }
+                | plan_visual::PlanVisualState::TimedOut { .. }
+                | plan_visual::PlanVisualState::Cancelled { .. } => {
+                    let body = visual_summary_body(ctx.state, content_width, theme.0, theme.1);
+                    let upper = (body.row_count() + 2).clamp(3.min(max_upper), max_upper);
+                    let target_baseline = ((upper * 100) / 55).min(limit) as u16;
+                    layout.baseline = layout.baseline.max(target_baseline);
+                    layout.chrome += upper as u16;
+                }
+            }
             return layout;
         }
         if visual.is_some() {
@@ -384,6 +387,7 @@ impl PlanDocument {
         &self,
         frame: &mut Frame<'_>,
         layout: (Rect, u16),
+        plan_title: &str,
         reading: &mut PlanReading,
         selection: &mut Option<&mut DialogBodySelectionState>,
         theme: (ThemePalette, IconMode),
@@ -400,6 +404,8 @@ impl PlanDocument {
         reading.visual_hit = None;
         reading.visual_header_toggle = None;
         reading.visual_action_button = None;
+        reading.plan_collapsed = false;
+        reading.plan_collapsed_bar = None;
         reading.visual_diagram_targets.clear();
 
         if let Some(ctx) = visual
@@ -414,7 +420,8 @@ impl PlanDocument {
             reading.compare_button = None;
             reading.subtask_button = None;
             return render_expanded_visual_summary(
-                frame, popup, minimum, reading, selection, palette, icons, ctx, images,
+                frame, popup, minimum, plan_title, self, reading, selection, palette, icons, ctx,
+                images,
             );
         }
 
@@ -836,6 +843,8 @@ pub(in crate::tui) struct PlanReading {
     pub(in crate::tui) visual_hit: Option<DialogBodyHit>,
     pub(in crate::tui) visual_header_toggle: Option<Rect>,
     pub(in crate::tui) visual_action_button: Option<(Rect, VisualHeaderAction)>,
+    pub(in crate::tui) plan_collapsed_bar: Option<Rect>,
+    pub(in crate::tui) plan_collapsed: bool,
     pub(in crate::tui) visual_diagram_targets: Vec<model_images::VisualDiagramTarget>,
 }
 
@@ -853,25 +862,26 @@ impl PlanReading {
     pub(in crate::tui) fn open_visual_summary(&mut self) {
         self.visual_expanded = true;
         self.visual_user_collapsed = false;
+        self.focus_visual = false;
+        self.plan_collapsed = false;
+        self.plan_collapsed_bar = None;
         self.expanded = false;
         self.compact = false;
         self.focus_rating = false;
+    }
+
+    pub(in crate::tui) fn open_visual_summary_focused(&mut self) {
+        self.open_visual_summary();
+        self.focus_visual = true;
+        self.plan_collapsed = true;
     }
 
     pub(in crate::tui) fn close_visual_summary(&mut self) {
         self.visual_expanded = false;
         self.visual_user_collapsed = true;
         self.focus_visual = false;
-    }
-
-    pub(in crate::tui) fn toggle_visual_summary(&mut self) -> bool {
-        if self.visual_expanded {
-            self.close_visual_summary();
-            false
-        } else {
-            self.open_visual_summary();
-            true
-        }
+        self.plan_collapsed = false;
+        self.plan_collapsed_bar = None;
     }
 
     pub(in crate::tui) fn reset_visual_reading(&mut self) {
@@ -881,6 +891,8 @@ impl PlanReading {
         self.visual_projection = None;
         self.visual_diagram_targets.clear();
         self.focus_visual = false;
+        self.plan_collapsed = false;
+        self.plan_collapsed_bar = None;
     }
 
     fn style(&self, rating: bool, palette: ThemePalette) -> Style {
@@ -902,12 +914,17 @@ impl PlanReading {
             self.visual_expanded = false;
             self.visual_user_collapsed = true;
             self.focus_visual = false;
+            self.plan_collapsed = false;
+            self.plan_collapsed_bar = None;
         }
         if self.compact {
             self.focus_rating = !self.focus_rating;
         } else {
             self.expanded = !self.expanded;
             self.focus_rating = false;
+        }
+        if !expanding {
+            self.hit = None;
         }
     }
 
@@ -959,6 +976,35 @@ fn visual_summary_display_markdown(
     std::borrow::Cow::Owned(out)
 }
 
+pub(super) fn visual_summary_chrome(area: Rect) -> u16 {
+    if dialog_limit(area.height) >= 4 { 3 } else { 2 }
+}
+
+pub(super) fn visual_summary_preview_body(
+    ctx: &PlanVisualRenderCtx<'_>,
+    dialog_width: u16,
+    area: Rect,
+    theme: (ThemePalette, IconMode),
+    images: Option<&model_images::Images>,
+) -> (SelectableDialogBody, u16, u16) {
+    let limit = usize::from(dialog_limit(area.height));
+    let content_width = dialog_width.saturating_sub(4).max(1);
+    let chrome = visual_summary_chrome(area);
+    let format_height = limit.saturating_sub(usize::from(chrome)).max(1) as u16;
+    let mut body = visual_summary_body(ctx.state, content_width, theme.0, theme.1);
+    if let (plan_visual::PlanVisualState::Ready(record), Some(images)) = (ctx.state, images) {
+        images.apply_plan_visual_preview(
+            &mut body,
+            Rect::new(0, 0, content_width, format_height),
+            ctx.state_dir,
+            record,
+            theme.0,
+        );
+    }
+    let baseline = (body.row_count() + usize::from(chrome)).clamp(6.min(limit), limit) as u16;
+    (body, chrome, baseline)
+}
+
 pub(super) fn visual_summary_body(
     state: &plan_visual::PlanVisualState,
     width: u16,
@@ -972,49 +1018,18 @@ pub(super) fn visual_summary_body(
             body.preserve_markdown_on_select_all();
             body
         }
-        plan_visual::PlanVisualState::Loading {
-            started_at,
-            progress,
-            profile,
-            checking_cache,
-            ..
-        } => {
-            let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let step = (elapsed_ms / 250) as usize;
-            let spin = if icons == IconMode::Ascii {
-                "-\\|/".chars().nth(step % 4).unwrap_or('-').to_string()
-            } else {
-                VISUAL_SPINNER[step % VISUAL_SPINNER.len()].to_owned()
-            };
-            let heading = if *checking_cache {
-                "Checking cache…"
+        plan_visual::PlanVisualState::Loading { .. } => {
+            let icon = tui_running_status_icon(icons, tui_running_status_frame());
+            let label = if icons == IconMode::Ascii {
+                "Generating visual summary..."
             } else {
                 "Generating visual summary…"
             };
-            let model_line = ui_preview::ui_preview_model_candidates(
-                profile.harness,
-                profile.model.as_deref(),
-                profile.effort.as_deref(),
-                icons,
-            )
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| profile.harness.real_kind().display_name().to_owned());
-            let mut text = Text::from(vec![
-                Line::styled(
-                    format!("{spin} {heading}"),
-                    palette.text_style().add_modifier(Modifier::BOLD),
-                ),
-                Line::styled(format!("Model: {model_line}"), palette.muted_style()),
-            ]);
-            let trimmed_progress = progress.trim();
-            if !trimmed_progress.is_empty() && trimmed_progress != heading {
-                text.push_line(Line::default());
-                text.push_line(Line::styled(
-                    trimmed_progress.to_owned(),
-                    palette.muted_style(),
-                ));
-            }
+            let text = Text::from(vec![Line::from(vec![
+                Span::styled(icon, Style::default().fg(palette.accent)),
+                Span::raw(" "),
+                Span::styled(label, palette.text_style().add_modifier(Modifier::BOLD)),
+            ])]);
             SelectableDialogBody::from_exact_text(text, usize::from(width.max(1)))
         }
         plan_visual::PlanVisualState::Failed { message, .. } => {
@@ -1161,6 +1176,8 @@ fn render_expanded_visual_summary(
     frame: &mut Frame<'_>,
     popup: Rect,
     minimum: u16,
+    plan_title: &str,
+    plan: &PlanDocument,
     reading: &mut PlanReading,
     selection: &mut Option<&mut DialogBodySelectionState>,
     palette: ThemePalette,
@@ -1168,44 +1185,59 @@ fn render_expanded_visual_summary(
     ctx: &PlanVisualRenderCtx<'_>,
     mut images: Option<&mut model_images::Images>,
 ) -> Option<Rect> {
-    let cap =
-        ((u32::from(popup.height) * 55 / 100) as u16).min(popup.height.saturating_sub(minimum));
-    reading.visual_compact = cap < 5;
-    if reading.visual_compact {
-        reading.focus_visual = true;
-    }
+    let is_ready = matches!(ctx.state, plan_visual::PlanVisualState::Ready(_));
+    let is_loading = ctx.state.is_loading();
     let text_width = popup.width.saturating_sub(4).max(1);
-    let format_height = if reading.visual_compact {
-        popup.height.saturating_sub(2)
-    } else {
-        cap.saturating_sub(2)
-    }
-    .max(1);
 
-    let mut body = visual_summary_body(ctx.state, text_width, palette, icons);
-    let targets = match (ctx.state, images.as_deref_mut()) {
-        (plan_visual::PlanVisualState::Ready(record), Some(images)) => images.plan_visual(
-            &mut body,
-            Rect::new(0, 0, text_width, format_height),
-            ctx.state_dir,
-            record,
-        ),
-        _ => Vec::new(),
+    let (upper, collapsed_bar_h, body, targets) = if is_ready {
+        let collapsed_bar_h = u16::from(popup.height >= 4);
+        let upper_height = popup.height.saturating_sub(collapsed_bar_h);
+        let upper = Rect {
+            height: upper_height,
+            ..popup
+        };
+        reading.focus_visual = true;
+        reading.plan_collapsed = true;
+        reading.visual_compact = collapsed_bar_h == 0;
+        let format_height = upper.height.saturating_sub(2).max(1);
+        let mut body = visual_summary_body(ctx.state, text_width, palette, icons);
+        let targets = match (ctx.state, images.as_deref_mut()) {
+            (plan_visual::PlanVisualState::Ready(record), Some(images)) => images.plan_visual(
+                &mut body,
+                Rect::new(0, 0, text_width, format_height),
+                ctx.state_dir,
+                record,
+                palette,
+            ),
+            _ => Vec::new(),
+        };
+        (upper, collapsed_bar_h, body, targets)
+    } else {
+        let cap =
+            ((u32::from(popup.height) * 55 / 100) as u16).min(popup.height.saturating_sub(minimum));
+        reading.plan_collapsed = false;
+        reading.plan_collapsed_bar = None;
+        reading.visual_compact = cap < 3;
+        if is_loading {
+            reading.focus_visual = false;
+        } else if reading.visual_compact {
+            reading.focus_visual = true;
+        }
+        let body = visual_summary_body(ctx.state, text_width, palette, icons);
+        let height = if reading.visual_compact {
+            popup.height
+        } else {
+            let cap_usize = usize::from(cap);
+            if is_loading {
+                (body.row_count() + 2).min(cap_usize) as u16
+            } else {
+                (body.row_count() + 2).clamp(3usize.min(cap_usize), cap_usize) as u16
+            }
+        }
+        .min(popup.height);
+        (Rect { height, ..popup }, 0, body, Vec::new())
     };
 
-    let height = if reading.visual_compact {
-        popup.height
-    } else {
-        let cap_usize = usize::from(cap);
-        let min_h = match ctx.state {
-            plan_visual::PlanVisualState::Ready(_) => 6usize.min(cap_usize),
-            _ => 5usize.min(cap_usize),
-        };
-        (body.row_count() + 2).clamp(min_h, cap_usize) as u16
-    }
-    .min(popup.height);
-
-    let upper = Rect { height, ..popup };
     let text_area = inset_rect(inner_panel_rect(upper), 1, 0);
     let mut selected = if reading.focus_visual {
         selection.take()
@@ -1302,48 +1334,11 @@ fn render_expanded_visual_summary(
             .title_bottom(Line::styled(counter.clone(), palette.muted_style()).right_aligned());
     }
     if reading.focus_visual {
-        let sep = if icons == IconMode::Ascii { "|" } else { "·" };
-        let has_diagrams = !reading.visual_diagram_targets.is_empty();
-        let rerun_hint = match ctx.state {
-            plan_visual::PlanVisualState::Loading { .. } => None,
-            plan_visual::PlanVisualState::Ready(_) => Some("R re-run"),
-            plan_visual::PlanVisualState::Failed { .. }
-            | plan_visual::PlanVisualState::TimedOut { .. }
-            | plan_visual::PlanVisualState::Cancelled { .. } => Some("R retry"),
-        };
-        let hint_candidates: Vec<String> = if reading.visual_compact {
-            match (has_diagrams, rerun_hint) {
-                (true, Some(r)) => vec![
-                    format!(" Esc back {sep} O open {sep} {r} "),
-                    format!(" Esc back {sep} O open "),
-                    " Esc back ".to_owned(),
-                ],
-                (true, None) => vec![format!(" Esc back {sep} O open "), " Esc back ".to_owned()],
-                (false, Some(r)) => vec![format!(" Esc back {sep} {r} "), " Esc back ".to_owned()],
-                (false, None) => vec![" Esc back ".to_owned()],
-            }
-        } else {
-            match (has_diagrams, rerun_hint) {
-                (true, Some(r)) => vec![
-                    format!(" Tab plan {sep} O open {sep} 1-3 diagram {sep} {r} "),
-                    format!(" Tab plan {sep} O open {sep} {r} "),
-                    format!(" Tab {sep} O open "),
-                    " Tab ".to_owned(),
-                ],
-                (true, None) => vec![
-                    format!(" Tab plan {sep} O open {sep} 1-3 diagram "),
-                    format!(" Tab {sep} O open "),
-                    " Tab ".to_owned(),
-                ],
-                (false, Some(r)) => vec![format!(" Tab plan {sep} {r} "), " Tab plan ".to_owned()],
-                (false, None) => vec![" Tab plan ".to_owned()],
-            }
-        };
         let counter_w = counter_text.as_deref().map_or(0, UnicodeWidthStr::width);
         let hint_budget = inner_w.saturating_sub(counter_w + 1);
-        if let Some(hint) = hint_candidates
+        if let Some(hint) = [" Tab plan ", " Tab "]
             .into_iter()
-            .find(|candidate| UnicodeWidthStr::width(candidate.as_str()) <= hint_budget)
+            .find(|candidate| UnicodeWidthStr::width(*candidate) <= hint_budget)
         {
             border = border.title_bottom(Line::styled(hint, palette.muted_style()));
         }
@@ -1358,20 +1353,106 @@ fn render_expanded_visual_summary(
         selected.as_deref(),
         palette,
     );
-    if matches!(ctx.state, plan_visual::PlanVisualState::Ready(_)) {
+    if is_ready {
         if let Some(images) = images {
             images.paint_secondary_dialog(frame, text_area, reading.visual_scroll, &body.images);
         }
         reading.visual_projection = Some(body.images);
-    } else {
-        reading.visual_projection = None;
+        if collapsed_bar_h > 0 {
+            let bar = Rect {
+                y: upper.bottom(),
+                height: 1,
+                ..popup
+            };
+            render_collapsed_plan_bar(frame, bar, plan_title, plan, reading, palette, icons);
+        }
+        return None;
     }
 
+    reading.visual_projection = None;
     (!reading.visual_compact).then_some(Rect {
         y: upper.bottom(),
-        height: popup.height.saturating_sub(height),
+        height: popup.height.saturating_sub(upper.height),
         ..popup
     })
+}
+
+fn render_collapsed_plan_bar(
+    frame: &mut Frame<'_>,
+    bar: Rect,
+    plan_title: &str,
+    plan: &PlanDocument,
+    reading: &mut PlanReading,
+    palette: ThemePalette,
+    icons: IconMode,
+) {
+    if bar.width < 2 || bar.height == 0 {
+        return;
+    }
+    reading.plan_collapsed_bar = Some(bar);
+    let arrow = if icons == IconMode::Ascii { ">" } else { "▸" };
+    let inner_x = bar.x.saturating_add(1);
+    let inner_right = bar.right().saturating_sub(1);
+    let inner_w = usize::from(inner_right.saturating_sub(inner_x));
+    if inner_w == 0 {
+        return;
+    }
+
+    let short_title = if plan_title.starts_with("Replan") {
+        "Replan"
+    } else {
+        "Plan"
+    };
+    let full = format!("{arrow} {plan_title}");
+    let short = format!("{arrow} {short_title}");
+    let left_label = [full.as_str(), short.as_str(), arrow]
+        .into_iter()
+        .find(|candidate| UnicodeWidthStr::width(*candidate) <= inner_w)
+        .unwrap_or("");
+    let left_w = UnicodeWidthStr::width(left_label).min(inner_w);
+    if left_w > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                left_label.to_owned(),
+                palette.text_style().add_modifier(Modifier::BOLD),
+            )),
+            Rect::new(inner_x, bar.y, left_w as u16, 1),
+        );
+    }
+
+    if plan.reason().is_some() {
+        let available = inner_w.saturating_sub(left_w + 2);
+        if available > 0 {
+            let rating = plan.classification.as_ref().map(|(d, _)| *d);
+            let name = rating.map_or_else(
+                || "unavailable".to_owned(),
+                |d| d.compact(plan.score, available, icons == IconMode::Ascii),
+            );
+            let prefix = if rating.is_some() {
+                "Difficulty: "
+            } else {
+                "Difficulty "
+            };
+            let name_w = UnicodeWidthStr::width(name.as_str());
+            if available >= name_w {
+                let mut spans = Vec::new();
+                if available >= prefix.len() + name_w {
+                    spans.push(Span::styled(prefix, palette.text_style()));
+                }
+                if let Some(rating) = rating {
+                    spans.extend(difficulty_label_spans(rating, &name, palette));
+                } else {
+                    spans.push(Span::styled(name, palette.text_style()));
+                }
+                let right = Line::from(spans);
+                let right_w = (right.width() as u16).min(inner_w as u16);
+                frame.render_widget(
+                    Paragraph::new(right),
+                    Rect::new(inner_right.saturating_sub(right_w), bar.y, right_w, 1),
+                );
+            }
+        }
+    }
 }
 
 fn render_collapsed_visual_bar(
@@ -1419,22 +1500,44 @@ fn render_collapsed_visual_bar(
     let status_x = left_rect.right().saturating_add(2);
     if status_x < right_edge {
         let budget = usize::from(right_edge.saturating_sub(status_x));
-        let (status_text, status_style) = match state {
-            plan_visual::PlanVisualState::Loading {
-                started_at,
-                checking_cache,
-                ..
-            } => {
-                let elapsed =
-                    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX) / 1_000;
-                let time = super::super::super::dashboard::compact_duration(elapsed);
-                let text = if *checking_cache {
-                    "Checking cache…".to_owned()
-                } else {
-                    format!("Generating… {time}")
-                };
-                (text, palette.muted_style())
+        if let plan_visual::PlanVisualState::Loading { started_at, .. } = state {
+            let icon = tui_running_status_icon(icons, tui_running_status_frame());
+            let icon_w = UnicodeWidthStr::width(icon);
+            let elapsed =
+                u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX) / 1_000;
+            let time = super::super::super::dashboard::compact_duration(elapsed);
+            let (full, timed, short) = if icons == IconMode::Ascii {
+                (
+                    "Generating visual summary...".to_owned(),
+                    format!("Generating... {time}"),
+                    "Generating...".to_owned(),
+                )
+            } else {
+                (
+                    "Generating visual summary…".to_owned(),
+                    format!("Generating… {time}"),
+                    "Generating…".to_owned(),
+                )
+            };
+            if let Some(label) = [full.as_str(), timed.as_str(), short.as_str()]
+                .into_iter()
+                .find(|candidate| icon_w + 1 + UnicodeWidthStr::width(*candidate) <= budget)
+            {
+                let status_w = (icon_w + 1 + UnicodeWidthStr::width(label)) as u16;
+                let line = Line::from(vec![
+                    Span::styled(icon, Style::default().fg(palette.accent)),
+                    Span::raw(" "),
+                    Span::styled(label.to_owned(), palette.muted_style()),
+                ]);
+                frame.render_widget(
+                    Paragraph::new(line),
+                    Rect::new(status_x, bar.y, status_w, 1),
+                );
             }
+            return;
+        }
+        let (status_text, status_style) = match state {
+            plan_visual::PlanVisualState::Loading { .. } => unreachable!(),
             plan_visual::PlanVisualState::Ready(_) => (
                 right_candidates
                     .into_iter()
@@ -1480,6 +1583,17 @@ impl TuiApp {
         }
     }
 
+    fn active_plan_visual_flags(&self, preview: bool) -> (bool, bool) {
+        self.active_plan_visual_key(preview)
+            .and_then(|key| self.plan_visuals.get(&key))
+            .map_or((false, false), |state| {
+                (
+                    matches!(state, plan_visual::PlanVisualState::Ready(_)),
+                    state.is_loading(),
+                )
+            })
+    }
+
     pub(super) fn scroll_to_visual_heading(&mut self, preview: bool, row: usize) -> bool {
         if let Some(reading) = self.plan_state_mut(preview)
             && reading.focus_visual
@@ -1523,6 +1637,7 @@ impl TuiApp {
         let (
             visual_action,
             visual_toggle,
+            plan_collapsed_bar_hit,
             in_visual,
             has_visual_panel,
             visual_compact,
@@ -1537,6 +1652,8 @@ impl TuiApp {
                     .map(|(_, action)| action),
                 r.visual_header_toggle
                     .is_some_and(|area| point_in_rect(x, y, area)),
+                r.plan_collapsed_bar
+                    .is_some_and(|area| point_in_rect(x, y, area)),
                 r.visual_hit
                     .as_ref()
                     .is_some_and(|h| point_in_rect(x, y, h.dialog_area)),
@@ -1545,6 +1662,7 @@ impl TuiApp {
                 r.focus_visual,
             )
         };
+        let (visual_is_ready, visual_is_loading) = self.active_plan_visual_flags(preview);
         if let Some(delta) = delta {
             if in_visual {
                 if let Some(r) = self.plan_state_mut(preview) {
@@ -1589,13 +1707,27 @@ impl TuiApp {
         if visual_toggle {
             self.mouse.image_press = None;
             if let Some(r) = self.plan_state_mut(preview) {
-                r.toggle_visual_summary();
+                if r.visual_expanded {
+                    r.close_visual_summary();
+                } else if visual_is_ready {
+                    r.open_visual_summary_focused();
+                } else {
+                    r.open_visual_summary();
+                }
+            }
+            self.clear_dialog_body_selection();
+            return true;
+        }
+        if plan_collapsed_bar_hit {
+            self.mouse.image_press = None;
+            if let Some(r) = self.plan_state_mut(preview) {
+                r.close_visual_summary();
             }
             self.clear_dialog_body_selection();
             return true;
         }
         if in_visual {
-            if !visual_compact && !was_focus_visual {
+            if !visual_compact && !was_focus_visual && !visual_is_loading {
                 if let Some(r) = self.plan_state_mut(preview) {
                     r.focus_visual = true;
                     r.focus_rating = false;
@@ -1774,6 +1906,7 @@ impl TuiApp {
         }
         let editing = !preview && self.plan_approval_feedback.is_some();
         let mods = key.modifiers - KeyModifiers::SHIFT;
+        let (visual_is_ready, visual_is_loading) = self.active_plan_visual_flags(preview);
         {
             let Some(r) = self.plan_state_mut(preview) else {
                 return false;
@@ -1781,19 +1914,28 @@ impl TuiApp {
             if r.editor.picker_key(key) {
                 return true;
             }
-            if key.code == KeyCode::Esc && r.visual_compact && r.visual_expanded {
-                r.close_visual_summary();
-                self.clear_dialog_body_selection();
-                return true;
-            }
-            if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
-                && !r.visual_compact
-                && r.visual_hit.is_some()
-            {
-                r.focus_visual = !r.focus_visual;
-                r.focus_rating = false;
-                self.clear_dialog_body_selection();
-                return true;
+            if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                if r.visual_expanded && (r.plan_collapsed || r.visual_compact || visual_is_ready) {
+                    r.close_visual_summary();
+                    self.clear_dialog_body_selection();
+                    return true;
+                }
+                if !r.visual_expanded && !editing && r.hit.is_none() && visual_is_ready {
+                    r.open_visual_summary_focused();
+                    self.clear_dialog_body_selection();
+                    return true;
+                }
+                if r.visual_expanded
+                    && !r.plan_collapsed
+                    && !r.visual_compact
+                    && r.visual_hit.is_some()
+                    && !visual_is_loading
+                {
+                    r.focus_visual = !r.focus_visual;
+                    r.focus_rating = false;
+                    self.clear_dialog_body_selection();
+                    return true;
+                }
             }
         }
         let visual_focus_action = self.plan_state_mut(preview).and_then(|r| {

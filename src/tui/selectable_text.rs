@@ -237,6 +237,59 @@ struct TablePrefix {
 
 impl SelectableTextBody {
     pub(super) fn insert_images(&mut self, layout: model_images::Projection, width: u16) {
+        if !layout.visual_bands.is_empty() {
+            let invalid_bands = layout.visual_bands.iter().any(|band| {
+                band.replace.start > band.replace.end || band.replace.end > self.rows.len()
+            }) || layout
+                .visual_bands
+                .windows(2)
+                .any(|pair| pair[0].replace.end > pair[1].replace.start);
+            if invalid_bands {
+                return;
+            }
+            layout.remap_ranges(&mut self.call_rows);
+            for (_, range) in &mut self.fold_rows {
+                layout.remap_ranges(std::slice::from_mut(range));
+            }
+            for band in layout.visual_bands.iter().rev() {
+                let replace = band.replace.clone();
+                let old_len = replace.len();
+                let new_len = band.rows.len();
+                let delta = new_len as isize - old_len as isize;
+                for (base, doc) in &mut self.documents {
+                    let doc_end = *base + doc.layout.len();
+                    if *base >= replace.end {
+                        *base = (*base as isize + delta).max(0) as usize;
+                    } else if replace.start >= *base && replace.end <= doc_end {
+                        let rel_start = replace.start - *base;
+                        let rel_end = replace.end - *base;
+                        doc.layout
+                            .splice(rel_start..rel_end, std::iter::repeat_n(vec![], new_len));
+                        doc.line_source_spans
+                            .splice(rel_start..rel_end, std::iter::repeat_n(None, new_len));
+                    }
+                }
+                self.rows.splice(
+                    replace,
+                    band.rows.iter().map(|row| {
+                        let text = line_plain_text(&row.line);
+                        let display_width = display_width(&text);
+                        SelectableTextRow {
+                            background: row.line.style.bg,
+                            label_padding: None,
+                            tab_width: 0,
+                            spans: row.line.spans.clone(),
+                            text,
+                            display_width,
+                            source_text_display_start: 0,
+                            source: SelectableTextRowSource::Image(row.copyable_id),
+                        }
+                    }),
+                );
+            }
+            self.images = layout;
+            return;
+        }
         // Input can rebuild a shorter body before the next frame replaces the
         // dialog's projection. Discard the whole stale mapping in that case.
         if layout
@@ -588,6 +641,72 @@ impl SelectableTextBody {
         end: SelectableTextPosition,
         all: bool,
     ) -> Option<String> {
+        if !self.images.visual_bands.is_empty() {
+            if all {
+                return self.copy_rows(start, end, true);
+            }
+            let mut parts = Vec::new();
+            let mut shift: isize = 0;
+            for band in &self.images.visual_bands {
+                let band_start = (band.replace.start as isize + shift).max(0) as usize;
+                let band_len = band.rows.len();
+                let band_end = band_start + band_len;
+                shift += band_len as isize - band.replace.len() as isize;
+                if band_start > end.row {
+                    break;
+                }
+                if band_end <= start.row {
+                    continue;
+                }
+                if start.row < band_start {
+                    let stop = SelectableTextPosition {
+                        row: band_start - 1,
+                        column: self.rows[band_start - 1].display_width,
+                    };
+                    if let Some(text) = self.copy_rows(start, stop, false)
+                        && !text.is_empty()
+                    {
+                        parts.push(text);
+                    }
+                }
+                let range_start = start.row.max(band_start);
+                let range_end = end.row.min(band_end.saturating_sub(1));
+                for r in range_start..=range_end {
+                    let Some(row) = self.rows.get(r) else {
+                        continue;
+                    };
+                    if matches!(row.source, SelectableTextRowSource::Image(Some(_))) {
+                        let left = if start.row == r { start.column } else { 0 };
+                        let right = if end.row == r {
+                            end.column
+                        } else {
+                            row.display_width
+                        };
+                        if left < right {
+                            let piece = substring_by_char_range(
+                                &row.text,
+                                char_offset_for_display_column(&row.text, 0, left),
+                                char_offset_for_display_column(&row.text, 0, right),
+                            );
+                            if !piece.is_empty() {
+                                parts.push(piece);
+                            }
+                        }
+                    }
+                }
+                start = SelectableTextPosition {
+                    row: band_end,
+                    column: 0,
+                };
+            }
+            if start <= end
+                && let Some(text) = self.copy_rows(start, end, false)
+                && !text.is_empty()
+            {
+                parts.push(text);
+            }
+            return (!parts.is_empty()).then(|| parts.join("\n"));
+        }
         // Labels have screen coordinates but no source offsets. Keep the original
         // Markdown documents intact for link navigation and selection reflow.
         let mut parts = Vec::new();

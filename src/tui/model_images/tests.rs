@@ -1728,3 +1728,434 @@ fn catalog_survives_hidden_frames_bounded_by_lru_and_prunes_on_scope_removal() {
     images.remove_scope(&scope);
     assert!(!images.has_catalog_for(&slots, scope));
 }
+
+#[test]
+fn plan_visual_side_by_side_packing_breaks_on_unavailable_and_uses_filename_fallback() {
+    use crate::plan_visual_store::{PlanVisualImageAsset, PlanVisualImageSlot, PlanVisualRecord};
+    use crate::ui_preview_store::UiPreviewUsageSummary;
+    use time::OffsetDateTime;
+
+    let make_asset = |name: &str, caption: &str, w: u32, h: u32, hex_char: char| {
+        let digest: String = std::iter::repeat_n(hex_char, 64).collect();
+        PlanVisualImageSlot::Available(PlanVisualImageAsset {
+            filename: format!("{digest}.png"),
+            digest,
+            extension: "png".into(),
+            width: w,
+            height: h,
+            size: 128,
+            previewable: true,
+            caption: caption.into(),
+            original_relative_path: format!("images/{name}"),
+        })
+    };
+
+    let record = PlanVisualRecord {
+        version: 1,
+        id: Uuid::from_u128(42),
+        created_at: OffsetDateTime::UNIX_EPOCH,
+        cache_key: "k".into(),
+        plan_digest: "p".into(),
+        prompt_hash: "h".into(),
+        role_fingerprint: "r".into(),
+        markdown: "## Diagrams\n\n\
+            ![First](images/a.png)\n\n\
+            ![](images/fallback_name.png)\n\n\
+            ![Broken](plan-visual:unavailable/2)\n\n\
+            ![After Break](images/c.png)\n"
+            .into(),
+        images: vec![
+            make_asset("a.png", "First diagram", 160, 64, 'a'),
+            make_asset("fallback_name.png", "", 160, 128, 'b'),
+            PlanVisualImageSlot::Unavailable {
+                original_relative_path: "../escape.png".into(),
+                caption: "Broken".into(),
+                reason: "outside images/".into(),
+            },
+            make_asset("c.png", "After break", 160, 64, 'c'),
+        ],
+        warnings: Vec::new(),
+        usage: UiPreviewUsageSummary {
+            harness: crate::workflows::types::HarnessKind::Claude,
+            requested_model: None,
+            confirmed_model: None,
+            requested_effort: None,
+            confirmed_effort: None,
+            input_tokens: None,
+            output_tokens: None,
+            cached_input_tokens: None,
+            cost_usd: None,
+            elapsed_ms: 100,
+        },
+    };
+
+    let base = Utf8Path::new("/tmp/forgra-test");
+    let palette = ThemePalette::default();
+    let mut images = Images::new(ModelImages::Blocks);
+
+    // Wide enough for 2-up (>= 66) -> first 2 pack side-by-side, Unavailable breaks row full-width,
+    // and 4th sits in its own row below.
+    assert_eq!(
+        images.plan_visual_wide_min_width(80, base, &record),
+        Some(70)
+    );
+    assert_eq!(images.plan_visual_wide_min_width(65, base, &record), None);
+
+    let preview = assistant_preview(
+        &record.markdown,
+        palette,
+        MarkdownPreviewOptions {
+            max_width: Some(80),
+            ..Default::default()
+        },
+    );
+    let mut body = SelectableTextBody::from_markdown_preview(preview, 80);
+    let targets = images.plan_visual(&mut body, Rect::new(0, 0, 80, 30), base, &record, palette);
+    assert_eq!(
+        targets.len(),
+        3,
+        "Unavailable slot excluded from viewer targets"
+    );
+    assert_eq!(body.images.visual_bands.len(), 1);
+    let band = &body.images.visual_bands[0];
+    assert_eq!(band.images.len(), 4);
+
+    // First two images are side-by-side with equal column width and bottom-aligned baseline.
+    let img0 = &band.images[0];
+    let img1 = &band.images[1];
+    assert_eq!(img0.x_offset, 0);
+    assert!(img1.x_offset >= 34);
+    assert_eq!(
+        img0.row_offset + usize::from(img0.size.height),
+        img1.row_offset + usize::from(img1.size.height),
+        "side-by-side images must share bottom baseline"
+    );
+    assert!(
+        img0.row_offset > img1.row_offset,
+        "shorter left image must shift down to bottom-align with taller right image"
+    );
+    assert_eq!(
+        img0.caption_hits[0].0, img1.caption_hits[0].0,
+        "shared horizontal caption band must start on the exact same row"
+    );
+
+    // Clean caption text below images, with filename fallback for empty caption,
+    // and full-width `[image unavailable: ...]` row breaking between row 1 and img3.
+    let all_rows: Vec<&str> = body.rows.iter().map(|r| r.text.as_str()).collect();
+    assert!(
+        all_rows
+            .iter()
+            .any(|r| r.contains("First diagram") && r.contains("fallback_name.png")),
+        "expected shared caption row with filename fallback:\n{all_rows:#?}"
+    );
+    assert!(
+        !all_rows.iter().any(|r| r.contains("[image: First]")),
+        "standalone [image: ...] wrapper must be suppressed in Blocks mode:\n{all_rows:#?}"
+    );
+    let unavail_row = all_rows
+        .iter()
+        .position(|r| r.contains("[image unavailable: outside images/]"))
+        .expect("full-width unavailable row");
+    let after_row = all_rows
+        .iter()
+        .position(|r| r.contains("After break"))
+        .expect("caption after break");
+    let first_cap_row = all_rows
+        .iter()
+        .position(|r| r.contains("First diagram"))
+        .unwrap();
+    assert!(
+        first_cap_row < unavail_row && unavail_row < after_row,
+        "document order preserved around Unavailable break"
+    );
+    assert_eq!(
+        band.images[3].x_offset, 0,
+        "image after break starts at column 0"
+    );
+
+    // Labels mode keeps `[image: ...]` clickable labels and leaves visual_bands empty.
+    images.mode = ModelImages::Labels;
+    assert_eq!(images.plan_visual_wide_min_width(120, base, &record), None);
+    let labels_preview = assistant_preview(
+        &record.markdown,
+        palette,
+        MarkdownPreviewOptions {
+            max_width: Some(80),
+            ..Default::default()
+        },
+    );
+    let mut labels_body = SelectableTextBody::from_markdown_preview(labels_preview, 80);
+    let label_targets = images.plan_visual(
+        &mut labels_body,
+        Rect::new(0, 0, 80, 30),
+        base,
+        &record,
+        palette,
+    );
+    assert_eq!(label_targets.len(), 3);
+    assert!(labels_body.images.visual_bands.is_empty());
+    assert!(
+        labels_body
+            .rows
+            .iter()
+            .any(|r| r.text.contains("[image: First]")),
+        "Labels mode must preserve [image: ...] label"
+    );
+}
+
+#[test]
+fn plan_visual_decode_failure_wrapped_captions_same_paragraph_and_inline_prose() {
+    use crate::plan_visual_store::{PlanVisualImageAsset, PlanVisualImageSlot, PlanVisualRecord};
+    use crate::ui_preview_store::UiPreviewUsageSummary;
+    use time::OffsetDateTime;
+
+    let make_asset = |name: &str, caption: &str, hex_char: char| {
+        let digest: String = std::iter::repeat_n(hex_char, 64).collect();
+        PlanVisualImageSlot::Available(PlanVisualImageAsset {
+            filename: format!("{digest}.png"),
+            digest,
+            extension: "png".into(),
+            width: 160,
+            height: 80,
+            size: 128,
+            previewable: true,
+            caption: caption.into(),
+            original_relative_path: format!("images/{name}"),
+        })
+    };
+
+    let base = Utf8Path::new("/tmp/forgra-test");
+    let palette = ThemePalette::default();
+    let visual_id = Uuid::from_u128(99);
+    let d1: String = std::iter::repeat_n('1', 64).collect();
+    let d2: String = std::iter::repeat_n('2', 64).collect();
+    let d3: String = std::iter::repeat_n('3', 64).collect();
+
+    // Same-paragraph consecutive images + inline-in-prose image.
+    let record = PlanVisualRecord {
+        version: 1,
+        id: visual_id,
+        created_at: OffsetDateTime::UNIX_EPOCH,
+        cache_key: "k2".into(),
+        plan_digest: "p2".into(),
+        prompt_hash: "h2".into(),
+        role_fingerprint: "r2".into(),
+        markdown: "![Left](images/l.png) ![Middle](images/m.png)\n![Right](images/r.png)\n\n\
+            Inline note ![Tiny](images/t.png) stays in prose.\n"
+            .into(),
+        images: vec![
+            make_asset(
+                "l.png",
+                "Left diagram with a deliberately long caption that wraps onto two lines",
+                '1',
+            ),
+            make_asset("m.png", "Middle short", '2'),
+            make_asset("r.png", "Right caption", '3'),
+            make_asset("t.png", "Inline caption", '4'),
+        ],
+        warnings: Vec::new(),
+        usage: UiPreviewUsageSummary {
+            harness: crate::workflows::types::HarnessKind::Claude,
+            requested_model: None,
+            confirmed_model: None,
+            requested_effort: None,
+            confirmed_effort: None,
+            input_tokens: None,
+            output_tokens: None,
+            cached_input_tokens: None,
+            cost_usd: None,
+            elapsed_ms: 50,
+        },
+    };
+
+    let mut images = Images::new(ModelImages::Blocks);
+    let area = Rect::new(0, 0, 110, 30);
+    let preview = assistant_preview(
+        &record.markdown,
+        palette,
+        MarkdownPreviewOptions {
+            max_width: Some(110),
+            ..Default::default()
+        },
+    );
+    let mut body = SelectableTextBody::from_markdown_preview(preview, 110);
+    let base_rows = body.rows.len();
+    let targets = images.plan_visual(&mut body, area, base, &record, palette);
+    assert_eq!(targets.len(), 4);
+    assert_eq!(body.images.visual_bands.len(), 2);
+
+    // Band 0: 3-across from same paragraph; left caption wraps to >= 2 clickable lines.
+    let band0 = &body.images.visual_bands[0];
+    assert_eq!(band0.images.len(), 3);
+    assert!(band0.images[0].x_offset < band0.images[1].x_offset);
+    assert!(band0.images[1].x_offset < band0.images[2].x_offset);
+    assert!(
+        band0.images[0].caption_hits.len() >= 2,
+        "wrapped caption should produce multiple clickable hit rows: {:?}",
+        band0.images[0].caption_hits
+    );
+    assert_eq!(
+        band0.images[0].caption_hits[0].0, band0.images[1].caption_hits[0].0,
+        "wrapped and short captions start on the exact same row"
+    );
+
+    // Band 1: inline-in-prose image keeps surrounding prose line intact (`replace.is_empty()`).
+    let band1 = &body.images.visual_bands[1];
+    assert!(band1.replace.is_empty());
+    assert!(
+        body.rows
+            .iter()
+            .any(|r| r.text.contains("Inline note") && r.text.contains("stays in prose.")),
+        "inline-in-prose embed must preserve surrounding prose line"
+    );
+
+    // Layout::map / unmap round-trip for prose rows after bands.
+    let last_base = base_rows - 1;
+    let mapped = body.images.map(last_base);
+    assert_eq!(body.images.unmap(mapped), last_base);
+
+    // Decode failure on Middle image breaks the 3-up row into [Left], [unavailable], [Right]
+    // and changes `same_layout` so reflow triggers cleanly.
+    let prev_layout = body.images.clone();
+    let mid_source = OriginalRef::plan_visual(base, visual_id, &format!("{d2}.png"), &d2);
+    let mid_key = Preview {
+        source: mid_source,
+        format: Format {
+            width: 35,
+            height: 30,
+            ..images.visual_summary_format(area)
+        },
+    };
+    images.failures.insert(mid_key, "corrupt PNG".into());
+    images.epoch += 1;
+
+    let preview2 = assistant_preview(
+        &record.markdown,
+        palette,
+        MarkdownPreviewOptions {
+            max_width: Some(110),
+            ..Default::default()
+        },
+    );
+    let mut body2 = SelectableTextBody::from_markdown_preview(preview2, 110);
+    let targets2 = images.plan_visual(&mut body2, area, base, &record, palette);
+    assert_eq!(
+        targets2.len(),
+        3,
+        "decode-failed Middle excluded from targets"
+    );
+    assert!(targets2[0].digest == d1 && targets2[1].digest == d3);
+    assert!(
+        !prev_layout.same_layout(&body2.images),
+        "decode failure changing column bands must register as layout change"
+    );
+    assert!(
+        body2
+            .rows
+            .iter()
+            .any(|r| r.text.contains("[image unavailable: corrupt PNG]")),
+        "decode failure must render full-width unavailable notice"
+    );
+    assert_eq!(
+        body2.images.visual_bands[0].images[0].x_offset, 0,
+        "Left sits full-width at col 0 after break"
+    );
+    assert_eq!(
+        body2.images.visual_bands[0].images[2].x_offset, 0,
+        "Right sits full-width at col 0 after break"
+    );
+}
+
+#[test]
+fn plan_visual_nested_tight_list_normalizes_out_of_order_inline_bands() {
+    use crate::plan_visual_store::{PlanVisualImageAsset, PlanVisualImageSlot, PlanVisualRecord};
+    use crate::ui_preview_store::UiPreviewUsageSummary;
+    use time::OffsetDateTime;
+
+    let make_asset = |name: &str, caption: &str, hex_char: char| {
+        let digest: String = std::iter::repeat_n(hex_char, 64).collect();
+        (
+            digest.clone(),
+            PlanVisualImageSlot::Available(PlanVisualImageAsset {
+                filename: format!("{digest}.png"),
+                digest,
+                extension: "png".into(),
+                width: 96,
+                height: 64,
+                size: 128,
+                previewable: true,
+                caption: caption.into(),
+                original_relative_path: format!("images/{name}"),
+            }),
+        )
+    };
+    let (d_outer, outer) = make_asset("outer.png", "Outer diagram", 'a');
+    let (d_inner, inner) = make_asset("inner.png", "Inner diagram", 'b');
+    let record = PlanVisualRecord {
+        version: 1,
+        id: Uuid::from_u128(99),
+        created_at: OffsetDateTime::UNIX_EPOCH,
+        cache_key: "k3".into(),
+        plan_digest: "p3".into(),
+        prompt_hash: "h3".into(),
+        role_fingerprint: "r3".into(),
+        markdown: "- Outer ![Outer](images/outer.png)\n  - Inner ![Inner](images/inner.png)\n  ```text\n  outer code\n  ```\n\nClosing paragraph.\n"
+            .into(),
+        images: vec![outer, inner],
+        warnings: Vec::new(),
+        usage: UiPreviewUsageSummary {
+            harness: crate::workflows::types::HarnessKind::Claude,
+            requested_model: None,
+            confirmed_model: None,
+            requested_effort: None,
+            confirmed_effort: None,
+            input_tokens: None,
+            output_tokens: None,
+            cached_input_tokens: None,
+            cost_usd: None,
+            elapsed_ms: 40,
+        },
+    };
+
+    let base = Utf8Path::new("/tmp/forgra-test");
+    let palette = ThemePalette::default();
+    let mut images = Images::new(ModelImages::Blocks);
+    let preview = assistant_preview(
+        &record.markdown,
+        palette,
+        MarkdownPreviewOptions {
+            max_width: Some(80),
+            ..Default::default()
+        },
+    );
+    let mut body = SelectableTextBody::from_markdown_preview(preview, 80);
+    let closing_base = body
+        .rows
+        .iter()
+        .position(|r| r.text.contains("Closing paragraph."))
+        .expect("closing paragraph base row");
+    let targets = images.plan_visual(&mut body, Rect::new(0, 0, 80, 30), base, &record, palette);
+
+    assert_eq!(targets.len(), 2);
+    assert!(
+        body.images
+            .visual_bands
+            .windows(2)
+            .all(|pair| pair[0].replace.end <= pair[1].replace.start),
+        "visual_bands must stay strictly sorted and non-overlapping: {:?}",
+        body.images.visual_bands
+    );
+    // Inner item ends before outer item, so Inner's band precedes Outer's band in display order.
+    assert_eq!(targets[0].digest, d_inner);
+    assert_eq!(targets[1].digest, d_outer);
+    assert!(targets[0].row_end <= targets[1].row_start);
+    assert!(body.rows.iter().any(|r| r.text.contains("Inner diagram")));
+    assert!(body.rows.iter().any(|r| r.text.contains("Outer diagram")));
+    let mapped_closing = body.images.map(closing_base);
+    assert!(
+        body.rows[mapped_closing]
+            .text
+            .contains("Closing paragraph.")
+    );
+    assert_eq!(body.images.unmap(mapped_closing), closing_base);
+}

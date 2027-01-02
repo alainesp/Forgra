@@ -77,7 +77,7 @@ const APPROVAL_DIALOG_MAX_HEIGHT: u16 = 34;
 const APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN: u16 = 1;
 const APPROVAL_DIALOG_CONTENT_VERTICAL_MARGIN: u16 = 1;
 const APPROVAL_DIALOG_FEEDBACK_LABEL_TOP_GAP: u16 = 1;
-const DIALOG_TEXT_BOX_ROWS: u16 = 3;
+pub(in crate::tui) const DIALOG_TEXT_BOX_ROWS: u16 = 3;
 const CONFIRMATION_BUTTONS: [ConfirmationButton; 2] =
     [ConfirmationButton::Confirm, ConfirmationButton::Cancel];
 const STEP_FAILURE_BUTTONS: [StepFailureDialogButton; 2] = [

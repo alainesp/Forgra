@@ -2517,6 +2517,7 @@ impl TuiApp {
                     }
                 }
             }
+            PopoverHitKind::SettingsPopoverBody => {}
             PopoverHitKind::AutoReviewReworksOption(index) => {
                 self.settings.popover =
                     Some(SettingsPopover::AutoReviewReworks { selected: index });

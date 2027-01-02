@@ -427,3 +427,14 @@ pub(in crate::tui) enum GitHubSettingsField {
     CreateLabels,
     PrBase,
 }
+
+impl GitHubSettingsField {
+    pub(in crate::tui) const fn action(self) -> SettingsAction {
+        match self {
+            Self::Repo => SettingsAction::GitHubRepo,
+            Self::AutoStartLabel => SettingsAction::GitHubAutoStartLabel,
+            Self::CreateLabels => SettingsAction::GitHubCreateLabels,
+            Self::PrBase => SettingsAction::GitHubPrBase,
+        }
+    }
+}

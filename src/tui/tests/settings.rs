@@ -2243,3 +2243,541 @@ fn tracker_sync_github_settings_render_without_io() {
         }
     }
 }
+
+#[test]
+fn settings_github_popovers_anchor_to_value_box_for_mouse_and_keyboard() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    open_github_settings_page(&mut app);
+
+    let root_area = Rect::new(0, 0, 180, 44);
+    let cases = [
+        (0usize, SettingsAction::GitHubPrMode, None),
+        (
+            2,
+            SettingsAction::GitHubPrBase,
+            Some(GitHubSettingsField::PrBase),
+        ),
+        (
+            4,
+            SettingsAction::GitHubRepo,
+            Some(GitHubSettingsField::Repo),
+        ),
+        (
+            7,
+            SettingsAction::GitHubAutoStartLabel,
+            Some(GitHubSettingsField::AutoStartLabel),
+        ),
+        (8, SettingsAction::GitHubDefaultWorkflow, None),
+        (
+            9,
+            SettingsAction::GitHubCreateLabels,
+            Some(GitHubSettingsField::CreateLabels),
+        ),
+    ];
+
+    for (row_index, action, text_field) in cases {
+        let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+        let value_hit = main_hit(
+            &app,
+            |kind| matches!(kind, MainContentHitKind::SettingsAction(a) if *a == action),
+        );
+        let label_hit = main_hit(
+            &app,
+            |kind| matches!(kind, MainContentHitKind::GitHubLabel(i) if *i == row_index),
+        );
+
+        // Clicking the label selects the row for help without opening a popover.
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            label_hit.area.x + 1,
+            label_hit.area.y,
+        ));
+        assert_eq!(app.settings.github_index, row_index, "{action:?}");
+        assert!(app.settings.popover.is_none(), "{action:?}");
+
+        // Clicking [value] opens the popover anchored directly to the value box.
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            value_hit.area.x,
+            value_hit.area.y,
+        ));
+        let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+        match text_field {
+            Some(expected_field) => assert!(
+                matches!(
+                    app.settings.popover,
+                    Some(SettingsPopover::GitHubText { field, .. }) if field == expected_field
+                ),
+                "{action:?}: {:?}",
+                app.settings.popover
+            ),
+            None => assert!(
+                matches!(
+                    app.settings.popover,
+                    Some(SettingsPopover::GitHubPicker { action: a, .. }) if a == action
+                ),
+                "{action:?}: {:?}",
+                app.settings.popover
+            ),
+        }
+        let body = popover_hit(&app, |kind| {
+            matches!(kind, PopoverHitKind::SettingsPopoverBody)
+        });
+        let expected = anchored_rect(value_hit.area, body.area.width, body.area.height, root_area);
+        assert_eq!(body.area, expected, "mouse anchor for {action:?}");
+        assert_eq!(body.area.x, value_hit.area.x, "{action:?}");
+        assert_ne!(
+            body.area,
+            centered_rect(body.area.width, body.area.height, root_area),
+            "{action:?} must be anchored, not centered"
+        );
+        if text_field.is_some() {
+            assert_eq!(body.area.height, DIALOG_TEXT_BOX_ROWS + 2, "{action:?}");
+            assert_eq!(body.area.width, 72.min(root_area.width), "{action:?}");
+        }
+        app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.settings.popover.is_none());
+
+        // Keyboard Enter and Space anchor identically to mouse click.
+        for key in [KeyCode::Enter, KeyCode::Char(' ')] {
+            app.select_github_index(row_index);
+            app.handle_settings_key(KeyEvent::new(key, KeyModifiers::NONE));
+            let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+            let kb_body = popover_hit(&app, |kind| {
+                matches!(kind, PopoverHitKind::SettingsPopoverBody)
+            });
+            assert_eq!(
+                kb_body.area, body.area,
+                "keyboard {key:?} anchor mismatch for {action:?}"
+            );
+            app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(app.settings.popover.is_none());
+        }
+    }
+}
+
+#[test]
+fn settings_label_definitions_popover_anchors_to_value_column_and_flips_above() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::LabelDefinitions);
+
+    let root_area = Rect::new(0, 0, 180, 44);
+    let buffer = render_to_buffer(&mut app, root_area.width, root_area.height);
+    let row_hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::LabelDefinitions)
+        )
+    });
+    let (bracket_x, _) =
+        text_position_in_row(&buffer, "[", row_hit.area.y).expect("Label definitions [value]");
+    let expected_anchor = Rect::new(
+        bracket_x,
+        row_hit.area.y,
+        row_hit.area.right().saturating_sub(bracket_x),
+        1,
+    );
+    let expected = anchored_rect(
+        expected_anchor,
+        72.min(root_area.width),
+        (DIALOG_TEXT_BOX_ROWS + 2).min(root_area.height),
+        root_area,
+    );
+    assert_eq!(expected.height, 5);
+    assert_eq!(expected.width, 72);
+    assert_eq!(
+        expected.bottom(),
+        row_hit.area.y,
+        "Label definitions near bottom of Preferences should flip above its row"
+    );
+    assert_ne!(
+        expected,
+        centered_rect(expected.width, expected.height, root_area)
+    );
+
+    // Mouse click on the row opens anchored to [value].
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        row_hit.area.x + 2,
+        row_hit.area.y,
+    ));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::LabelDefinitions { .. })
+    ));
+    let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+    let mouse_body = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::SettingsPopoverBody)
+    });
+    assert_eq!(mouse_body.area, expected);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+
+    // Keyboard Enter and Space anchor identically.
+    for key in [KeyCode::Enter, KeyCode::Char(' ')] {
+        app.settings.selection = SettingsSelection::Action(SettingsAction::LabelDefinitions);
+        app.handle_settings_key(KeyEvent::new(key, KeyModifiers::NONE));
+        assert!(matches!(
+            app.settings.popover,
+            Some(SettingsPopover::LabelDefinitions { .. })
+        ));
+        let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+        let kb_body = popover_hit(&app, |kind| {
+            matches!(kind, PopoverHitKind::SettingsPopoverBody)
+        });
+        assert_eq!(kb_body.area, expected, "key {key:?}");
+        app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.settings.popover.is_none());
+    }
+}
+
+#[test]
+fn settings_popovers_clamp_flip_above_and_fall_back_to_centered() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    open_github_settings_page(&mut app);
+
+    // Narrow terminal clamps wide Default workflow picker and text editor within root bounds.
+    let narrow_root = Rect::new(0, 0, 80, 36);
+    for (row_index, action) in [
+        (8usize, SettingsAction::GitHubDefaultWorkflow),
+        (4, SettingsAction::GitHubRepo),
+    ] {
+        app.select_github_index(row_index);
+        let _ = render_to_buffer(&mut app, narrow_root.width, narrow_root.height);
+        let value_hit = main_hit(
+            &app,
+            |kind| matches!(kind, MainContentHitKind::SettingsAction(a) if *a == action),
+        );
+        app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = render_to_buffer(&mut app, narrow_root.width, narrow_root.height);
+        let body = popover_hit(&app, |kind| {
+            matches!(kind, PopoverHitKind::SettingsPopoverBody)
+        });
+        assert!(
+            value_hit.area.x.saturating_add(body.area.width) > narrow_root.right(),
+            "test setup expects clamping for {action:?}"
+        );
+        assert_eq!(
+            body.area,
+            anchored_rect(
+                value_hit.area,
+                body.area.width,
+                body.area.height,
+                narrow_root
+            ),
+            "{action:?}"
+        );
+        assert!(body.area.x >= narrow_root.x && body.area.right() <= narrow_root.right());
+        assert!(body.area.y >= narrow_root.y && body.area.bottom() <= narrow_root.bottom());
+        assert_eq!(body.area.right(), narrow_root.right(), "{action:?}");
+        app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    }
+
+    // Short terminal flips lower Git & GitHub rows above their anchor.
+    let short_root = Rect::new(0, 0, 120, 18);
+    app.select_github_index(9);
+    let _ = render_to_buffer(&mut app, short_root.width, short_root.height);
+    let value_hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::GitHubCreateLabels)
+        )
+    });
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let _ = render_to_buffer(&mut app, short_root.width, short_root.height);
+    let body = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::SettingsPopoverBody)
+    });
+    assert_eq!(
+        body.area.bottom(),
+        value_hit.area.y,
+        "bottom Git & GitHub row in a short terminal must flip above its anchor"
+    );
+    assert_eq!(
+        body.area,
+        anchored_rect(value_hit.area, 72.min(short_root.width), 5, short_root)
+    );
+    app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Missing anchor (Settings is not the active tab) falls back to centered_rect.
+    let fallback_root = Rect::new(0, 0, 120, 36);
+    app.open_core_tab(MainView::Dashboard);
+    assert_eq!(
+        app.settings_popover_rect(40, 5, fallback_root),
+        centered_rect(40, 5, fallback_root)
+    );
+    for popover in [
+        SettingsPopover::GitHubPicker {
+            action: SettingsAction::GitHubPrMode,
+            selected: 0,
+        },
+        SettingsPopover::GitHubText {
+            field: GitHubSettingsField::Repo,
+            edit: DialogTextEditState::new(),
+        },
+        SettingsPopover::LabelDefinitions {
+            edit: DialogTextEditState::new(),
+        },
+    ] {
+        app.settings.popover = Some(popover);
+        let _ = render_to_buffer(&mut app, fallback_root.width, fallback_root.height);
+        let body = popover_hit(&app, |kind| {
+            matches!(kind, PopoverHitKind::SettingsPopoverBody)
+        });
+        assert_eq!(
+            body.area,
+            centered_rect(body.area.width, body.area.height, fallback_root)
+        );
+    }
+    app.settings.popover = None;
+}
+
+#[test]
+fn settings_popover_body_consumes_inside_clicks_and_outside_click_dismisses() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    open_github_settings_page(&mut app);
+
+    let root_area = Rect::new(0, 0, 180, 44);
+    let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+
+    // 1. Anchored PR base branch text editor overlaps PR UI preview toggle.
+    assert!(app.pr_ui_preview);
+    let pr_base_hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::GitHubPrBase)
+        )
+    });
+    let pr_ui_preview_hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::GitPrUiPreview)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        pr_base_hit.area.x,
+        pr_base_hit.area.y,
+    ));
+    let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+    let body = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::SettingsPopoverBody)
+    });
+    assert!(
+        point_in_rect(
+            pr_ui_preview_hit.area.x,
+            pr_ui_preview_hit.area.y,
+            body.area
+        ),
+        "PR base branch popover should overlap PR UI preview"
+    );
+
+    // Clicking inside the text box (on the overlapped toggle and on borders) keeps it open
+    // without mutating PR UI preview.
+    for (x, y) in [
+        (pr_ui_preview_hit.area.x, pr_ui_preview_hit.area.y),
+        (body.area.x + 2, body.area.y + 2),
+        (body.area.x + 1, body.area.y),
+        (body.area.x + 1, body.area.bottom() - 1),
+    ] {
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        assert!(
+            matches!(
+                app.settings.popover,
+                Some(SettingsPopover::GitHubText {
+                    field: GitHubSettingsField::PrBase,
+                    ..
+                })
+            ),
+            "inside click ({x}, {y}) dismissed PR base popover"
+        );
+        assert!(
+            app.pr_ui_preview,
+            "inside click ({x}, {y}) toggled PR UI preview"
+        );
+    }
+
+    // Outside click dismisses the text editor.
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        root_area.right() - 2,
+        body.area.y,
+    ));
+    assert!(app.settings.popover.is_none());
+    assert!(app.pr_ui_preview);
+
+    // 2. Anchored Repository text editor overlaps GitHub integration toggle.
+    assert!(!app.github_settings.enabled);
+    let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+    let repo_hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::GitHubRepo)
+        )
+    });
+    let enabled_hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::GitHubEnabled)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        repo_hit.area.x,
+        repo_hit.area.y,
+    ));
+    let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+    let body = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::SettingsPopoverBody)
+    });
+    assert!(point_in_rect(
+        enabled_hit.area.x,
+        enabled_hit.area.y,
+        body.area
+    ));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        enabled_hit.area.x,
+        enabled_hit.area.y,
+    ));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::GitHubText {
+            field: GitHubSettingsField::Repo,
+            ..
+        })
+    ));
+    assert!(!app.github_settings.enabled);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        root_area.right() - 2,
+        body.area.y,
+    ));
+    assert!(app.settings.popover.is_none());
+
+    // 3. Anchored Destination picker: border clicks stay open and protect underlying
+    // Push current branch toggle; option click commits; outside click dismisses.
+    let remote_before = app.remote_push_after_task_delivery;
+    assert_eq!(app.github_settings.pr_mode, GitHubPrMode::DirectApply);
+    let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+    let dest_hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::GitHubPrMode)
+        )
+    });
+    let push_hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::GitRemotePushAfterTaskDelivery)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        dest_hit.area.x,
+        dest_hit.area.y,
+    ));
+    let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+    let body = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::SettingsPopoverBody)
+    });
+    assert!(point_in_rect(push_hit.area.x, push_hit.area.y, body.area));
+    for (x, y) in [
+        (push_hit.area.x, push_hit.area.y),
+        (body.area.x + 1, body.area.y),
+        (body.area.x + 1, body.area.bottom() - 1),
+    ] {
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        assert!(
+            matches!(
+                app.settings.popover,
+                Some(SettingsPopover::GitHubPicker {
+                    action: SettingsAction::GitHubPrMode,
+                    ..
+                })
+            ),
+            "border click ({x}, {y}) dismissed Destination picker"
+        );
+        assert_eq!(
+            app.remote_push_after_task_delivery, remote_before,
+            "border click ({x}, {y}) mutated Push current branch"
+        );
+    }
+
+    // Clicking an option row commits the choice.
+    let option = popover_hit(&app, |kind| matches!(kind, PopoverHitKind::GitHubOption(1)));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        option.area.x,
+        option.area.y,
+    ));
+    assert!(app.settings.popover.is_none());
+    assert_eq!(app.github_settings.pr_mode, GitHubPrMode::PullRequest);
+
+    // Reopen and verify outside click dismisses without changing the value.
+    let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+    let dest_hit = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::GitHubPrMode)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        dest_hit.area.x,
+        dest_hit.area.y,
+    ));
+    let _ = render_to_buffer(&mut app, root_area.width, root_area.height);
+    let body = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::SettingsPopoverBody)
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        root_area.right() - 2,
+        body.area.y,
+    ));
+    assert!(app.settings.popover.is_none());
+    assert_eq!(app.github_settings.pr_mode, GitHubPrMode::PullRequest);
+}
+
+#[test]
+fn settings_anchored_popovers_render_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    open_github_settings_page(&mut app);
+
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+
+        // Anchored GitHubPicker (Destination and Default workflow) and GitHubText (Repository).
+        for row_index in [0usize, 8, 4] {
+            app.select_github_index(row_index);
+            app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            for (width, height) in [(180u16, 44u16), (64, 18)] {
+                let _cold = render_to_buffer(&mut app, width, height);
+                let _warm = render_to_buffer(&mut app, width, height);
+            }
+            app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+
+        // Anchored LabelDefinitions on Settings -> General.
+        app.handle_settings_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.settings.selection = SettingsSelection::Action(SettingsAction::LabelDefinitions);
+        app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for (width, height) in [(180u16, 44u16), (64, 18)] {
+            let _cold = render_to_buffer(&mut app, width, height);
+            let _warm = render_to_buffer(&mut app, width, height);
+        }
+        app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    }
+}

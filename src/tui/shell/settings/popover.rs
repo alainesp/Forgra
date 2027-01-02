@@ -392,7 +392,17 @@ impl TuiApp {
         edit: &DialogTextEditState,
         placeholder: Option<&'static str>,
     ) {
-        let popup = self.settings_popover_rect(72.min(area.width), 7.min(area.height), area);
+        let popup = self.settings_popover_rect(
+            72.min(area.width),
+            (DIALOG_TEXT_BOX_ROWS + 2).min(area.height),
+            area,
+        );
+        if !popup.is_empty() {
+            self.layout.popover_hits.push(PopoverHit {
+                area: popup,
+                kind: PopoverHitKind::SettingsPopoverBody,
+            });
+        }
         clear_surface(frame, popup, self.palette);
         frame.render_widget(
             Block::default()
@@ -424,6 +434,12 @@ impl TuiApp {
             .clamp(24, 110);
         let extra = if render.hint.is_some() { 3 } else { 0 };
         let mut popup = self.settings_popover_rect(width, height + extra, area);
+        if !popup.is_empty() {
+            self.layout.popover_hits.push(PopoverHit {
+                area: popup,
+                kind: PopoverHitKind::SettingsPopoverBody,
+            });
+        }
         clear_surface(frame, popup, self.palette);
         if let Some(hint) = render.hint
             && popup.height > extra + 2
@@ -490,7 +506,8 @@ impl TuiApp {
         height: u16,
         area: Rect,
     ) -> Rect {
-        let anchor = match self.settings.popover {
+        let anchor = match self.settings.popover.as_ref() {
+            None => None,
             Some(SettingsPopover::ChatDefaultApproval { .. }) => {
                 self.preference_action_anchor(SettingsAction::DefaultModeApproval)
             }
@@ -502,6 +519,9 @@ impl TuiApp {
             }
             Some(SettingsPopover::Theme { .. }) => {
                 self.preference_action_anchor(SettingsAction::Theme)
+            }
+            Some(SettingsPopover::LabelDefinitions { .. }) => {
+                self.preference_action_anchor(SettingsAction::LabelDefinitions)
             }
             Some(SettingsPopover::AutoReviewReworks { .. }) => {
                 self.preference_action_anchor(SettingsAction::AutoReviewReworks)
@@ -519,9 +539,21 @@ impl TuiApp {
                 self.preference_action_anchor(SettingsAction::TaskLabeling)
             }
             Some(SettingsPopover::MinimumDifficulty { action, .. }) => {
-                self.preference_action_anchor(action)
+                self.preference_action_anchor(*action)
             }
-            _ => self.selected_settings_cell_hit().map(|hit| hit.area),
+            Some(SettingsPopover::GitHubPicker { action, .. }) => {
+                self.github_action_anchor(*action)
+            }
+            Some(SettingsPopover::GitHubText { field, .. }) => {
+                self.github_action_anchor(field.action())
+            }
+            Some(
+                SettingsPopover::Harness { .. }
+                | SettingsPopover::Model { .. }
+                | SettingsPopover::Effort { .. }
+                | SettingsPopover::Speed { .. }
+                | SettingsPopover::Approval { .. },
+            ) => self.selected_settings_cell_hit().map(|hit| hit.area),
         };
         let Some(anchor) = anchor else {
             return centered_rect(width.min(area.width), height.min(area.height), area);
@@ -529,10 +561,9 @@ impl TuiApp {
         anchored_rect(anchor, width, height, area)
     }
 
-    fn preference_action_anchor(&self, action: SettingsAction) -> Option<Rect> {
+    fn settings_action_hit_area(&self, action: SettingsAction) -> Option<Rect> {
         let tab_id = self.active_pane_tab_id()?;
-        let mut row = self
-            .layout
+        self.layout
             .main_content_hits
             .iter()
             .find(|hit| {
@@ -542,12 +573,21 @@ impl TuiApp {
                         hit.kind,
                         MainContentHitKind::SettingsAction(a) if a == action
                     )
-            })?
-            .area;
+            })
+            .map(|hit| hit.area)
+            .filter(|rect| rect.width > 0 && rect.height > 0)
+    }
+
+    fn preference_action_anchor(&self, action: SettingsAction) -> Option<Rect> {
+        let mut row = self.settings_action_hit_area(action)?;
         let offset = super::render::preference_column(row.width);
         row.x = row.x.saturating_add(offset);
         row.width = row.width.saturating_sub(offset);
         Some(row)
+    }
+
+    fn github_action_anchor(&self, action: SettingsAction) -> Option<Rect> {
+        self.settings_action_hit_area(action)
     }
 
     pub(in crate::tui) fn selected_settings_cell_hit(&self) -> Option<MainContentHit> {

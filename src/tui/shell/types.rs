@@ -377,6 +377,7 @@ pub(in crate::tui) struct DashboardCardTextBodyHit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum PopoverHitKind {
     CommandPaletteEntry(usize),
+    SettingsPopoverBody,
     SettingsHarnessEntry(usize),
     SettingsModelEntry(usize),
     SettingsEffortEntry(usize),

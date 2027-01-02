@@ -909,7 +909,7 @@ fn settings_task_labeling_defaults_enabled_toggles_and_stays_editable_when_class
     assert!(text.contains("labeling"), "{text}");
     assert!(!text.contains("(Follow"), "{text}");
     assert!(
-        text.contains("Selects labels from Settings for local tasks after Plan."),
+        text.contains("Selects labels from Label definitions for local tasks after Plan."),
         "{text}"
     );
 
@@ -932,7 +932,11 @@ fn settings_task_labeling_defaults_enabled_toggles_and_stays_editable_when_class
     );
 
     // Mouse click opens the popover and re-enables Task labeling.
-    let _ = render_to_text(&mut app, 180, 50);
+    let disabled_text = render_to_text(&mut app, 180, 50);
+    assert!(
+        disabled_text.contains("Skips automatic task labeling after Plan."),
+        "{disabled_text}"
+    );
     let action_hit = main_hit(&app, |kind| {
         matches!(
             kind,
@@ -1342,9 +1346,35 @@ fn settings_plan_classification_render_and_navigation_are_disk_free() {
             for _ in 0..2 {
                 let _buffer = render_to_buffer(&mut app, 180, 44);
                 app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                assert_eq!(
+                    app.settings.selection,
+                    SettingsSelection::Action(SettingsAction::TaskLabeling)
+                );
                 app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                assert_eq!(
+                    app.settings.selection,
+                    SettingsSelection::Action(SettingsAction::LabelDefinitions)
+                );
+                app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                assert_eq!(
+                    app.settings.selection,
+                    SettingsSelection::Action(SettingsAction::MinimumReplanDifficulty)
+                );
                 app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+                assert_eq!(
+                    app.settings.selection,
+                    SettingsSelection::Action(SettingsAction::LabelDefinitions)
+                );
                 app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+                assert_eq!(
+                    app.settings.selection,
+                    SettingsSelection::Action(SettingsAction::TaskLabeling)
+                );
+                app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+                assert_eq!(
+                    app.settings.selection,
+                    SettingsSelection::Action(SettingsAction::PlanClassification)
+                );
             }
         }
     }
@@ -2393,7 +2423,7 @@ fn settings_label_definitions_popover_anchors_to_value_column_and_flips_above() 
     assert_eq!(
         expected.bottom(),
         row_hit.area.y,
-        "Label definitions near bottom of Preferences should flip above its row"
+        "Label definitions under Workflow sits in the lower half of the 180x44 viewport and should flip above its row"
     );
     assert_ne!(
         expected,
@@ -2779,5 +2809,361 @@ fn settings_anchored_popovers_render_without_io() {
             let _warm = render_to_buffer(&mut app, width, height);
         }
         app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    }
+}
+
+#[test]
+fn settings_preferences_places_label_definitions_under_workflow_after_task_labeling() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+
+    let buffer = render_to_buffer(&mut app, 180, 60);
+    let preference = app.layout.preference_panels[0];
+    let inner_x = preference.x.saturating_add(1);
+    let inner_width = preference.width.saturating_sub(2);
+    let inner_top = preference.y.saturating_add(1);
+    let inner_bottom = preference.bottom().saturating_sub(1);
+
+    let pref_row_y = |predicate: fn(&str) -> bool, label: &str| -> u16 {
+        (inner_top..inner_bottom)
+            .find(|&y| predicate(&buffer_row_text(&buffer, y, inner_x, inner_width)))
+            .unwrap_or_else(|| {
+                panic!(
+                    "Preferences row {label:?} not found in:\n{}",
+                    buffer_to_text(&buffer)
+                )
+            })
+    };
+
+    let workflow_y = pref_row_y(|row| row.trim() == "Workflow", "Workflow");
+    let plan_classification_y = pref_row_y(
+        |row| row.starts_with("  Plan classification"),
+        "Plan classification",
+    );
+    let task_labeling_y = pref_row_y(|row| row.starts_with("  Task labeling"), "Task labeling");
+    let label_defs_y = pref_row_y(
+        |row| row.starts_with("  Label definitions"),
+        "Label definitions",
+    );
+    let replan_y = pref_row_y(
+        |row| row.starts_with("  Minimum replan difficulty"),
+        "Minimum replan difficulty",
+    );
+    let workspace_y = pref_row_y(|row| row.trim() == "Workspace", "Workspace");
+    let theme_y = pref_row_y(|row| row.starts_with("  Theme"), "Theme");
+    let model_images_y = pref_row_y(|row| row.starts_with("  Model images"), "Model images");
+    let save_defaults_y = pref_row_y(
+        |row| row.starts_with("  [Save as global defaults]"),
+        "Save as global defaults",
+    );
+    let onboarding_y = pref_row_y(
+        |row| row.starts_with("  First-use onboarding"),
+        "First-use onboarding",
+    );
+
+    assert!(workflow_y < plan_classification_y);
+    assert!(plan_classification_y < task_labeling_y);
+    assert_eq!(label_defs_y, task_labeling_y + 1);
+    assert_eq!(replan_y, label_defs_y + 1);
+    assert!(replan_y < workspace_y);
+    assert!(workspace_y < theme_y);
+    assert!(theme_y < model_images_y);
+    assert!(model_images_y < save_defaults_y);
+    assert!(save_defaults_y < onboarding_y);
+    assert_eq!(
+        onboarding_y + 1,
+        inner_bottom,
+        "Workspace should end with First-use onboarding"
+    );
+
+    // Label definitions keeps standard 2-space indent, colored-square preview, and no trailing hint.
+    let label_defs_row = buffer_row_text(&buffer, label_defs_y, inner_x, inner_width);
+    assert!(
+        label_defs_row.starts_with("  Label definitions"),
+        "{label_defs_row:?}"
+    );
+    assert!(label_defs_row.contains("[■ "), "{label_defs_row:?}");
+    let after_bracket = label_defs_row
+        .rsplit_once(']')
+        .expect("closing bracket on Label definitions row")
+        .1;
+    assert!(
+        after_bracket.trim().is_empty(),
+        "Label definitions should not render a trailing muted hint: {label_defs_row:?}"
+    );
+}
+
+#[test]
+fn settings_preferences_navigation_traverses_label_definitions_and_clamps_at_onboarding() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Settings);
+
+    let _ = render_to_buffer(&mut app, 180, 60);
+    let preference = app.layout.preference_panels[0];
+    let wheel_x = preference.x + 1;
+    let wheel_y = preference.y + 1;
+
+    assert_eq!(
+        preference_actions().last(),
+        Some(SettingsAction::RerunOnboarding)
+    );
+
+    // Keyboard Down/Up traverses PlanClassification <-> TaskLabeling <-> LabelDefinitions <-> MinimumReplanDifficulty.
+    app.settings.selection = SettingsSelection::Action(SettingsAction::PlanClassification);
+    for expected in [
+        SettingsAction::TaskLabeling,
+        SettingsAction::LabelDefinitions,
+        SettingsAction::MinimumReplanDifficulty,
+    ] {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.settings.selection, SettingsSelection::Action(expected));
+    }
+    for expected in [
+        SettingsAction::LabelDefinitions,
+        SettingsAction::TaskLabeling,
+        SettingsAction::PlanClassification,
+    ] {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.settings.selection, SettingsSelection::Action(expected));
+    }
+
+    // Mouse wheel over Preferences traverses the same Workflow order.
+    for expected in [
+        SettingsAction::TaskLabeling,
+        SettingsAction::LabelDefinitions,
+        SettingsAction::MinimumReplanDifficulty,
+    ] {
+        app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, wheel_x, wheel_y));
+        assert_eq!(app.settings.selection, SettingsSelection::Action(expected));
+    }
+    for expected in [
+        SettingsAction::LabelDefinitions,
+        SettingsAction::TaskLabeling,
+        SettingsAction::PlanClassification,
+    ] {
+        app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, wheel_x, wheel_y));
+        assert_eq!(app.settings.selection, SettingsSelection::Action(expected));
+    }
+
+    // Both keyboard and mouse wheel clamp at First-use onboarding at the bottom of Preferences.
+    app.settings.selection = SettingsSelection::Action(SettingsAction::SaveGlobalDefaults);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(SettingsAction::RerunOnboarding)
+    );
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(SettingsAction::RerunOnboarding)
+    );
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, wheel_x, wheel_y));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(SettingsAction::RerunOnboarding)
+    );
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, wheel_x, wheel_y));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(SettingsAction::SaveGlobalDefaults)
+    );
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, wheel_x, wheel_y));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(SettingsAction::RerunOnboarding)
+    );
+}
+
+#[test]
+fn settings_label_definitions_stays_editable_when_task_labeling_and_classification_disabled() {
+    for classification_enabled in [true, false] {
+        let (_temp, root) = temp_root();
+        write_forgra_config(
+            &root,
+            &serde_json::json!({
+                "labeling": {"enabled": false},
+                "classification": {"enabled": classification_enabled},
+            })
+            .to_string(),
+        );
+        let mut app = test_app(root.clone());
+        app.set_side_panel_visible(false);
+        app.open_core_tab(MainView::Settings);
+        app.settings.selection = SettingsSelection::Action(SettingsAction::TaskLabeling);
+
+        assert!(!app.settings_labeling_enabled());
+        assert_eq!(
+            app.settings_classification_enabled(),
+            classification_enabled
+        );
+        assert!(
+            !app.settings_action_disabled(SettingsAction::LabelDefinitions),
+            "Label definitions must remain enabled (classification_enabled={classification_enabled})"
+        );
+
+        let buffer = render_to_buffer(&mut app, 180, 60);
+        let text = buffer_to_text(&buffer);
+        assert!(
+            text.contains("Skips automatic task labeling after Plan."),
+            "{text}"
+        );
+        let (label_x, label_y) = text_position(&buffer, "Label definitions").unwrap();
+        assert_eq!(
+            buffer[(label_x, label_y)].fg,
+            app.palette.text,
+            "Label definitions should use normal text style, not muted"
+        );
+        assert_ne!(buffer[(label_x, label_y)].fg, app.palette.muted);
+
+        let label_hit = main_hit(&app, |kind| {
+            matches!(
+                kind,
+                MainContentHitKind::SettingsAction(SettingsAction::LabelDefinitions)
+            )
+        });
+        assert_eq!(label_hit.area.y, label_y);
+
+        // Keyboard and mouse-wheel navigation land on Label definitions instead of skipping it.
+        app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            app.settings.selection,
+            SettingsSelection::Action(SettingsAction::LabelDefinitions)
+        );
+        app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            app.settings.selection,
+            SettingsSelection::Action(SettingsAction::MinimumReplanDifficulty)
+        );
+        app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(
+            app.settings.selection,
+            SettingsSelection::Action(SettingsAction::LabelDefinitions)
+        );
+
+        let preference = app.layout.preference_panels[0];
+        app.settings.selection = SettingsSelection::Action(SettingsAction::TaskLabeling);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::ScrollDown,
+            preference.x + 1,
+            preference.y + 1,
+        ));
+        assert_eq!(
+            app.settings.selection,
+            SettingsSelection::Action(SettingsAction::LabelDefinitions)
+        );
+        app.handle_mouse_event(mouse(
+            MouseEventKind::ScrollDown,
+            preference.x + 1,
+            preference.y + 1,
+        ));
+        assert_eq!(
+            app.settings.selection,
+            SettingsSelection::Action(SettingsAction::MinimumReplanDifficulty)
+        );
+        app.handle_mouse_event(mouse(
+            MouseEventKind::ScrollUp,
+            preference.x + 1,
+            preference.y + 1,
+        ));
+        assert_eq!(
+            app.settings.selection,
+            SettingsSelection::Action(SettingsAction::LabelDefinitions)
+        );
+
+        // Enter opens Label definitions popover.
+        app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            app.settings.popover,
+            Some(SettingsPopover::LabelDefinitions { .. })
+        ));
+        app.handle_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.settings.popover.is_none());
+
+        // Mouse click opens Label definitions popover, and submitting updated tokens persists to .forgra/tui.json.
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            label_hit.area.x + 2,
+            label_hit.area.y,
+        ));
+        let initial_len = match &app.settings.popover {
+            Some(SettingsPopover::LabelDefinitions { edit }) => edit.text.chars().count(),
+            other => panic!("expected LabelDefinitions popover, got {other:?}"),
+        };
+        for _ in 0..initial_len {
+            app.handle_settings_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        app.handle_settings_paste("triage=cyan urgent=#ff5555");
+        app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.settings.popover.is_none());
+        assert!(app.error_message.is_none());
+        assert_eq!(app.label_definitions.len(), 2);
+        assert_eq!(app.label_definitions[0].name, "triage");
+        assert_eq!(app.label_definitions[0].color, Color::Cyan);
+        assert_eq!(app.label_definitions[1].name, "urgent");
+        assert_eq!(app.label_definitions[1].color, Color::Rgb(255, 85, 85));
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+        assert_eq!(saved["labels"][0]["name"], "triage");
+        assert_eq!(saved["labels"][0]["color"], "cyan");
+        assert_eq!(saved["labels"][1]["name"], "urgent");
+        assert_eq!(saved["labels"][1]["color"], "#ff5555");
+    }
+}
+
+#[test]
+fn settings_task_labeling_and_label_definitions_render_and_navigate_without_io() {
+    for labeling_enabled in [true, false] {
+        let (_temp, root) = temp_root();
+        write_forgra_config(
+            &root,
+            &serde_json::json!({"labeling": {"enabled": labeling_enabled}}).to_string(),
+        );
+        let mut app = test_app(root);
+        app.set_side_panel_visible(false);
+        app.open_core_tab(MainView::Settings);
+        app.settings.selection = SettingsSelection::Action(SettingsAction::TaskLabeling);
+
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            for _pass in 0..2 {
+                let _buffer = render_to_buffer(&mut app, 180, 60);
+                let preference = app.layout.preference_panels[0];
+                app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                assert_eq!(
+                    app.settings.selection,
+                    SettingsSelection::Action(SettingsAction::LabelDefinitions)
+                );
+                let _buffer = render_to_buffer(&mut app, 180, 60);
+                app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+                assert_eq!(
+                    app.settings.selection,
+                    SettingsSelection::Action(SettingsAction::TaskLabeling)
+                );
+                app.handle_mouse_event(mouse(
+                    MouseEventKind::ScrollDown,
+                    preference.x + 1,
+                    preference.y + 1,
+                ));
+                assert_eq!(
+                    app.settings.selection,
+                    SettingsSelection::Action(SettingsAction::LabelDefinitions)
+                );
+                let _buffer = render_to_buffer(&mut app, 180, 60);
+                app.handle_mouse_event(mouse(
+                    MouseEventKind::ScrollUp,
+                    preference.x + 1,
+                    preference.y + 1,
+                ));
+                assert_eq!(
+                    app.settings.selection,
+                    SettingsSelection::Action(SettingsAction::TaskLabeling)
+                );
+            }
+        }
     }
 }

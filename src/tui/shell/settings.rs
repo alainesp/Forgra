@@ -10,7 +10,7 @@ pub(in crate::tui) const TASK_LABELING_LABELS: [&str; 2] = ["Enabled", "Disabled
 
 pub(in crate::tui) fn task_labeling_hint(enabled: bool) -> &'static str {
     if enabled {
-        "Selects labels from Settings for local tasks after Plan."
+        "Selects labels from Label definitions for local tasks after Plan."
     } else {
         "Skips automatic task labeling after Plan."
     }

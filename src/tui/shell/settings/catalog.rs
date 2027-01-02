@@ -46,6 +46,7 @@ pub(super) const PREFERENCES: &[PreferenceRow] = &[
     PreferenceRow::Heading("Workflow"),
     PreferenceRow::Control("Plan classification", SettingsAction::PlanClassification),
     PreferenceRow::Control("Task labeling", SettingsAction::TaskLabeling),
+    PreferenceRow::Control("Label definitions", SettingsAction::LabelDefinitions),
     PreferenceRow::Control(
         "Minimum replan difficulty",
         SettingsAction::MinimumReplanDifficulty,
@@ -70,7 +71,6 @@ pub(super) const PREFERENCES: &[PreferenceRow] = &[
         SettingsAction::SaveGlobalDefaults,
     ),
     PreferenceRow::Control("First-use onboarding", SettingsAction::RerunOnboarding),
-    PreferenceRow::Control("Label definitions", SettingsAction::LabelDefinitions),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
